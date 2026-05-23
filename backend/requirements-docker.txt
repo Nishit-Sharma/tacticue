@@ -1,0 +1,16 @@
+# Same as requirements.txt but torch/torchvision are installed in the Dockerfile
+# from the PyTorch CPU wheel index (much smaller and faster than default PyPI).
+fastapi==0.111.0
+uvicorn[standard]==0.30.1
+SQLAlchemy==2.0.30
+psycopg2-binary==2.9.9
+pydantic==2.7.4
+python-dotenv==1.0.1
+celery==5.4.0
+redis==5.0.7
+yt-dlp==2024.7.9
+ultralytics==8.2.50
+pytesseract==0.3.10
+shapely==2.0.4
+numpy==1.26.4
+pillow==10.3.0

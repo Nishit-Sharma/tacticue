@@ -1,0 +1,38 @@
+{
+  "samples": [
+    {
+      "timestamp_ms": 10000
+    },
+    {
+      "timestamp_ms": 20000
+    },
+    {
+      "timestamp_ms": 30000
+    },
+    {
+      "timestamp_ms": 70000
+    },
+    {
+      "timestamp_ms": 80000
+    },
+    {
+      "timestamp_ms": 90000
+    },
+    {
+      "timestamp_ms": 100000
+    }
+  ],
+  "expected": {
+    "round_numbers": [1, 2],
+    "round_starts": [10000, 70000],
+    "phase_points": {
+      "10000": "early",
+      "30000": "mid",
+      "70000": "early",
+      "80000": "mid",
+      "90000": "late",
+      "100000": "end"
+    }
+  }
+}
+

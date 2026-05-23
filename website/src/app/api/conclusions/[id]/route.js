@@ -17,6 +17,34 @@ export async function GET(req, { params }) {
     const { id: rawId } = await params;
     const idParam = Array.isArray(rawId) ? rawId[0] : rawId || "";
     const id = idParam.includes("%") ? safeDecode(idParam) : idParam;
+
+    const backend = process.env.NEXT_PUBLIC_BACKEND_URL || process.env.BACKEND_URL;
+    if (backend) {
+      try {
+        const r = await fetch(
+          `${backend.replace(/\/$/, "")}/analyses/${encodeURIComponent(id)}`,
+          { cache: "no-store" }
+        );
+        if (r.ok) {
+          const payload = await r.json();
+          const rounds = Array.isArray(payload?.rounds) ? payload.rounds : [];
+          const roundSummaries = rounds
+            .map((round) =>
+              round?.details && typeof round.details.summary === "string"
+                ? round.details.summary
+                : null
+            )
+            .filter(Boolean);
+          const strategicConclusions = Array.isArray(payload?.conclusions)
+            ? payload.conclusions.map((c) =>
+                typeof c === "string" ? c : c?.text || JSON.stringify(c)
+              )
+            : [];
+          return Response.json({ roundSummaries, strategicConclusions });
+        }
+      } catch {}
+    }
+
     let roundSummaries = [];
     let strategicConclusions = [];
     // Prefer per-video data structure

@@ -8,7 +8,17 @@ export function getMinMaxTs(events) {
   return { minTs: sorted[0].timestamp_ms, maxTs: sorted[sorted.length - 1].timestamp_ms };
 }
 
-export function groupByRound(events) {
+export function groupByRound(events, canonicalRounds = null) {
+  if (Array.isArray(canonicalRounds) && canonicalRounds.length > 0) {
+    return canonicalRounds
+      .map((r, idx) => ({
+        index: Number.isFinite(r?.number) ? r.number : idx + 1,
+        start: Number.isFinite(r?.start_ts) ? r.start_ts : 0,
+        end: Number.isFinite(r?.end_ts) ? r.end_ts : 0,
+      }))
+      .filter((r) => r.end >= r.start)
+      .sort((a, b) => a.start - b.start);
+  }
   const sorted = sortEvents(events);
   const roundStarts = sorted.filter((e) => e.event_type === "round_start");
   const { minTs, maxTs } = getMinMaxTs(sorted);

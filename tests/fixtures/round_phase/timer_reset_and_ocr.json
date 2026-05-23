@@ -1,0 +1,63 @@
+{
+  "samples": [
+    {
+      "timestamp_ms": 0,
+      "round_number_ocr": 1,
+      "round_timer_seconds": 100
+    },
+    {
+      "timestamp_ms": 1000,
+      "round_number_ocr": 1,
+      "round_timer_seconds": 95
+    },
+    {
+      "timestamp_ms": 2000,
+      "round_number_ocr": 1,
+      "round_timer_seconds": 90,
+      "is_replay": true
+    },
+    {
+      "timestamp_ms": 3000,
+      "round_number_ocr": 1,
+      "round_timer_seconds": 85
+    },
+    {
+      "timestamp_ms": 60000,
+      "round_number_ocr": 1,
+      "round_timer_seconds": 15
+    },
+    {
+      "timestamp_ms": 61000,
+      "round_number_ocr": 2,
+      "round_timer_seconds": 100
+    },
+    {
+      "timestamp_ms": 62000,
+      "round_number_ocr": 2,
+      "round_timer_seconds": 94
+    },
+    {
+      "timestamp_ms": 63000,
+      "round_number_ocr": 2,
+      "round_timer_seconds": 35
+    },
+    {
+      "timestamp_ms": 64000,
+      "round_number_ocr": 2,
+      "round_timer_seconds": 10
+    }
+  ],
+  "expected": {
+    "round_numbers": [1, 2],
+    "round_starts": [0, 61000],
+    "phase_points": {
+      "0": "early",
+      "3000": "early",
+      "60000": "end",
+      "62000": "early",
+      "63000": "late",
+      "64000": "end"
+    }
+  }
+}
+

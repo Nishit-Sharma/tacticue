@@ -10,6 +10,11 @@ from pathlib import Path
 from shapely.geometry import Point, Polygon
 from shapely.errors import TopologicalError
 from shapely.validation import make_valid
+from .round_phase import (
+    SampleSignal,
+    attach_round_phase_metadata,
+    segment_match_rounds,
+)
 
 try:
     from ultralytics import YOLO
@@ -29,12 +34,18 @@ class Detection:
     detection_method: str  # "yolo" or "template"
     additional_info: Dict = None
 
+# Minimap crop constants - originally calibrated for 1920x1080
 MINIMAP_X0 = 70
 MINIMAP_Y0 = 52
+MINIMAP_W = 335
+MINIMAP_H = 354
+BASE_WIDTH = 1920
+BASE_HEIGHT = 1080
 
 def crop_to_minimap(frame: np.ndarray) -> np.ndarray:
     """
-    Crops the frame to the minimap area (top-left 640x640).
+    Crops the frame to the minimap area (top-left) with resolution normalization.
+    If the frame is not 1920x1080, crop coordinates are scaled.
 
     Args:
         frame: The input video frame.
@@ -42,8 +53,21 @@ def crop_to_minimap(frame: np.ndarray) -> np.ndarray:
     Returns:
         The cropped frame.
     """
-    # return frame[0:640, 0:640]
-    return frame[MINIMAP_Y0:406, MINIMAP_X0:405]
+    h, w = frame.shape[:2]
+    
+    if w == BASE_WIDTH and h == BASE_HEIGHT:
+        return frame[MINIMAP_Y0:MINIMAP_Y0+MINIMAP_H, MINIMAP_X0:MINIMAP_X0+MINIMAP_W]
+    
+    # Scale coordinates for non-standard resolution
+    scale_x = w / BASE_WIDTH
+    scale_y = h / BASE_HEIGHT
+    
+    x0 = int(MINIMAP_X0 * scale_x)
+    y0 = int(MINIMAP_Y0 * scale_y)
+    w_crop = int(MINIMAP_W * scale_x)
+    h_crop = int(MINIMAP_H * scale_y)
+    
+    return frame[y0:y0+h_crop, x0:x0+w_crop]
 
 class YOLODetector:
     """YOLO-based agent detection for Valorant"""
@@ -151,7 +175,7 @@ class HybridDetector:
         # Initialize template detector if requested
         if detection_mode in ["template", "hybrid"]:
             try:
-                from cv_processing.optimized_template_matcher import OptimizedValorantTemplateDetector
+                from .optimized_template_matcher import OptimizedValorantTemplateDetector
                 # Prefer templates under data/templates
                 data_templates = os.path.join("data", "templates")
                 use_templates = data_templates if os.path.exists(data_templates) else templates_dir
@@ -219,7 +243,9 @@ class HybridDetector:
         unified_detections, _ = self.detect_in_frame(frame, timestamp_ms)
         return unified_detections
     
-    def analyze_video(self, video_path: str, frame_skip: int = 30, strict_scoreboard_only: bool = False) -> Tuple[List[Detection], List]:
+    def analyze_video(
+        self, video_path: str, frame_skip: int = 30, strict_scoreboard_only: bool = False
+    ) -> Tuple[List[Detection], List, List[Dict], List[SampleSignal]]:
         """Analyze entire video with progress tracking"""
         cap = cv2.VideoCapture(video_path)
         if not cap.isOpened():
@@ -230,6 +256,7 @@ class HybridDetector:
         
         all_detections = []  # Detection objects (agents/templates)
         scoreboard_events = []  # Dict events injected from scoreboard parse
+        sample_signals: List[SampleSignal] = []
         all_template_matches = []
         frame_count = 0
         processed_frames = 0
@@ -241,13 +268,11 @@ class HybridDetector:
         
         start_time = time.time()
         
-        from cv_processing.scoreboard_detector import ScoreboardDetector, ScoreboardInfo, ReplayDetector
+        from .scoreboard_detector import ScoreboardDetector, ScoreboardInfo, ReplayDetector
         sb_detector = ScoreboardDetector((int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)), int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), 3))
         replay_detector = ReplayDetector()
-        last_round_number = None
+        last_round_number_seen: Optional[int] = None
         last_bomb_planted = False  # Track bomb planted state
-        in_replay = False
-        last_time_seconds: Optional[int] = None
 
         while True:
             ret, frame = cap.read()
@@ -257,23 +282,38 @@ class HybridDetector:
             if frame_count % frame_skip == 0:
                 # --- Scoreboard parsing ---
                 sb_info: ScoreboardInfo = sb_detector.parse(frame)
+                timestamp_ms = int((frame_count / fps) * 1000)
 
-                # --- Replay skip (template/OCR banner or timer increases) ---
+                # --- Replay/cut detection ---
                 in_replay = replay_detector.is_replay(frame)
                 # Round number regression indicates replay/cutaway to an earlier round
                 round_regresses = (
-                    sb_info.round_number is not None and last_round_number is not None and sb_info.round_number < last_round_number
+                    sb_info.round_number is not None
+                    and last_round_number_seen is not None
+                    and sb_info.round_number < last_round_number_seen
                 )
-                if in_replay or round_regresses:
-                    # Do not update last_time_seconds to avoid locking into replay state
-                    frame_count += 1
-                    continue
-                # Update timer trend
-                if sb_info.time_seconds is not None:
-                    last_time_seconds = sb_info.time_seconds
+                replay_or_cut = in_replay or round_regresses
 
                 # Scoreboard visibility gating
                 scoreboard_present = (sb_info.round_number is not None) or (sb_info.time_seconds is not None)
+                sample_signals.append(
+                    SampleSignal(
+                        timestamp_ms=timestamp_ms,
+                        round_number_ocr=sb_info.round_number,
+                        round_timer_seconds=sb_info.time_seconds,
+                        bomb_planted=bool(sb_info.bomb_planted),
+                        is_replay=replay_or_cut,
+                        is_scoreboard_trusted=scoreboard_present and not replay_or_cut,
+                    )
+                )
+
+                if sb_info.round_number is not None and not replay_or_cut:
+                    last_round_number_seen = sb_info.round_number
+
+                if replay_or_cut:
+                    frame_count += 1
+                    continue
+
                 if strict_scoreboard_only and not scoreboard_present:
                     frame_count += 1
                     continue
@@ -281,49 +321,12 @@ class HybridDetector:
                 # --- Spike plant detection ---
                 if sb_info.bomb_planted and not last_bomb_planted:
                     scoreboard_events.append({
-                        "timestamp_ms": int((frame_count / fps) * 1000),
+                        "timestamp_ms": timestamp_ms,
                         "event_type": "spike_planted",
-                        "details": {}
+                        "details": {"source": "scoreboard"}
                     })
                 last_bomb_planted = sb_info.bomb_planted
 
-                # --- Round start detection (robust + monotonic gating) ---
-                created_round_start = False
-                if sb_info.round_number is not None:
-                    rn = sb_info.round_number
-                    if 1 <= rn <= 30 and (last_round_number is None or (rn > last_round_number and rn <= last_round_number + 1)):
-                        scoreboard_events.append({
-                            "timestamp_ms": int((frame_count / fps) * 1000),
-                            "event_type": "round_start",
-                            "details": {
-                                "round_number": rn,
-                                "time_seconds": sb_info.time_seconds,
-                                "bomb_planted": sb_info.bomb_planted,
-                                "source": "scoreboard_round"
-                            }
-                        })
-                        last_round_number = rn
-                        created_round_start = True
-
-                # If OCR failed to read round number, synthesize round start on large timer reset (e.g., ~1:40)
-                if not created_round_start and last_time_seconds is not None and sb_info.time_seconds is not None:
-                    if sb_info.time_seconds - last_time_seconds >= 30:
-                        rn = (last_round_number + 1) if last_round_number is not None else None
-                        scoreboard_events.append({
-                            "timestamp_ms": int((frame_count / fps) * 1000),
-                            "event_type": "round_start",
-                            "details": {
-                                "round_number": rn,
-                                "time_seconds": sb_info.time_seconds,
-                                "bomb_planted": sb_info.bomb_planted,
-                                "source": "timer_reset"
-                            }
-                        })
-                        if rn is not None:
-                            last_round_number = rn
-
-                timestamp_ms = int((frame_count / fps) * 1000)
-                
                 # Crop frame to minimap for YOLO agent detection
                 minimap_frame = crop_to_minimap(frame)
                 # Detect using both sources appropriately
@@ -364,8 +367,8 @@ class HybridDetector:
         print(f"   📊 YOLO detections: {yolo_total}")
         print(f"   📊 Template detections: {template_total}")
         
-        # Combine detections and scoreboard events for downstream processing
-        return all_detections, all_template_matches, scoreboard_events
+        # Return detections, event-level scoreboard markers, and sample signals for round segmentation
+        return all_detections, all_template_matches, scoreboard_events, sample_signals
 
 class HybridGameEventExtractor:
     """Enhanced game event extractor with hybrid YOLO + template matching"""
@@ -390,11 +393,17 @@ class HybridGameEventExtractor:
         self.detection_mode = detection_mode
         self.map_name = map_name
         self.site_polygons = self._load_site_polygons(map_name)
+        self.round_segmentation = None
+        self.rounds_data: List[Dict] = []
         
         # Validate video
         self.cap = cv2.VideoCapture(video_path)
         if not self.cap.isOpened():
             raise ValueError(f"Error opening video file: {video_path}")
+        
+        # Store video resolution for coordinate mapping
+        self.video_width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        self.video_height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         
         # Initialize hybrid detector
         self.detector = HybridDetector(
@@ -405,7 +414,7 @@ class HybridGameEventExtractor:
         )
         
         print(f"🎮 HybridGameEventExtractor initialized")
-        print(f"📹 Video: {video_path}")
+        print(f"📹 Video: {video_path} ({self.video_width}x{self.video_height})")
         print(f"🔧 Detection mode: {detection_mode}")
         if yolo_model_path:
             print(f"🤖 YOLO model: {yolo_model_path}")
@@ -418,15 +427,56 @@ class HybridGameEventExtractor:
         # Analyze video at ~1-second intervals (dynamic based on FPS)
         fps = self.cap.get(cv2.CAP_PROP_FPS)
         frame_skip = max(1, int(round(fps)))
-        detections, template_matches, scoreboard_events = self.detector.analyze_video(
+        detections, _, scoreboard_events, sample_signals = self.detector.analyze_video(
             self.video_path, frame_skip=frame_skip, strict_scoreboard_only=False
         )
         
         # Convert to events format
         events = self._convert_detections_to_events(detections)
         
-        # Append scoreboard events directly (already in event dict format)
+        # Append scoreboard events directly (spike events from scoreboard parse)
         events.extend(scoreboard_events)
+
+        segmentation = segment_match_rounds(sample_signals)
+        self.round_segmentation = segmentation
+        self.rounds_data = []
+        for rec in segmentation.rounds:
+            phase_intervals = [
+                {
+                    "phase": p.phase.value,
+                    "start_ts": p.start_ms,
+                    "end_ts": p.end_ms,
+                }
+                for p in segmentation.phase_intervals
+                if p.round_number == rec.number
+            ]
+            self.rounds_data.append(
+                {
+                    "round": rec.number,
+                    "start_ts": rec.start_ts,
+                    "end_ts": rec.end_ts,
+                    "events": [],
+                    "details": {
+                        "start_reason": rec.start_reason,
+                        "ocr_round_label": rec.ocr_round_label,
+                        "confidence": rec.confidence,
+                        "phase_intervals": phase_intervals,
+                    },
+                }
+            )
+            events.append(
+                {
+                    "timestamp_ms": rec.start_ts,
+                    "event_type": "round_start",
+                    "details": {
+                        "round_number": rec.number,
+                        "source": f"round_phase::{rec.start_reason}",
+                        "confidence": rec.confidence,
+                    },
+                }
+            )
+
+        events = attach_round_phase_metadata(events, segmentation)
         
         # Filter duplicates
         events = self._filter_duplicate_events(events)
@@ -443,6 +493,10 @@ class HybridGameEventExtractor:
         """Convert detections to standardized event format, focusing on agent positions"""
         events = []
         
+        # Determine scale factors if video is not 1080p
+        scale_x = self.video_width / BASE_WIDTH
+        scale_y = self.video_height / BASE_HEIGHT
+        
         for detection in detections:
             x1, y1, x2, y2 = detection.bbox
             center_x = (x1 + x2) / 2
@@ -450,13 +504,52 @@ class HybridGameEventExtractor:
 
             if detection.detection_method == "yolo":
                 event_type = "agent_detection"
-                # Keep minimap-crop coords for spatial analysis, and also provide full-frame coords
-                bbox_minimap = (x1, y1, x2, y2)
-                center_minimap_x = center_x
-                center_minimap_y = center_y
-                frame_bbox = (x1 + MINIMAP_X0, y1 + MINIMAP_Y0, x2 + MINIMAP_X0, y2 + MINIMAP_Y0)
-                frame_center_x = center_x + MINIMAP_X0
-                frame_center_y = center_y + MINIMAP_Y0
+                # YOLO input is minimap crop (or scaled crop).
+                # We want to store strictly standard 0-335 coordinates for minimap display
+                # and 0-1920 coordinates for full frame display.
+                
+                # Normalize minimap coords to 335x354 standard if input was scaled
+                # If video was not 1080p, the crop passed to YOLO was scaled.
+                # x1, y1 are relative to the crop.
+                
+                # Coordinate transformation logic:
+                # 1. Detection is relative to crop.
+                # 2. Crop is from (MINIMAP_X0*scale, MINIMAP_Y0*scale).
+                # 3. We want to get back to "standard minimap" coords (0-335) and "standard full frame" (0-1920)
+                
+                # If the crop was scaled, we unscale to get back to 335x354 space
+                # The YOLO model is trained on the 335x354 crop. If we pass a larger/smaller crop,
+                # YOLO output coords are in that larger/smaller space.
+                
+                # Unscale factor for minimap normalization
+                minimap_scale_factor_x = 1.0
+                minimap_scale_factor_y = 1.0
+                
+                if scale_x != 1.0 or scale_y != 1.0:
+                    # Crop size was MINIMAP_W * scale_x
+                    # We want to map back to MINIMAP_W
+                    minimap_scale_factor_x = 1.0 / scale_x
+                    minimap_scale_factor_y = 1.0 / scale_y
+                
+                # Coordinates on the standard 335x354 minimap
+                mm_x1 = x1 * minimap_scale_factor_x
+                mm_y1 = y1 * minimap_scale_factor_y
+                mm_x2 = x2 * minimap_scale_factor_x
+                mm_y2 = y2 * minimap_scale_factor_y
+                mm_cx = center_x * minimap_scale_factor_x
+                mm_cy = center_y * minimap_scale_factor_y
+                
+                bbox_minimap = (mm_x1, mm_y1, mm_x2, mm_y2)
+                
+                # Coordinates on the standard 1920x1080 full frame
+                ff_x1 = mm_x1 + MINIMAP_X0
+                ff_y1 = mm_y1 + MINIMAP_Y0
+                ff_x2 = mm_x2 + MINIMAP_X0
+                ff_y2 = mm_y2 + MINIMAP_Y0
+                ff_cx = mm_cx + MINIMAP_X0
+                ff_cy = mm_cy + MINIMAP_Y0
+                
+                frame_bbox = (ff_x1, ff_y1, ff_x2, ff_y2)
 
                 event = {
                     "timestamp_ms": detection.timestamp_ms,
@@ -465,14 +558,14 @@ class HybridGameEventExtractor:
                     "detection_method": detection.detection_method,
                     "details": {
                         "class_name": detection.class_name,
-                        "bbox": bbox_minimap,
-                        "center_x": center_minimap_x,
-                        "center_y": center_minimap_y,
-                        "frame_bbox": frame_bbox,
-                        "frame_center_x": frame_center_x,
-                        "frame_center_y": frame_center_y,
+                        "bbox": bbox_minimap,  # Strictly 0-335 x 0-354
+                        "center_x": mm_cx,
+                        "center_y": mm_cy,
+                        "frame_bbox": frame_bbox,  # Strictly 0-1920 x 0-1080
+                        "frame_center_x": ff_cx,
+                        "frame_center_y": ff_cy,
                         "bbox_area": (x2 - x1) * (y2 - y1),
-                        "location": self._get_location_name(center_minimap_x, center_minimap_y, bbox_minimap)
+                        "location": self._get_location_name(mm_cx, mm_cy, bbox_minimap)
                     }
                 }
                 if detection.additional_info:
@@ -485,6 +578,19 @@ class HybridGameEventExtractor:
                     category = detection.class_name.split("/", 1)[0]
                 template_name = detection.class_name.split("/", 1)[-1]
                 event_type = self._infer_event_type_from_template(category or "", template_name)
+                
+                # Normalize template coordinates to standard 1920x1080
+                # Templates are detected on full frame (which might be scaled)
+                ff_scale_x = 1.0 / scale_x
+                ff_scale_y = 1.0 / scale_y
+                
+                ff_x1 = x1 * ff_scale_x
+                ff_y1 = y1 * ff_scale_y
+                ff_x2 = x2 * ff_scale_x
+                ff_y2 = y2 * ff_scale_y
+                ff_cx = center_x * ff_scale_x
+                ff_cy = center_y * ff_scale_y
+                
                 event = {
                     "timestamp_ms": detection.timestamp_ms,
                     "event_type": event_type,
@@ -493,9 +599,9 @@ class HybridGameEventExtractor:
                     "details": {
                         "template": detection.class_name,
                         "category": category,
-                        "bbox": detection.bbox,
-                        "center_x": center_x,
-                        "center_y": center_y,
+                        "bbox": (ff_x1, ff_y1, ff_x2, ff_y2),
+                        "center_x": ff_cx,
+                        "center_y": ff_cy,
                         "template_size": detection.additional_info.get("template_size") if detection.additional_info else None,
                     }
                 }

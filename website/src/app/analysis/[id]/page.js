@@ -35,6 +35,11 @@ export default function AnalysisPage() {
       const r = await fetch(`/api/analysis/${encodeURIComponent(id)}`);
       const j = await r.json();
       setAnalysis(j);
+      const strategicConclusions = Array.isArray(j?.conclusions)
+        ? j.conclusions.map((c) => (typeof c === "string" ? c : c?.text || JSON.stringify(c)))
+        : [];
+      const roundSummaries = Array.isArray(j?.roundSummaries) ? j.roundSummaries : [];
+      setConclusions({ roundSummaries, strategicConclusions });
       if (j?.meta?.minTs != null) setTs(j.meta.minTs);
       const wantedMap = j?.meta?.map || "ascent";
       try {
@@ -42,16 +47,23 @@ export default function AnalysisPage() {
         const mj = await mr.json();
         setMask(mj.mask || {});
       } catch { setMask({}); }
-      const cr = await fetch(`/api/conclusions/${encodeURIComponent(id)}`);
-      const cj = await cr.json();
-      setConclusions(cj);
+      if (roundSummaries.length === 0 && strategicConclusions.length === 0) {
+        const cr = await fetch(`/api/conclusions/${encodeURIComponent(id)}`);
+        const cj = await cr.json();
+        setConclusions(cj);
+      }
     }
     load();
   }, [id]);
 
-  if (!id) return null;
-  const events = analysis?.events || [];
-  const rounds = groupByRound(events);
+  const events = React.useMemo(
+    () => (Array.isArray(analysis?.events) ? analysis.events : []),
+    [analysis]
+  );
+  const rounds = React.useMemo(
+    () => groupByRound(events, analysis?.rounds),
+    [events, analysis?.rounds]
+  );
   const currentPoints = React.useMemo(()=>{
     const pts = pointsAt(events, ts, 300);
     return pts.filter((p)=>{
@@ -86,6 +98,8 @@ export default function AnalysisPage() {
     const r = rounds[0]; if (!r) return; let target = r.start; if (bin === "mid") target = r.start + 30000; if (bin === "late") target = r.start + 60000; setTs(target);
   }
   function onRowSelect(e){ setTs(e.timestamp_ms); }
+
+  if (!id) return null;
 
   return (
     <div className="min-h-screen">

@@ -28,6 +28,10 @@ export async function GET() {
       let files = [];
       try { files = await fs.readdir(reportDir); } catch { continue; }
       let report = files.find((f)=>f.toLowerCase() === `${id.toLowerCase()}_events_hybrid.json`);
+      if (!report) {
+        report = files.find((f)=>f.toLowerCase().endsWith("_events_hybrid.json"));
+      }
+      if (!report) continue;
       const stat = await fs.stat(path.join(reportDir, report)).catch(()=>null);
       items.push({ id, file: report, map: null, createdAt: stat ? stat.mtimeMs : 0 });
     }

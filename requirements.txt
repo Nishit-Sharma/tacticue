@@ -21,3 +21,5 @@ SQLAlchemy
 # Utilities
 # Add any other utility libraries here in the future
 yt-dlp
+
+celery

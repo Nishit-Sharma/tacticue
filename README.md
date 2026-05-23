@@ -1,124 +1,179 @@
 # VOD-Net: Valorant VOD Analysis Engine
 
-Transform Valorant VODs into structured, queryable events and strategic insights. This repo contains:
-- A Python CV pipeline (YOLO + template matching + scoreboard OCR)
-- A FastAPI backend with PostgreSQL
-- A Next.js frontend to run analyses, browse events, minimap heatmaps, timelines, and summaries
+VOD-Net converts Valorant VODs into queryable events, inferred round phases, and strategy summaries.
 
-### Current architecture
-- Python CV pipeline (`main.py`, `cv_processing/*`) produces a flat list of timestamped events. It can automatically post results to the backend.
-- FastAPI backend (`backend/`) stores analyses and events in PostgreSQL and exposes simple CRUD APIs.
-- Next.js app (`website/`) lists analyses, loads events and masks, renders timeline + minimap + heatmap, and can stream a full pipeline run from links.
+## Architecture
+
+- **`cv_processing/`** — CV pipeline: YOLO (minimap agents), template matching, scoreboard OCR, replay detection, and round/phase segmentation (`round_phase.py`).
+- **`backend/`** — FastAPI HTTP API, Celery worker (download + analysis + DB writes), PostgreSQL models.
+- **`website/`** — Next.js UI: submit jobs, browse analyses, timeline, minimap, round summaries, conclusions.
 
 ## Prerequisites
-- Python 3.11 (local, for running the CV pipeline)
-- Node.js 20+ (for the Next.js website)
-- Docker Desktop (for Postgres + FastAPI backend)
 
-Optional (Windows OCR)
-- Tesseract OCR installed and `TESSERACT_CMD` set, for better scoreboard parsing
-  - Example (PowerShell):
-    ```powershell
-    setx TESSERACT_CMD "C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
-    ```
+- **Docker Desktop** — Postgres, Redis, API, and (in the default compose file) the Celery worker.
+- **Node.js 20+** — for the Next.js app (run on the host).
+- **Python 3.11+** — only required if you run the API/worker **locally** instead of in Docker.
 
-## Quick start
-1) Start database + backend (Docker)
+Optional (better scoreboard OCR on Windows):
+
 ```powershell
-docker compose up -d --build
-# Backend: http://localhost:8000/docs | Health: http://localhost:8000/health
+setx TESSERACT_CMD "C:\\Program Files\\Tesseract-OCR\\tesseract.exe"
 ```
 
-2) Configure the website
-- Create `website/.env.local` with:
-  ```bash
-  NEXT_PUBLIC_BACKEND_URL=http://localhost:8000
-  BACKEND_URL=http://localhost:8000
-  ```
-  Notes:
-  - `NEXT_PUBLIC_BACKEND_URL` lets the site prefer backend data over local JSON.
-  - `BACKEND_URL` is also passed to the Python process when the site triggers runs, so results are posted to the backend.
+### Assets the pipeline expects
 
-3) Install and run the website
+| Path | Purpose |
+|------|--------|
+| `data/model/oldmodel.pt` | YOLO weights (worker default). |
+| `templates/` or `data/templates/` | Template images for UI/killfeed matching. |
+| `data/site_masks/<map>.json` or `site_masks/<map>.json` | Minimap region polygons for location labels. |
+
+Downloads land under `data/temp_downloads/<job_id>/` (created at runtime).
+
+---
+
+## Run the full pipeline (recommended)
+
+The **end-to-end path** is: website → `POST /analyses/job` → Celery worker → `HybridGameEventExtractor` → PostgreSQL → UI reads `/analyses/...`.
+
+### 1. Start infrastructure and services
+
+From the repository root:
+
+```powershell
+docker compose up -d --build
+```
+
+Services:
+
+| Service | Role |
+|---------|------|
+| `db` | PostgreSQL (`vodnet` / `vodnet` / DB `vodnet`, port **5432**). |
+| `redis` | Celery broker/backend (port **6379**). |
+| `backend` | FastAPI on **http://localhost:8000** (`/docs`, `/health`). |
+| `worker` | Celery worker; runs `analyze_video_task` (download + CV + analytics). |
+
+Wait until `backend` and `worker` are healthy/up. Check worker logs if jobs stay pending:
+
+```powershell
+docker logs -f vodnet_worker
+```
+
+### 2. Configure the website
+
+Create `website/.env.local`:
+
+```bash
+NEXT_PUBLIC_BACKEND_URL=http://localhost:8000
+BACKEND_URL=http://localhost:8000
+```
+
+- **`NEXT_PUBLIC_BACKEND_URL`** — browser and server fetches to the API (analyses, jobs, conclusions).
+- **`BACKEND_URL`** — used by Next API routes that proxy to the backend (e.g. `POST /api/run`).
+
+### 3. Run the Next.js app
+
 ```bash
 cd website
 npm install
 npm run dev
-# http://localhost:3000
 ```
 
-4) Run the pipeline (two options)
-- From the site
-  - Open "Run Analysis" and paste YouTube links (one per line). Logs stream in-browser.
-  - The site writes `video_links.txt` and runs `python main.py` with the chosen map.
-  - Results and round summaries are saved to `data/<title>/report/…` and pushed to the backend.
+Open **http://localhost:3000**, go to **Run Analysis** (`/upload`), paste a **YouTube** (or supported) VOD URL, pick a **map**, and start. The UI polls `GET /jobs/{job_id}` and navigates to the analysis when complete.
 
-- From the terminal (PowerShell example)
-  ```powershell
-  # Optional: ensure backend posting
-  $env:BACKEND_URL="http://localhost:8000"
+### 4. Verify the API directly (optional)
 
-  # Example runs
-  python main.py --map ascent --detection_mode hybrid --confidence 0.6
-  python main.py --video_path "path/to/video.mp4" --map ascent --detection_mode hybrid
+- **Health:** `GET http://localhost:8000/health`
+- **Queue a job:**
 
-  # Skip backend posting if you prefer local JSON only
-  python main.py --no_post_backend
-  ```
-
-## CV pipeline options
-```text
---video_path <file>     Analyze a single file (default: batch over data/*/video)
---map <name>            Map used for site masks (ascent, bind, …)
---detection_mode        yolo | template | hybrid (default: hybrid)
---confidence <float>    YOLO confidence threshold (default: 0.8)
---max_viz_images <n>    Save N annotated frames per video (default: 10)
---no_download           Skip reading video_links.txt
---setup_templates       Create template directory structure
---info                  Show detection mode info
---no_post_backend       Do not post results to the backend
+```bash
+curl -X POST http://localhost:8000/analyses/job ^
+  -H "Content-Type: application/json" ^
+  -d "{\"video_url\":\"https://www.youtube.com/watch?v=VIDEO_ID\",\"map_name\":\"ascent\"}"
 ```
 
-Paths (defaults)
-- YOLO model: `data/model/oldmodel.pt`
-- Templates: `data/templates` (fallback to `templates/`)
-- Per-video layout: `data/<title>/{video|report|visualizations}`
-  - Events JSON: `data/<title>/report/<base>_events_<mode>.json`
-  - Visualizations: `data/<title>/visualizations/*.jpg`
-  - Round summaries: `data/<title>/report/round_summaries.json`
+Use the returned `job_id` with `GET http://localhost:8000/jobs/{job_id}` until `status` is `completed`, then open the analysis by numeric `result_id`: `GET http://localhost:8000/analyses/{result_id}`.
 
-## Website features
-- Analysis list: reads from backend (if configured) or local `data/*/report`.
-- Analysis details: timeline, events, minimap points, optional heatmap, round summaries and strategic conclusions.
-- Masks: loaded from `data/site_masks/<map>.json` (or `site_masks/<map>.json`).
-- Run analysis: paste links -> runs Python -> streams logs -> auto-generates summaries.
+---
 
-Environment variables (website)
-- `NEXT_PUBLIC_BACKEND_URL`: e.g. `http://localhost:8000`
-- `BACKEND_URL`: also passed to the Python process spawned by the website
+## Run the API and worker locally (development)
 
-## Backend (FastAPI + PostgreSQL)
-- Compose file: `docker-compose.yml`
-- Backend service: `backend/` (Dockerfile builds and starts Uvicorn)
-- Default DB url: `postgresql+psycopg2://vodnet:vodnet@db:5432/vodnet`
-- APIs (examples):
-  - `GET /health` – DB health
-  - `POST /analyses` – create analysis with optional events
-  - `POST /analyses/{ext_id}/events` – append events
-  - `GET /analyses` – list analyses
-  - `GET /analyses/{ext_id}` – fetch analysis with events
+Use this when you want to edit Python code without rebuilding images. You still need **Postgres** and **Redis** (easiest: `docker compose up -d db redis` only, or run them yourself).
 
-Tables
-- `analyses(id, ext_id unique, map, created_ms)`
-- `events(id, analysis_id -> analyses.id, timestamp_ms, event_type, confidence, detection_method, details json)`
+1. Create a virtualenv and install dependencies:
 
+```powershell
+cd path\to\valorant-vod-analyzer
+python -m venv .venv
+.\.venv\Scripts\activate
+pip install -r backend\requirements.txt
+```
 
-## Tools (optional)
-- `tools/site_mask_builder.py` – interactively draw minimap polygons and save to `site_masks/<map>.json`.
-- `tools/convert_mask_coords.py` – convert mask coordinates to the normalized minimap crop.
-- `tools/debug_site_overlay.py` – overlay detections and polygons for visual checks.
-- `tools/conclusion_generator.py` – derive round summaries and conclusions (site auto-runs post analysis).
+2. Set environment variables (adjust if your DB/Redis differ):
 
+```powershell
+$env:DB_URL = "postgresql+psycopg2://vodnet:vodnet@localhost:5432/vodnet"
+$env:REDIS_URL = "redis://localhost:6379/0"
+$env:CORS_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000"
+```
+
+3. Initialize tables (FastAPI does this on startup) and run the API from the **repo root** so `cv_processing` is importable:
+
+```powershell
+python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --reload
+```
+
+4. In a second terminal (same venv, same env vars), run the worker:
+
+```powershell
+celery -A backend.worker.celery_app worker --loglevel=info
+```
+
+5. Run the website as in [Run the full pipeline](#3-run-the-nextjs-app) with `.env.local` pointing at `http://localhost:8000`.
+
+**Note:** The default `backend/Dockerfile` only copies the `backend/` package. For a **fully self-contained** worker image that includes `cv_processing/`, you would extend the image or bind-mount the repo; many teams run the **worker** locally (as above) while using Docker only for `db` and `redis`.
+
+---
+
+## What the pipeline does (short)
+
+1. **Download** — `yt-dlp` writes video under `data/temp_downloads/<job_id>/`.
+2. **Extract** — `HybridGameEventExtractor` runs `HybridDetector` on sampled frames, scoreboard + replay handling, and builds `SampleSignal` streams.
+3. **Rounds / phases** — `cv_processing/round_phase.py` (`segment_match_rounds`) infers round boundaries and early/mid/late/end from OCR timer (with fallbacks), then attaches metadata to events.
+4. **Analytics** — `cv_processing/analytics.py` produces round-summary strings and strategic conclusions; the worker stores **events**, **rounds** (with `details.summary` and phase info), and **conclusions** in PostgreSQL.
+5. **UI** — Next.js calls the backend for analyses, rounds, and conclusions (with filesystem fallbacks for legacy local `data/.../report` layouts).
+
+Re-running a job (or a new analysis) re-executes the full extraction; **old JSON files or old DB rows** from before a logic change will not update until you process again.
+
+---
+
+## API reference (minimal)
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/health` | DB connectivity check. |
+| `POST` | `/analyses/job` | Body: `video_url`, `map_name` — enqueues work, returns `job_id`. |
+| `GET` | `/jobs/{job_id}` | Job status, error, and `result_id` (analysis primary key) when done. |
+| `GET` | `/analyses` | List recent analyses and event counts. |
+| `GET` | `/analyses/{id_or_ext_id}` | Full payload: `events`, `rounds`, `conclusions` (`id` numeric or `ext_id` string). |
+
+---
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests -p "test_*.py"
+```
+
+---
+
+## Optional tools
+
+- `tools/site_mask_builder.py` — draw minimap polygons; save to `site_masks/<map>.json`.
+- `tools/convert_mask_coords.py` — convert mask coordinates to normalized minimap space.
+
+---
 
 ## Contributing
-Issues and PRs are welcome. Please run the site and backend locally before submitting changes, and keep UI and API changes in sync.
+
+Keep backend and Next.js API routes aligned when response shapes change. If you change round segmentation, add or update tests under `tests/` and golden fixtures under `tests/fixtures/round_phase/`.

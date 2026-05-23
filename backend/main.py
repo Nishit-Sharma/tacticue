@@ -1,81 +1,24 @@
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 from typing import List, Optional
 import os
-from sqlalchemy import create_engine, text
-from sqlalchemy.orm import sessionmaker, declarative_base, Mapped, mapped_column
-from sqlalchemy import String, Integer, Float, JSON, ForeignKey
-from sqlalchemy.orm import relationship
+import time
+import uuid
+from sqlalchemy import func, text
+from sqlalchemy.orm import Session
 
-DATABASE_URL = os.getenv("DB_URL", "postgresql+psycopg2://vodnet:vodnet@localhost:5432/vodnet")
+from database import engine, Base, SessionLocal
+from models import Analysis, Event, Round, StrategicConclusion, JobStatus
+from serializers import build_analysis_response
+from worker import analyze_video_task
+
+# Initialize DB
+Base.metadata.create_all(bind=engine)
+
+app = FastAPI(title="VOD-Net Backend", version="0.2.0")
+
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
-
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
-SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
-Base = declarative_base()
-
-
-class Analysis(Base):
-    __tablename__ = "analyses"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    ext_id: Mapped[str] = mapped_column(String(255), unique=True, index=True)
-    map: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
-    created_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
-    events = relationship("Event", back_populates="analysis", cascade="all, delete-orphan")
-
-
-class Event(Base):
-    __tablename__ = "events"
-    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    analysis_id: Mapped[int] = mapped_column(ForeignKey("analyses.id", ondelete="CASCADE"), index=True)
-    timestamp_ms: Mapped[int] = mapped_column(Integer, index=True)
-    event_type: Mapped[str] = mapped_column(String(64), index=True)
-    confidence: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
-    detection_method: Mapped[Optional[str]] = mapped_column(String(32), nullable=True)
-    details: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
-
-    analysis = relationship("Analysis", back_populates="events")
-
-
-# Pydantic schemas
-class EventIn(BaseModel):
-    timestamp_ms: int
-    event_type: str
-    confidence: Optional[float] = None
-    detection_method: Optional[str] = None
-    details: Optional[dict] = None
-
-
-class AnalysisCreate(BaseModel):
-    ext_id: str = Field(..., description="External identifier, e.g. video folder name")
-    map: Optional[str] = None
-    created_ms: Optional[int] = None
-    events: List[EventIn] = Field(default_factory=list)
-
-
-class AnalysisOut(BaseModel):
-    id: int
-    ext_id: str
-    map: Optional[str]
-    created_ms: Optional[int]
-    count: int
-
-
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
-
-def init_db():
-    # Create tables
-    Base.metadata.create_all(bind=engine)
-
-
-app = FastAPI(title="VOD-Net Backend", version="0.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -85,114 +28,122 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Dependencies
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
 
-@app.on_event("startup")
-def on_startup():
-    init_db()
+# Schemas
+class AnalysisOut(BaseModel):
+    id: int
+    ext_id: str
+    map: Optional[str]
+    created_ms: Optional[int]
+    count: int
 
+class JobSubmit(BaseModel):
+    video_url: str
+    map_name: str = "ascent"
+
+class JobStatusOut(BaseModel):
+    job_id: str
+    status: str
+    progress: int
+    error: Optional[str] = None
+    result_id: Optional[int] = None
+
+# Endpoints
 
 @app.get("/health")
 def health():
     try:
         with engine.connect() as conn:
             conn.execute(text("SELECT 1"))
-        return {"ok": True}
+        return {"ok": True, "worker": "unknown"} # TODO: Check redis ping
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-
-@app.post("/analyses", response_model=AnalysisOut)
-def create_analysis(payload: AnalysisCreate, db=Depends(get_db)):
-    existing = db.query(Analysis).filter(Analysis.ext_id == payload.ext_id).one_or_none()
-    if existing:
-        raise HTTPException(status_code=409, detail="Analysis already exists")
-    a = Analysis(ext_id=payload.ext_id, map=payload.map, created_ms=payload.created_ms)
-    db.add(a)
-    db.flush()
-    if payload.events:
-        batch = [
-            Event(
-                analysis_id=a.id,
-                timestamp_ms=e.timestamp_ms,
-                event_type=e.event_type,
-                confidence=e.confidence,
-                detection_method=e.detection_method,
-                details=e.details,
-            )
-            for e in payload.events
-        ]
-        db.add_all(batch)
+@app.post("/analyses/job", response_model=JobStatusOut)
+def submit_analysis_job(payload: JobSubmit, db: Session = Depends(get_db)):
+    job_id = str(uuid.uuid4())
+    
+    # Create job record
+    job = JobStatus(
+        job_id=job_id,
+        status="pending",
+        created_at=int(time.time()),
+        updated_at=int(time.time())
+    )
+    db.add(job)
     db.commit()
-    count = db.query(Event).filter(Event.analysis_id == a.id).count()
-    return AnalysisOut(id=a.id, ext_id=a.ext_id, map=a.map, created_ms=a.created_ms, count=count)
+    
+    # Dispatch Celery task
+    analyze_video_task.delay(job_id, payload.video_url, payload.map_name)
+    
+    return JobStatusOut(
+        job_id=job.job_id,
+        status=job.status,
+        progress=job.progress
+    )
 
+@app.get("/jobs/{job_id}", response_model=JobStatusOut)
+def get_job_status(job_id: str, db: Session = Depends(get_db)):
+    job = db.query(JobStatus).filter(JobStatus.job_id == job_id).first()
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+    return JobStatusOut(
+        job_id=job.job_id,
+        status=job.status,
+        progress=job.progress,
+        error=job.error,
+        result_id=job.result_id
+    )
 
 @app.get("/analyses", response_model=List[AnalysisOut])
-def list_analyses(limit: int = 50, db=Depends(get_db)):
+def list_analyses(limit: int = 50, db: Session = Depends(get_db)):
     rows = (
-        db.query(Analysis.id, Analysis.ext_id, Analysis.map, Analysis.created_ms)
+        db.query(Analysis)
+        .outerjoin(Event, Event.analysis_id == Analysis.id)
+        .with_entities(
+            Analysis.id,
+            Analysis.ext_id,
+            Analysis.map,
+            Analysis.created_ms,
+            func.count(Event.id).label("count"),
+        )
+        .group_by(Analysis.id, Analysis.ext_id, Analysis.map, Analysis.created_ms)
         .order_by(Analysis.id.desc())
         .limit(limit)
         .all()
     )
-    out: List[AnalysisOut] = []
-    for r in rows:
-        count = db.query(Event).filter(Event.analysis_id == r.id).count()
-        out.append(AnalysisOut(id=r.id, ext_id=r.ext_id, map=r.map, created_ms=r.created_ms, count=count))
-    return out
+    return [
+        AnalysisOut(
+            id=row.id,
+            ext_id=row.ext_id,
+            map=row.map,
+            created_ms=row.created_ms,
+            count=int(row.count or 0),
+        )
+        for row in rows
+    ]
 
-
-@app.get("/analyses/{ext_id}")
-def get_analysis(ext_id: str, db=Depends(get_db)):
-    a = db.query(Analysis).filter(Analysis.ext_id == ext_id).one_or_none()
+@app.get("/analyses/{id_or_ext_id}")
+def get_analysis(id_or_ext_id: str, db: Session = Depends(get_db)):
+    # Try integer ID first
+    if id_or_ext_id.isdigit():
+        a = db.query(Analysis).filter(Analysis.id == int(id_or_ext_id)).first()
+    else:
+        a = db.query(Analysis).filter(Analysis.ext_id == id_or_ext_id).first()
+        
     if not a:
         raise HTTPException(status_code=404, detail="Not found")
-    events = (
-        db.query(Event)
-        .filter(Event.analysis_id == a.id)
-        .order_by(Event.timestamp_ms.asc())
-        .all()
-    )
-    return {
-        "id": a.id,
-        "ext_id": a.ext_id,
-        "map": a.map,
-        "created_ms": a.created_ms,
-        "events": [
-            {
-                "timestamp_ms": e.timestamp_ms,
-                "event_type": e.event_type,
-                "confidence": e.confidence,
-                "detection_method": e.detection_method,
-                "details": e.details,
-            }
-            for e in events
-        ],
-    }
-
-
-class EventsAppend(BaseModel):
-    events: List[EventIn]
-
-
-@app.post("/analyses/{ext_id}/events")
-def append_events(ext_id: str, payload: EventsAppend, db=Depends(get_db)):
-    a = db.query(Analysis).filter(Analysis.ext_id == ext_id).one_or_none()
-    if not a:
-        raise HTTPException(status_code=404, detail="Not found")
-    if payload.events:
-        batch = [
-            Event(
-                analysis_id=a.id,
-                timestamp_ms=e.timestamp_ms,
-                event_type=e.event_type,
-                confidence=e.confidence,
-                detection_method=e.detection_method,
-                details=e.details,
-            )
-            for e in payload.events
-        ]
-        db.add_all(batch)
-        db.commit()
-    return {"ok": True}
-
+    
+    # Fetch related data
+    events = sorted(a.events, key=lambda x: x.timestamp_ms)
+    rounds = sorted(a.rounds, key=lambda x: x.number)
+    conclusions = a.conclusions
+    
+    return build_analysis_response(a, events, rounds, conclusions)

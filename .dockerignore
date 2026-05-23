@@ -1,0 +1,17 @@
+.git
+.github
+**/__pycache__
+**/*.pyc
+**/.pytest_cache
+.venv
+venv
+website/node_modules
+website/.next
+**/node_modules
+data
+*.mp4
+*.mkv
+*.mov
+.env
+.env.*
+**/.cursor
