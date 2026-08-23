@@ -13,10 +13,26 @@ from sqlalchemy import select
 from backend.workflow import LocalWorkflowService
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.extraction.contract import ContractError
-from wayfinder.domain import Round, StateInterval
+from wayfinder.domain import (
+    MapGame,
+    Round,
+    Segment,
+    Series,
+    Source,
+    StageRun,
+    StateInterval,
+    VetoForecastRecord,
+)
 from wayfinder.ingest import Ingestor
 from wayfinder.review import ReviewService
-from wayfinder.reviewed_manifest import reviewed_veto, validate_observation_windows
+from wayfinder.reviewed_manifest import (
+    index_samples,
+    prepare_observations,
+    reviewed_veto,
+    round_signals,
+    validate_media_bounds,
+    validate_observation_windows,
+)
 from wayfinder.store import WayfinderStore
 
 
@@ -124,111 +140,228 @@ def _generated_ocr(*, terminal=True):
     return ocr
 
 
+def _reviewed_manifest(source_sha256: str) -> dict:
+    samples = [
+        _sample(
+            timestamp_ms,
+            state,
+            official_map="Ascent" if state == "pre" else None,
+        )
+        for timestamp_ms, state in (
+            (0, "pre"),
+            (1_000, "pre"),
+            (2_000, "live"),
+            (3_000, "live"),
+            (4_000, "replay"),
+            (5_000, "replay"),
+            (6_000, "live"),
+            (7_000, "live"),
+            (8_000, "end"),
+            (9_000, "end"),
+        )
+    ]
+    return {
+        "contract_version": "1.0",
+        "review_status": "reviewed",
+        "source_sha256": source_sha256,
+        "end_ms": 10_000,
+        "metadata": {
+            "aliases": {
+                "fnatic": ["fnatic"],
+                "fnc": ["fnatic"],
+                "giantx": ["giantx"],
+                "gx": ["giantx"],
+            },
+            "series": [
+                {
+                    "key": "vct-emea-2025-stage2-fnatic-giantx",
+                    "teams": ["fnatic", "giantx"],
+                    "maps": ["Ascent"],
+                }
+            ],
+        },
+        "index_samples": samples,
+        "round_signals": [
+            _signal(2_100, "setup", 1, score=[0, 0], side="attack"),
+            _signal(2_200, "live_start", 1, score=[0, 0], side="attack"),
+            _signal(3_500, "round_outcome", 1, score=[1, 0], winner="Fnatic"),
+            _signal(4_500, "round_outcome", 99, score=[9, 9], winner="GiantX"),
+            _signal(6_100, "setup", 2, score=[1, 0], side="attack"),
+            _signal(6_200, "live_start", 2, score=[1, 0], side="attack"),
+            _signal(7_500, "final_round_outcome", 2, score=[2, 0], winner="Fnatic"),
+            _signal(8_100, "terminal_score", score=[2, 0]),
+        ],
+        "observations": [
+            {
+                "id": "pressure-r1",
+                "series_key": "vct-emea-2025-stage2-fnatic-giantx",
+                "ordinal": 1,
+                "round_number": 1,
+                "timestamp_ms": 2_500,
+                "kind": "pressure_commitment",
+                "value": "A Main->B Site",
+                "location": "A Main",
+                "team_role": "target_team",
+                "attributes": {
+                    "pressure_location": "A Main",
+                    "commitment_location": "B Site",
+                    "pivot_locations": ["Middle", "B Main"],
+                },
+                "evidence_ids": ["reviewed:pressure:r1"],
+                "reviewed": True,
+            },
+            {
+                "id": "pressure-r2",
+                "series_key": "vct-emea-2025-stage2-fnatic-giantx",
+                "ordinal": 1,
+                "round_number": 2,
+                "timestamp_ms": 6_500,
+                "kind": "pressure_commitment",
+                "value": "A Main->B Site",
+                "location": "A Main",
+                "team_role": "target_team",
+                "attributes": {
+                    "pressure_location": "A Main",
+                    "commitment_location": "B Site",
+                    "pivot_locations": ["Middle", "B Main"],
+                },
+                "evidence_ids": ["reviewed:pressure:r2"],
+                "reviewed": True,
+            },
+        ],
+        "veto": {
+            "reviewed": True,
+            "team_a": "Fnatic",
+            "team_b": "GiantX",
+            "best_of": 1,
+            "map_pool": ["Ascent", "Bind", "Haven"],
+            "profiles": [],
+        },
+    }
+
+
 class WayfinderEndToEndTests(unittest.TestCase):
+    def test_invalid_reviewed_companions_leave_no_reviewed_truth(self):
+        cases = (
+            (
+                "duplicate observation id",
+                lambda row: row["observations"][1].update(
+                    id=row["observations"][0]["id"]
+                ),
+            ),
+            ("empty observation id", lambda row: row["observations"][0].update(id="")),
+            (
+                "non-integer observation timestamp",
+                lambda row: row["observations"][0].update(timestamp_ms="2500"),
+            ),
+            (
+                "negative observation timestamp",
+                lambda row: row["observations"][0].update(timestamp_ms=-1),
+            ),
+            (
+                "observation beyond media",
+                lambda row: row["observations"][0].update(timestamp_ms=11_000),
+            ),
+            ("end beyond media", lambda row: row.update(end_ms=13_000)),
+            (
+                "index sample beyond reviewed end",
+                lambda row: row["index_samples"][-1].update(timestamp_ms=10_500),
+            ),
+            (
+                "Round signal beyond reviewed end",
+                lambda row: row["round_signals"][-1].update(timestamp_ms=10_500),
+            ),
+            (
+                "observation outside live window",
+                lambda row: row["observations"][0].update(timestamp_ms=4_500),
+            ),
+            (
+                "observation missing Round",
+                lambda row: row["observations"][0].update(round_number=3),
+            ),
+            (
+                "veto missing target team",
+                lambda row: row["veto"].update(team_a="Sentinels"),
+            ),
+            (
+                "invalid veto profile",
+                lambda row: row["veto"].update(profiles=["invalid"]),
+            ),
+            ("invalid unknowns", lambda row: row.update(unknowns="not-an-array")),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "invalid-reviewed.mp4"
+            _video(source)
+            source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
+            for index, (label, mutate) in enumerate(cases):
+                with self.subTest(label):
+                    manifest = _reviewed_manifest(source_sha256)
+                    mutate(manifest)
+                    Path(f"{source}.wayfinder.json").write_text(
+                        json.dumps(manifest), encoding="utf-8"
+                    )
+                    case_root = root / str(index)
+                    store = WayfinderStore(case_root / "wayfinder.sqlite3")
+                    service = LocalWorkflowService(
+                        store, ArtifactStore(case_root / "artifacts")
+                    )
+                    try:
+                        batch = service.submit_batch(
+                            sources=[str(source)],
+                            target_team="Fnatic",
+                            meta_window_id=service.meta_windows()[0]["id"],
+                        )
+                        service.run_batch(batch["id"])
+                        rejected = service.batch(batch["id"])
+                        self.assertEqual(rejected["status"], "partial", rejected)
+                        self.assertEqual(rejected["map_games"], [])
+                        with store.session() as session:
+                            self.assertEqual(len(list(session.scalars(select(Source)))), 1)
+                            acquired = list(
+                                session.scalars(
+                                    select(StageRun).where(
+                                        StageRun.stage_key == "source_acquire"
+                                    )
+                                )
+                            )
+                            self.assertEqual(
+                                [(row.status, row.stale) for row in acquired],
+                                [("completed", False)],
+                            )
+                            for model in (Segment, Series, MapGame, Round, StateInterval):
+                                self.assertEqual(list(session.scalars(select(model))), [])
+                            self.assertEqual(
+                                list(session.scalars(select(VetoForecastRecord))), []
+                            )
+                            forbidden = list(
+                                session.scalars(
+                                    select(StageRun).where(
+                                        StageRun.stage_key.in_(
+                                            (
+                                                "reviewed_override_manifest",
+                                                "broadcast_index",
+                                                "automatic_broadcast_index",
+                                                "canonical_game_state",
+                                                "deep_observations",
+                                                "tactical_claims",
+                                                "dossier",
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                            self.assertEqual(forbidden, [])
+                    finally:
+                        store.close()
+
     def test_reviewed_source_runs_index_game_state_tactics_dossier_and_veto(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "compact-map.mp4"
             _video(source)
             source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
-            samples = []
-            for timestamp_ms, state in (
-                (0, "pre"),
-                (1_000, "pre"),
-                (2_000, "live"),
-                (3_000, "live"),
-                (4_000, "replay"),
-                (5_000, "replay"),
-                (6_000, "live"),
-                (7_000, "live"),
-                (8_000, "end"),
-                (9_000, "end"),
-            ):
-                samples.append(
-                    _sample(
-                        timestamp_ms,
-                        state,
-                        official_map="Ascent" if state == "pre" else None,
-                    )
-                )
-            manifest = {
-                "contract_version": "1.0",
-                "review_status": "reviewed",
-                "source_sha256": source_sha256,
-                "end_ms": 10_000,
-                "metadata": {
-                    "aliases": {
-                        "fnatic": ["fnatic"],
-                        "fnc": ["fnatic"],
-                        "giantx": ["giantx"],
-                        "gx": ["giantx"],
-                    },
-                    "series": [
-                        {
-                            "key": "vct-emea-2025-stage2-fnatic-giantx",
-                            "teams": ["fnatic", "giantx"],
-                            "maps": ["Ascent"],
-                        }
-                    ],
-                },
-                "index_samples": samples,
-                "round_signals": [
-                    _signal(2_100, "setup", 1, score=[0, 0], side="attack"),
-                    _signal(2_200, "live_start", 1, score=[0, 0], side="attack"),
-                    _signal(3_500, "round_outcome", 1, score=[1, 0], winner="Fnatic"),
-                    _signal(4_500, "round_outcome", 99, score=[9, 9], winner="GiantX"),
-                    _signal(6_100, "setup", 2, score=[1, 0], side="attack"),
-                    _signal(6_200, "live_start", 2, score=[1, 0], side="attack"),
-                    _signal(7_500, "final_round_outcome", 2, score=[2, 0], winner="Fnatic"),
-                    _signal(8_100, "terminal_score", score=[2, 0]),
-                ],
-                "observations": [
-                    {
-                        "id": "pressure-r1",
-                        "series_key": "vct-emea-2025-stage2-fnatic-giantx",
-                        "ordinal": 1,
-                        "round_number": 1,
-                        "timestamp_ms": 2_500,
-                        "kind": "pressure_commitment",
-                        "value": "A Main->B Site",
-                        "location": "A Main",
-                        "team_role": "target_team",
-                        "attributes": {
-                            "pressure_location": "A Main",
-                            "commitment_location": "B Site",
-                            "pivot_locations": ["Middle", "B Main"],
-                        },
-                        "evidence_ids": ["reviewed:pressure:r1"],
-                        "reviewed": True,
-                    },
-                    {
-                        "id": "pressure-r2",
-                        "series_key": "vct-emea-2025-stage2-fnatic-giantx",
-                        "ordinal": 1,
-                        "round_number": 2,
-                        "timestamp_ms": 6_500,
-                        "kind": "pressure_commitment",
-                        "value": "A Main->B Site",
-                        "location": "A Main",
-                        "team_role": "target_team",
-                        "attributes": {
-                            "pressure_location": "A Main",
-                            "commitment_location": "B Site",
-                            "pivot_locations": ["Middle", "B Main"],
-                        },
-                        "evidence_ids": ["reviewed:pressure:r2"],
-                        "reviewed": True,
-                    },
-                ],
-                "veto": {
-                    "reviewed": True,
-                    "team_a": "Fnatic",
-                    "team_b": "GiantX",
-                    "best_of": 1,
-                    "map_pool": ["Ascent", "Bind", "Haven"],
-                    "profiles": [],
-                },
-            }
+            manifest = _reviewed_manifest(source_sha256)
             Path(f"{source}.wayfinder.json").write_text(
                 json.dumps(manifest), encoding="utf-8"
             )
@@ -528,10 +661,27 @@ class WayfinderEndToEndTests(unittest.TestCase):
         }
         payload = {"observations": [observation]}
         windows = {("fnatic-giantx", 1, 1): ((2_000, 4_000),)}
-        validate_observation_windows(payload, windows)
+        observation.update(
+            kind="movement",
+            value="A Main",
+            team_role="target_team",
+            attributes={},
+            evidence_ids=["reviewed:test"],
+        )
+        validate_observation_windows(prepare_observations(payload), windows)
         payload["observations"][0]["timestamp_ms"] = 4_500
         with self.assertRaisesRegex(ContractError, "outside live canonical Round"):
-            validate_observation_windows(payload, windows)
+            validate_observation_windows(prepare_observations(payload), windows)
+
+        exact_end = _reviewed_manifest("a" * 64)
+        exact_end["end_ms"] = 12_000
+        validate_media_bounds(
+            exact_end,
+            duration_ms=12_000,
+            samples=index_samples(exact_end),
+            signals=round_signals(exact_end),
+            observations=prepare_observations(exact_end),
+        )
 
         with self.assertRaisesRegex(ContractError, "Target Team"):
             reviewed_veto(
