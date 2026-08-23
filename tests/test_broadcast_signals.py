@@ -9,6 +9,7 @@ from wayfinder.extraction import (
     TimerMode,
     annotate_hud_sequence,
     extract_broadcast_intervals,
+    iter_broadcast_intervals,
 )
 
 
@@ -41,10 +42,15 @@ class BroadcastSignalTests(unittest.TestCase):
             )
 
         intervals = extract_broadcast_intervals(samples, end_ms=fixture["end_ms"])
+        streamed = tuple(iter_broadcast_intervals(samples, end_ms=fixture["end_ms"]))
 
         self.assertEqual(
             [(row.start_ms, row.end_ms, row.state.value) for row in intervals],
             [tuple(row) for row in fixture["expected"]],
+        )
+        self.assertEqual(
+            [(row.start_ms, row.end_ms, row.state) for row in streamed],
+            [(row.start_ms, row.end_ms, row.state) for row in intervals],
         )
         self.assertEqual(intervals[3].state, BroadcastState.REPLAY)
         self.assertIn("replay_bug", intervals[3].evidence)

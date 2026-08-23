@@ -132,6 +132,14 @@ def _normalize_vlr(
         series_id,
     )
     yield _fact(capture, "series", series_key, "best_of", match["best_of"], series_id)
+    yield _fact(
+        capture,
+        "series",
+        series_key,
+        "teams",
+        [str(team["team_key"]) for team in _sequence(match, "teams")],
+        series_id,
+    )
 
     event = _mapping(match, "event")
     yield _fact(capture, "series", series_key, "event", event["name"], series_id)
@@ -206,6 +214,14 @@ def _normalize_rib(
     except ValueError as error:
         raise CompetitiveSnapshotError("rib series format must be BO followed by a number") from error
     yield _fact(capture, "series", series_key, "best_of", best_of, series_id, raw=series["format"])
+    yield _fact(
+        capture,
+        "series",
+        series_key,
+        "teams",
+        list(series["rosters"]),
+        series_id,
+    )
     yield _fact(capture, "series", series_key, "event", series["event_name"], series_id)
     yield from _window_facts(capture, "patch_window", series["patch_context"], series_id)
     yield from _window_facts(capture, "competition_phase", series["phase"], series_id)

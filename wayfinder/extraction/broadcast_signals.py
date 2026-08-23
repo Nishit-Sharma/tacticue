@@ -94,6 +94,35 @@ class _ClassifiedSample:
     conflicts: Tuple[str, ...]
 
 
+@dataclass
+class _RawRun:
+    state: BroadcastState
+    rows: list[_ClassifiedSample]
+    start_ms: int
+    end_ms: int | None = None
+
+
+@dataclass
+class _IntervalAccumulator:
+    start_ms: int
+    end_ms: int
+    state: BroadcastState
+    confidence_sum: float
+    sample_count: int
+    evidence: list[str]
+    conflicts: list[str]
+
+    def build(self) -> BroadcastInterval:
+        return BroadcastInterval(
+            self.start_ms,
+            self.end_ms,
+            self.state,
+            self.confidence_sum / self.sample_count,
+            tuple(dict.fromkeys(self.evidence)),
+            tuple(dict.fromkeys(self.conflicts)),
+        )
+
+
 def _classify(sample: BroadcastSample) -> _ClassifiedSample:
     evidence = list(sample.evidence)
     conflicts = list(sample.conflicts)
@@ -228,3 +257,109 @@ def extract_broadcast_intervals(
             )
             start = index
     return tuple(intervals)
+
+
+def iter_broadcast_intervals(
+    samples,
+    *,
+    end_ms: int,
+    min_run_samples: int = 2,
+):
+    """Yield smoothed intervals from an ordered stream with one-run lookahead."""
+
+    if min_run_samples < 2:
+        raise ContractError("temporal smoothing requires at least two supporting samples")
+    runs: list[_RawRun] = []
+    previous_raw: tuple[BroadcastState, int] | None = None
+    pending: _IntervalAccumulator | None = None
+    last_timestamp = -1
+
+    def append_run(run: _RawRun, state: BroadcastState):
+        nonlocal pending
+        conflicts = [item for row in run.rows for item in row.conflicts]
+        if state != run.state:
+            conflicts.append("temporal_support_below_minimum")
+        if pending is not None and pending.state == state:
+            pending.end_ms = run.end_ms
+            pending.confidence_sum += sum(row.sample.confidence for row in run.rows)
+            pending.sample_count += len(run.rows)
+            pending.evidence.extend(item for row in run.rows for item in row.evidence)
+            pending.conflicts.extend(conflicts)
+            return None
+        ready = pending.build() if pending is not None else None
+        pending = _IntervalAccumulator(
+            run.start_ms,
+            run.end_ms,
+            state,
+            sum(row.sample.confidence for row in run.rows),
+            len(run.rows),
+            [item for row in run.rows for item in row.evidence],
+            conflicts,
+        )
+        return ready
+
+    def drain(*, eof: bool = False):
+        nonlocal previous_raw
+        ready = []
+        while runs and runs[0].end_ms is not None:
+            run = runs[0]
+            if len(run.rows) >= min_run_samples:
+                state = run.state
+            elif previous_raw is None:
+                state = BroadcastState.UNKNOWN
+            elif len(runs) < 2:
+                if not eof:
+                    break
+                state = BroadcastState.UNKNOWN
+            else:
+                following = runs[1]
+                if len(following.rows) < min_run_samples and following.end_ms is None:
+                    break
+                state = (
+                    previous_raw[0]
+                    if previous_raw[1] >= min_run_samples
+                    and len(following.rows) >= min_run_samples
+                    and previous_raw[0] == following.state
+                    else BroadcastState.UNKNOWN
+                )
+            runs.pop(0)
+            interval = append_run(run, state)
+            if interval is not None:
+                ready.append(interval)
+            previous_raw = run.state, len(run.rows)
+        return ready
+
+    for sample in samples:
+        if sample.timestamp_ms <= last_timestamp:
+            raise ContractError("streamed broadcast samples must be strictly ordered")
+        last_timestamp = sample.timestamp_ms
+        row = _classify(sample)
+        if not runs:
+            runs.append(_RawRun(row.state, [row], sample.timestamp_ms))
+            continue
+        current = runs[-1]
+        if current.state == row.state:
+            current.rows.append(row)
+        else:
+            current.end_ms = sample.timestamp_ms
+            runs.append(_RawRun(row.state, [row], sample.timestamp_ms))
+        for interval in drain():
+            yield interval
+        current = runs[-1]
+        if (
+            len(current.rows) >= min_run_samples
+            and pending is not None
+            and pending.state != current.state
+        ):
+            yield pending.build()
+            pending = None
+
+    if last_timestamp < 0:
+        return
+    if end_ms <= last_timestamp:
+        raise ContractError("end_ms must be after the final broadcast sample")
+    runs[-1].end_ms = end_ms
+    for interval in drain(eof=True):
+        yield interval
+    if pending is not None:
+        yield pending.build()

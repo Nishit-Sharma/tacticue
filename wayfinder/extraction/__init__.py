@@ -17,6 +17,7 @@ from .broadcast_signals import (
     BroadcastSample,
     BroadcastState,
     extract_broadcast_intervals,
+    iter_broadcast_intervals,
 )
 from .decode import DecodeInterval, DecodePlan, DecodeResult, decode_selective
 from .hud import HUDSignal, TimerMode, annotate_hud_sequence
@@ -47,4 +48,5 @@ __all__ = [
     "annotate_hud_sequence",
     "decode_selective",
     "extract_broadcast_intervals",
+    "iter_broadcast_intervals",
 ]
