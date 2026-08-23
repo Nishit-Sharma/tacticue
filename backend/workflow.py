@@ -247,13 +247,21 @@ class LocalWorkflowService:
                 except Exception as error:  # One bad VOD must not stop a bulk batch.
                     outcomes.append({"index": index, "error": str(error)})
 
-            map_game_ids = sorted(
+            scoped_sources = [
                 {
-                    int(row["context"]["map_game_id"])
-                    for source in analyzed_sources
-                    for row in source.get("analysis", {}).get("rounds", [])
+                    "source_id": source.get("source_id"),
+                    "signal_manifest_artifact_id": source.get("analysis", {}).get(
+                        "manifest_artifact_id"
+                    ),
                 }
+                for source in analyzed_sources
+            ]
+            map_games = self._map_games(
+                scoped_sources,
+                target_team=batch["target_team"],
+                meta_window_id=batch["meta_window_id"],
             )
+            map_game_ids = sorted(row["id"] for row in map_games)
             dossier_result = None
             if analyzed_sources:
                 dossier_result = self.runner.run_stage(
@@ -275,6 +283,7 @@ class LocalWorkflowService:
                                 analyzed_sources,
                                 target_team=batch["target_team"],
                                 meta_window_id=batch["meta_window_id"],
+                                map_games=map_games,
                             ),
                             sort_keys=True,
                         ).encode(),
@@ -1247,6 +1256,7 @@ class LocalWorkflowService:
         *,
         target_team: str,
         meta_window_id: str,
+        map_games: Iterable[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         contexts = []
         contexts_by_key: dict[tuple[str, int], RoundContext] = {}
@@ -1329,6 +1339,8 @@ class LocalWorkflowService:
         )
         if veto is not None:
             official_maps.extend(veto.rules.map_pool)
+        known_map_games = tuple(map_games)
+        official_maps.extend(str(row["official_map"]) for row in known_map_games)
         payload = build_dossier(
             target_team=target_team,
             meta_window_id=meta_window_id,
@@ -1338,6 +1350,21 @@ class LocalWorkflowService:
             official_maps=tuple(dict.fromkeys(official_maps)),
             veto_forecast=veto,
         ).to_dict()
+        for playbook in payload["map_playbooks"]:
+            game_ids = [
+                str(row["id"])
+                for row in known_map_games
+                if row["official_map"] == playbook["official_map"]
+            ]
+            playbook["map_games"] = list(
+                dict.fromkeys([*playbook["map_games"], *game_ids])
+            )
+            if game_ids:
+                playbook["unknowns"] = [
+                    row
+                    for row in playbook["unknowns"]
+                    if row != "no Map Games available for this Official Map"
+                ]
         payload["unknowns"] = list(dict.fromkeys(payload["unknowns"] + unknowns))
         return payload
 
