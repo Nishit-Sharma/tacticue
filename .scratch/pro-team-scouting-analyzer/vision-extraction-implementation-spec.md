@@ -180,7 +180,8 @@ itself.
    - Extend the domain contract without conflating detections, Observations, and
      derived facts.
    - Add reviewed layout profiles, coverage states, ROI normalization, JSONL
-     validation, leakage-safe split validation, and five-minute seed generation.
+     validation, leakage-safe split validation, and deterministic unreviewed
+     seed-manifest writing.
 2. **VEX-002 - Ability State and Ability Use lane** (depends on VEX-001)
    - Add rail/slot identity binding, legal agent/patch state rules, state
      stabilization, bounded use intervals, and fail-closed facts.
@@ -189,8 +190,10 @@ itself.
      evidence, objective transitions, and round-scoped derived trades.
 4. **VEX-004 - Training, evaluation, export, and promotion tooling**
    (depends on VEX-001)
-   - Add deterministic baseline reports, optional small-model training seams,
-     CPU/Core ML parity, model cards, promotion checks, and rollback metadata.
+   - Add decoder-driven five-minute seed candidate generation with hard-negative
+     coverage, deterministic baseline reports, optional small-model training
+     seams, CPU/Core ML parity, model cards, promotion checks, and rollback
+     metadata.
 5. **VEX-005 - Workflow, corrections, API, and local Review surface**
    (depends on VEX-002, VEX-003, and VEX-004)
    - Produce production `DetectedFact` records from pixels, persist artifacts,
