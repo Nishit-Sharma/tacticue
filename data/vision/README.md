@@ -29,3 +29,7 @@ metadata, and measured parity evidence justify the action.
 Fact labels use `<capability>:<lane-specific-value>` for `identity`,
 `ability_state`, `ability_use`, `kill`, and `objective_terminal`. The evaluator
 matches timing/ROI first, then compares the full label and bound identity.
+Reviewed Ability Use, kill, and objective-terminal facts also carry `round_id`;
+missing or mismatched ownership fails the critical-integrity gate. A baseline is
+reported as measured only when `evaluate --baseline` receives explicit
+template/OCR/transition evidence; runtime availability alone is not a result.

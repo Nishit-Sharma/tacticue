@@ -42,6 +42,7 @@
     "team_role": { "enum": ["target_team", "opponent", "unknown"] },
     "agent": { "$ref": "#/$defs/nullableNonEmpty" },
     "ability": { "$ref": "#/$defs/nullableNonEmpty" },
+    "round_id": { "$ref": "#/$defs/nullableNonEmpty" },
     "review_status": { "enum": ["unreviewed", "reviewed", "rejected"] },
     "reviewer": { "$ref": "#/$defs/nullableNonEmpty" },
     "derivation_version": { "$ref": "#/$defs/nonEmpty" }

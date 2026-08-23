@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -60,6 +61,7 @@ def _row(time_ms, label, *, coverage="visible", player="Boaster", **changes):
         "player": player,
         "team_role": "target_team",
         "agent": "Omen",
+        "round_id": "round-1",
         "review_status": "reviewed",
         "reviewer": "analyst-a",
         "derivation_version": "review@1",
@@ -189,6 +191,81 @@ class VisionEvaluationTests(unittest.TestCase):
         )
         self.assertFalse(promotion["eligible"])
         self.assertIn("Core ML", " ".join(promotion["reasons"]))
+
+    def test_full_capability_requires_runtime_parity_and_round_integrity(self):
+        truth = tuple(
+            _row(
+                index * 1_000,
+                label,
+                region=region,
+                player=None if label.startswith("objective_terminal:") else "Boaster",
+            )
+            for index, (label, region) in enumerate(
+                (
+                    ("identity:bound", "side_rail"),
+                    ("ability_state:available:2", "side_rail"),
+                    ("ability_use:dark_cover:2>1", "side_rail"),
+                    ("kill:boaster>natanK", "killfeed"),
+                    ("objective_terminal:defused", "objective"),
+                ),
+                start=1,
+            )
+        )
+        predictions = tuple(
+            replace(row, review_status="unreviewed", reviewer=None) for row in truth
+        )
+        review = {"otherwise_visible": 100, "requires_review": 0}
+
+        unavailable = evaluate_vision(truth, predictions, review_summary=review)
+        measured = evaluate_vision(
+            truth,
+            predictions,
+            review_summary=review,
+            parity={
+                "cpu_fp32": "passed",
+                "coreml_fp16": "passed",
+                "onnx_runtime": "unavailable",
+                "nvidia": "unavailable",
+            },
+            baseline={
+                "kind": "template_ocr_transition",
+                "status": "measured",
+                "learned_fallback": False,
+                "components": {
+                    "template": "measured",
+                    "transition": "measured",
+                    "tesseract": "measured",
+                },
+            },
+        )
+
+        self.assertFalse(unavailable.capability_flags["full_core_vision"])
+        self.assertEqual(unavailable.status, "gated")
+        self.assertTrue(measured.capability_flags["full_core_vision"])
+        self.assertEqual(measured.status, "passed")
+
+        wrong_round = replace(predictions[3], round_id="round-2")
+        broken = evaluate_vision(
+            truth,
+            (*predictions[:3], wrong_round, predictions[4]),
+            review_summary=review,
+        )
+        self.assertEqual(broken.critical_errors["cross_round_duplicates"], 1)
+        self.assertEqual(broken.status, "failed")
+
+    def test_same_time_rows_prefer_exact_semantic_match(self):
+        truth = (
+            _row(1_000, "ability_state:available:2", ability="Dark Cover"),
+            _row(1_000, "ability_state:available:1", ability="Paranoia"),
+        )
+        predictions = tuple(
+            replace(row, review_status="unreviewed", reviewer=None)
+            for row in reversed(truth)
+        )
+        report = evaluate_vision(truth, predictions)
+        self.assertEqual(
+            report.capabilities["ability_state"]["metrics"]["true_positive"], 2
+        )
 
 
 class VisionSeedTests(unittest.TestCase):

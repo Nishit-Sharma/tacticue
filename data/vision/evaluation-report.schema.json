@@ -5,6 +5,7 @@
   "type": "object",
   "additionalProperties": false,
   "required": [
+    "schema_version",
     "status",
     "baseline",
     "split",
@@ -20,6 +21,7 @@
     "parity"
   ],
   "properties": {
+    "schema_version": { "const": "1.0" },
     "status": { "enum": ["passed", "failed", "gated"] },
     "baseline": { "type": "object" },
     "split": { "enum": ["train", "validation", "test"] },

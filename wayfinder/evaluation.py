@@ -111,6 +111,7 @@ class VisionEvaluationReport:
     timing: Mapping[str, object]
     review_burden: Mapping[str, object]
     parity: Mapping[str, object]
+    schema_version: str = "1.0"
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -452,6 +453,7 @@ def evaluate_vision(
     sampling_interval_ms: int = 1_000,
     parity: Mapping[str, object] | None = None,
     review_summary: Mapping[str, object] | None = None,
+    baseline: Mapping[str, object] | None = None,
 ) -> VisionEvaluationReport:
     """Score reviewed visual facts without treating coverage as correctness."""
 
@@ -467,6 +469,14 @@ def evaluate_vision(
         row.review_status != AnnotationReviewStatus.REVIEWED for row in truth
     ):
         raise VisionEvaluationError("vision truth must contain only reviewed rows")
+    if any(
+        row.coverage == CoverageState.VISIBLE
+        and _annotation_capability(row)
+        in {"ability_use", "kill", "objective_terminal"}
+        and row.round_id is None
+        for row in truth
+    ):
+        raise VisionEvaluationError("reviewed critical events require round_id")
     try:
         validate_split_groups((*truth, *predictions))
     except ContractError as error:
@@ -476,7 +486,6 @@ def evaluate_vision(
         raise VisionEvaluationError(
             "split leakage: one evaluation run may use exactly one corpus split"
         )
-    duplicates = len(predictions) - len({_sample_semantic_key(row) for row in predictions})
     matches, _unmatched_prediction_indices = _match_annotation_rows(
         truth, predictions, sampling_interval_ms
     )
@@ -535,7 +544,11 @@ def evaluate_vision(
                 true_positive += 1
         expected_count = len(expected_rows)
         predicted_count = len(predicted_indices)
-        accuracy = true_positive / expected_count if expected_count else None
+        accuracy = (
+            true_positive / max(expected_count, predicted_count)
+            if expected_count
+            else None
+        )
         precision = true_positive / predicted_count if predicted_count else (
             0.0 if expected_count else None
         )
@@ -585,9 +598,18 @@ def evaluate_vision(
         for expected, prediction, _error in matches
         if expected.coverage == CoverageState.VISIBLE
     )
+    wrong_round = sum(
+        prediction is not None
+        and _annotation_capability(expected)
+        in {"ability_use", "kill", "objective_terminal"}
+        and _annotation_capability(prediction) == _annotation_capability(expected)
+        and expected.round_id != prediction.round_id
+        for expected, prediction, _error in matches
+        if expected.coverage == CoverageState.VISIBLE
+    )
     critical_errors = {
         "replay_leakage": replay_leakage,
-        "cross_round_duplicates": duplicates,
+        "cross_round_duplicates": _cross_round_duplicate_count(predictions) + wrong_round,
         "wrong_player_critical_events": wrong_player,
     }
     timing_errors = [
@@ -636,15 +658,11 @@ def evaluate_vision(
             else "review queue outcomes were not supplied; prediction review_status is not Ground Truth"
         ),
     }
-    parity_report = dict(
-        parity
-        or {
-            "cpu_fp32": "unavailable",
-            "coreml_fp16": "unavailable",
-            "onnx_runtime": "unavailable",
-            "nvidia": "unavailable",
-            "reason": "no reviewed model artifact and measured parity run were supplied",
-        }
+    parity_report = _validated_parity(parity)
+    baseline_report = _validated_baseline(baseline, predictions)
+    runtime_parity = (
+        parity_report["cpu_fp32"] == "passed"
+        and parity_report["coreml_fp16"] == "passed"
     )
     capability_flags = {
         **supported,
@@ -653,7 +671,10 @@ def evaluate_vision(
         "continuous_resources": False,
         "target": False,
         "location": False,
-        "full_core_vision": all(supported[name] for name in CORE_VISION_CAPABILITIES),
+        "full_core_vision": (
+            all(supported[name] for name in CORE_VISION_CAPABILITIES)
+            and runtime_parity
+        ),
     }
     if any(critical_errors.values()) or timing["status"] == "failed" or any(
         row["status"] == "failed" for row in capabilities.values()
@@ -665,20 +686,7 @@ def evaluate_vision(
         status = "passed"
     return VisionEvaluationReport(
         status=status,
-        baseline={
-            "kind": "template_ocr_transition",
-            "learned_fallback": False,
-            "components": {
-                "template": "measured",
-                "transition": "measured",
-                "tesseract": (
-                    "available"
-                    if importlib.util.find_spec("pytesseract") is not None
-                    else "unavailable"
-                ),
-            },
-            "note": "a learned fallback is eligible only after this baseline misses a gate",
-        },
+        baseline=baseline_report,
         split=next(iter(splits)).value,
         truth_count=len(truth),
         prediction_count=len(predictions),
@@ -711,17 +719,44 @@ def _base_key(row: AnnotationRow) -> tuple[object, ...]:
         row.series_id,
         row.package_id,
         row.layout_id,
+        row.layout_version,
         row.region,
         row.slot,
     )
 
 
-def _sample_semantic_key(row: AnnotationRow) -> tuple[object, ...]:
-    return (*_base_key(row), _time_value(row), row.end_ms, _semantic_signature(row))
+def _cross_round_duplicate_count(rows: Sequence[AnnotationRow]) -> int:
+    groups: dict[tuple[object, ...], set[str | None]] = {}
+    for row in rows:
+        if (
+            row.coverage != CoverageState.VISIBLE
+            or _annotation_capability(row)
+            not in {"ability_use", "kill", "objective_terminal"}
+        ):
+            continue
+        signature = (
+            *_base_key(row),
+            _time_value(row),
+            row.end_ms,
+            row.raw_label,
+            row.player,
+            row.team_role.value,
+            row.agent,
+            row.ability,
+        )
+        groups.setdefault(signature, set()).add(row.round_id)
+    return sum(max(0, len(rounds) - 1) for rounds in groups.values())
 
 
 def _semantic_signature(row: AnnotationRow) -> tuple[object, ...]:
-    return (row.raw_label, row.player, row.team_role.value, row.agent, row.ability)
+    return (
+        row.raw_label,
+        row.player,
+        row.team_role.value,
+        row.agent,
+        row.ability,
+        row.round_id,
+    )
 
 
 def _time_error(left: AnnotationRow, right: AnnotationRow) -> int:
@@ -736,7 +771,11 @@ def _match_annotation_rows(truth, predictions, tolerance):
     matches = []
     for expected in truth:
         candidates = [
-            (_time_error(expected, predictions[index]), index)
+            (
+                _semantic_signature(expected) != _semantic_signature(predictions[index]),
+                _time_error(expected, predictions[index]),
+                index,
+            )
             for index in unused
             if _base_key(expected) == _base_key(predictions[index])
             and _time_error(expected, predictions[index]) <= tolerance
@@ -744,7 +783,66 @@ def _match_annotation_rows(truth, predictions, tolerance):
         if not candidates:
             matches.append((expected, None, tolerance + 1))
             continue
-        error, index = min(candidates)
+        _semantic_mismatch, error, index = min(candidates)
         unused.remove(index)
         matches.append((expected, predictions[index], error))
     return matches, unused
+
+
+def _validated_parity(value: Mapping[str, object] | None) -> dict[str, object]:
+    report = {
+        "cpu_fp32": "unavailable",
+        "coreml_fp16": "unavailable",
+        "onnx_runtime": "unavailable",
+        "nvidia": "unavailable",
+    }
+    if value is None:
+        report["reason"] = (
+            "no reviewed model artifact and measured parity run were supplied"
+        )
+    else:
+        report.update(value)
+    allowed = {"passed", "failed", "unavailable"}
+    if any(report.get(name) not in allowed for name in (
+        "cpu_fp32", "coreml_fp16", "onnx_runtime", "nvidia"
+    )):
+        raise VisionEvaluationError("invalid parity evidence status")
+    return report
+
+
+def _validated_baseline(
+    value: Mapping[str, object] | None,
+    predictions: Sequence[AnnotationRow],
+) -> dict[str, object]:
+    versions = sorted({row.derivation_version for row in predictions})
+    if value is None:
+        return {
+            "kind": "template_ocr_transition",
+            "status": "unavailable",
+            "learned_fallback": False,
+            "derivation_versions": versions,
+            "components": {
+                "template": "unavailable",
+                "transition": "unavailable",
+                "tesseract": (
+                    "available"
+                    if importlib.util.find_spec("pytesseract") is not None
+                    else "unavailable"
+                ),
+            },
+            "reason": "measured deterministic-baseline metadata was not supplied",
+        }
+    report = dict(value)
+    components = report.get("components")
+    if (
+        report.get("kind") != "template_ocr_transition"
+        or report.get("status") != "measured"
+        or report.get("learned_fallback") is not False
+        or not isinstance(components, Mapping)
+        or components.get("template") != "measured"
+        or components.get("transition") != "measured"
+        or components.get("tesseract") not in {"measured", "unavailable"}
+    ):
+        raise VisionEvaluationError("invalid deterministic baseline evidence")
+    report["derivation_versions"] = versions
+    return report

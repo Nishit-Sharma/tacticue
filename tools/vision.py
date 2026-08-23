@@ -8,6 +8,7 @@ import json
 import sys
 from dataclasses import asdict
 from pathlib import Path
+from typing import Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -24,11 +25,13 @@ from wayfinder.extraction import (
     AnnotationReviewStatus,
     AnnotationRow,
     CoverageState,
+    ContractError,
     DatasetSplit,
     DecodePlan,
     crop_region,
     load_annotations,
     load_layout_registry,
+    validate_split_groups,
     write_annotations,
 )
 from wayfinder.extraction.decode import visit_selective
@@ -51,6 +54,7 @@ def main() -> int:
     evaluate.add_argument("truth", type=Path)
     evaluate.add_argument("prediction", type=Path)
     evaluate.add_argument("--sampling-interval-ms", type=int, default=1_000)
+    evaluate.add_argument("--baseline", type=Path)
     evaluate.add_argument("--parity", type=Path)
     evaluate.add_argument("--review-summary", type=Path)
     evaluate.add_argument("--output", type=Path)
@@ -85,6 +89,7 @@ def main() -> int:
                 load_annotations(args.truth),
                 load_annotations(args.prediction),
                 sampling_interval_ms=args.sampling_interval_ms,
+                baseline=_read_object(args.baseline) if args.baseline else None,
                 parity=parity,
                 review_summary=(
                     _read_object(args.review_summary) if args.review_summary else None
@@ -130,6 +135,16 @@ def main() -> int:
             decision["eligible"] = False
             decision["reasons"].append(
                 "promotion needs independent Series/packages and a held-out test split"
+            )
+        if report.split != "test":
+            decision["eligible"] = False
+            decision["reasons"].append(
+                "promotion gate report must use the held-out test split"
+            )
+        if card.get("split_lineage") != _split_lineage(corpus):
+            decision["eligible"] = False
+            decision["reasons"].append(
+                "model-card split lineage does not match the corpus"
             )
         if file_sha256(args.corpus) != card.get("corpus_sha256"):
             decision["eligible"] = False
@@ -178,13 +193,15 @@ def _load_report(path: Path) -> VisionEvaluationReport:
     try:
         report = VisionEvaluationReport(**_read_object(path))
         if (
-            report.status not in {"passed", "failed", "gated"}
+            report.schema_version != "1.0"
+            or report.status not in {"passed", "failed", "gated"}
             or report.split not in {"train", "validation", "test"}
             or report.sampling_interval_ms < 1
             or not all(
                 isinstance(value, dict)
                 for value in (
                     report.capabilities,
+                    report.baseline,
                     report.capability_flags,
                     report.critical_errors,
                     report.timing,
@@ -214,15 +231,44 @@ def training_eligibility(rows, baseline, *, capability):
     reasons = []
     if capability not in VISION_GATES:
         reasons.append(f"unknown capability: {capability}")
-    elif baseline.capabilities[capability]["status"] != "failed":
-        reasons.append("the measured deterministic baseline did not miss its gate")
+        capability_rows = ()
+    else:
+        capability_rows = tuple(
+            row
+            for row in rows
+            if row.raw_label and row.raw_label.startswith(f"{capability}:")
+        )
+        result = baseline.capabilities.get(capability)
+        if not isinstance(result, Mapping) or result.get("status") != "failed":
+            reasons.append("the measured deterministic baseline did not miss its gate")
+    if (
+        baseline.baseline.get("kind") != "template_ocr_transition"
+        or baseline.baseline.get("status") != "measured"
+        or baseline.baseline.get("learned_fallback") is not False
+        or (
+            capability in {"identity", "kill", "objective_terminal"}
+            and baseline.baseline.get("components", {}).get("tesseract")
+            != "measured"
+        )
+    ):
+        reasons.append("measured template/OCR/transition baseline evidence is missing")
     if not rows or any(row.review_status != AnnotationReviewStatus.REVIEWED for row in rows):
         reasons.append("training requires reviewed annotations only")
-    if not any(row.split == DatasetSplit.TRAIN for row in rows):
+    try:
+        validate_split_groups(rows)
+    except ContractError as error:
+        reasons.append(str(error))
+    if not any(row.split == DatasetSplit.TRAIN for row in capability_rows):
         reasons.append("training split is missing")
-    if not any(row.split in {DatasetSplit.VALIDATION, DatasetSplit.TEST} for row in rows):
+    if not any(
+        row.split in {DatasetSplit.VALIDATION, DatasetSplit.TEST}
+        for row in capability_rows
+    ):
         reasons.append("independent validation or test split is missing")
-    if len({row.series_id for row in rows}) < 2 or len({row.package_id for row in rows}) < 2:
+    if (
+        len({row.series_id for row in capability_rows}) < 2
+        or len({row.package_id for row in capability_rows}) < 2
+    ):
         reasons.append("independent Series and broadcast packages are required")
     return {
         "eligible": not reasons,
@@ -266,8 +312,22 @@ def promotion_eligibility(report, *, model_card, parity):
         reasons.append("critical-integrity or timing gates did not pass")
     if report.review_burden.get("status") != "passed":
         reasons.append("measured review-burden evidence did not pass")
+    if (
+        report.baseline.get("kind") != "template_ocr_transition"
+        or report.baseline.get("status") != "measured"
+        or report.baseline.get("learned_fallback") is not False
+        or (
+            capability
+            in {"identity", "kill", "objective_terminal", "full_core_vision"}
+            and report.baseline.get("components", {}).get("tesseract")
+            != "measured"
+        )
+    ):
+        reasons.append("measured deterministic baseline evidence is required")
     if parity.get("cpu_fp32") != "passed" or parity.get("coreml_fp16") != "passed":
         reasons.append("CPU FP32 and Core ML FP16 parity evidence must pass")
+    if dict(report.parity) != dict(parity):
+        reasons.append("parity evidence does not match the hashed gate report")
     return {"eligible": not reasons, "reasons": reasons}
 
 
@@ -285,12 +345,15 @@ def seed_vision_candidates(
     layout = layouts[0]
     if plan["package_id"] != layout.package_id:
         raise VisionEvaluationError("seed package does not match the reviewed layout")
-    rows, evidence = [], {}
+    rows, evidence, visited = [], {}, set()
 
     def visit(frame):
         sample = min(plan["samples"], key=lambda row: abs(row["timestamp_ms"] - frame.timestamp_ms))
         if abs(sample["timestamp_ms"] - frame.timestamp_ms) > 1_000:
             raise VisionEvaluationError("decoded seed frame is outside one second of its plan")
+        if sample["timestamp_ms"] in visited:
+            raise VisionEvaluationError("multiple decoded frames matched one seed sample")
+        visited.add(sample["timestamp_ms"])
         regions = [
             pair
             for name in sample["regions"]
@@ -315,6 +378,9 @@ def seed_vision_candidates(
         source, DecodePlan.requested([row["timestamp_ms"] for row in plan["samples"]]), visit,
         source_id=source_sha256, capture_factory=capture_factory, backend=backend,
     )
+    planned = {row["timestamp_ms"] for row in plan["samples"]}
+    if visited != planned:
+        raise VisionEvaluationError("decoder did not visit every planned seed sample")
     write_annotations(output, rows)
     seeded = {row["reason"] for row in plan["samples"] if row["coverage"] != "visible"}
     hard_negatives = {
@@ -334,20 +400,63 @@ def seed_vision_candidates(
 def _seed_plan(path):
     value = _read_object(Path(path))
     required = {"schema_version", "broadcast_id", "series_id", "package_id", "split", "layout_id", "samples"}
-    if value.get("schema_version") != "1.0" or required - value.keys() or not isinstance(value["samples"], list):
+    if (
+        value.get("schema_version") != "1.0"
+        or required - value.keys()
+        or any(
+            not isinstance(value.get(name), str) or not value[name].strip()
+            for name in ("broadcast_id", "series_id", "package_id", "layout_id")
+        )
+        or not isinstance(value["samples"], list)
+        or not value["samples"]
+    ):
         raise VisionEvaluationError("invalid seed plan")
     try:
         DatasetSplit(value["split"])
         timestamps = [row["timestamp_ms"] for row in value["samples"]]
-        if len(timestamps) != len(set(timestamps)) or any(value < 0 for value in timestamps):
+        if len(timestamps) != len(set(timestamps)) or any(
+            isinstance(timestamp, bool)
+            or not isinstance(timestamp, int)
+            or timestamp < 0
+            for timestamp in timestamps
+        ):
             raise ValueError
         for row in value["samples"]:
             CoverageState(row["coverage"])
-            if not row["reason"] or not row["regions"]:
+            if (
+                not isinstance(row["reason"], str)
+                or not row["reason"].strip()
+                or not isinstance(row["regions"], list)
+                or not row["regions"]
+                or any(
+                    not isinstance(region, str) or not region.strip()
+                    for region in row["regions"]
+                )
+            ):
                 raise ValueError
+        hard_negatives = value.get("hard_negative_requirements", [])
+        if not isinstance(hard_negatives, list) or any(
+            not isinstance(name, str) or not name.strip() for name in hard_negatives
+        ):
+            raise ValueError
     except (KeyError, TypeError, ValueError) as error:
         raise VisionEvaluationError("invalid seed samples") from error
     return value
+
+
+def _split_lineage(rows):
+    return {
+        split.value: {
+            "broadcast_ids": sorted(
+                {row.broadcast_id for row in rows if row.split == split}
+            ),
+            "series_ids": sorted({row.series_id for row in rows if row.split == split}),
+            "package_ids": sorted(
+                {row.package_id for row in rows if row.split == split}
+            ),
+        }
+        for split in DatasetSplit
+    }
 
 
 def _crop_hash(crop):
