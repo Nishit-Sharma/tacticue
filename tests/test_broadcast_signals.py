@@ -75,11 +75,22 @@ def _generated_pixels(kind):
             pixels, "AGENT SELECT", (170, 200), cv2.FONT_HERSHEY_SIMPLEX, 1.1,
             (255, 255, 255), 3,
         )
-    elif kind == "final_slate":
+    elif kind in {"final_slate", "victory_slate", "live_terminal", "replay_terminal"}:
+        text = {
+            "final_slate": "MAP COMPLETE VICTORY",
+            "victory_slate": "VICTORY",
+            "live_terminal": "MAP COMPLETE",
+            "replay_terminal": "MAP COMPLETE REPLAY",
+        }[kind]
         cv2.putText(
-            pixels, "MAP COMPLETE VICTORY", (90, 200), cv2.FONT_HERSHEY_SIMPLEX,
+            pixels, text, (90, 200), cv2.FONT_HERSHEY_SIMPLEX,
             0.9, (255, 255, 255), 3,
         )
+        if kind == "live_terminal":
+            cv2.putText(
+                pixels, "ROUND 1 0:50", (190, 38), cv2.FONT_HERSHEY_SIMPLEX,
+                0.8, (255, 255, 255), 2,
+            )
     elif kind == "structural_text":
         cv2.putText(
             pixels, "BROADCAST 12 8", (130, 200), cv2.FONT_HERSHEY_SIMPLEX,
@@ -103,6 +114,24 @@ def _detected(kind, timestamp_ms, *, scoreboard="", context=""):
 
 
 class BroadcastSignalTests(unittest.TestCase):
+    def test_victory_replay_and_live_overlay_banners_are_not_terminal(self):
+        cases = (
+            ("victory_slate", "", "VICTORY"),
+            ("replay_terminal", "", "MAP COMPLETE REPLAY"),
+            ("live_terminal", "ROUND 1 0:50", "MAP COMPLETE"),
+        )
+        for kind, scoreboard, context in cases:
+            with self.subTest(kind=kind):
+                sample, _calls = _detected(
+                    kind, 0, scoreboard=scoreboard, context=context
+                )
+                self.assertFalse(sample.broadcast.post_map_slate)
+
+        final_score, _calls = _detected(
+            "final_slate", 1_000, context="FINAL SCORE 13 8"
+        )
+        self.assertTrue(final_score.broadcast.post_map_slate)
+
     def test_generated_layout_negatives_and_ocr_budget_fail_closed(self):
         fixture = json.loads(AUTOMATIC_FIXTURE.read_text(encoding="utf-8"))
         outputs = {

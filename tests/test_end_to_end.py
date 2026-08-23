@@ -75,7 +75,14 @@ def _signal(timestamp_ms, kind, round_number=None, **facts):
     }
 
 
-def _video(path: Path, *, broadcast_text: bool = False, terminal: bool = True) -> None:
+def _video(
+    path: Path,
+    *,
+    broadcast_text: bool = False,
+    terminal: bool = True,
+    terminal_text: str | None = None,
+    terminal_overlay: bool = False,
+) -> None:
     writer = cv2.VideoWriter(
         str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1280, 720)
     )
@@ -110,8 +117,15 @@ def _video(path: Path, *, broadcast_text: bool = False, terminal: bool = True) -
                     text = ""
                     origin = (0, 0)
                 elif second < 14:
-                    text = "MAP COMPLETE VICTORY" if terminal else "DESK 12 8"
+                    text = terminal_text or (
+                        "MAP COMPLETE VICTORY" if terminal else "DESK 12 8"
+                    )
                     origin = (330, 360)
+                    if terminal_overlay:
+                        cv2.putText(
+                            frame, "ROUND 1 0:50", (360, 52),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.3, (255, 255, 255), 3,
+                        )
                 else:
                     text = ""
                 if text:
@@ -129,11 +143,14 @@ def _video(path: Path, *, broadcast_text: bool = False, terminal: bool = True) -
         writer.release()
 
 
-def _generated_ocr(*, terminal=True):
+def _generated_ocr(
+    *, terminal=True, terminal_text: str | None = None, replay_text: str = "REPLAY"
+):
+    final_text = terminal_text or ("MAP COMPLETE VICTORY" if terminal else "DESK 12 8")
     context = iter(
         ["MAP ASCENT"] * 3
-        + ["REPLAY"] * 2
-        + (["MAP COMPLETE VICTORY"] if terminal else ["DESK 12 8"]) * 3
+        + [replay_text] * 2
+        + [final_text] * 3
     )
 
     def ocr(_pixels, config):
@@ -658,6 +675,54 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 self.assertEqual(result["sources"][0]["result"]["analysis"]["rounds"], [])
             finally:
                 store.close()
+
+    def test_generated_victory_replay_and_live_overlay_banners_never_end_map(self):
+        cases = (
+            ("VICTORY", False, True, "REPLAY"),
+            (None, False, False, "VICTORY REPLAY"),
+            ("MAP COMPLETE", True, True, "REPLAY"),
+        )
+        for terminal_text, terminal_overlay, terminal, replay_text in cases:
+            with (
+                self.subTest(terminal_text=terminal_text, replay_text=replay_text),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                source = root / "automatic-false-terminal.mp4"
+                _video(
+                    source,
+                    broadcast_text=True,
+                    terminal=terminal,
+                    terminal_text=terminal_text,
+                    terminal_overlay=terminal_overlay,
+                )
+                store = WayfinderStore(root / "wayfinder.sqlite3")
+                service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+                try:
+                    batch = service.submit_batch(
+                        sources=[str(source)],
+                        target_team="Fnatic",
+                        meta_window_id=service.meta_windows()[0]["id"],
+                    )
+                    with mock.patch(
+                        "wayfinder.extraction.automatic_broadcast._tesseract",
+                        _generated_ocr(
+                            terminal=terminal,
+                            terminal_text=terminal_text,
+                            replay_text=replay_text,
+                        ),
+                    ):
+                        service.run_batch(batch["id"])
+                    result = service.batch(batch["id"])
+                    self.assertEqual(result["status"], "completed")
+                    self.assertEqual(len(result["map_games"]), 1)
+                    self.assertTrue(result["map_games"][0]["truncated"])
+                    self.assertFalse(result["map_games"][0]["completed"])
+                    self.assertEqual(
+                        result["sources"][0]["result"]["analysis"]["rounds"], []
+                    )
+                finally:
+                    store.close()
 
     def test_remote_source_analyzes_the_downloaded_video_artifact(self):
         with tempfile.TemporaryDirectory() as directory:
