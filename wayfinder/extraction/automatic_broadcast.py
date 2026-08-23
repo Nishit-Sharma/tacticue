@@ -143,7 +143,11 @@ class BroadcastCandidateDetector:
         )
         teams = _matched_teams(token, self.metadata)
         unique_series = self.metadata.series[0] if len(self.metadata.series) == 1 else None
-        overlay = scoreboard.round_number is not None or scoreboard.time_seconds is not None
+        scoreboard_overlay = (
+            scoreboard.round_number is not None or scoreboard.time_seconds is not None
+        )
+        structural_overlay = layout.hud_candidate and not replay
+        overlay = scoreboard_overlay or structural_overlay
         if not teams and unique_series is not None and overlay:
             teams = tuple(sorted(unique_series.teams))
         if (
@@ -178,9 +182,12 @@ class BroadcastCandidateDetector:
         if replay:
             confidence = 0.9
             evidence.append("replay_template" if template_replay else "replay_ocr")
-        elif overlay:
+        elif scoreboard_overlay:
             confidence = 0.85
             evidence.append("scoreboard_ocr")
+        elif structural_overlay:
+            confidence = 0.75
+            evidence.append("structural_hud_fallback")
         elif pre_map or post_map:
             confidence = 0.85
             evidence.append("slate_ocr")
