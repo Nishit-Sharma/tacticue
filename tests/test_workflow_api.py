@@ -3,25 +3,61 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import cv2
+import numpy as np
+
 from backend.workflow import LocalWorkflowService
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import MapGame, Segment, Series, Source
 from wayfinder.store import WayfinderStore
 
 
+def _video(path: Path) -> None:
+    writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (320, 180))
+    if not writer.isOpened():
+        raise RuntimeError("could not create MP4 fixture")
+    try:
+        frame = np.zeros((180, 320, 3), dtype=np.uint8)
+        for _ in range(20):
+            writer.write(frame)
+    finally:
+        writer.release()
+
+
 class WorkflowApiTests(unittest.TestCase):
+    def test_batch_requires_an_exact_recorded_meta_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vod = root / "fnatic.mp4"
+            _video(vod)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+            try:
+                choices = service.meta_windows()
+                self.assertEqual(len(choices), 1)
+                self.assertTrue(choices[0]["roster_revisions"])
+                with self.assertRaisesRegex(ValueError, "exact recorded"):
+                    service.submit_batch(
+                        sources=[str(vod)],
+                        target_team="Fnatic",
+                        meta_window_id="Stage 2-ish",
+                    )
+            finally:
+                store.close()
+
     def test_batch_progressive_map_game_and_partial_dossier_contracts(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             vod = root / "fnatic.mp4"
-            vod.write_bytes(b"local vod")
+            _video(vod)
             store = WayfinderStore(root / "wayfinder.sqlite3")
             service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
             try:
+                window = service.meta_windows()[0]["id"]
                 submitted = service.submit_batch(
                     sources=[str(vod), str(root / "missing.mp4")],
                     target_team="Fnatic",
-                    meta_window_id="VCT 2026 Stage 1",
+                    meta_window_id=window,
                 )
                 batch_id = submitted["id"]
                 service.run_batch(batch_id)
@@ -35,7 +71,7 @@ class WorkflowApiTests(unittest.TestCase):
                 duplicate = service.submit_batch(
                     sources=[str(vod), str(vod)],
                     target_team="Fnatic",
-                    meta_window_id="VCT 2026 Stage 1",
+                    meta_window_id=window,
                 )
                 service.run_batch(duplicate["id"])
                 duplicate = service.batch(duplicate["id"])
@@ -59,8 +95,8 @@ class WorkflowApiTests(unittest.TestCase):
                         official_map="Ascent",
                         completed=True,
                         metadata_json={
-                            "meta_window_id": "VCT 2026 Stage 1",
-                            "reviewed_signal_manifest_artifact_id": manifest_artifact_id,
+                            "meta_window_id": window,
+                            "signal_manifest_artifact_id": manifest_artifact_id,
                         },
                     )
                     session.add(game)
@@ -71,7 +107,7 @@ class WorkflowApiTests(unittest.TestCase):
                 self.assertTrue(progressive["map_games"][0]["ready"])
 
                 dossier = service.dossier(
-                    target_team="Fnatic", meta_window_id="VCT 2026 Stage 1"
+                    target_team="Fnatic", meta_window_id=window
                 )
                 self.assertTrue(dossier["partial"])
                 self.assertIn("unknowns", dossier["emergency_brief"])
@@ -82,7 +118,7 @@ class WorkflowApiTests(unittest.TestCase):
                     idempotency_key="dossier:fnatic:stage-1:unknown:v1",
                     input_json={
                         "target_team": "Fnatic",
-                        "meta_window_id": "VCT 2026 Stage 1",
+                        "meta_window_id": window,
                     },
                     operation=lambda: service.artifacts.put_bytes(
                         json.dumps(dossier).encode(), "application/json"
@@ -90,7 +126,7 @@ class WorkflowApiTests(unittest.TestCase):
                 )
                 self.assertTrue(
                     service.dossier(
-                        target_team="Fnatic", meta_window_id="VCT 2026 Stage 1"
+                        target_team="Fnatic", meta_window_id=window
                     )["partial"]
                 )
 
@@ -119,14 +155,14 @@ class WorkflowApiTests(unittest.TestCase):
                     idempotency_key="dossier:fnatic:stage-1:v1",
                     input_json={
                         "target_team": "Fnatic",
-                        "meta_window_id": "VCT 2026 Stage 1",
+                        "meta_window_id": window,
                     },
                     operation=lambda: service.artifacts.put_bytes(
                         json.dumps(complete_payload).encode(), "application/json"
                     ),
                 )
                 complete = service.dossier(
-                    target_team="fnatic", meta_window_id="VCT 2026 Stage 1"
+                    target_team="fnatic", meta_window_id=window
                 )
                 self.assertFalse(complete["partial"])
 
@@ -143,7 +179,7 @@ class WorkflowApiTests(unittest.TestCase):
                     idempotency_key="dossier:fnatic:stage-1:invalid:v1",
                     input_json={
                         "target_team": "Fnatic",
-                        "meta_window_id": "VCT 2026 Stage 1",
+                        "meta_window_id": window,
                     },
                     operation=lambda: service.artifacts.put_bytes(
                         json.dumps(invalid_payload).encode(), "application/json"
@@ -151,7 +187,7 @@ class WorkflowApiTests(unittest.TestCase):
                 )
                 self.assertFalse(
                     service.dossier(
-                        target_team="Fnatic", meta_window_id="VCT 2026 Stage 1"
+                        target_team="Fnatic", meta_window_id=window
                     )["partial"]
                 )
 
@@ -181,14 +217,14 @@ class WorkflowApiTests(unittest.TestCase):
                     idempotency_key="dossier:fnatic:stage-1:blocked:v1",
                     input_json={
                         "target_team": "Fnatic",
-                        "meta_window_id": "VCT 2026 Stage 1",
+                        "meta_window_id": window,
                     },
                     operation=lambda: service.artifacts.put_bytes(
                         json.dumps(complete_payload).encode(), "application/json"
                     ),
                 )
                 blocked = service.dossier(
-                    target_team="Fnatic", meta_window_id="VCT 2026 Stage 1"
+                    target_team="Fnatic", meta_window_id=window
                 )
                 self.assertTrue(blocked["partial"])
                 self.assertEqual(blocked["blocking_map_game_ids"], [game_id])
@@ -199,14 +235,15 @@ class WorkflowApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             vod = root / "fnatic.mp4"
-            vod.write_bytes(b"local vod")
+            _video(vod)
             store = WayfinderStore(root / "wayfinder.sqlite3")
             service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
             try:
+                window = service.meta_windows()[0]["id"]
                 submitted = service.submit_batch(
                     sources=[str(vod)],
                     target_team="Fnatic",
-                    meta_window_id="VCT 2026 Stage 1",
+                    meta_window_id=window,
                 )
                 source = service.ingestor.ingest(
                     vod,
@@ -215,7 +252,7 @@ class WorkflowApiTests(unittest.TestCase):
                 )
                 manifest = service.runner.run_stage(
                     job_key=service._source_job_key(submitted["id"], 0),
-                    stage_key="reviewed_signal_manifest",
+                    stage_key="reviewed_override_manifest",
                     idempotency_key=f"progressive-manifest:{submitted['id']}",
                     operation=lambda: service.artifacts.put_bytes(
                         b"{}", "application/vnd.wayfinder.reviewed-signals+json"
@@ -236,8 +273,8 @@ class WorkflowApiTests(unittest.TestCase):
                             official_map="Ascent",
                             completed=True,
                             metadata_json={
-                                "meta_window_id": "VCT 2026 Stage 1",
-                                "reviewed_signal_manifest_artifact_id": manifest.artifact.id,
+                                "meta_window_id": window,
+                                "signal_manifest_artifact_id": manifest.artifact.id,
                             },
                         )
                     )

@@ -39,12 +39,14 @@ class JobRunner:
         idempotency_key: str,
         operation: Callable[[], ArtifactReference],
         input_json: Optional[dict] = None,
+        map_game_id: Optional[int] = None,
     ) -> StageResult:
         stage, _created = self.store.get_or_create_stage_run(
             job_key=job_key,
             stage_key=stage_key,
             idempotency_key=idempotency_key,
             input_json=input_json,
+            map_game_id=map_game_id,
         )
         if stage.status == "completed" and not stage.stale:
             artifact = (

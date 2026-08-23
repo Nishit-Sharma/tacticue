@@ -11,6 +11,8 @@ import tempfile
 import time
 from pathlib import Path
 
+from sqlalchemy import select
+
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -22,6 +24,7 @@ from wayfinder.artifacts import ArtifactStore
 from wayfinder.extraction import BroadcastSample
 from wayfinder.indexer import IndexSample, MetadataCatalog, build_broadcast_index
 from wayfinder.store import WayfinderStore
+from wayfinder.domain import StageRun
 
 
 def main() -> int:
@@ -39,11 +42,19 @@ def main() -> int:
         "cases": cases,
         "synthetic_index": _synthetic_index(),
         "external_gates": {
-            "coreml": "not_verified; requires reviewed model and Core ML run on the target M5 Pro",
-            "nvidia": "not_verified; requires CUDA/TensorRT/NVDEC target hardware",
+            "coreml_primary": {
+                "status": "gated",
+                "reason": "requires a reviewed model and real Core ML extraction run on the target M5 Pro",
+            },
+            "nvidia": {
+                "status": "gated",
+                "reason": "requires CUDA, TensorRT, NVDEC, and ONNX parity on target hardware",
+            },
         },
     }
-    report["status"] = _report_status(cases, report["host"]["target_m5_pro"])
+    report["status"] = _report_status(
+        cases, report["host"]["target_m5_pro"], report["external_gates"]
+    )
     encoded = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -85,6 +96,14 @@ def _real_case(case):
             "status": "gated",
             "reason": "reviewed long-broadcast source is shorter than eight hours",
         }
+    meta_window_id = os.getenv(case["meta_window_env"])
+    if not meta_window_id:
+        return {
+            "id": case["id"],
+            "kind": case["kind"],
+            "status": "gated",
+            "reason": f"{case['meta_window_env']} is not set to an exact recorded Meta Window",
+        }
 
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
@@ -94,7 +113,7 @@ def _real_case(case):
             batch = service.submit_batch(
                 sources=[str(source)],
                 target_team=case["target_team"],
-                meta_window_id=case["meta_window_id"],
+                meta_window_id=meta_window_id,
             )
             started = time.perf_counter()
             service.run_batch(batch["id"])
@@ -102,7 +121,7 @@ def _real_case(case):
             result = service.batch(batch["id"])
             dossier = service.dossier(
                 target_team=case["target_team"],
-                meta_window_id=case["meta_window_id"],
+                meta_window_id=meta_window_id,
             )
             outer_runs = service.store.stage_runs_for_job(
                 service._batch_key(batch["id"])
@@ -112,13 +131,28 @@ def _real_case(case):
             )
             batch_run = next(row for row in outer_runs if row.stage_key == "batch")
             dossier_run = next(row for row in outer_runs if row.stage_key == "dossier")
-            canonical_runs = [
-                row
-                for row in source_runs
-                if row.stage_key.startswith("canonical_game_state:")
-            ]
+            map_game_ids = [row["id"] for row in result["map_games"]]
+            with service.store.session() as session:
+                canonical_runs = list(
+                    session.scalars(
+                        select(StageRun).where(
+                            StageRun.map_game_id.in_(map_game_ids),
+                            StageRun.stage_key == "canonical_game_state",
+                            StageRun.status == "completed",
+                            StageRun.stale.is_(False),
+                        )
+                    )
+                ) if map_game_ids else []
             index_run = next(
-                (row for row in source_runs if row.stage_key == "broadcast_index"), None
+                (
+                    row
+                    for row in source_runs
+                    if row.stage_key == "automatic_broadcast_index"
+                ),
+                next(
+                    (row for row in source_runs if row.stage_key == "broadcast_index"),
+                    None,
+                ),
             )
             stage_wall_ms = {
                 row.stage_key: max(0, row.updated_at_ms - row.created_at_ms)
@@ -154,8 +188,7 @@ def _real_case(case):
         and (
             case["kind"] != "long_broadcast"
             or index_run is not None
-            and stage_wall_ms["broadcast_index"]
-            <= 30 * 60 * 1_000
+            and stage_wall_ms[index_run.stage_key] <= 30 * 60 * 1_000
         )
         and speedup is not None
         and speedup >= 5
@@ -208,10 +241,14 @@ def _synthetic_index():
     }
 
 
-def _report_status(cases, target_m5_pro):
+def _report_status(cases, target_m5_pro, external_gates):
     if any(row["status"] == "failed" for row in cases):
         return "failed"
-    if target_m5_pro is not True or any(row["status"] != "passed" for row in cases):
+    if (
+        target_m5_pro is not True
+        or any(row["status"] != "passed" for row in cases)
+        or external_gates["coreml_primary"]["status"] != "passed"
+    ):
         return "gated"
     return "passed"
 

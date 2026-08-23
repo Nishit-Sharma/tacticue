@@ -104,10 +104,8 @@ def list_corrections(map_game_id: int):
 
 @app.post("/review/corrections")
 def apply_correction(payload: CorrectionSubmit):
-    service = ReviewService(store)
     try:
-        correction = service.apply_correction(**payload.model_dump())
-        return service.correction_dict(correction)
+        return workflow.apply_correction(**payload.model_dump())
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 
@@ -130,6 +128,11 @@ def submit_batch(payload: BatchSubmit, background_tasks: BackgroundTasks):
         raise HTTPException(status_code=400, detail=str(error)) from error
     background_tasks.add_task(workflow.run_batch, batch["id"])
     return batch
+
+
+@app.get("/workflow/meta-windows")
+def workflow_meta_windows():
+    return {"items": workflow.meta_windows()}
 
 
 @app.get("/workflow/batches/{batch_id}")

@@ -105,13 +105,14 @@ summary {
 
 .brand {
   display: inline-flex;
-  min-height: 1.5rem;
+  min-height: 24px;
   align-items: center;
   color: var(--text);
   font-size: 0.95rem;
   font-weight: 700;
   letter-spacing: 0.04em;
   text-decoration: none;
+  padding-block: 1px;
 }
 
 .brand span {
