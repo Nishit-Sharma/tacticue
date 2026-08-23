@@ -1,9 +1,17 @@
 from __future__ import annotations
 
+import importlib.util
 import json
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
+
+from .extraction.annotations import (
+    AnnotationReviewStatus,
+    AnnotationRow,
+    validate_split_groups,
+)
+from .extraction.contract import ContractError, CoverageState
 
 
 BROADCAST_STATES = {
@@ -66,6 +74,46 @@ class EvaluationReport:
 
 class FixtureValidationError(ValueError):
     pass
+
+
+class VisionEvaluationError(ValueError):
+    """Vision evidence is not safe to score or promote."""
+
+
+VISION_GATES = {
+    "identity": {"accuracy": 0.995},
+    "ability_state": {"accuracy": 0.99},
+    "ability_use": {"precision": 0.99, "recall": 0.97},
+    "kill": {"precision": 0.995, "recall": 0.99},
+    "objective_terminal": {"precision": 1.0, "recall": 0.99},
+}
+CORE_VISION_CAPABILITIES = (
+    "identity",
+    "ability_state",
+    "ability_use",
+    "kill",
+    "objective_terminal",
+)
+
+
+@dataclass(frozen=True)
+class VisionEvaluationReport:
+    status: str
+    baseline: Mapping[str, object]
+    split: str
+    truth_count: int
+    prediction_count: int
+    sampling_interval_ms: int
+    coverage: Mapping[str, object]
+    capabilities: Mapping[str, Mapping[str, object]]
+    capability_flags: Mapping[str, bool]
+    critical_errors: Mapping[str, int]
+    timing: Mapping[str, object]
+    review_burden: Mapping[str, object]
+    parity: Mapping[str, object]
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
 
 
 def load_fixture(path: str | Path) -> dict[str, Any]:
@@ -395,3 +443,308 @@ def evaluate_fixture(
         completion_accuracy,
         claim_precision,
     )
+
+
+def evaluate_vision(
+    truth: Iterable[AnnotationRow],
+    predictions: Iterable[AnnotationRow],
+    *,
+    sampling_interval_ms: int = 1_000,
+    parity: Mapping[str, object] | None = None,
+    review_summary: Mapping[str, object] | None = None,
+) -> VisionEvaluationReport:
+    """Score reviewed visual facts without treating coverage as correctness."""
+
+    truth = tuple(truth)
+    predictions = tuple(
+        row
+        for row in predictions
+        if row.review_status != AnnotationReviewStatus.REJECTED
+    )
+    if sampling_interval_ms < 1:
+        raise VisionEvaluationError("sampling_interval_ms must be positive")
+    if not truth or any(
+        row.review_status != AnnotationReviewStatus.REVIEWED for row in truth
+    ):
+        raise VisionEvaluationError("vision truth must contain only reviewed rows")
+    try:
+        validate_split_groups((*truth, *predictions))
+    except ContractError as error:
+        raise VisionEvaluationError(str(error)) from error
+    splits = {row.split for row in (*truth, *predictions)}
+    if len(splits) != 1:
+        raise VisionEvaluationError(
+            "split leakage: one evaluation run may use exactly one corpus split"
+        )
+    duplicates = len(predictions) - len({_sample_semantic_key(row) for row in predictions})
+    matches, _unmatched_prediction_indices = _match_annotation_rows(
+        truth, predictions, sampling_interval_ms
+    )
+    prediction_indices = {id(row): index for index, row in enumerate(predictions)}
+
+    coverage_correct = sum(
+        prediction is not None and expected.coverage == prediction.coverage
+        for expected, prediction, _error in matches
+    )
+    coverage_states = {}
+    for state in CoverageState:
+        expected = sum(row.coverage == state for row in truth)
+        correct = sum(
+            truth_row.coverage == state
+            and prediction is not None
+            and prediction.coverage == state
+            for truth_row, prediction, _error in matches
+        )
+        coverage_states[state.value] = {
+            "expected": expected,
+            "correct": correct,
+            "recall": correct / expected if expected else None,
+        }
+    coverage = {
+        "accuracy": coverage_correct / len(truth),
+        "correct": coverage_correct,
+        "total": len(truth),
+        "states": coverage_states,
+        "note": "coverage is reported separately and unknown coverage is not negative evidence",
+    }
+
+    capabilities = {}
+    supported = {}
+    for capability, gates in VISION_GATES.items():
+        expected_rows = [
+            row
+            for row in truth
+            if row.coverage == CoverageState.VISIBLE
+            and _annotation_capability(row) == capability
+        ]
+        predicted_indices = {
+            index
+            for index, row in enumerate(predictions)
+            if row.coverage == CoverageState.VISIBLE
+            and _annotation_capability(row) == capability
+        }
+        true_positive = 0
+        for expected, prediction, _error in matches:
+            if expected not in expected_rows or prediction is None:
+                continue
+            index = prediction_indices[id(prediction)]
+            if (
+                index in predicted_indices
+                and _semantic_signature(expected) == _semantic_signature(prediction)
+            ):
+                true_positive += 1
+        expected_count = len(expected_rows)
+        predicted_count = len(predicted_indices)
+        accuracy = true_positive / expected_count if expected_count else None
+        precision = true_positive / predicted_count if predicted_count else (
+            0.0 if expected_count else None
+        )
+        recall = true_positive / expected_count if expected_count else None
+        metrics = {
+            "accuracy": accuracy,
+            "precision": precision,
+            "recall": recall,
+            "true_positive": true_positive,
+            "expected": expected_count,
+            "predicted": predicted_count,
+        }
+        if not expected_count:
+            status = "unavailable"
+            reason = "the selected reviewed split has no facts for this capability"
+        else:
+            failed = [
+                name
+                for name, minimum in gates.items()
+                if metrics[name] is None or float(metrics[name]) < minimum
+            ]
+            status = "failed" if failed else "passed"
+            reason = (
+                f"below accepted gate: {', '.join(failed)}" if failed else None
+            )
+        capabilities[capability] = {
+            "status": status,
+            "reason": reason,
+            "metrics": metrics,
+            "gates": gates,
+        }
+        supported[capability] = status == "passed"
+
+    replay_leakage = sum(
+        expected.coverage == CoverageState.REPLAY
+        and prediction is not None
+        and prediction.coverage == CoverageState.VISIBLE
+        and _annotation_capability(prediction) in VISION_GATES
+        for expected, prediction, _error in matches
+    )
+    wrong_player = sum(
+        prediction is not None
+        and _annotation_capability(expected)
+        in {"ability_use", "kill", "objective_terminal"}
+        and _annotation_capability(prediction) == _annotation_capability(expected)
+        and expected.player != prediction.player
+        for expected, prediction, _error in matches
+        if expected.coverage == CoverageState.VISIBLE
+    )
+    critical_errors = {
+        "replay_leakage": replay_leakage,
+        "cross_round_duplicates": duplicates,
+        "wrong_player_critical_events": wrong_player,
+    }
+    timing_errors = [
+        error
+        for expected, prediction, error in matches
+        if prediction is not None
+        and expected.coverage == CoverageState.VISIBLE
+        and _annotation_capability(expected)
+        in {"ability_use", "kill", "objective_terminal"}
+    ]
+    max_timing_error = max(timing_errors, default=0)
+    timing = {
+        "status": "passed" if max_timing_error <= sampling_interval_ms else "failed",
+        "max_error_ms": max_timing_error,
+        "gate_ms": sampling_interval_ms,
+    }
+    review_count = None
+    visible_count = None
+    if review_summary is not None:
+        review_count = review_summary.get("requires_review")
+        visible_count = review_summary.get("otherwise_visible")
+        if (
+            isinstance(review_count, bool)
+            or isinstance(visible_count, bool)
+            or not isinstance(review_count, int)
+            or not isinstance(visible_count, int)
+            or review_count < 0
+            or visible_count < 1
+            or review_count > visible_count
+        ):
+            raise VisionEvaluationError("invalid review-burden summary")
+    review_rate = review_count / visible_count if visible_count else None
+    review_burden = {
+        "status": (
+            "unavailable"
+            if review_rate is None
+            else "passed" if review_rate < 0.05 else "failed"
+        ),
+        "rate": review_rate,
+        "requires_review": review_count,
+        "otherwise_visible": visible_count,
+        "gate": 0.05,
+        "reason": (
+            None
+            if review_rate is not None
+            else "review queue outcomes were not supplied; prediction review_status is not Ground Truth"
+        ),
+    }
+    parity_report = dict(
+        parity
+        or {
+            "cpu_fp32": "unavailable",
+            "coreml_fp16": "unavailable",
+            "onnx_runtime": "unavailable",
+            "nvidia": "unavailable",
+            "reason": "no reviewed model artifact and measured parity run were supplied",
+        }
+    )
+    capability_flags = {
+        **supported,
+        "objective": supported["objective_terminal"],
+        "assists": False,
+        "continuous_resources": False,
+        "target": False,
+        "location": False,
+        "full_core_vision": all(supported[name] for name in CORE_VISION_CAPABILITIES),
+    }
+    if any(critical_errors.values()) or timing["status"] == "failed" or any(
+        row["status"] == "failed" for row in capabilities.values()
+    ):
+        status = "failed"
+    elif not capability_flags["full_core_vision"] or review_burden["status"] != "passed":
+        status = "gated"
+    else:
+        status = "passed"
+    return VisionEvaluationReport(
+        status=status,
+        baseline={
+            "kind": "template_ocr_transition",
+            "learned_fallback": False,
+            "components": {
+                "template": "measured",
+                "transition": "measured",
+                "tesseract": (
+                    "available"
+                    if importlib.util.find_spec("pytesseract") is not None
+                    else "unavailable"
+                ),
+            },
+            "note": "a learned fallback is eligible only after this baseline misses a gate",
+        },
+        split=next(iter(splits)).value,
+        truth_count=len(truth),
+        prediction_count=len(predictions),
+        sampling_interval_ms=sampling_interval_ms,
+        coverage=coverage,
+        capabilities=capabilities,
+        capability_flags=capability_flags,
+        critical_errors=critical_errors,
+        timing=timing,
+        review_burden=review_burden,
+        parity=parity_report,
+    )
+
+
+def _annotation_capability(row: AnnotationRow) -> str | None:
+    if not row.raw_label or ":" not in row.raw_label:
+        return None
+    capability = row.raw_label.split(":", 1)[0]
+    return capability if capability in VISION_GATES else None
+
+
+def _time_value(row: AnnotationRow) -> int:
+    return row.timestamp_ms if row.timestamp_ms is not None else int(row.start_ms)
+
+
+def _base_key(row: AnnotationRow) -> tuple[object, ...]:
+    return (
+        row.source_sha256,
+        row.broadcast_id,
+        row.series_id,
+        row.package_id,
+        row.layout_id,
+        row.region,
+        row.slot,
+    )
+
+
+def _sample_semantic_key(row: AnnotationRow) -> tuple[object, ...]:
+    return (*_base_key(row), _time_value(row), row.end_ms, _semantic_signature(row))
+
+
+def _semantic_signature(row: AnnotationRow) -> tuple[object, ...]:
+    return (row.raw_label, row.player, row.team_role.value, row.agent, row.ability)
+
+
+def _time_error(left: AnnotationRow, right: AnnotationRow) -> int:
+    error = abs(_time_value(left) - _time_value(right))
+    if left.end_ms is not None and right.end_ms is not None:
+        error = max(error, abs(left.end_ms - right.end_ms))
+    return error
+
+
+def _match_annotation_rows(truth, predictions, tolerance):
+    unused = set(range(len(predictions)))
+    matches = []
+    for expected in truth:
+        candidates = [
+            (_time_error(expected, predictions[index]), index)
+            for index in unused
+            if _base_key(expected) == _base_key(predictions[index])
+            and _time_error(expected, predictions[index]) <= tolerance
+        ]
+        if not candidates:
+            matches.append((expected, None, tolerance + 1))
+            continue
+        error, index = min(candidates)
+        unused.remove(index)
+        matches.append((expected, predictions[index], error))
+    return matches, unused

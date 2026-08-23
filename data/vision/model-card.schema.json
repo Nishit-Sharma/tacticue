@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "wayfinder.vision.model-card.1.0",
+  "title": "Wayfinder promoted vision model card",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "model_id",
+    "model_version",
+    "architecture",
+    "capability",
+    "checkpoint_sha256",
+    "corpus_sha256",
+    "gate_report_sha256",
+    "split_lineage",
+    "cpu_oracle",
+    "coreml_parity",
+    "rollback_model_id"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "model_id": { "$ref": "#/$defs/nonEmpty" },
+    "model_version": { "$ref": "#/$defs/nonEmpty" },
+    "architecture": { "enum": ["mobilenet_v3_small", "yolo11n"] },
+    "capability": { "$ref": "#/$defs/nonEmpty" },
+    "checkpoint_sha256": { "$ref": "#/$defs/sha256" },
+    "corpus_sha256": { "$ref": "#/$defs/sha256" },
+    "gate_report_sha256": { "$ref": "#/$defs/sha256" },
+    "split_lineage": { "type": "object" },
+    "cpu_oracle": { "const": "fp32" },
+    "coreml_parity": { "enum": ["passed", "failed", "unavailable"] },
+    "rollback_model_id": { "$ref": "#/$defs/nonEmpty" }
+  },
+  "$defs": {
+    "nonEmpty": { "type": "string", "minLength": 1 },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}
