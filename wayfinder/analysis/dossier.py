@@ -1,0 +1,194 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Iterable, Optional, Sequence, Tuple
+
+from .aggregate import Claim, RoundRef
+from .counterplay import Recommendation
+from .tactics import TacticalRound
+
+
+@dataclass(frozen=True)
+class Dossier:
+    target_team: str
+    meta_window_id: str
+    emergency_brief: dict[str, object]
+    map_playbooks: Tuple[dict[str, object], ...]
+    pattern_library: dict[str, object]
+    round_explorer: dict[str, object]
+    veto_forecast: Optional[dict[str, object]]
+    unknowns: Tuple[str, ...]
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "target_team": self.target_team,
+            "meta_window_id": self.meta_window_id,
+            "emergency_brief": self.emergency_brief,
+            "map_playbooks": list(self.map_playbooks),
+            "pattern_library": self.pattern_library,
+            "round_explorer": self.round_explorer,
+            "veto_forecast": self.veto_forecast,
+            "unknowns": list(self.unknowns),
+        }
+
+
+def build_dossier(
+    *,
+    target_team: str,
+    meta_window_id: str,
+    rounds: Iterable[TacticalRound],
+    claims: Iterable[Claim],
+    recommendations: Iterable[Recommendation],
+    official_maps: Iterable[str] = (),
+    veto_forecast: Optional[Any] = None,
+) -> Dossier:
+    """Build four evidence-first payloads; absent evidence stays explicitly unknown."""
+
+    if not target_team or not meta_window_id:
+        raise ValueError("dossier needs a Target Team and one exact Meta Window")
+    round_rows = tuple(
+        sorted(rounds, key=lambda row: (row.context.observed_at_ms, row.context.ref))
+    )
+    claim_rows = tuple(sorted(claims, key=lambda row: (-row.confidence, row.id)))
+    recommendation_rows = tuple(
+        sorted(recommendations, key=lambda row: (-row.rank_score, row.id))
+    )
+    if any(
+        row.context.meta_window_id != meta_window_id
+        or row.context.target_team != target_team
+        for row in round_rows
+    ):
+        raise ValueError("dossier Rounds cannot mix Target Teams or Meta Windows")
+    if any(row.meta_window_id != meta_window_id for row in claim_rows):
+        raise ValueError("dossier claims cannot mix Meta Windows")
+    if any(row.meta_window_id != meta_window_id for row in recommendation_rows):
+        raise ValueError("dossier Recommendations cannot mix Meta Windows")
+
+    maps = tuple(
+        dict.fromkeys(
+            [name for name in official_maps if name]
+            + [row.context.official_map for row in round_rows]
+        )
+    )
+    round_map = {row.context.ref: row.context.official_map for row in round_rows}
+    playbooks = tuple(
+        _map_playbook(
+            official_map,
+            round_rows,
+            claim_rows,
+            recommendation_rows,
+            round_map,
+        )
+        for official_map in maps
+    )
+    emergency = _emergency_brief(claim_rows, recommendation_rows, veto_forecast)
+    pattern_claims = tuple(
+        row for row in claim_rows if row.claim_type in {"tell", "tendency"}
+    )
+    pattern_unknowns = []
+    if not pattern_claims:
+        pattern_unknowns.append("no evidence-backed patterns in this Meta Window")
+    pattern_library = {
+        "claims": [row.to_dict() for row in pattern_claims],
+        "unknowns": pattern_unknowns,
+    }
+    round_explorer_unknowns = []
+    if not round_rows:
+        round_explorer_unknowns.append("no reviewed Rounds available")
+    round_explorer = {
+        "rounds": [row.to_dict() for row in round_rows],
+        "unknowns": round_explorer_unknowns,
+    }
+    unknowns = []
+    if not maps:
+        unknowns.append("no Official Map evidence in this Meta Window")
+    if veto_forecast is None:
+        unknowns.append("Veto Forecast unavailable")
+    if not recommendation_rows:
+        unknowns.append("no repeated pattern supports counterplay")
+    return Dossier(
+        target_team,
+        meta_window_id,
+        emergency,
+        playbooks,
+        pattern_library,
+        round_explorer,
+        _veto_payload(veto_forecast),
+        tuple(unknowns),
+    )
+
+
+def _emergency_brief(
+    claims: Sequence[Claim],
+    recommendations: Sequence[Recommendation],
+    veto_forecast: Optional[Any],
+) -> dict[str, object]:
+    strengths = [row for row in claims if row.claim_type == "strength"]
+    weaknesses = [row for row in claims if row.claim_type == "weakness"]
+    tells = [row for row in claims if row.claim_type == "tell"]
+    unknowns = []
+    for label, rows in (
+        ("strengths", strengths),
+        ("weaknesses", weaknesses),
+        ("tells", tells),
+        ("counterplay", recommendations),
+    ):
+        if not rows:
+            unknowns.append(f"no evidence-backed {label}")
+    if veto_forecast is None:
+        unknowns.append("Veto Forecast unavailable")
+    return {
+        "strengths": [row.to_dict() for row in strengths[:5]],
+        "weaknesses": [row.to_dict() for row in weaknesses[:5]],
+        "tells": [row.to_dict() for row in tells[:5]],
+        "ranked_counterplay": [row.to_dict() for row in recommendations[:5]],
+        "veto_forecast": _veto_payload(veto_forecast),
+        "unknowns": unknowns,
+    }
+
+
+def _map_playbook(
+    official_map: str,
+    rounds: Sequence[TacticalRound],
+    claims: Sequence[Claim],
+    recommendations: Sequence[Recommendation],
+    round_map: dict[RoundRef, str],
+) -> dict[str, object]:
+    map_rounds = [row for row in rounds if row.context.official_map == official_map]
+    map_claims = [
+        row
+        for row in claims
+        if row.scope.official_map == official_map
+        or (
+            row.scope.official_map is None
+            and any(round_map.get(ref) == official_map for ref in row.supporting_rounds)
+        )
+    ]
+    claim_ids = {row.id for row in map_claims}
+    map_recommendations = [
+        row for row in recommendations if row.inference_id in claim_ids
+    ]
+    unknowns = []
+    if not map_rounds:
+        unknowns.append("no Map Games available for this Official Map")
+    if not map_claims:
+        unknowns.append("no evidence-backed map tendencies")
+    if not map_recommendations:
+        unknowns.append("no repeated map pattern supports counterplay")
+    return {
+        "official_map": official_map,
+        "map_games": sorted({row.context.map_game_id for row in map_rounds}),
+        "round_count": len(map_rounds),
+        "claims": [row.to_dict() for row in map_claims],
+        "ranked_counterplay": [row.to_dict() for row in map_recommendations],
+        "unknowns": unknowns,
+    }
+
+
+def _veto_payload(value: Optional[Any]) -> Optional[dict[str, object]]:
+    if value is None:
+        return None
+    payload = value.to_dict() if hasattr(value, "to_dict") else value
+    if not isinstance(payload, dict):
+        raise TypeError("Veto Forecast must provide a dictionary payload")
+    return payload
