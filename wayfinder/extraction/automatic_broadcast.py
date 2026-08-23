@@ -158,9 +158,9 @@ class BroadcastCandidateDetector:
             )
         ):
             official_map = unique_series.maps[0]
-        terminal_marker = any(
-            marker in token for marker in ("mapcomplete", "finalscore", "victory")
-        )
+        terminal_marker = (
+            "mapcomplete" in token or "finalscore" in token
+        ) and not replay and not overlay
         pre_map = (
             official_map is not None
             and (
