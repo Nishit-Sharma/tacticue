@@ -335,6 +335,16 @@ class ReviewCorrectionTests(unittest.TestCase):
 
             self.assertEqual(duplicate.id, corrections[0].id)
             self.assertEqual(len(service.corrections(game_id)), 7)
+            with self.assertRaisesRegex(ValueError, "start_ms < end_ms"):
+                service.apply_correction(
+                    correction_kind="interval",
+                    map_game_id=game_id,
+                    target_id=replay_id,
+                    replacement={"end_ms": 20_050},
+                    reason="Invalid partial interval revision.",
+                    author="analyst@example.com",
+                    supersedes_id=corrections[1].id,
+                )
             audit = service.correction_dict(corrections[0])
             self.assertEqual(audit["author"], "analyst@example.com")
             self.assertGreater(audit["created_at_ms"], 0)
