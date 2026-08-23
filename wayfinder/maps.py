@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any, Dict, Mapping, Optional, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 
 EXPECTED_ASSETS = frozenset(
@@ -80,6 +81,146 @@ class MapRevision:
                 f"{self.map_id}/{self.revision_id} is not validated for geometry-dependent analysis"
             )
         return geometry.path
+
+    def require_minimap_geometry(self) -> tuple[Path, Path]:
+        geometry_path = self.require_geometry()
+        transform_path = self.assets["minimap_transform"].path
+        if transform_path is None:
+            raise MapAssetsUnavailable(
+                f"{self.map_id}/{self.revision_id} has no reviewed minimap transform"
+            )
+        return geometry_path, transform_path
+
+
+@dataclass(frozen=True)
+class MapGeometry:
+    """Reviewed affine minimap transform and non-overlapping named regions."""
+
+    map_id: str
+    revision_id: str
+    matrix: Tuple[Tuple[float, float, float], Tuple[float, float, float]]
+    regions: Tuple[Tuple[str, Tuple[Tuple[float, float], ...]], ...]
+
+    @classmethod
+    def from_revision(cls, revision: MapRevision) -> "MapGeometry":
+        geometry_path, transform_path = revision.require_minimap_geometry()
+        geometry_payload = json.loads(geometry_path.read_text(encoding="utf-8"))
+        transform_payload = json.loads(transform_path.read_text(encoding="utf-8"))
+        if not isinstance(geometry_payload, Mapping) or not isinstance(
+            transform_payload, Mapping
+        ):
+            raise MapRegistryError(
+                f"invalid minimap geometry for {revision.map_id}/{revision.revision_id}"
+            )
+        raw_regions = geometry_payload.get("regions", geometry_payload)
+        raw_matrix = transform_payload.get("matrix")
+        if not isinstance(raw_regions, Mapping) or not _valid_affine(raw_matrix):
+            raise MapRegistryError(
+                f"invalid minimap geometry for {revision.map_id}/{revision.revision_id}"
+            )
+
+        regions = []
+        for name, raw_polygon in raw_regions.items():
+            if not isinstance(name, str) or not _valid_polygon(raw_polygon):
+                raise MapRegistryError(
+                    f"invalid region in {revision.map_id}/{revision.revision_id}: {name!r}"
+                )
+            regions.append(
+                (name, tuple((float(point[0]), float(point[1])) for point in raw_polygon))
+            )
+        if not regions:
+            raise MapRegistryError(
+                f"minimap geometry has no regions for {revision.map_id}/{revision.revision_id}"
+            )
+        return cls(
+            revision.map_id,
+            revision.revision_id,
+            tuple(tuple(float(value) for value in row) for row in raw_matrix),
+            tuple(regions),
+        )
+
+    def locate(self, minimap_point: tuple[float, float]) -> Optional[str]:
+        x, y = minimap_point
+        a, b, c = self.matrix[0]
+        d, e, f = self.matrix[1]
+        point = (a * x + b * y + c, d * x + e * y + f)
+        matches = [name for name, polygon in self.regions if _point_in_polygon(point, polygon)]
+        return matches[0] if len(matches) == 1 else None
+
+
+def _valid_affine(value: object) -> bool:
+    return (
+        isinstance(value, Sequence)
+        and not isinstance(value, (str, bytes))
+        and len(value) == 2
+        and all(
+            isinstance(row, Sequence)
+            and not isinstance(row, (str, bytes))
+            and len(row) == 3
+            and all(
+                isinstance(item, (int, float))
+                and not isinstance(item, bool)
+                and math.isfinite(item)
+                for item in row
+            )
+            for row in value
+        )
+    )
+
+
+def _valid_polygon(value: object) -> bool:
+    return (
+        isinstance(value, Sequence)
+        and not isinstance(value, (str, bytes))
+        and len(value) >= 3
+        and all(
+            isinstance(point, Sequence)
+            and not isinstance(point, (str, bytes))
+            and len(point) == 2
+            and all(
+                isinstance(item, (int, float))
+                and not isinstance(item, bool)
+                and math.isfinite(item)
+                for item in point
+            )
+            for point in value
+        )
+    )
+
+
+def _point_in_polygon(
+    point: tuple[float, float], polygon: Sequence[tuple[float, float]]
+) -> bool:
+    x, y = point
+    inside = False
+    previous_x, previous_y = polygon[-1]
+    for current_x, current_y in polygon:
+        if _on_segment(point, (previous_x, previous_y), (current_x, current_y)):
+            return True
+        if (current_y > y) != (previous_y > y):
+            crossing_x = (previous_x - current_x) * (y - current_y) / (
+                previous_y - current_y
+            ) + current_x
+            if x < crossing_x:
+                inside = not inside
+        previous_x, previous_y = current_x, current_y
+    return inside
+
+
+def _on_segment(
+    point: tuple[float, float],
+    start: tuple[float, float],
+    end: tuple[float, float],
+) -> bool:
+    cross = (point[1] - start[1]) * (end[0] - start[0]) - (
+        point[0] - start[0]
+    ) * (end[1] - start[1])
+    if abs(cross) > 1e-9:
+        return False
+    return (
+        min(start[0], end[0]) <= point[0] <= max(start[0], end[0])
+        and min(start[1], end[1]) <= point[1] <= max(start[1], end[1])
+    )
 
 
 class OfficialMapRegistry:
