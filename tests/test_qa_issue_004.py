@@ -6,7 +6,8 @@ import cv2
 import numpy as np
 
 from backend.workflow import LocalWorkflowService
-from wayfinder.artifacts import ArtifactStore
+from wayfinder.artifacts import ArtifactStore, file_sha256
+from wayfinder.indexer import SourceBinding
 from wayfinder.store import WayfinderStore
 
 
@@ -41,6 +42,16 @@ class RoundlessMapGameDossierRegressionTests(unittest.TestCase):
             store = WayfinderStore(root / "wayfinder.sqlite3")
             service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
             try:
+                service.recorded_context._source_bindings[file_sha256(source)] = (
+                    SourceBinding(
+                        series_key="vct-emea-2025-stage2-koi-fnatic",
+                        map_ordinal=1,
+                        provider="vlr",
+                        provider_match_id="511554",
+                        provider_game_id="226457",
+                        source_url="https://www.vlr.gg/511554/?game=226457",
+                    )
+                )
                 window = service.meta_windows()[0]["id"]
                 batch = service.submit_batch(
                     sources=[str(source)],

@@ -248,6 +248,20 @@ def _normalize_vlr(
         team_key = str(_required(team, "team_key"))
         provider_id = str(_required(team, "id"))
         yield _fact(capture, "team", team_key, "name", team["name"], provider_id)
+        aliases = team.get("aliases", [])
+        if not isinstance(aliases, list) or not all(
+            isinstance(alias, str) and alias.strip() for alias in aliases
+        ):
+            raise CompetitiveSnapshotError("team aliases must be non-empty strings")
+        if aliases:
+            yield _fact(
+                capture,
+                "team",
+                team_key,
+                "aliases",
+                aliases,
+                provider_id,
+            )
         yield _fact(
             capture,
             "team",
@@ -268,9 +282,29 @@ def _normalize_vlr(
 
     for game in _sequence(match, "maps"):
         game_key = f"{series_key}:{game['ordinal']}"
-        yield _fact(capture, "map_game", game_key, "official_map", game["map"], series_id)
+        game_id = str(game.get("id") or series_id)
+        if game.get("id") is not None:
+            yield _fact(
+                capture,
+                "map_game",
+                game_key,
+                f"provider_id.{capture['provider']}",
+                game_id,
+                game_id,
+            )
+        yield _fact(capture, "map_game", game_key, "official_map", game["map"], game_id)
+        for field in ("picked_by", "duration", "halves"):
+            if game.get(field) is not None:
+                yield _fact(
+                    capture,
+                    "map_game",
+                    game_key,
+                    field,
+                    game[field],
+                    game_id,
+                )
         for team_key, score in game["score"].items():
-            yield _fact(capture, "map_game", game_key, f"score.{team_key}", score, series_id)
+            yield _fact(capture, "map_game", game_key, f"score.{team_key}", score, game_id)
         for team_key, composition in game["compositions"].items():
             yield _fact(
                 capture,
@@ -278,7 +312,7 @@ def _normalize_vlr(
                 f"{game_key}:{team_key}",
                 "agents",
                 composition,
-                series_id,
+                game_id,
             )
 
     for veto in _sequence(match, "vetoes"):

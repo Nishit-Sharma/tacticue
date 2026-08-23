@@ -1,0 +1,14 @@
+{
+  "schema_version": "1.0",
+  "bindings": [
+    {
+      "source_sha256": "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64",
+      "series_key": "vct-emea-2025-stage2-koi-fnatic",
+      "map_ordinal": 1,
+      "provider": "vlr",
+      "provider_match_id": "511554",
+      "provider_game_id": "226457",
+      "source_url": "https://www.vlr.gg/511554/koi-vs-fnatic-vct-2025-emea-stage-2-w2/?game=226457&tab=overview"
+    }
+  ]
+}

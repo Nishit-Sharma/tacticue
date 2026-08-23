@@ -15,7 +15,7 @@ from .extraction.broadcast_signals import (
 from .extraction.contract import ContractError
 
 
-INDEX_CONTRACT_VERSION = "1.0"
+INDEX_CONTRACT_VERSION = "1.1"
 _TOKEN = re.compile(r"[^a-z0-9]+")
 
 
@@ -57,11 +57,61 @@ class SeriesMetadata:
 
 
 @dataclass(frozen=True)
+class SourceBinding:
+    series_key: str
+    map_ordinal: int
+    provider: str
+    provider_match_id: str
+    provider_game_id: str
+    source_url: str
+
+    def __post_init__(self) -> None:
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in (
+                self.series_key,
+                self.provider,
+                self.provider_match_id,
+                self.provider_game_id,
+                self.source_url,
+            )
+        ):
+            raise ValueError("source binding identity and provenance must be non-empty")
+        if (
+            isinstance(self.map_ordinal, bool)
+            or not isinstance(self.map_ordinal, int)
+            or self.map_ordinal < 1
+        ):
+            raise ValueError("source binding map ordinal must be positive")
+
+    @property
+    def evidence(self) -> Tuple[str, ...]:
+        return (
+            "recorded_source_binding",
+            f"provider:{self.provider}",
+            f"provider_match_id:{self.provider_match_id}",
+            f"provider_game_id:{self.provider_game_id}",
+            f"source_url:{self.source_url}",
+        )
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "series_key": self.series_key,
+            "map_ordinal": self.map_ordinal,
+            "provider": self.provider,
+            "provider_match_id": self.provider_match_id,
+            "provider_game_id": self.provider_game_id,
+            "source_url": self.source_url,
+        }
+
+
+@dataclass(frozen=True)
 class MetadataCatalog:
     """The small identity subset needed by the broadcast index."""
 
     aliases: Mapping[str, Tuple[str, ...]]
     series: Tuple[SeriesMetadata, ...]
+    source_binding: SourceBinding | None = None
 
     @classmethod
     def from_competitive_context(cls, context: CompetitiveContext) -> "MetadataCatalog":
@@ -74,6 +124,12 @@ class MetadataCatalog:
         for fact in context.facts:
             if fact.entity_type == "team" and fact.field == "name":
                 aliases.setdefault(_identity(str(fact.value)), set()).add(fact.entity_key)
+            elif fact.entity_type == "team" and fact.field == "aliases":
+                if isinstance(fact.value, list):
+                    for alias in fact.value:
+                        aliases.setdefault(_identity(str(alias)), set()).add(
+                            fact.entity_key
+                        )
 
         teams_by_series: dict[str, set[tuple[str, ...]]] = {}
         maps_by_series: dict[str, dict[int, set[str]]] = {}
@@ -122,6 +178,9 @@ class MetadataCatalog:
                 {"key": row.key, "teams": list(row.teams), "maps": list(row.maps)}
                 for row in self.series
             ],
+            "source_binding": (
+                self.source_binding.to_dict() if self.source_binding is not None else None
+            ),
         }
 
 
@@ -139,6 +198,7 @@ class MapGameCandidate:
     selected_for_deep_analysis: bool
     deep_queue_key: str | None
     ambiguities: Tuple[str, ...] = ()
+    identity_evidence: Tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         return {
@@ -154,6 +214,7 @@ class MapGameCandidate:
             "selected_for_deep_analysis": self.selected_for_deep_analysis,
             "deep_queue_key": self.deep_queue_key,
             "ambiguities": list(self.ambiguities),
+            "identity_evidence": list(self.identity_evidence),
         }
 
     @classmethod
@@ -173,6 +234,9 @@ class MapGameCandidate:
             selected_for_deep_analysis=bool(payload["selected_for_deep_analysis"]),
             deep_queue_key=_optional_text(payload.get("deep_queue_key")),
             ambiguities=tuple(str(value) for value in payload.get("ambiguities", [])),
+            identity_evidence=tuple(
+                str(value) for value in payload.get("identity_evidence", [])
+            ),
         )
 
 
@@ -359,7 +423,7 @@ def _resolve_candidate(
             observed_names.update(names)
             resolved = tuple(sorted(filter(None, (metadata.resolve_team(name) for name in names))))
             if len(resolved) == 2 and len(set(resolved)) == 2:
-                team_votes.setdefault(resolved, []).append(row.confidence)
+                team_votes.setdefault(resolved, []).append(hud.confidence)
         if row.official_map and row.official_map.strip():
             map_votes.setdefault(_identity(row.official_map), []).append(row.confidence)
 
@@ -375,6 +439,37 @@ def _resolve_candidate(
         }
         official_map = known_maps.get(map_token)
 
+    ambiguities = []
+    identity_evidence: tuple[str, ...] = ()
+    binding_conflict = False
+    binding = metadata.source_binding
+    if binding is not None:
+        bound_series = next(
+            (row for row in metadata.series if row.key == binding.series_key), None
+        )
+        if (
+            bound_series is None
+            or binding.map_ordinal > len(bound_series.maps)
+        ):
+            ambiguities.append("source_binding_invalid")
+            binding_conflict = True
+        else:
+            bound_teams = tuple(sorted(bound_series.teams))
+            bound_map = bound_series.maps[binding.map_ordinal - 1]
+            if teams and set(teams) != set(bound_teams):
+                ambiguities.append("source_binding_team_conflict")
+                binding_conflict = True
+            elif not teams:
+                teams = bound_teams
+                team_confidence = 1.0
+            if official_map is not None and _identity(official_map) != _identity(bound_map):
+                ambiguities.append("source_binding_map_conflict")
+                binding_conflict = True
+            elif official_map is None:
+                official_map = bound_map
+                map_confidence = 1.0
+            identity_evidence = binding.evidence
+
     matches: list[tuple[SeriesMetadata, int]] = []
     if teams and official_map:
         for series in metadata.series:
@@ -382,7 +477,6 @@ def _resolve_candidate(
                 for ordinal, map_name in enumerate(series.maps, start=1):
                     if _identity(map_name) == _identity(official_map):
                         matches.append((series, ordinal))
-    ambiguities = []
     if not teams:
         ambiguities.append("team_identity_unresolved")
     if official_map is None:
@@ -398,6 +492,7 @@ def _resolve_candidate(
         target_key in teams
         and len(matches) == 1
         and confidence >= min_identity_confidence
+        and not binding_conflict
     )
     queue_key = (
         f"deep:{source_key}:{start_ms}:{end_ms}:{series_key}:{ordinal}"
@@ -417,6 +512,7 @@ def _resolve_candidate(
         selected_for_deep_analysis=selected,
         deep_queue_key=queue_key,
         ambiguities=tuple(ambiguities),
+        identity_evidence=identity_evidence,
     )
 
 
@@ -429,6 +525,8 @@ def _winning_vote(votes):
     )
     total = sum(row[0] for row in ranked)
     weight, value, supports = ranked[0]
+    if total <= 0:
+        return None, 0.0
     confidence = (weight / total) * (sum(supports) / len(supports))
     return value, confidence
 

@@ -548,7 +548,7 @@ class LocalWorkflowService:
                     "Rounds remain gated"
                 ),
             )
-        catalog = self._metadata_catalog(manifest, target_team)
+        catalog = self._metadata_catalog(manifest, target_team, source_sha256)
         duration_ms = probe_duration_ms(source_path)
         reviewed_samples = index_samples(manifest) if reviewed_override is not None else ()
         end_ms = int(manifest["end_ms"]) if reviewed_override is not None else duration_ms
@@ -857,6 +857,9 @@ class LocalWorkflowService:
         candidate: Any,
         state: MapGameState,
     ) -> ArtifactReference:
+        competitive_context = self.recorded_context.map_game_context(
+            candidate.series_key, candidate.ordinal
+        )
         existing = self._map_game_id(
             source_id,
             candidate.deep_queue_key,
@@ -905,6 +908,9 @@ class LocalWorkflowService:
                             manifest_artifact_id if reviewed_override else None
                         ),
                         "meta_window_id": meta_window_id,
+                        "identity_evidence": list(candidate.identity_evidence),
+                        "observed_team_names": list(candidate.observed_team_names),
+                        "competitive_context": competitive_context,
                         "critical_ambiguities": [],
                         "truncation_reasons": [row.value for row in state.truncation_reasons],
                     },
@@ -1057,14 +1063,20 @@ class LocalWorkflowService:
             ) is not None
 
     def _metadata_catalog(
-        self, manifest: Mapping[str, Any], target_team: str
+        self,
+        manifest: Mapping[str, Any],
+        target_team: str,
+        source_sha256: str,
     ) -> MetadataCatalog:
         reviewed = metadata_catalog(manifest, target_team)
         aliases = dict(self.recorded_context.metadata.aliases)
         aliases.update(reviewed.aliases)
+        series = {row.key: row for row in self.recorded_context.metadata.series}
+        series.update({row.key: row for row in reviewed.series})
         return MetadataCatalog(
             aliases=aliases,
-            series=self.recorded_context.metadata.series,
+            series=tuple(series.values()),
+            source_binding=self.recorded_context.source_binding(source_sha256),
         )
 
     def _round_contexts(
@@ -1477,6 +1489,15 @@ class LocalWorkflowService:
                     "opponent": game.series.opponent,
                     "completed": game.completed,
                     "truncated": game.truncated,
+                    "identity_evidence": game.metadata_json.get(
+                        "identity_evidence", []
+                    ),
+                    "observed_team_names": game.metadata_json.get(
+                        "observed_team_names", []
+                    ),
+                    "competitive_context": game.metadata_json.get(
+                        "competitive_context"
+                    ),
                 }
                 for game in games
                 if (

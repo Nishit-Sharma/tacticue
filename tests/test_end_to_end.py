@@ -135,7 +135,7 @@ def _video(
                     )
                     if 3 <= second < 9:
                         cv2.putText(
-                            frame, "FNATIC GIANTX", (430, 105),
+                            frame, "FNATIC MKOI", (430, 105),
                             cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2,
                         )
             writer.write(frame)
@@ -155,7 +155,7 @@ def _generated_ocr(
 
     def ocr(_pixels, config):
         if "whitelist" in config:
-            return "ROUND 1 0:50 FNATIC GIANTX"
+            return "ROUND 1 0:50 FNATIC MKOI"
         return next(context, "")
 
     return ocr

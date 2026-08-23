@@ -5,7 +5,12 @@ import numpy as np
 
 from wayfinder.extraction.automatic_broadcast import BroadcastCandidateDetector
 from wayfinder.extraction.contract import Frame
-from wayfinder.indexer import MetadataCatalog, SeriesMetadata, build_broadcast_index
+from wayfinder.indexer import (
+    MetadataCatalog,
+    SeriesMetadata,
+    SourceBinding,
+    build_broadcast_index,
+)
 
 
 # Regression: ISSUE-003 — missing OCR made an obvious HUD-only clip produce no Map Game
@@ -19,6 +24,14 @@ class StructuralHudFallbackRegressionTests(unittest.TestCase):
                 SeriesMetadata(
                     "fnatic-giantx", ("fnatic", "giantx"), ("Ascent",)
                 ),
+            ),
+            source_binding=SourceBinding(
+                series_key="fnatic-giantx",
+                map_ordinal=1,
+                provider="reviewed-test",
+                provider_match_id="match-1",
+                provider_game_id="game-1",
+                source_url="https://example.test/match-1/game-1",
             ),
         )
         detector = BroadcastCandidateDetector(metadata, ocr=lambda _pixels, _config: "")
@@ -71,6 +84,7 @@ class StructuralHudFallbackRegressionTests(unittest.TestCase):
         )
         self.assertEqual(len(index.selected_map_games), 1)
         self.assertEqual(index.selected_map_games[0].official_map, "Ascent")
+        self.assertEqual(index.selected_map_games[0].observed_team_names, ())
         self.assertFalse(index.selected_map_games[0].terminal_map_end)
 
 

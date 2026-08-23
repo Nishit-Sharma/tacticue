@@ -142,35 +142,24 @@ class BroadcastCandidateDetector:
             (name for name in self.maps if _identity(name) in token), None
         )
         teams = _matched_teams(token, self.metadata)
-        unique_series = self.metadata.series[0] if len(self.metadata.series) == 1 else None
         scoreboard_overlay = (
             scoreboard.round_number is not None or scoreboard.time_seconds is not None
         )
         structural_overlay = layout.hud_candidate and not replay
         overlay = scoreboard_overlay or structural_overlay
-        if not teams and unique_series is not None and overlay:
-            teams = tuple(sorted(unique_series.teams))
-        if (
-            official_map is None
-            and unique_series is not None
-            and len(unique_series.maps) == 1
-            and (
-                overlay
-                or replay
-                or "agentselect" in token
-                or "mappick" in token
-            )
-        ):
-            official_map = unique_series.maps[0]
         terminal_marker = (
             "mapcomplete" in token or "finalscore" in token
         ) and not replay and not overlay
         pre_map = (
-            official_map is not None
-            and (
+            (
                 "agentselect" in token
-                or "mappick" in token
-                or ("map" in token and _identity(official_map) in token)
+                or (
+                    official_map is not None
+                    and (
+                        "mappick" in token
+                        or ("map" in token and _identity(official_map) in token)
+                    )
+                )
             )
             and not overlay
             and not terminal_marker

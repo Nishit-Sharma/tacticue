@@ -1,0 +1,88 @@
+{
+  "capture": {
+    "provider": "vlr",
+    "upstream_lineage": "Riot API via VLR",
+    "source_url": "https://www.vlr.gg/511554/koi-vs-fnatic-vct-2025-emea-stage-2-w2/?game=226457&tab=overview",
+    "retrieved_at": "2026-08-23T22:00:00Z",
+    "schema_version": "recorded-v1"
+  },
+  "match": {
+    "id": "511554",
+    "series_key": "vct-emea-2025-stage2-koi-fnatic",
+    "best_of": 3,
+    "event": {
+      "name": "VCT 2025 EMEA Stage 2",
+      "patch": {
+        "id": "vct-emea-stage2-patch-a",
+        "name": "VALORANT 11.0",
+        "start": "2025-07-15T00:00:00Z",
+        "end": "2025-08-20T00:00:00Z"
+      },
+      "phase": {
+        "id": "vct-emea-2025-stage2-groups",
+        "name": "Stage 2 Groups",
+        "start": "2025-07-16T00:00:00Z",
+        "end": "2025-08-18T00:00:00Z"
+      }
+    },
+    "teams": [
+      {
+        "id": "2593",
+        "team_key": "fnatic",
+        "name": "FNATIC",
+        "aliases": ["FNC"],
+        "players": [
+          {"handle": "Boaster"},
+          {"handle": "crashies"},
+          {"handle": "kaajak"},
+          {"handle": "Alfajer"},
+          {"handle": "Chronicle"}
+        ]
+      },
+      {
+        "id": "7035",
+        "team_key": "koi",
+        "name": "Movistar KOI",
+        "aliases": ["KOI", "MKOI"],
+        "players": [
+          {"handle": "nataNk"},
+          {"handle": "Filu"},
+          {"handle": "baddyG"},
+          {"handle": "flyuh"},
+          {"handle": "MONSTEERR"}
+        ]
+      }
+    ],
+    "maps": [
+      {
+        "id": "226457",
+        "ordinal": 1,
+        "map": "Ascent",
+        "picked_by": "fnatic",
+        "duration": "47:44",
+        "score": {"koi": 7, "fnatic": 13},
+        "halves": {
+          "first": {"koi_defense": 4, "fnatic_attack": 8},
+          "second": {"koi_attack": 3, "fnatic_defense": 5}
+        },
+        "compositions": {
+          "koi": {
+            "nataNk": "Sova",
+            "Filu": "Waylay",
+            "baddyG": "Omen",
+            "flyuh": "Kayo",
+            "MONSTEERR": "Killjoy"
+          },
+          "fnatic": {
+            "crashies": "Sova",
+            "Alfajer": "Chamber",
+            "Boaster": "Omen",
+            "kaajak": "Yoru",
+            "Chronicle": "Vyse"
+          }
+        }
+      }
+    ],
+    "vetoes": []
+  }
+}
