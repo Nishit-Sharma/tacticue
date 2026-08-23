@@ -424,13 +424,23 @@ class WayfinderStore:
                 raise ValueError(f"stage run {stage_run_id} does not exist")
             return refreshed
 
-    def reset_running_stage_runs(self, job_key_prefix: str) -> int:
+    def reset_running_stage_runs(
+        self,
+        job_key_prefix: str,
+        *,
+        map_game_ids: Iterable[int] = (),
+    ) -> int:
+        map_game_ids = tuple(map_game_ids)
+        job_scope = (StageRun.job_key == job_key_prefix) | StageRun.job_key.startswith(
+            f"{job_key_prefix}:"
+        )
+        if map_game_ids:
+            job_scope |= StageRun.map_game_id.in_(map_game_ids)
         with self.session() as session:
             rows = list(
                 session.scalars(
                     select(StageRun).where(
-                        (StageRun.job_key == job_key_prefix)
-                        | StageRun.job_key.startswith(f"{job_key_prefix}:"),
+                        job_scope,
                         StageRun.status == "running",
                     )
                 )

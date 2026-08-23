@@ -60,6 +60,92 @@ class WorkflowApiTests(unittest.TestCase):
             )
             store.complete_stage_run(completed_source.id, completed_artifact.id)
 
+            source_artifact = store.register_artifact(
+                artifacts.put_bytes(b"owned-source", "video/mp4")
+            )
+            owned_source, _ = store.get_or_create_source(
+                kind="local_file",
+                locator="abandoned-pending.mp4",
+                content_sha256=source_artifact.sha256,
+            )
+            unrelated_source, _ = store.get_or_create_source(
+                kind="local_file",
+                locator="unrelated.mp4",
+                content_sha256="f" * 64,
+            )
+            acquire, _ = store.get_or_create_stage_run(
+                job_key=service._source_job_key(abandoned["id"], 1),
+                stage_key="source_acquire",
+                idempotency_key="owned-source-acquire",
+            )
+            store.complete_stage_run(acquire.id, source_artifact.id)
+
+            with store.session() as session:
+                def map_game(source, name):
+                    segment = Segment(source=source, start_ms=0, end_ms=1_000)
+                    series = Series(
+                        segment=segment,
+                        target_team="Fnatic",
+                        opponent="GiantX",
+                        metadata_json={"meta_window_id": window},
+                    )
+                    game = MapGame(
+                        series=series,
+                        ordinal=1,
+                        official_map=name,
+                        metadata_json={"meta_window_id": window},
+                    )
+                    session.add(game)
+                    session.flush()
+                    return game.id
+
+                owned_game_id = map_game(owned_source, "Ascent")
+                unrelated_game_id = map_game(unrelated_source, "Bind")
+
+            owned_running, _ = store.get_or_create_stage_run(
+                job_key=f"map-game:{owned_game_id}",
+                stage_key="deep_observations",
+                idempotency_key="owned-running",
+                map_game_id=owned_game_id,
+            )
+            owned_running, acquired = store.claim_stage_run(
+                owned_running.id, expected_updated_at_ms=owned_running.updated_at_ms
+            )
+            self.assertTrue(acquired)
+            owned_failed, _ = store.get_or_create_stage_run(
+                job_key=f"map-game:{owned_game_id}",
+                stage_key="tactical_claims",
+                idempotency_key="owned-failed",
+                map_game_id=owned_game_id,
+            )
+            owned_failed, acquired = store.claim_stage_run(
+                owned_failed.id, expected_updated_at_ms=owned_failed.updated_at_ms
+            )
+            self.assertTrue(acquired)
+            store.fail_stage_run(
+                owned_failed.id,
+                "review required",
+                owner_updated_at_ms=owned_failed.updated_at_ms,
+            )
+            owned_completed, _ = store.get_or_create_stage_run(
+                job_key=f"map-game:{owned_game_id}",
+                stage_key="dossier",
+                idempotency_key="owned-completed",
+                map_game_id=owned_game_id,
+            )
+            store.complete_stage_run(owned_completed.id, completed_artifact.id)
+            unrelated_running, _ = store.get_or_create_stage_run(
+                job_key=f"map-game:{unrelated_game_id}",
+                stage_key="deep_observations",
+                idempotency_key="unrelated-running",
+                map_game_id=unrelated_game_id,
+            )
+            unrelated_running, acquired = store.claim_stage_run(
+                unrelated_running.id,
+                expected_updated_at_ms=unrelated_running.updated_at_ms,
+            )
+            self.assertTrue(acquired)
+
             abandoned_outer = next(
                 row
                 for row in store.stage_runs_for_job(f"batch:{abandoned['id']}")
@@ -102,6 +188,23 @@ class WorkflowApiTests(unittest.TestCase):
                 self.assertEqual(batch_ids, [abandoned["id"], pending["id"]])
                 for batch_id in batch_ids:
                     recovered.prepare_batch_recovery(batch_id)
+                    if batch_id == abandoned["id"]:
+                        self.assertEqual(
+                            recovered_store.stage_run(owned_running.id).status,
+                            "pending",
+                        )
+                        self.assertEqual(
+                            recovered_store.stage_run(owned_failed.id).status,
+                            "failed",
+                        )
+                        self.assertEqual(
+                            recovered_store.stage_run(owned_completed.id).status,
+                            "completed",
+                        )
+                        self.assertEqual(
+                            recovered_store.stage_run(unrelated_running.id).status,
+                            "running",
+                        )
                     recovered.run_batch(batch_id)
 
                 self.assertEqual(
@@ -116,7 +219,10 @@ class WorkflowApiTests(unittest.TestCase):
                 )
                 self.assertEqual(recovered.batch(pending["id"])["status"], "partial")
                 failed_result = recovered.batch(failed["id"])
-                self.assertEqual((failed_result["status"], failed_result["error"]), ("failed", "invalid source"))
+                self.assertEqual(
+                    (failed_result["status"], failed_result["error"]),
+                    ("failed", "invalid source"),
+                )
             finally:
                 recovered_store.close()
 
