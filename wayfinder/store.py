@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Optional, Tuple, Type
@@ -25,6 +27,8 @@ from .domain import (
     Source,
     StageRun,
     StateInterval,
+    inference_observations,
+    recommendation_inferences,
 )
 
 
@@ -151,6 +155,7 @@ class WayfinderStore:
         job_key: str,
         stage_key: str,
         idempotency_key: str,
+        map_game_id: Optional[int] = None,
         input_json: Optional[Dict[str, Any]] = None,
     ) -> Tuple[StageRun, bool]:
         with self.session() as session:
@@ -163,6 +168,7 @@ class WayfinderStore:
             if existing is not None:
                 return existing, False
             stage_run = StageRun(
+                map_game_id=map_game_id,
                 job_key=job_key,
                 stage_key=stage_key,
                 idempotency_key=idempotency_key,
@@ -193,35 +199,74 @@ class WayfinderStore:
         reason: str,
         reviewer: str,
         stale_stage_keys: Iterable[str],
+        correction_kind: str = "record",
+        map_game_id: Optional[int] = None,
+        review_item_key: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
         supersedes_id: Optional[int] = None,
     ) -> GroundTruthCorrection:
         model = _CORRECTABLE.get(target_type)
         if model is None:
             raise ValueError(f"unsupported correction target: {target_type}")
         stale_keys = sorted(set(stale_stage_keys))
+        correction_key = idempotency_key or _correction_key(
+            correction_kind=correction_kind,
+            map_game_id=map_game_id,
+            target_type=target_type,
+            target_id=target_id,
+            replacement_json=replacement_json,
+            reason=reason,
+            reviewer=reviewer,
+            review_item_key=review_item_key,
+            supersedes_id=supersedes_id,
+        )
         with self.session() as session:
             if session.get(model, target_id) is None:
                 raise ValueError(f"{target_type} {target_id} does not exist")
+            existing = session.scalar(
+                select(GroundTruthCorrection).where(
+                    GroundTruthCorrection.idempotency_key == correction_key
+                )
+            )
+            if existing is not None:
+                return existing
             if supersedes_id is not None:
                 previous = session.get(GroundTruthCorrection, supersedes_id)
                 if previous is None or (previous.target_type, previous.target_id) != (target_type, target_id):
                     raise ValueError("superseded correction must revise the same target")
             correction = GroundTruthCorrection(
+                correction_kind=correction_kind,
+                map_game_id=map_game_id,
                 target_type=target_type,
                 target_id=target_id,
                 replacement_json=replacement_json,
                 reason=reason,
                 reviewer=reviewer,
+                review_item_key=review_item_key,
+                idempotency_key=correction_key,
                 supersedes_id=supersedes_id,
                 stale_stage_keys=stale_keys,
             )
             session.add(correction)
             if stale_keys:
-                session.execute(
-                    update(StageRun).where(StageRun.stage_key.in_(stale_keys)).values(stale=True)
-                )
+                stage_filter = StageRun.stage_key.in_(stale_keys)
+                if map_game_id is not None:
+                    stage_filter &= StageRun.map_game_id == map_game_id
+                session.execute(update(StageRun).where(stage_filter).values(stale=True))
+            if map_game_id is not None:
+                _invalidate_claims(session, map_game_id)
             session.flush()
             return correction
+
+    def corrections_for_map_game(self, map_game_id: int) -> list[GroundTruthCorrection]:
+        with self.session() as session:
+            return list(
+                session.scalars(
+                    select(GroundTruthCorrection)
+                    .where(GroundTruthCorrection.map_game_id == map_game_id)
+                    .order_by(GroundTruthCorrection.id)
+                )
+            )
 
     def complete_stage_run(self, stage_run_id: int, output_artifact_id: int) -> StageRun:
         with self.session() as session:
@@ -279,3 +324,39 @@ def _configure_sqlite(engine: Engine) -> None:
         cursor.execute("PRAGMA foreign_keys=ON")
         cursor.execute("PRAGMA journal_mode=WAL")
         cursor.close()
+
+
+def _correction_key(**payload: Any) -> str:
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _invalidate_claims(session: Session, map_game_id: int) -> None:
+    inference_ids = list(
+        session.scalars(
+            select(inference_observations.c.inference_id)
+            .join(Observation, Observation.id == inference_observations.c.observation_id)
+            .join(Detection, Detection.id == Observation.detection_id)
+            .join(RawSample, RawSample.id == Detection.raw_sample_id)
+            .join(StateInterval, StateInterval.id == RawSample.state_interval_id)
+            .join(Round, Round.id == StateInterval.round_id)
+            .where(Round.map_game_id == map_game_id)
+            .distinct()
+        )
+    )
+    if not inference_ids:
+        return
+    recommendation_ids = list(
+        session.scalars(
+            select(recommendation_inferences.c.recommendation_id)
+            .where(recommendation_inferences.c.inference_id.in_(inference_ids))
+            .distinct()
+        )
+    )
+    session.execute(update(Inference).where(Inference.id.in_(inference_ids)).values(stale=True))
+    if recommendation_ids:
+        session.execute(
+            update(Recommendation)
+            .where(Recommendation.id.in_(recommendation_ids))
+            .values(stale=True)
+        )

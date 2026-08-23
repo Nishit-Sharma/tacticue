@@ -231,6 +231,7 @@ class Inference(Base):
     sample_size: Mapped[int] = mapped_column(Integer)
     contradictions_json: Mapped[List[Dict[str, Any]]] = mapped_column(JSON, default=list)
     unknowns_json: Mapped[List[str]] = mapped_column(JSON, default=list)
+    stale: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at_ms: Mapped[int] = mapped_column(Integer, default=now_ms)
 
     observations: Mapped[List[Observation]] = relationship(
@@ -252,6 +253,7 @@ class Recommendation(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     text: Mapped[str] = mapped_column(Text)
     claim_confidence: Mapped[float] = mapped_column(Float)
+    stale: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
     created_at_ms: Mapped[int] = mapped_column(Integer, default=now_ms)
 
     inferences: Mapped[List[Inference]] = relationship(
@@ -263,11 +265,17 @@ class GroundTruthCorrection(Base):
     __tablename__ = "ground_truth_corrections"
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    correction_kind: Mapped[str] = mapped_column(String(32), default="record", index=True)
+    map_game_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("map_games.id", ondelete="RESTRICT"), index=True
+    )
     target_type: Mapped[str] = mapped_column(String(64), index=True)
     target_id: Mapped[int] = mapped_column(Integer, index=True)
     replacement_json: Mapped[Dict[str, Any]] = mapped_column(JSON)
     reason: Mapped[str] = mapped_column(Text)
     reviewer: Mapped[str] = mapped_column(String(128))
+    review_item_key: Mapped[Optional[str]] = mapped_column(String(64), index=True)
+    idempotency_key: Mapped[Optional[str]] = mapped_column(String(64), unique=True)
     supersedes_id: Mapped[Optional[int]] = mapped_column(
         ForeignKey("ground_truth_corrections.id", ondelete="RESTRICT")
     )
@@ -284,6 +292,9 @@ class StageRun(Base):
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
+    map_game_id: Mapped[Optional[int]] = mapped_column(
+        ForeignKey("map_games.id", ondelete="RESTRICT"), index=True
+    )
     job_key: Mapped[str] = mapped_column(String(128), index=True)
     stage_key: Mapped[str] = mapped_column(String(128), index=True)
     idempotency_key: Mapped[str] = mapped_column(String(255))
