@@ -305,6 +305,7 @@ def _context(
 def _observation(value: Mapping[str, Any], context: RoundContext) -> AnalysisObservation:
     return AnalysisObservation(
         id=str(value["id"]),
+        local_id=value.get("local_id"),
         context=context,
         timestamp_ms=int(value["timestamp_ms"]),
         kind=str(value["kind"]),

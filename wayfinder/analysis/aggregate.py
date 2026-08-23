@@ -84,6 +84,7 @@ class AnalysisObservation:
     team_role: str = "target_team"
     attributes: Mapping[str, Any] = field(default_factory=dict)
     reviewed: bool = False
+    local_id: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not self.id or not self.kind or not self.value or not self.evidence_ids:
@@ -103,6 +104,7 @@ class AnalysisObservation:
         return {
             "record_type": "observation",
             "id": self.id,
+            "local_id": self.local_id,
             "meta_window_id": self.context.meta_window_id,
             "map_game_id": self.context.map_game_id,
             "round_number": self.context.round_number,

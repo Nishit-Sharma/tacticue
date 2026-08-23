@@ -22,7 +22,7 @@ MAX_MANIFEST_BYTES = 10 * 1024 * 1024
 
 @dataclass(frozen=True)
 class PreparedObservation:
-    id: str
+    local_id: str
     round_key: tuple[str, int, int]
     timestamp_ms: int
     kind: str
@@ -249,7 +249,7 @@ def prepare_observations(
             raise ContractError("companion observations require evidence identifiers")
         rows.append(
             PreparedObservation(
-                id=observation_id,
+                local_id=observation_id,
                 round_key=(
                     _required_text(value.get("series_key"), "Observation series_key"),
                     ordinal,
@@ -272,6 +272,8 @@ def prepare_observations(
 def reviewed_observations(
     prepared: Iterable[PreparedObservation],
     contexts: Mapping[tuple[str, int, int], RoundContext],
+    *,
+    source_sha256: str,
     evidence_by_id: Mapping[str, tuple[str, ...]] | None = None,
 ) -> tuple[AnalysisObservation, ...]:
     rows = []
@@ -282,11 +284,13 @@ def reviewed_observations(
         evidence = (
             value.evidence_ids
             if evidence_by_id is None
-            else evidence_by_id[value.id]
+            else evidence_by_id[value.local_id]
         )
         rows.append(
             AnalysisObservation(
-                id=value.id,
+                id=_canonical_observation_id(
+                    source_sha256, context.map_game_id, value.local_id
+                ),
                 context=context,
                 timestamp_ms=value.timestamp_ms,
                 kind=value.kind,
@@ -297,9 +301,38 @@ def reviewed_observations(
                 team_role=value.team_role,
                 attributes=value.attributes,
                 reviewed=True,
+                local_id=value.local_id,
             )
         )
     return tuple(rows)
+
+
+def collapse_repeated_observations(
+    observations: Iterable[AnalysisObservation],
+) -> tuple[AnalysisObservation, ...]:
+    """Collapse exact canonical repeats and reject conflicting reviewed facts."""
+
+    unique: dict[str, AnalysisObservation] = {}
+    for row in observations:
+        previous = unique.get(row.id)
+        if previous is None:
+            unique[row.id] = row
+        elif previous != row:
+            raise ContractError(
+                f"conflicting reviewed observations share canonical id {row.id}"
+            )
+    return tuple(unique.values())
+
+
+def _canonical_observation_id(
+    source_sha256: str, map_game_id: str, local_id: str
+) -> str:
+    encoded = json.dumps(
+        [source_sha256, str(map_game_id), local_id],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode()
+    return f"obs-v1:{hashlib.sha256(encoded).hexdigest()}"
 
 
 def validate_observation_windows(
