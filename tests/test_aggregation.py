@@ -1,0 +1,122 @@
+import unittest
+
+from wayfinder.analysis.aggregate import (
+    AnalysisObservation,
+    RoundContext,
+    Scope,
+    aggregate_tendency,
+    partition_observations,
+)
+
+
+def context(game, number, observed, *, meta="patch-a&stage-1", opponent="GiantX"):
+    return RoundContext(
+        meta,
+        game,
+        number,
+        observed,
+        "Ascent",
+        "Fnatic",
+        opponent,
+        "attack",
+        ("Jett", "Omen", "Sova", "KAY/O", "Killjoy"),
+        "fnatic-r1",
+        evidence_ids=(f"outcome-{game}-{number}",),
+        players=("Boaster", "Derke"),
+    )
+
+
+def observation(id_, row, value, *, player=None):
+    return AnalysisObservation(
+        id_,
+        row,
+        10_000 + row.round_number,
+        "pressure_commitment",
+        value,
+        (f"evidence-{id_}",),
+        "A Main",
+        player,
+        reviewed=True,
+    )
+
+
+class AggregationTests(unittest.TestCase):
+    def test_exact_meta_partitions_denominators_and_tell_thresholds(self):
+        rounds = (
+            context("map-1", 1, 100),
+            context("map-1", 2, 200),
+            context("map-2", 1, 300),
+            context("map-2", 2, 400),
+            context("map-3", 1, 500, meta="patch-b&stage-1"),
+        )
+        observations = (
+            observation("support-1", rounds[0], "A Main->B Site", player="Boaster"),
+            observation("support-2", rounds[1], "A Main->B Site", player="Boaster"),
+            observation("support-3", rounds[2], "A Main->B Site", player="Boaster"),
+            observation("contradiction", rounds[3], "A Main->A Site", player="Boaster"),
+            observation("other-meta", rounds[4], "A Main->B Site", player="Boaster"),
+        )
+
+        claim = aggregate_tendency(
+            observations,
+            rounds,
+            meta_window_id="patch-a&stage-1",
+            kind="pressure_commitment",
+            value="A Main->B Site",
+            scope=Scope(),
+            claim_type="tell",
+        )
+
+        self.assertEqual(claim.status, "confirmed_tell")
+        self.assertEqual((claim.numerator, claim.denominator), (3, 4))
+        self.assertEqual(len(claim.supporting_rounds), 3)
+        self.assertEqual(len({row.map_game_id for row in claim.supporting_rounds}), 2)
+        self.assertEqual(claim.contradictory_observation_ids, ("contradiction",))
+        self.assertNotIn("other-meta", claim.supporting_observation_ids)
+        self.assertIn("evidence-contradiction", claim.contradictory_evidence_ids)
+        player_claim = aggregate_tendency(
+            observations,
+            rounds,
+            meta_window_id="patch-a&stage-1",
+            kind="pressure_commitment",
+            value="A Main->B Site",
+            scope=Scope(player="Boaster"),
+            claim_type="tell",
+        )
+        self.assertEqual((player_claim.numerator, player_claim.denominator), (3, 4))
+        expected = {
+            "official_map": {"Ascent"},
+            "opponent": {"GiantX"},
+            "side": {"attack"},
+            "composition": {"Jett,KAY/O,Killjoy,Omen,Sova"},
+            "player": {"Boaster"},
+            "roster_revision": {"fnatic-r1"},
+        }
+        for dimension, groups in expected.items():
+            self.assertEqual(
+                set(partition_observations(observations, "patch-a&stage-1", dimension)),
+                groups,
+            )
+
+    def test_candidate_tell_needs_two_observations_not_a_fabricated_negative(self):
+        round_ = context("map-1", 1, 100)
+        observations = (
+            observation("first", round_, "A Main->B Site"),
+            observation("second", round_, "A Main->B Site"),
+        )
+        claim = aggregate_tendency(
+            observations,
+            (round_,),
+            meta_window_id=round_.meta_window_id,
+            kind="pressure_commitment",
+            value="A Main->B Site",
+            claim_type="tell",
+        )
+
+        self.assertEqual(claim.status, "candidate_tell")
+        self.assertEqual((claim.numerator, claim.denominator), (1, 1))
+        self.assertIn("fewer than three supporting Rounds", claim.unknowns)
+
+
+if __name__ == "__main__":
+    unittest.main()
