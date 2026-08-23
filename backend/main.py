@@ -1,9 +1,13 @@
+import asyncio
+import logging
+import os
+from contextlib import asynccontextmanager
+from typing import Any, List, Optional
+
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
-from typing import Any, List, Optional
-import os
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
@@ -24,8 +28,34 @@ from wayfinder.domain import MapGame
 # Initialize DB
 Base.metadata.create_all(bind=engine)
 
-app = FastAPI(title="VOD-Net Backend", version="0.2.0")
 workflow = LocalWorkflowService(store, artifact_store)
+logger = logging.getLogger(__name__)
+_startup_tasks: set[asyncio.Task[None]] = set()
+
+
+def _observe_startup_task(task: asyncio.Task[None]) -> None:
+    _startup_tasks.discard(task)
+    if task.cancelled():
+        return
+    error = task.exception()
+    if error is not None:
+        logger.error("startup batch recovery failed: %s", error)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    for batch_id in workflow.recoverable_batch_ids():
+        workflow.prepare_batch_recovery(batch_id)
+        task = asyncio.create_task(
+            asyncio.to_thread(workflow.run_batch, batch_id),
+            name=f"recover-batch-{batch_id}",
+        )
+        _startup_tasks.add(task)
+        task.add_done_callback(_observe_startup_task)
+    yield
+
+
+app = FastAPI(title="VOD-Net Backend", version="0.2.0", lifespan=lifespan)
 
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
 

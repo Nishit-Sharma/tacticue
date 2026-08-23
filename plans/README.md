@@ -20,7 +20,7 @@ checkpoint, and NVIDIA hardware are explicit external gates.
 | Plan | Title | Priority | Effort | Depends on | Status |
 |------|-------|----------|--------|------------|--------|
 | 001 | Bind the local analyst boundary and contain legacy file routes | P1 | S | - | DONE |
-| 002 | Claim and recover durable stages atomically | P1 | M | - | TODO |
+| 002 | Claim and recover durable stages atomically | P1 | M | - | DONE |
 | 003 | Validate reviewed companions before persistence | P1 | M | 002 | TODO |
 | 004 | Make observation and correction identities scope-safe | P1 | M | 003 | TODO |
 | 005 | Bound automatic broadcast indexing and reject false slates | P1 | M | - | TODO |

@@ -25,6 +25,101 @@ def _video(path: Path) -> None:
 
 
 class WorkflowApiTests(unittest.TestCase):
+    def test_startup_recovers_pending_and_abandoned_batches_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            database = root / "wayfinder.sqlite3"
+            artifacts = ArtifactStore(root / "artifacts")
+            store = WayfinderStore(database)
+            service = LocalWorkflowService(store, artifacts)
+            window = service.meta_windows()[0]["id"]
+
+            abandoned = service.submit_batch(
+                sources=["already-completed.mp4", "abandoned-pending.mp4"],
+                target_team="Fnatic",
+                meta_window_id=window,
+            )
+            pending = service.submit_batch(
+                sources=["pending.mp4"],
+                target_team="Fnatic",
+                meta_window_id=window,
+            )
+            failed = service.submit_batch(
+                sources=["failed.mp4"],
+                target_team="Fnatic",
+                meta_window_id=window,
+            )
+
+            completed_source = next(
+                row
+                for row in store.stage_runs_for_job(f"batch:{abandoned['id']}")
+                if row.stage_key == "source:0"
+            )
+            completed_artifact = store.register_artifact(
+                artifacts.put_bytes(b"{}", "application/json")
+            )
+            store.complete_stage_run(completed_source.id, completed_artifact.id)
+
+            abandoned_outer = next(
+                row
+                for row in store.stage_runs_for_job(f"batch:{abandoned['id']}")
+                if row.stage_key == "batch"
+            )
+            abandoned_outer, acquired = store.claim_stage_run(
+                abandoned_outer.id,
+                expected_updated_at_ms=abandoned_outer.updated_at_ms,
+            )
+            self.assertTrue(acquired)
+
+            failed_outer = next(
+                row
+                for row in store.stage_runs_for_job(f"batch:{failed['id']}")
+                if row.stage_key == "batch"
+            )
+            failed_outer, acquired = store.claim_stage_run(
+                failed_outer.id,
+                expected_updated_at_ms=failed_outer.updated_at_ms,
+            )
+            self.assertTrue(acquired)
+            store.fail_stage_run(
+                failed_outer.id,
+                "invalid source",
+                owner_updated_at_ms=failed_outer.updated_at_ms,
+            )
+            store.close()
+
+            recovered_store = WayfinderStore(database)
+            recovered = LocalWorkflowService(recovered_store, artifacts)
+            attempted = []
+
+            def reject_unfinished(source, **_kwargs):
+                attempted.append(str(source))
+                raise RuntimeError("fixture source unavailable")
+
+            recovered.ingestor.ingest = reject_unfinished
+            try:
+                batch_ids = recovered.recoverable_batch_ids()
+                self.assertEqual(batch_ids, [abandoned["id"], pending["id"]])
+                for batch_id in batch_ids:
+                    recovered.prepare_batch_recovery(batch_id)
+                    recovered.run_batch(batch_id)
+
+                self.assertEqual(
+                    attempted,
+                    ["abandoned-pending.mp4", "pending.mp4"],
+                )
+                abandoned_result = recovered.batch(abandoned["id"])
+                self.assertEqual(abandoned_result["status"], "partial")
+                self.assertEqual(
+                    abandoned_result["sources"][0]["result"],
+                    {},
+                )
+                self.assertEqual(recovered.batch(pending["id"])["status"], "partial")
+                failed_result = recovered.batch(failed["id"])
+                self.assertEqual((failed_result["status"], failed_result["error"]), ("failed", "invalid source"))
+            finally:
+                recovered_store.close()
+
     def test_batch_requires_an_exact_recorded_meta_window(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

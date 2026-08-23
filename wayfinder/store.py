@@ -285,7 +285,48 @@ class WayfinderStore:
                 )
             )
 
-    def complete_stage_run(self, stage_run_id: int, output_artifact_id: int) -> StageRun:
+    def stage_run(self, stage_run_id: int) -> Optional[StageRun]:
+        with self.session() as session:
+            return session.get(StageRun, stage_run_id)
+
+    def claim_stage_run(
+        self, stage_run_id: int, *, expected_updated_at_ms: int
+    ) -> Tuple[StageRun, bool]:
+        with self.session() as session:
+            stage_run = session.get(StageRun, stage_run_id)
+            if stage_run is None:
+                raise ValueError(f"stage run {stage_run_id} does not exist")
+            claim_version = max(now_ms(), expected_updated_at_ms + 1)
+            acquired = (
+                session.execute(
+                    update(StageRun)
+                    .where(
+                        StageRun.id == stage_run_id,
+                        StageRun.status.in_(("pending", "failed")),
+                        StageRun.updated_at_ms == expected_updated_at_ms,
+                        StageRun.stale.is_(False),
+                    )
+                    .values(
+                        status="running",
+                        error=None,
+                        updated_at_ms=claim_version,
+                    )
+                ).rowcount
+                == 1
+            )
+            session.expire_all()
+            refreshed = session.get(StageRun, stage_run_id)
+            if refreshed is None:  # pragma: no cover - guarded by the update target.
+                raise ValueError(f"stage run {stage_run_id} does not exist")
+            return refreshed, acquired
+
+    def complete_stage_run(
+        self,
+        stage_run_id: int,
+        output_artifact_id: int,
+        *,
+        owner_updated_at_ms: Optional[int] = None,
+    ) -> StageRun:
         with self.session() as session:
             stage_run = session.get(StageRun, stage_run_id)
             if stage_run is None:
@@ -294,31 +335,97 @@ class WayfinderStore:
                 raise ValueError(f"artifact {output_artifact_id} does not exist")
             if stage_run.output_artifact_id not in (None, output_artifact_id):
                 raise ValueError("an idempotent stage output cannot be replaced")
-            stage_run.status = "completed"
-            stage_run.output_artifact_id = output_artifact_id
-            stage_run.stale = False
-            session.flush()
-            return stage_run
+            if stage_run.status == "completed":
+                return stage_run
+            expected_status = "running" if owner_updated_at_ms is not None else "pending"
+            expected_version = (
+                owner_updated_at_ms
+                if owner_updated_at_ms is not None
+                else stage_run.updated_at_ms
+            )
+            completed = session.execute(
+                update(StageRun)
+                .where(
+                    StageRun.id == stage_run_id,
+                    StageRun.status == expected_status,
+                    StageRun.updated_at_ms == expected_version,
+                    StageRun.stale.is_(False),
+                )
+                .values(
+                    status="completed",
+                    output_artifact_id=output_artifact_id,
+                    stale=False,
+                    error=None,
+                    updated_at_ms=max(now_ms(), expected_version + 1),
+                )
+            ).rowcount
+            if completed != 1:
+                raise RuntimeError(f"stage run {stage_run_id} is not owned by this caller")
+            session.expire_all()
+            refreshed = session.get(StageRun, stage_run_id)
+            if refreshed is None:  # pragma: no cover - guarded by the update target.
+                raise ValueError(f"stage run {stage_run_id} does not exist")
+            return refreshed
 
-    def start_stage_run(self, stage_run_id: int) -> StageRun:
+    def fail_stage_run(
+        self,
+        stage_run_id: int,
+        error: str,
+        *,
+        owner_updated_at_ms: int,
+    ) -> StageRun:
         with self.session() as session:
             stage_run = session.get(StageRun, stage_run_id)
             if stage_run is None:
                 raise ValueError(f"stage run {stage_run_id} does not exist")
-            stage_run.status = "running"
-            stage_run.error = None
-            session.flush()
-            return stage_run
-
-    def fail_stage_run(self, stage_run_id: int, error: str) -> StageRun:
-        with self.session() as session:
-            stage_run = session.get(StageRun, stage_run_id)
-            if stage_run is None:
+            failed = session.execute(
+                update(StageRun)
+                .where(
+                    StageRun.id == stage_run_id,
+                    StageRun.status == "running",
+                    StageRun.updated_at_ms == owner_updated_at_ms,
+                )
+                .values(
+                    status="failed",
+                    error=error,
+                    updated_at_ms=max(now_ms(), owner_updated_at_ms + 1),
+                )
+            ).rowcount
+            if failed != 1:
+                raise RuntimeError(f"stage run {stage_run_id} is not owned by this caller")
+            session.expire_all()
+            refreshed = session.get(StageRun, stage_run_id)
+            if refreshed is None:  # pragma: no cover - guarded by the update target.
                 raise ValueError(f"stage run {stage_run_id} does not exist")
-            stage_run.status = "failed"
-            stage_run.error = error
-            session.flush()
-            return stage_run
+            return refreshed
+
+    def reset_running_stage_runs(self, job_key_prefix: str) -> int:
+        with self.session() as session:
+            rows = list(
+                session.scalars(
+                    select(StageRun).where(
+                        (StageRun.job_key == job_key_prefix)
+                        | StageRun.job_key.startswith(f"{job_key_prefix}:"),
+                        StageRun.status == "running",
+                    )
+                )
+            )
+            reset = 0
+            for row in rows:
+                reset += session.execute(
+                    update(StageRun)
+                    .where(
+                        StageRun.id == row.id,
+                        StageRun.status == "running",
+                        StageRun.updated_at_ms == row.updated_at_ms,
+                    )
+                    .values(
+                        status="pending",
+                        error=None,
+                        updated_at_ms=max(now_ms(), row.updated_at_ms + 1),
+                    )
+                ).rowcount
+            return reset
 
     def stage_runs_for_job(self, job_key: str) -> list[StageRun]:
         with self.session() as session:
