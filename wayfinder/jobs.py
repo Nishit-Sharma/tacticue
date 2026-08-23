@@ -1,11 +1,20 @@
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 from .artifacts import ArtifactReference
 from .domain import Artifact, StageRun
 from .store import WayfinderStore
+
+
+STAGE_WAIT_TIMEOUT_SECONDS = 30.0
+STAGE_WAIT_INTERVAL_SECONDS = 0.05
+
+
+class StageBusyError(RuntimeError):
+    pass
 
 
 @dataclass(frozen=True)
@@ -60,15 +69,60 @@ class JobRunner:
         if stage.stale:
             raise RuntimeError("stale stage requires a new idempotency key")
 
-        self.store.start_stage_run(stage.id)
+        stage, acquired = self.store.claim_stage_run(
+            stage.id, expected_updated_at_ms=stage.updated_at_ms
+        )
+        if not acquired:
+            return self._wait_for_stage(stage)
+
+        owner_version = stage.updated_at_ms
         try:
             reference = operation()
             artifact = self.store.register_artifact(reference)
-            completed = self.store.complete_stage_run(stage.id, artifact.id)
+            completed = self.store.complete_stage_run(
+                stage.id,
+                artifact.id,
+                owner_updated_at_ms=owner_version,
+            )
             return StageResult(completed, artifact, False)
         except Exception as error:
-            self.store.fail_stage_run(stage.id, str(error))
+            try:
+                self.store.fail_stage_run(
+                    stage.id,
+                    str(error),
+                    owner_updated_at_ms=owner_version,
+                )
+            except RuntimeError:
+                pass  # A newer owner or completed run keeps its terminal state.
             raise
+
+    def _wait_for_stage(self, stage: StageRun) -> StageResult:
+        deadline = time.monotonic() + STAGE_WAIT_TIMEOUT_SECONDS
+        while True:
+            current = self.store.stage_run(stage.id)
+            if current is None:
+                raise RuntimeError(f"stage run {stage.id} disappeared")
+            if current.status == "completed" and not current.stale:
+                artifact = (
+                    self.store.artifact(current.output_artifact_id)
+                    if current.output_artifact_id is not None
+                    else None
+                )
+                if artifact is None:
+                    raise RuntimeError("completed stage has no output artifact")
+                return StageResult(current, artifact, True)
+            if current.status == "failed":
+                raise RuntimeError(current.error or "concurrent stage owner failed")
+            if current.stale:
+                raise RuntimeError("stale stage requires a new idempotency key")
+            if current.status != "running":
+                raise StageBusyError("concurrent stage owner was interrupted")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise StageBusyError(
+                    f"stage {current.stage_key} is still running in another local worker"
+                )
+            time.sleep(min(STAGE_WAIT_INTERVAL_SECONDS, remaining))
 
     def progress(self, job_key: str, total: int) -> JobProgress:
         runs = self.store.stage_runs_for_job(job_key)

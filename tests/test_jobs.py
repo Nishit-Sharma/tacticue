@@ -1,13 +1,231 @@
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 from wayfinder.artifacts import ArtifactStore
-from wayfinder.jobs import JobRunner
+from wayfinder.jobs import JobRunner, StageBusyError
 from wayfinder.store import WayfinderStore
 
 
 class JobRunnerTests(unittest.TestCase):
+    def test_previous_owner_cannot_overwrite_a_completed_retry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifacts = ArtifactStore(root / "artifacts")
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            try:
+                stage, _ = store.get_or_create_stage_run(
+                    job_key="job-owner",
+                    stage_key="index",
+                    idempotency_key="index:owner",
+                )
+                first_owner, acquired = store.claim_stage_run(
+                    stage.id,
+                    expected_updated_at_ms=stage.updated_at_ms,
+                )
+                self.assertTrue(acquired)
+                store.reset_running_stage_runs("job-owner")
+                pending = store.stage_run(stage.id)
+                self.assertIsNotNone(pending)
+                retry_owner, acquired = store.claim_stage_run(
+                    stage.id,
+                    expected_updated_at_ms=pending.updated_at_ms,
+                )
+                self.assertTrue(acquired)
+                artifact = store.register_artifact(artifacts.put_bytes(b"retry output"))
+                store.complete_stage_run(
+                    stage.id,
+                    artifact.id,
+                    owner_updated_at_ms=retry_owner.updated_at_ms,
+                )
+
+                with self.assertRaisesRegex(RuntimeError, "not owned"):
+                    store.fail_stage_run(
+                        stage.id,
+                        "late failure",
+                        owner_updated_at_ms=first_owner.updated_at_ms,
+                    )
+                completed = store.stage_run(stage.id)
+                self.assertEqual(
+                    (completed.status, completed.output_artifact_id, completed.error),
+                    ("completed", artifact.id, None),
+                )
+            finally:
+                store.close()
+
+    def test_concurrent_runners_execute_one_stage_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifacts = ArtifactStore(root / "artifacts")
+            stores = [
+                WayfinderStore(root / "wayfinder.sqlite3"),
+                WayfinderStore(root / "wayfinder.sqlite3"),
+            ]
+            ready = threading.Barrier(2)
+            release = threading.Event()
+            operation_started = threading.Event()
+            calls = 0
+            calls_lock = threading.Lock()
+
+            for store in stores:
+                original = store.get_or_create_stage_run
+
+                def synchronized_get_or_create(*, _original=original, **kwargs):
+                    result = _original(**kwargs)
+                    ready.wait()
+                    return result
+
+                store.get_or_create_stage_run = synchronized_get_or_create
+
+            def operation():
+                nonlocal calls
+                with calls_lock:
+                    calls += 1
+                operation_started.set()
+                self.assertTrue(release.wait(5))
+                return artifacts.put_bytes(b"one durable result")
+
+            try:
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    futures = [
+                        executor.submit(
+                            JobRunner(store).run_stage,
+                            job_key="job-race",
+                            stage_key="index",
+                            idempotency_key="index:race",
+                            operation=operation,
+                        )
+                        for store in stores
+                    ]
+                    self.assertTrue(operation_started.wait(5))
+                    release.set()
+                    results = [future.result(timeout=5) for future in futures]
+
+                self.assertEqual(calls, 1)
+                self.assertEqual({row.artifact.sha256 for row in results}, {results[0].artifact.sha256})
+                run = stores[0].stage_runs_for_job("job-race")[0]
+                self.assertEqual(run.status, "completed")
+                self.assertFalse(run.stale)
+            finally:
+                for store in stores:
+                    store.close()
+
+    def test_concurrent_owner_failure_is_shared_and_can_be_retried(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifacts = ArtifactStore(root / "artifacts")
+            stores = [
+                WayfinderStore(root / "wayfinder.sqlite3"),
+                WayfinderStore(root / "wayfinder.sqlite3"),
+            ]
+            ready = threading.Barrier(2)
+            release = threading.Event()
+            operation_started = threading.Event()
+            originals = [store.get_or_create_stage_run for store in stores]
+            calls = 0
+            calls_lock = threading.Lock()
+
+            for store, original in zip(stores, originals):
+                def synchronized_get_or_create(*, _original=original, **kwargs):
+                    result = _original(**kwargs)
+                    ready.wait()
+                    return result
+
+                store.get_or_create_stage_run = synchronized_get_or_create
+
+            def interrupted():
+                nonlocal calls
+                with calls_lock:
+                    calls += 1
+                operation_started.set()
+                self.assertTrue(release.wait(5))
+                raise RuntimeError("owner interrupted")
+
+            try:
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    futures = [
+                        executor.submit(
+                            JobRunner(store).run_stage,
+                            job_key="job-failure-race",
+                            stage_key="index",
+                            idempotency_key="index:failure-race",
+                            operation=interrupted,
+                        )
+                        for store in stores
+                    ]
+                    self.assertTrue(operation_started.wait(5))
+                    release.set()
+                    errors = [future.exception(timeout=5) for future in futures]
+
+                self.assertEqual(calls, 1)
+                self.assertTrue(all(isinstance(error, RuntimeError) for error in errors))
+                self.assertTrue(all("owner interrupted" in str(error) for error in errors))
+                failed = stores[0].stage_runs_for_job("job-failure-race")[0]
+                self.assertEqual((failed.status, failed.error), ("failed", "owner interrupted"))
+
+                for store, original in zip(stores, originals):
+                    store.get_or_create_stage_run = original
+                retried = JobRunner(stores[0]).run_stage(
+                    job_key="job-failure-race",
+                    stage_key="index",
+                    idempotency_key="index:failure-race",
+                    operation=lambda: artifacts.put_bytes(b"recovered"),
+                )
+                self.assertFalse(retried.resumed)
+                self.assertEqual(retried.run.status, "completed")
+                self.assertIsNone(retried.run.error)
+            finally:
+                for store in stores:
+                    store.close()
+
+    def test_concurrent_wait_timeout_does_not_mutate_owner(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifacts = ArtifactStore(root / "artifacts")
+            stores = [
+                WayfinderStore(root / "wayfinder.sqlite3"),
+                WayfinderStore(root / "wayfinder.sqlite3"),
+            ]
+            operation_started = threading.Event()
+            release = threading.Event()
+
+            def held_operation():
+                operation_started.set()
+                self.assertTrue(release.wait(5))
+                return artifacts.put_bytes(b"owner output")
+
+            try:
+                with ThreadPoolExecutor(max_workers=1) as executor:
+                    owner = executor.submit(
+                        JobRunner(stores[0]).run_stage,
+                        job_key="job-timeout",
+                        stage_key="index",
+                        idempotency_key="index:timeout",
+                        operation=held_operation,
+                    )
+                    self.assertTrue(operation_started.wait(5))
+                    with patch("wayfinder.jobs.STAGE_WAIT_TIMEOUT_SECONDS", 0):
+                        with self.assertRaisesRegex(StageBusyError, "still running"):
+                            JobRunner(stores[1]).run_stage(
+                                job_key="job-timeout",
+                                stage_key="index",
+                                idempotency_key="index:timeout",
+                                operation=lambda: artifacts.put_bytes(b"loser output"),
+                            )
+                    self.assertEqual(
+                        stores[1].stage_runs_for_job("job-timeout")[0].status,
+                        "running",
+                    )
+                    release.set()
+                    self.assertEqual(owner.result(timeout=5).run.status, "completed")
+            finally:
+                release.set()
+                for store in stores:
+                    store.close()
+
     def test_restart_skips_completed_stage_and_retries_failed_stage(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
