@@ -1,0 +1,250 @@
+import hashlib
+import json
+import tempfile
+import unittest
+from datetime import date
+from pathlib import Path
+
+from wayfinder.artifacts import ArtifactStore
+from wayfinder.extraction import (
+    BroadcastInterval,
+    BroadcastState,
+    CombatEvent,
+    Composition,
+    DetectedFact,
+    DetectorVersion,
+    EconomyState,
+    ObjectiveState,
+    ObservationContext,
+    ObservationKind,
+    PlayerAgentAssignment,
+    SideAssignment,
+    TeamIdentity,
+    TeamRole,
+    UtilityUse,
+    extract_observations,
+    regenerate_clip,
+    store_clip_spec,
+)
+from wayfinder.game_state import reconstruct_game_state
+from wayfinder.maps import OfficialMapRegistry
+from wayfinder.rounds import RoundSide, RoundSignal, RoundSignalKind, SpikeState
+
+
+ROOT = Path(__file__).parents[1]
+FIXTURE = ROOT / "tests" / "fixtures" / "observations" / "golden_sequence.json"
+REGISTRY = ROOT / "data" / "maps" / "registry.json"
+
+
+def _game_state():
+    intervals = (
+        BroadcastInterval(0, 2_000, BroadcastState.PRE_MAP, 1.0),
+        BroadcastInterval(2_000, 12_000, BroadcastState.LIVE_OBSERVER_FEED, 1.0),
+        BroadcastInterval(12_000, 13_000, BroadcastState.REPLAY_TRANSITION, 1.0),
+        BroadcastInterval(13_000, 15_000, BroadcastState.REPLAY, 1.0),
+        BroadcastInterval(15_000, 16_000, BroadcastState.REPLAY_TRANSITION, 1.0),
+        BroadcastInterval(16_000, 28_000, BroadcastState.LIVE_OBSERVER_FEED, 1.0),
+        BroadcastInterval(28_000, 29_000, BroadcastState.MAP_END, 1.0),
+    )
+    signals = []
+    for timestamp, kind, number in (
+        (2_000, RoundSignalKind.SETUP, 1),
+        (3_000, RoundSignalKind.LIVE_START, 1),
+        (11_000, RoundSignalKind.ROUND_OUTCOME, 1),
+        (16_000, RoundSignalKind.SETUP, 2),
+        (17_000, RoundSignalKind.LIVE_START, 2),
+        (27_000, RoundSignalKind.FINAL_ROUND_OUTCOME, 2),
+    ):
+        signals.append(RoundSignal(timestamp, kind, "reviewed", number, reviewed=True))
+    return reconstruct_game_state(intervals, signals)
+
+
+def _role(value):
+    return TeamRole(value) if value is not None else TeamRole.UNKNOWN
+
+
+def _fact(row, source_id):
+    kind = ObservationKind(row["kind"])
+    value = row["value"]
+    if kind == ObservationKind.TEAM_IDENTITY:
+        payload = TeamIdentity(_role(value["team_role"]), value["team_name"])
+    elif kind == ObservationKind.PLAYER_AGENT:
+        payload = PlayerAgentAssignment(
+            _role(value["team_role"]), value["player"], value["agent"]
+        )
+    elif kind == ObservationKind.COMPOSITION:
+        payload = Composition(
+            _role(value["team_role"]),
+            tuple(value["agents"]) if value["agents"] is not None else None,
+        )
+    elif kind == ObservationKind.SIDE:
+        payload = SideAssignment(
+            _role(value["team_role"]),
+            RoundSide(value["side"]) if value["side"] is not None else None,
+        )
+    elif kind == ObservationKind.ECONOMY:
+        payload = EconomyState(
+            _role(value["team_role"]),
+            value["buy"],
+            value["credits"],
+            value["loadout_value"],
+        )
+    elif kind == ObservationKind.OBJECTIVE:
+        payload = ObjectiveState(
+            SpikeState(value["spike_state"]) if value["spike_state"] else None,
+            _role(value["team_role"]),
+            value["player"],
+            value["site"],
+        )
+    elif kind == ObservationKind.KILL:
+        payload = CombatEvent(
+            value["killer"],
+            value["victim"],
+            _role(value["killer_role"]),
+            _role(value["victim_role"]),
+            value["weapon"],
+            tuple(value["assists"]) if value["assists"] is not None else None,
+        )
+    else:
+        payload = UtilityUse(
+            _role(value["team_role"]),
+            value["player"],
+            value["agent"],
+            value["utility"],
+            value["target"],
+        )
+    return DetectedFact(
+        row["id"],
+        source_id,
+        row["timestamp_ms"],
+        kind,
+        payload,
+        DetectorVersion("recorded-hud", "1.2.0", "hud-semantic", "3.1.0"),
+        row["confidence"],
+        row["channel"],
+        evidence=(f"fixture:{row['id']}",),
+    )
+
+
+class ObservationExtractionTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        revision = OfficialMapRegistry(REGISTRY).resolve(
+            "Ascent",
+            source_date=date(2025, 7, 20),
+            patch_window_id="vct-emea-stage2-patch-a",
+        )
+        self.context = ObservationContext(
+            self.fixture["source_id"],
+            self.fixture["source_sha256"],
+            self.fixture["map_game_id"],
+            revision.display_name,
+            revision.revision_id,
+            self.fixture["target_team"],
+            self.fixture["opponent"],
+        )
+        self.facts = tuple(
+            _fact(row, self.fixture["source_id"]) for row in self.fixture["facts"]
+        )
+
+    def test_golden_sequence_is_typed_owned_deduplicated_and_replay_free(self):
+        observations = extract_observations(
+            self.facts, context=self.context, game_state=_game_state()
+        )
+        payloads = [row.to_dict() for row in observations]
+
+        self.assertTrue(observations)
+        self.assertEqual({row.round_number for row in observations}, {1})
+        self.assertTrue(all(row.source_id == self.fixture["source_id"] for row in observations))
+        self.assertTrue(all(row.map_game_id == self.fixture["map_game_id"] for row in observations))
+        self.assertTrue(all(row.detector_versions for row in observations))
+        self.assertTrue(all(0 <= row.detector_confidence <= 1 for row in observations))
+        self.assertFalse(any("replay-kill" in row.supporting_detection_ids for row in observations))
+
+        derke = next(row for row in observations if row.kind == ObservationKind.PLAYER_AGENT)
+        self.assertEqual(derke.value.agent, "Jett")
+        self.assertEqual(
+            set(derke.supporting_detection_ids),
+            {"select-derke", "hud-derke-1", "hud-derke-2"},
+        )
+        composition = next(row for row in observations if row.kind == ObservationKind.COMPOSITION)
+        self.assertEqual(set(composition.value.agents), {"Jett", "Omen", "Killjoy", "KAY/O", "Sova"})
+
+        kills = [row for row in observations if row.kind == ObservationKind.KILL]
+        trades = [row for row in observations if row.kind == ObservationKind.TRADE]
+        utilities = [row for row in observations if row.kind == ObservationKind.UTILITY_USE]
+        self.assertEqual(len(kills), 2)
+        self.assertEqual(len(trades), 1)
+        self.assertEqual(len(utilities), 1)
+        self.assertEqual(set(kills[0].supporting_detection_ids), {"kill-1a", "kill-1b"})
+        self.assertEqual(trades[0].value.trader, "Westside")
+        self.assertTrue(all(row.clip.sha256 == row.to_dict()["clip"]["sha256"] for row in observations))
+
+        economy = next(row for row in observations if row.kind == ObservationKind.ECONOMY)
+        self.assertIsNone(economy.value.buy)
+        self.assertIsNone(payloads[[row.kind for row in observations].index(ObservationKind.ECONOMY)]["value"]["credits"])
+
+    def test_conflicting_agent_sources_preserve_unknown(self):
+        conflict = (
+            DetectedFact(
+                "select",
+                self.context.source_id,
+                1_000,
+                ObservationKind.PLAYER_AGENT,
+                PlayerAgentAssignment(TeamRole.TARGET, "Derke", "Jett"),
+                DetectorVersion("select", "1"),
+                0.9,
+                "agent_select",
+            ),
+            DetectedFact(
+                "hud",
+                self.context.source_id,
+                2_500,
+                ObservationKind.PLAYER_AGENT,
+                PlayerAgentAssignment(TeamRole.TARGET, "Derke", "Raze"),
+                DetectorVersion("hud", "1"),
+                0.9,
+                "live_hud",
+            ),
+        )
+
+        observation = extract_observations(
+            conflict, context=self.context, game_state=_game_state()
+        )[0]
+
+        self.assertIsNone(observation.value.agent)
+        self.assertIn("player_agent_conflict:Jett|Raze", observation.conflicts)
+
+    def test_clip_spec_and_regenerated_clip_are_content_addressed(self):
+        observation = extract_observations(
+            self.facts, context=self.context, game_state=_game_state()
+        )[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            source.write_bytes(b"source bytes")
+            source_sha = hashlib.sha256(source.read_bytes()).hexdigest()
+            spec = type(observation.clip)(
+                observation.clip.source_id,
+                source_sha,
+                observation.clip.start_ms,
+                observation.clip.end_ms,
+            )
+            store = ArtifactStore(root / "artifacts")
+            spec_reference = store_clip_spec(store, spec)
+
+            def fake_ffmpeg(command, check):
+                self.assertTrue(check)
+                Path(command[-1]).write_bytes(b"regenerated evidence clip")
+
+            clip_reference = regenerate_clip(spec, source, store, runner=fake_ffmpeg)
+
+            self.assertEqual(spec_reference.sha256, spec.sha256)
+            self.assertEqual(
+                clip_reference.sha256,
+                hashlib.sha256(b"regenerated evidence clip").hexdigest(),
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
