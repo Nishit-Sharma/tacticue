@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional, Sequence, Tuple
 
-from .aggregate import Claim, RoundRef
+from .aggregate import Claim
 from .counterplay import Recommendation
 from .tactics import TacticalRound
 
@@ -63,6 +63,9 @@ def build_dossier(
         raise ValueError("dossier claims cannot mix Meta Windows")
     if any(row.meta_window_id != meta_window_id for row in recommendation_rows):
         raise ValueError("dossier Recommendations cannot mix Meta Windows")
+    claim_ids = {row.id for row in claim_rows}
+    if any(row.inference_id not in claim_ids for row in recommendation_rows):
+        raise ValueError("dossier Recommendations must link to a supplied Inference")
 
     maps = tuple(
         dict.fromkeys(
@@ -70,14 +73,12 @@ def build_dossier(
             + [row.context.official_map for row in round_rows]
         )
     )
-    round_map = {row.context.ref: row.context.official_map for row in round_rows}
     playbooks = tuple(
         _map_playbook(
             official_map,
             round_rows,
             claim_rows,
             recommendation_rows,
-            round_map,
         )
         for official_map in maps
     )
@@ -152,17 +153,12 @@ def _map_playbook(
     rounds: Sequence[TacticalRound],
     claims: Sequence[Claim],
     recommendations: Sequence[Recommendation],
-    round_map: dict[RoundRef, str],
 ) -> dict[str, object]:
     map_rounds = [row for row in rounds if row.context.official_map == official_map]
     map_claims = [
         row
         for row in claims
         if row.scope.official_map == official_map
-        or (
-            row.scope.official_map is None
-            and any(round_map.get(ref) == official_map for ref in row.supporting_rounds)
-        )
     ]
     claim_ids = {row.id for row in map_claims}
     map_recommendations = [

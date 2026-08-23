@@ -1,4 +1,5 @@
 import unittest
+from dataclasses import replace
 
 from wayfinder.analysis.aggregate import AnalysisObservation, RoundContext
 from wayfinder.analysis.counterplay import rank_counterplay
@@ -102,6 +103,23 @@ class DossierTests(unittest.TestCase):
             dossier["round_explorer"]["rounds"][0]["observations"][0]["record_type"],
             "observation",
         )
+        ascent = next(
+            row for row in dossier["map_playbooks"] if row["official_map"] == "Ascent"
+        )
+        self.assertTrue(ascent["claims"])
+        self.assertTrue(
+            all(row["scope"]["official_map"] == "Ascent" for row in ascent["claims"])
+        )
+        with self.assertRaises(ValueError):
+            build_dossier(
+                target_team="Fnatic",
+                meta_window_id="patch-a&stage-1",
+                rounds=tactical_rounds,
+                claims=claims,
+                recommendations=(
+                    replace(recommendations[0], inference_id="missing"),
+                ),
+            )
 
 
 if __name__ == "__main__":

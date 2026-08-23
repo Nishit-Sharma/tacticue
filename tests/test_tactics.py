@@ -71,6 +71,65 @@ class TacticalInterpretationTests(unittest.TestCase):
         self.assertNotIn("intent", str(payload).lower())
         self.assertNotIn("caus", str(payload).lower())
 
+    def test_reactions_require_live_measurable_actions_in_the_exact_context(self):
+        context = RoundContext(
+            "patch-a&stage-1",
+            "map-1",
+            1,
+            100,
+            "Ascent",
+            "Fnatic",
+            "GiantX",
+            "attack",
+        )
+        other_context = RoundContext(
+            "patch-b&stage-1",
+            "map-1",
+            1,
+            100,
+            "Ascent",
+            "Fnatic",
+            "GiantX",
+            "attack",
+        )
+
+        def observed(id_, timestamp, kind, *, role="target_team", selected=context):
+            return AnalysisObservation(
+                id_,
+                selected,
+                timestamp,
+                kind,
+                kind,
+                (f"evidence-{id_}",),
+                "A Main",
+                team_role=role,
+            )
+
+        with self.assertRaises(ValueError):
+            derive_round_tactics(
+                context,
+                (observed("wrong-meta", 20_000, "movement", selected=other_context),),
+                live_start_ms=10_000,
+                end_ms=60_000,
+            )
+
+        tactical = derive_round_tactics(
+            context,
+            (
+                observed("opponent-setup", 11_000, "setup", role="opponent"),
+                observed(
+                    "opponent-pivot", 12_000, "direction_change", role="opponent"
+                ),
+                observed("target-move", 13_000, "movement"),
+            ),
+            live_start_ms=10_000,
+            end_ms=60_000,
+        )
+        self.assertEqual(
+            tactical.reactions[0].opponent_observation_id, "opponent-pivot"
+        )
+        self.assertEqual(tactical.stages[0].end_ms, 30_000)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -143,7 +143,7 @@ def derive_round_tactics(
     if min(opening_window_ms, reaction_window_ms, commitment_window_ms) <= 0:
         raise ValueError("tactical windows must be positive")
     rows = tuple(sorted(observations, key=lambda row: (row.timestamp_ms, row.id)))
-    if any(row.context.ref != context.ref for row in rows):
+    if any(row.context != context for row in rows):
         raise ValueError("tactical observations must belong to the selected Round")
     if any(row.timestamp_ms >= end_ms for row in rows):
         raise ValueError("tactical observations must occur before round end")
@@ -159,6 +159,7 @@ def derive_round_tactics(
             row.timestamp_ms
             for row in rows
             if row.timestamp_ms >= live_start_ms
+            and row.team_role == "target_team"
             and row.kind in {"direction_change", "stall"}
         ),
         live_start_ms + opening_window_ms,
@@ -182,7 +183,7 @@ def derive_round_tactics(
         for stage, start, stop in boundaries
         if stop > start
     )
-    reactions = _reactions(rows, reaction_window_ms)
+    reactions = _reactions(rows, reaction_window_ms, live_start_ms, resolution_ms)
     pivots = tuple(
         Pivot(
             row.id,
@@ -192,7 +193,9 @@ def derive_round_tactics(
             row.evidence_ids,
         )
         for row in rows
-        if row.team_role == "target_team" and row.kind == "direction_change"
+        if row.team_role == "target_team"
+        and row.kind == "direction_change"
+        and live_start_ms <= row.timestamp_ms < resolution_ms
     )
     return TacticalRound(
         context, live_start_ms, end_ms, rows, stages, reactions, pivots
@@ -413,15 +416,26 @@ def _stage(
 
 
 def _reactions(
-    rows: Sequence[AnalysisObservation], window_ms: int
+    rows: Sequence[AnalysisObservation],
+    window_ms: int,
+    live_start_ms: int,
+    resolution_ms: int,
 ) -> Tuple[Reaction, ...]:
     reactions = []
     targets = [
         row
         for row in rows
-        if row.team_role == "target_team" and row.kind in _MEASURABLE_ACTIONS
+        if row.team_role == "target_team"
+        and row.kind in _MEASURABLE_ACTIONS
+        and live_start_ms <= row.timestamp_ms < resolution_ms
     ]
-    for opponent in (row for row in rows if row.team_role == "opponent"):
+    for opponent in (
+        row
+        for row in rows
+        if row.team_role == "opponent"
+        and row.kind in _MEASURABLE_ACTIONS | _COMMITMENT_ACTIONS
+        and live_start_ms <= row.timestamp_ms < resolution_ms
+    ):
         target = next(
             (
                 row
