@@ -2,6 +2,9 @@ import json
 import unittest
 from pathlib import Path
 
+import cv2
+import numpy as np
+
 from wayfinder.extraction import (
     BroadcastSample,
     BroadcastState,
@@ -11,12 +14,169 @@ from wayfinder.extraction import (
     extract_broadcast_intervals,
     iter_broadcast_intervals,
 )
+from wayfinder.extraction.automatic_broadcast import BroadcastCandidateDetector
+from wayfinder.extraction.contract import Frame
+from wayfinder.indexer import MetadataCatalog, SeriesMetadata, build_broadcast_index
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "broadcast_signals" / "replay_sequence.json"
+AUTOMATIC_FIXTURE = (
+    Path(__file__).parent
+    / "fixtures"
+    / "broadcast_signals"
+    / "automatic_generated_cases.json"
+)
+
+
+def _metadata():
+    return MetadataCatalog(
+        aliases={
+            "fnatic": ("fnatic",),
+            "fnc": ("fnatic",),
+            "giantx": ("giantx",),
+            "gx": ("giantx",),
+        },
+        series=(SeriesMetadata("fnatic-giantx", ("fnatic", "giantx"), ("Ascent",)),),
+    )
+
+
+def _generated_pixels(kind):
+    height, width = 360, 640
+    pixels = np.zeros((height, width, 3), dtype=np.uint8)
+    if kind in {"colorful_gameplay", "transient_hud_loss"}:
+        rows, columns = np.indices((height, width))
+        pixels[:, :, 0] = (columns * 3 + rows) % 255
+        pixels[:, :, 1] = (columns + rows * 2) % 255
+        pixels[:, :, 2] = (columns * 2 + rows * 3) % 255
+    elif kind == "desk_digits":
+        pixels[:] = (48, 72, 96)
+        cv2.rectangle(pixels, (40, 80), (600, 320), (90, 45, 120), -1)
+        cv2.putText(
+            pixels, "DESK 12 8", (160, 210), cv2.FONT_HERSHEY_SIMPLEX, 1.3,
+            (245, 245, 245), 3,
+        )
+    elif kind in {"valid_hud", "replayed_hud"}:
+        cv2.putText(
+            pixels, "ROUND 1 0:50", (190, 38), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+            (255, 255, 255), 2,
+        )
+        if kind == "replayed_hud":
+            cv2.putText(
+                pixels, "REPLAY", (480, 325), cv2.FONT_HERSHEY_SIMPLEX, 0.8,
+                (255, 255, 255), 2,
+            )
+    elif kind == "map_slate":
+        cv2.putText(
+            pixels, "MAP ASCENT", (190, 200), cv2.FONT_HERSHEY_SIMPLEX, 1.1,
+            (255, 255, 255), 3,
+        )
+    elif kind == "agent_select":
+        cv2.putText(
+            pixels, "AGENT SELECT", (170, 200), cv2.FONT_HERSHEY_SIMPLEX, 1.1,
+            (255, 255, 255), 3,
+        )
+    elif kind == "final_slate":
+        cv2.putText(
+            pixels, "MAP COMPLETE VICTORY", (90, 200), cv2.FONT_HERSHEY_SIMPLEX,
+            0.9, (255, 255, 255), 3,
+        )
+    elif kind == "structural_text":
+        cv2.putText(
+            pixels, "BROADCAST 12 8", (130, 200), cv2.FONT_HERSHEY_SIMPLEX,
+            1.0, (255, 255, 255), 3,
+        )
+    return pixels
+
+
+def _frame(kind, timestamp_ms):
+    pixels = _generated_pixels(kind)
+    return Frame("generated", timestamp_ms, timestamp_ms // 100, 640, 360, pixels)
+
+
+def _detected(kind, timestamp_ms, *, scoreboard="", context=""):
+    def ocr(_pixels, config):
+        return scoreboard if "whitelist" in config else context
+
+    detector = BroadcastCandidateDetector(_metadata(), ocr=ocr)
+    sample = detector.detect(_frame(kind, timestamp_ms), source_sha256="a" * 64)
+    return sample, detector.ocr_calls
 
 
 class BroadcastSignalTests(unittest.TestCase):
+    def test_generated_layout_negatives_and_ocr_budget_fail_closed(self):
+        fixture = json.loads(AUTOMATIC_FIXTURE.read_text(encoding="utf-8"))
+        outputs = {
+            "colorful_gameplay": ("", ""),
+            "desk_digits": ("", "DESK 12 8"),
+            "replayed_hud": ("ROUND 1 0:50", "REPLAY"),
+            "transient_hud_loss": ("", ""),
+            "map_slate": ("", "MAP ASCENT"),
+            "agent_select": ("", "AGENT SELECT"),
+            "final_slate": ("", "MAP COMPLETE VICTORY"),
+        }
+        for index, row in enumerate(fixture["cases"]):
+            scoreboard, context = outputs[row["kind"]]
+            sample, calls = _detected(
+                row["kind"], index * 1_000, scoreboard=scoreboard, context=context
+            )
+            self.assertLessEqual(calls, row["max_ocr_calls"], row["kind"])
+            if row["expected"] == "unknown":
+                self.assertFalse(sample.broadcast.post_map_slate, row["kind"])
+                self.assertFalse(sample.broadcast.map_or_agent_select_slate, row["kind"])
+                self.assertFalse(sample.broadcast.observer_feed, row["kind"])
+            elif row["expected"] == "replay":
+                self.assertTrue(sample.broadcast.replay_bug)
+                self.assertFalse(sample.broadcast.observer_feed)
+            elif row["expected"] == "pre_map":
+                self.assertTrue(sample.broadcast.map_or_agent_select_slate)
+            else:
+                self.assertTrue(sample.broadcast.post_map_slate)
+
+    def test_structural_text_and_transient_hud_loss_never_end_a_map(self):
+        structural, _calls = _detected("structural_text", 0, context="12 8")
+        self.assertFalse(structural.broadcast.post_map_slate)
+
+        live_detector = BroadcastCandidateDetector(
+            _metadata(),
+            ocr=lambda _pixels, config: "ROUND 1 0:50" if "whitelist" in config else "",
+        )
+        samples = [
+            live_detector.detect(_frame("valid_hud", 0), source_sha256="b" * 64),
+            live_detector.detect(_frame("valid_hud", 1_000), source_sha256="b" * 64),
+            live_detector.detect(_frame("transient_hud_loss", 2_000), source_sha256="b" * 64),
+            live_detector.detect(_frame("transient_hud_loss", 3_000), source_sha256="b" * 64),
+            live_detector.detect(_frame("valid_hud", 4_000), source_sha256="b" * 64),
+            live_detector.detect(_frame("valid_hud", 5_000), source_sha256="b" * 64),
+        ]
+        intervals = extract_broadcast_intervals(
+            [sample.broadcast for sample in samples], end_ms=6_000
+        )
+        self.assertNotIn(BroadcastState.MAP_END, [row.state for row in intervals])
+        self.assertIn(BroadcastState.UNKNOWN, [row.state for row in intervals])
+
+    def test_repeated_explicit_markers_can_finish_only_candidate_truth(self):
+        samples = []
+        for timestamp in (0, 1_000):
+            samples.append(_detected("map_slate", timestamp, context="MAP ASCENT")[0])
+        for timestamp in (2_000, 3_000):
+            samples.append(
+                _detected("valid_hud", timestamp, scoreboard="ROUND 1 0:50")[0]
+            )
+        for timestamp in (4_000, 5_000):
+            samples.append(
+                _detected("final_slate", timestamp, context="MAP COMPLETE VICTORY")[0]
+            )
+        index = build_broadcast_index(
+            samples,
+            source_key="c" * 64,
+            end_ms=6_000,
+            metadata=_metadata(),
+            target_team="fnatic",
+        )
+        self.assertEqual(len(index.map_games), 1)
+        self.assertTrue(index.map_games[0].terminal_map_end)
+        self.assertEqual(index.map_games[0].official_map, "Ascent")
+
     def test_replay_and_both_wipes_are_intervals_despite_valid_replayed_hud(self):
         fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
         samples = []

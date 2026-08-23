@@ -1,13 +1,19 @@
+import gc
 import hashlib
 import json
 import tempfile
 import unittest
+import weakref
 from pathlib import Path
+from unittest import mock
+
+import numpy as np
 
 from wayfinder.extraction import (
     CPUFP32Runner,
     DecodeInterval,
     DecodePlan,
+    DecodeStats,
     Frame,
     ModelManifest,
     RawDetection,
@@ -16,6 +22,9 @@ from wayfinder.extraction import (
     UntrustedCheckpointError,
     decode_selective,
 )
+from wayfinder.extraction.automatic_broadcast import AutomaticCandidateStream
+from wayfinder.extraction.decode import visit_selective
+from wayfinder.indexer import MetadataCatalog, SeriesMetadata
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "extraction" / "reviewed_output.json"
@@ -57,6 +66,15 @@ class FakeCapture:
         self.released = True
 
 
+class ArrayCapture(FakeCapture):
+    def __init__(self, **values):
+        super().__init__(width=64, height=36, **values)
+
+    def read(self):
+        self.reads += 1
+        return True, np.full((self.height, self.width, 3), self.position % 255, dtype=np.uint8)
+
+
 def manifest_payload(checkpoint_hash, *, labels=("target_player", "opponent_utility"), status="reviewed"):
     return {
         "contract_version": "1.0",
@@ -79,6 +97,99 @@ def manifest_payload(checkpoint_hash, *, labels=("target_player", "opponent_util
 
 
 class ExtractionContractTests(unittest.TestCase):
+    def test_decode_visitor_preserves_order_empty_plan_and_callback_cleanup(self):
+        capture = ArrayCapture(fps=10.0)
+        seen = []
+        stats, fps = visit_selective(
+            "fixture.mp4",
+            DecodePlan.requested(timestamps_ms=(100, 300)),
+            lambda frame: seen.append((frame.frame_index, frame.timestamp_ms)),
+            capture_factory=lambda _source: capture,
+        )
+        self.assertEqual(seen, [(1, 100), (3, 300)])
+        self.assertEqual(stats.frames_read, 2)
+        self.assertEqual(fps, 10.0)
+        self.assertTrue(capture.released)
+
+        empty = ArrayCapture(fps=10.0)
+        empty_stats, _fps = visit_selective(
+            "fixture.mp4",
+            DecodePlan.requested(),
+            lambda _frame: self.fail("empty plan visited a frame"),
+            capture_factory=lambda _source: empty,
+        )
+        self.assertEqual(empty_stats.frames_read, 0)
+        self.assertTrue(empty.released)
+
+        failing = ArrayCapture(fps=10.0)
+
+        def stop(_frame):
+            raise RuntimeError("stop")
+
+        with self.assertRaisesRegex(RuntimeError, "stop"):
+            visit_selective(
+                "fixture.mp4",
+                DecodePlan.requested(timestamps_ms=(100,)),
+                stop,
+                capture_factory=lambda _source: failing,
+            )
+        self.assertTrue(failing.released)
+
+    def test_automatic_stream_retains_samples_not_raw_decode_chunk(self):
+        references = []
+        peak_retained = 0
+
+        def fake_visit(_source, plan, visitor, **_values):
+            nonlocal peak_retained
+            for index, timestamp_ms in enumerate(plan.timestamps_ms):
+                pixels = np.zeros((36, 64, 3), dtype=np.uint8)
+                references.append(weakref.ref(pixels))
+                frame = Frame("generated", timestamp_ms, index, 64, 36, pixels)
+                visitor(frame)
+                peak_retained = max(
+                    peak_retained, sum(reference() is not None for reference in references)
+                )
+                del frame, pixels
+                gc.collect()
+            return (
+                DecodeStats(
+                    len(plan.timestamps_ms),
+                    len(plan.timestamps_ms),
+                    len(plan.timestamps_ms),
+                    0,
+                    decode_ms=1.0,
+                ),
+                10.0,
+            )
+
+        metadata = MetadataCatalog(
+            aliases={"fnatic": ("fnatic",), "giantx": ("giantx",)},
+            series=(
+                SeriesMetadata("fnatic-giantx", ("fnatic", "giantx"), ("Ascent",)),
+            ),
+        )
+        stream = AutomaticCandidateStream(
+            Path("generated.mp4"),
+            source_sha256="a" * 64,
+            duration_ms=16_000,
+            metadata=metadata,
+            ocr=lambda _pixels, _config: "",
+        )
+        with mock.patch(
+            "wayfinder.extraction.automatic_broadcast.visit_selective", fake_visit
+        ):
+            samples = list(stream)
+
+        self.assertEqual(len(samples), 16)
+        self.assertEqual(peak_retained, 1)
+        self.assertTrue(all(reference() is None for reference in references))
+        self.assertEqual(stream.summary["peak_retained_frames"], 1)
+        self.assertEqual(stream.summary["ocr_calls"], 0)
+        self.assertEqual(stream.summary["planned_frames"], 16)
+        self.assertEqual(stream.summary["decoded_frames"], 16)
+        self.assertEqual(stream.summary["candidate_outputs"], 16)
+        self.assertGreater(stream.summary["wall_ms"], 0)
+
     def test_cpu_fp32_output_is_deterministic_and_versioned(self):
         reviewed = json.loads(FIXTURE.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as directory:

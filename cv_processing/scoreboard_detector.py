@@ -172,8 +172,9 @@ class ReplayDetector:
                 if img is not None:
                     self._templates.append(img)
 
-    def is_replay(self, frame: np.ndarray) -> bool:
-        # Template approach (full frame match)
+    def matches_template(self, frame: np.ndarray) -> bool:
+        """Run the cheap template check without falling through to OCR."""
+
         if self._templates:
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
             for tmpl in self._templates:
@@ -182,6 +183,12 @@ class ReplayDetector:
                     _, max_val, _, _ = cv2.minMaxLoc(res)
                     if max_val >= self.threshold:
                         return True
+        return False
+
+    def is_replay(self, frame: np.ndarray) -> bool:
+        # Template approach (full frame match)
+        if self.matches_template(frame):
+            return True
         # OCR fallback: look for REPLAY/REPLAY HIGHLIGHTS in bottom-right quadrant
         h, w = frame.shape[:2]
         roi_br = frame[int(h * 0.60):h, int(w * 0.60):w]
