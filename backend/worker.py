@@ -15,7 +15,6 @@ from cv_processing.hybrid_detector import HybridGameEventExtractor
 from cv_processing.analytics import (
     analyze_positions,
     generate_conclusions,
-    segment_events_into_rounds,
     summarize_rounds,
 )
 import yt_dlp
@@ -101,7 +100,7 @@ def analyze_video_task(self, job_id: str, video_url: str, map_name: str):
         db.commit()
         
         # 3. Run Analytics
-        rounds_data = extractor.rounds_data or segment_events_into_rounds(events)
+        rounds_data = extractor.rounds_data
         round_summaries = summarize_rounds(events, rounds_data=rounds_data)
         summary_by_round = {}
         for summary in round_summaries:
@@ -145,7 +144,7 @@ def analyze_video_task(self, job_id: str, video_url: str, map_name: str):
             if not isinstance(round_events, list) or not round_events:
                 round_events = [
                     ev for ev in events
-                    if start_ts <= int(ev.get("timestamp_ms", 0)) <= end_ts
+                    if start_ts <= int(ev.get("timestamp_ms", 0)) < end_ts
                 ]
             details = r.get("details") if isinstance(r.get("details"), dict) else {}
             details = dict(details)

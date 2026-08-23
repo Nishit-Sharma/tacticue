@@ -176,8 +176,9 @@ class OfficialRoundTests(unittest.TestCase):
 
         self.assertEqual(result.rounds, ())
         self.assertEqual(result.confidence, ConfidenceState.UNRESOLVED)
-        self.assertTrue(
-            all(row.code == "uncorroborated_round_boundary" for row in result.ambiguities)
+        self.assertEqual(
+            {row.code for row in result.ambiguities},
+            {"no_corroborated_round_truth", "uncorroborated_round_boundary"},
         )
 
 

@@ -121,24 +121,26 @@ def segment_events_into_rounds(events: List[Dict], canonical_rounds: Optional[Li
 
     events_sorted = sorted(events, key=lambda ev: int(ev.get("timestamp_ms", 0)))
 
-    if canonical_rounds:
+    if canonical_rounds is not None:
         rounds: List[Dict] = []
-        for r in sorted(canonical_rounds, key=lambda row: int(row.get("round", 0))):
+        for r in sorted(
+            canonical_rounds,
+            key=lambda row: int(row.get("round", row.get("number", 0))),
+        ):
             start_ts = int(r.get("start_ts", 0))
             end_ts = int(r.get("end_ts", start_ts))
             round_events = [
                 ev for ev in events_sorted
-                if start_ts <= int(ev.get("timestamp_ms", 0)) <= end_ts
+                if start_ts <= int(ev.get("timestamp_ms", 0)) < end_ts
             ]
             rounds.append({
-                "round": int(r.get("round", 0)),
+                "round": int(r.get("round", r.get("number", 0))),
                 "start_ts": start_ts,
                 "end_ts": end_ts,
                 "events": round_events,
                 "details": r.get("details", {}) if isinstance(r.get("details"), dict) else {},
             })
-        if rounds:
-            return rounds
+        return rounds
 
     grouped_by_round: Dict[int, List[Dict]] = defaultdict(list)
     for ev in events_sorted:
