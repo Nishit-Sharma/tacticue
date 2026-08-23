@@ -19,6 +19,31 @@ from .jobs import JobRunner
 from .store import WayfinderStore
 
 
+_CORRECTION_STAGES = {
+    "interval": ("canonical_game_state", "deep_observations", "tactical_claims", "dossier"),
+    "live_replay": ("canonical_game_state", "deep_observations", "tactical_claims", "dossier"),
+    "identity": ("deep_observations", "tactical_claims", "dossier"),
+    "map_revision": ("deep_observations", "tactical_claims", "dossier"),
+    "score": ("canonical_game_state", "tactical_claims", "dossier"),
+    "round": ("canonical_game_state", "deep_observations", "tactical_claims", "dossier"),
+    "side": ("canonical_game_state", "tactical_claims", "dossier"),
+}
+
+
+def downstream_stages_for_correction(correction_kind: str) -> tuple[str, ...]:
+    try:
+        return _CORRECTION_STAGES[correction_kind]
+    except KeyError as error:
+        raise ValueError(f"unsupported correction kind: {correction_kind}") from error
+
+
+def recompute_keys(map_game_id: int, correction_kind: str) -> tuple[str, ...]:
+    return tuple(
+        f"map-game:{map_game_id}:{stage}"
+        for stage in downstream_stages_for_correction(correction_kind)
+    )
+
+
 @dataclass(frozen=True)
 class IndexStageResult:
     index: BroadcastIndex

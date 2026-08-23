@@ -1,17 +1,24 @@
 from fastapi import FastAPI, Depends, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-from typing import List, Optional
+from pydantic import BaseModel, Field
+from typing import Any, List, Optional
 import os
 import time
 import uuid
-from sqlalchemy import func, text
+from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
-from database import engine, Base, SessionLocal
-from models import Analysis, Event, Round, StrategicConclusion, JobStatus
-from serializers import build_analysis_response
-from worker import analyze_video_task
+try:
+    from .database import engine, Base, SessionLocal, store
+    from .models import Analysis, Event, Round, StrategicConclusion, JobStatus
+    from .serializers import build_analysis_response
+except ImportError:  # Support running the backend directory as a script.
+    from database import engine, Base, SessionLocal, store
+    from models import Analysis, Event, Round, StrategicConclusion, JobStatus
+    from serializers import build_analysis_response
+
+from wayfinder.review import ReviewService
+from wayfinder.domain import MapGame
 
 # Initialize DB
 Base.metadata.create_all(bind=engine)
@@ -55,6 +62,17 @@ class JobStatusOut(BaseModel):
     error: Optional[str] = None
     result_id: Optional[int] = None
 
+
+class CorrectionSubmit(BaseModel):
+    correction_kind: str
+    map_game_id: int
+    target_id: int
+    replacement: dict[str, Any] = Field(min_length=1)
+    reason: str = Field(min_length=1)
+    author: str = Field(min_length=1)
+    review_item_key: Optional[str] = None
+    supersedes_id: Optional[int] = None
+
 # Endpoints
 
 @app.get("/health")
@@ -66,8 +84,55 @@ def health():
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
+
+@app.get("/review/items")
+def list_review_items(map_game_id: Optional[int] = None, include_resolved: bool = False):
+    try:
+        return [
+            item.to_dict()
+            for item in ReviewService(store).review_items(
+                map_game_id=map_game_id, include_resolved=include_resolved
+            )
+        ]
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.get("/review/corrections")
+def list_corrections(map_game_id: int):
+    try:
+        return ReviewService(store).corrections(map_game_id)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.post("/review/corrections")
+def apply_correction(payload: CorrectionSubmit):
+    service = ReviewService(store)
+    try:
+        correction = service.apply_correction(**payload.model_dump())
+        return service.correction_dict(correction)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.get("/review/map-games")
+def list_map_game_readiness():
+    service = ReviewService(store)
+    with store.session() as session:
+        map_game_ids = list(session.scalars(select(MapGame.id).order_by(MapGame.id)))
+    return {
+        "ready_map_game_ids": service.ready_map_games(),
+        "map_games": [service.readiness(map_game_id).to_dict() for map_game_id in map_game_ids],
+    }
+
 @app.post("/analyses/job", response_model=JobStatusOut)
 def submit_analysis_job(payload: JobSubmit, db: Session = Depends(get_db)):
+    try:
+        from .worker import analyze_video_task
+    except ImportError:  # Support running the backend directory as a script.
+        from worker import analyze_video_task
+
     job_id = str(uuid.uuid4())
     
     # Create job record
