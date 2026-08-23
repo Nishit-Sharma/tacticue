@@ -1,0 +1,45 @@
+{
+  "frame": {
+    "source_id": "source-1",
+    "timestamp_ms": 2000,
+    "frame_index": 60,
+    "width": 1920,
+    "height": 1080
+  },
+  "raw_detections": [
+    {"class_id": 1, "confidence": 0.8999999761581421, "box_xyxy": [20, 30, 60, 70]},
+    {"class_id": 0, "confidence": 0.800000011920929, "box_xyxy": [10, 10, 30, 30]},
+    {"class_id": 0, "confidence": 0.699999988079071, "box_xyxy": [11, 11, 29, 29]},
+    {"class_id": 1, "confidence": 0.4000000059604645, "box_xyxy": [0, 0, 10, 10]}
+  ],
+  "expected_detections": [
+    {
+      "schema_version": "1.0",
+      "source_id": "source-1",
+      "timestamp_ms": 2000,
+      "class_id": 1,
+      "class_label": "opponent_utility",
+      "confidence": 0.8999999761581421,
+      "box_xyxy_source": [120.0, 80.0, 160.0, 120.0],
+      "model": {
+        "id": "reviewed-fixture-detector",
+        "version": "1.0.0",
+        "checkpoint_sha256": "CHECKPOINT_SHA256"
+      }
+    },
+    {
+      "schema_version": "1.0",
+      "source_id": "source-1",
+      "timestamp_ms": 2000,
+      "class_id": 0,
+      "class_label": "target_player",
+      "confidence": 0.800000011920929,
+      "box_xyxy_source": [110.0, 60.0, 130.0, 80.0],
+      "model": {
+        "id": "reviewed-fixture-detector",
+        "version": "1.0.0",
+        "checkpoint_sha256": "CHECKPOINT_SHA256"
+      }
+    }
+  ]
+}
