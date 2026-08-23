@@ -13,14 +13,18 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class ReleaseToolTests(unittest.TestCase):
     def test_failed_measurements_are_not_downgraded_to_external_gates(self):
-        self.assertEqual(_report_status([{"status": "failed"}], True), "failed")
-        self.assertEqual(_report_status([{"status": "passed"}], False), "gated")
-        self.assertEqual(_report_status([{"status": "passed"}], True), "passed")
+        gated = {"coreml_primary": {"status": "gated"}}
+        passed = {"coreml_primary": {"status": "passed"}}
+        self.assertEqual(_report_status([{"status": "failed"}], True, gated), "failed")
+        self.assertEqual(_report_status([{"status": "passed"}], False, passed), "gated")
+        self.assertEqual(_report_status([{"status": "passed"}], True, gated), "gated")
+        self.assertEqual(_report_status([{"status": "passed"}], True, passed), "passed")
 
     def test_benchmark_is_gated_without_real_sources_and_labels_synthetic_scope(self):
         environment = os.environ.copy()
         environment.pop("WAYFINDER_BENCH_SINGLE_MAP", None)
         environment.pop("WAYFINDER_BENCH_LONG_BROADCAST", None)
+        environment.pop("WAYFINDER_BENCH_META_WINDOW", None)
         completed = subprocess.run(
             [sys.executable, "tools/benchmark.py"],
             cwd=ROOT,

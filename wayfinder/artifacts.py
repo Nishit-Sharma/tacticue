@@ -54,3 +54,15 @@ class ArtifactStore:
         else:
             os.replace(temp_path, destination)
         return ArtifactReference(sha256, relative.as_posix(), size, media_type)
+
+
+def file_sha256(path: Path | str) -> str:
+    digest = hashlib.sha256()
+    update_file_sha256(digest, path)
+    return digest.hexdigest()
+
+
+def update_file_sha256(digest, path: Path | str) -> None:
+    with Path(path).open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)

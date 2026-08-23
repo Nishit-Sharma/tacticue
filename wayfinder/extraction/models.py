@@ -1,11 +1,12 @@
 from __future__ import annotations
 
-import hashlib
 import json
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence, Tuple
+
+from ..artifacts import file_sha256
 
 from .contract import (
     CONTRACT_VERSION,
@@ -23,14 +24,6 @@ from .contract import (
 
 class UntrustedCheckpointError(ContractError):
     """A checkpoint cannot safely produce named detections."""
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _float32(value: float) -> float:
@@ -142,7 +135,7 @@ class ModelManifest:
             raise UntrustedCheckpointError("reviewed class labels are required")
         if not checkpoint.is_file():
             raise UntrustedCheckpointError(f"checkpoint is missing: {checkpoint}")
-        if _sha256(checkpoint) != self.checkpoint_sha256.lower():
+        if file_sha256(checkpoint) != self.checkpoint_sha256.lower():
             raise UntrustedCheckpointError("checkpoint hash does not match metadata")
 
 

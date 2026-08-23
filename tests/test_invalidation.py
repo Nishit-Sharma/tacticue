@@ -1,9 +1,19 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
 
 from sqlalchemy import select
 
+from backend.workflow import LocalWorkflowService
+from wayfinder.analysis import (
+    AnalysisObservation,
+    RoundContext,
+    build_dossier,
+    derive_round_tactics,
+    derive_tactical_claims,
+    rank_counterplay,
+)
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import (
     Detection,
@@ -25,6 +35,221 @@ from wayfinder.store import WayfinderStore
 
 
 class SelectiveInvalidationTests(unittest.TestCase):
+    def test_recompute_filters_replay_evidence_and_preserves_unrelated_map(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            artifacts = ArtifactStore(root / "artifacts")
+            service = LocalWorkflowService(store, artifacts)
+            meta_window_id = service.meta_windows()[0]["id"]
+            evidence = []
+            for name in ("affected", "unrelated"):
+                reference = artifacts.put_bytes(name.encode(), "image/jpeg")
+                store.register_artifact(reference)
+                evidence.append(reference.sha256)
+
+            with store.session() as session:
+                source = Source(
+                    kind="local_file", locator="fixture.mp4", content_sha256="c" * 64
+                )
+                segment = Segment(source=source, start_ms=0, end_ms=40_000)
+                series = Series(segment=segment, target_team="Fnatic", opponent="GIANTX")
+                games = [
+                    MapGame(
+                        series=series,
+                        ordinal=index,
+                        official_map=official_map,
+                        completed=True,
+                        metadata_json={"meta_window_id": meta_window_id},
+                    )
+                    for index, official_map in enumerate(("Ascent", "Haven"), 1)
+                ]
+                rounds = [
+                    Round(
+                        map_game=game,
+                        number=1,
+                        setup_start_ms=offset,
+                        live_start_ms=offset + 1_000,
+                        resolution_ms=offset + 9_000,
+                        metadata_json={"side": "attack"},
+                    )
+                    for game, offset in zip(games, (0, 20_000))
+                ]
+                intervals = [
+                    StateInterval(
+                        segment=segment,
+                        round=round_,
+                        start_ms=offset + 1_000,
+                        end_ms=offset + 9_000,
+                        broadcast_state="live_observer_feed",
+                        game_state="official_round",
+                    )
+                    for round_, offset in zip(rounds, (0, 20_000))
+                ]
+                session.add_all(intervals)
+                session.flush()
+                game_ids = [row.id for row in games]
+                round_ids = [row.id for row in rounds]
+                interval_ids = [row.id for row in intervals]
+
+            contexts = [
+                RoundContext(
+                    meta_window_id=meta_window_id,
+                    map_game_id=str(game_id),
+                    round_number=1,
+                    observed_at_ms=offset + 9_000,
+                    official_map=official_map,
+                    target_team="Fnatic",
+                    opponent="GIANTX",
+                    side="attack",
+                    evidence_ids=(evidence_id,),
+                )
+                for game_id, official_map, offset, evidence_id in zip(
+                    game_ids, ("Ascent", "Haven"), (0, 20_000), evidence
+                )
+            ]
+            observations = [
+                AnalysisObservation(
+                    id=f"{label}-pressure",
+                    context=context,
+                    timestamp_ms=offset + 2_500,
+                    kind="pressure_commitment",
+                    value="A Main->B Site",
+                    location="A Main",
+                    attributes={
+                        "pressure_location": "A Main",
+                        "commitment_location": "B Site",
+                        "pivot_locations": ["Middle"],
+                    },
+                    evidence_ids=(evidence_id,),
+                    reviewed=True,
+                )
+                for label, context, offset, evidence_id in zip(
+                    ("affected", "unrelated"), contexts, (0, 20_000), evidence
+                )
+            ]
+            tactical = [
+                derive_round_tactics(
+                    context,
+                    [observation],
+                    live_start_ms=offset + 1_000,
+                    end_ms=offset + 9_000,
+                )
+                for context, observation, offset in zip(
+                    contexts, observations, (0, 20_000)
+                )
+            ]
+            claims = derive_tactical_claims(
+                observations, contexts, meta_window_id=meta_window_id
+            )
+            dossier = build_dossier(
+                target_team="Fnatic",
+                meta_window_id=meta_window_id,
+                rounds=tactical,
+                claims=claims,
+                recommendations=rank_counterplay(claims),
+                official_maps=("Ascent", "Haven"),
+            ).to_dict()
+
+            for game_id, round_id, interval_id, observation, tactical_round in zip(
+                game_ids, round_ids, interval_ids, observations, tactical
+            ):
+                payloads = {
+                    "canonical_game_state": {
+                        "map_game_id": game_id,
+                        "rounds": [{"id": round_id}],
+                        "state_intervals": [{"id": interval_id}],
+                    },
+                    "deep_observations": [observation.to_dict()],
+                    "tactical_claims": [tactical_round.to_dict()],
+                    "dossier": dossier,
+                }
+                for stage_key, payload in payloads.items():
+                    service.runner.run_stage(
+                        job_key=f"map-game:{game_id}",
+                        stage_key=stage_key,
+                        idempotency_key=f"fixture:{game_id}:{stage_key}",
+                        map_game_id=game_id,
+                        operation=lambda value=payload: artifacts.put_bytes(
+                            json.dumps(value, sort_keys=True).encode(),
+                            "application/json",
+                        ),
+                    )
+            aggregate = artifacts.put_bytes(
+                json.dumps(dossier, sort_keys=True).encode(),
+                "application/vnd.wayfinder.dossier+json",
+            )
+            service.runner.run_stage(
+                job_key="fixture:aggregate",
+                stage_key="dossier",
+                idempotency_key="fixture:aggregate:dossier",
+                input_json={
+                    "target_team": "Fnatic",
+                    "meta_window_id": meta_window_id,
+                    "map_game_ids": game_ids,
+                },
+                operation=lambda: aggregate,
+            )
+            with store.session() as session:
+                unrelated_before = {
+                    row.stage_key: row.id
+                    for row in session.scalars(
+                        select(StageRun).where(StageRun.map_game_id == game_ids[1])
+                    )
+                }
+
+            service.apply_correction(
+                correction_kind="live_replay",
+                map_game_id=game_ids[0],
+                target_id=interval_ids[0],
+                replacement={"broadcast_state": "replay"},
+                reason="Reviewed replay interval.",
+                author="analyst@example.com",
+            )
+            corrected = service.dossier(
+                target_team="Fnatic", meta_window_id=meta_window_id
+            )
+            encoded = json.dumps(corrected)
+            self.assertNotIn("affected-pressure", encoded)
+            self.assertIn("unrelated-pressure", encoded)
+            self.assertTrue(ReviewService(store).readiness(game_ids[0]).ready)
+            with store.session() as session:
+                self.assertEqual(
+                    session.get(StateInterval, interval_ids[0]).broadcast_state,
+                    "live_observer_feed",
+                )
+                unrelated_after = {
+                    row.stage_key: row.id
+                    for row in session.scalars(
+                        select(StageRun).where(StageRun.map_game_id == game_ids[1])
+                    )
+                }
+            self.assertEqual(unrelated_after, unrelated_before)
+
+            service.apply_correction(
+                correction_kind="live_replay",
+                map_game_id=game_ids[1],
+                target_id=interval_ids[1],
+                replacement={"broadcast_state": "replay"},
+                reason="Second reviewed replay interval.",
+                author="analyst@example.com",
+            )
+            sequential = service.dossier(
+                target_team="Fnatic", meta_window_id=meta_window_id
+            )
+            self.assertEqual(
+                set(sequential["effective_ground_truth"]),
+                {str(game_ids[0]), str(game_ids[1])},
+            )
+            self.assertTrue(
+                all(
+                    row["broadcast_state"] == "replay"
+                    for value in sequential["effective_ground_truth"].values()
+                    for row in value["state_intervals"]
+                )
+            )
+            store.close()
+
     def test_one_replay_correction_stales_only_its_map_game_and_claims(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -47,6 +272,17 @@ class SelectiveInvalidationTests(unittest.TestCase):
                                 "message": "Replay boundary is unresolved.",
                                 "start_ms": 20_000,
                                 "end_ms": 22_000,
+                                "correction_kind": "live_replay",
+                                "target_id": 0,
+                                "competing_facts": [
+                                    {
+                                        "correction_kind": "live_replay",
+                                        "target_id": 0,
+                                        "replacement": {
+                                            "broadcast_state": "live_observer_feed"
+                                        },
+                                    }
+                                ],
                             }
                         ]
                     },
@@ -109,6 +345,14 @@ class SelectiveInvalidationTests(unittest.TestCase):
                 )
                 session.flush()
                 affected_id, unrelated_id, replay_id = affected.id, unrelated.id, replay.id
+                metadata = json.loads(json.dumps(affected.metadata_json))
+                ambiguity = metadata["critical_ambiguities"][0]
+                ambiguity["target_id"] = replay_id
+                ambiguity["competing_facts"][0]["target_id"] = replay_id
+                affected.metadata_json = {
+                    **metadata,
+                    "critical_ambiguities": [ambiguity],
+                }
                 affected_inference_id = affected_inference.id
                 affected_recommendation_id = affected_recommendation.id
                 unrelated_inference_id = unrelated_inference.id
@@ -129,6 +373,8 @@ class SelectiveInvalidationTests(unittest.TestCase):
             self.assertFalse(service.readiness(affected_id).ready)
             self.assertTrue(service.readiness(unrelated_id).ready)
             item = service.review_items(map_game_id=affected_id)[0]
+            self.assertEqual(item.target_id, replay_id, item.to_dict())
+            self.assertEqual(item.correction_kind, "live_replay", item.to_dict())
             service.apply_correction(
                 correction_kind="live_replay",
                 map_game_id=affected_id,

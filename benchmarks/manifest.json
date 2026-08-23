@@ -13,14 +13,14 @@
       "kind": "single_map",
       "source_env": "WAYFINDER_BENCH_SINGLE_MAP",
       "target_team": "Fnatic",
-      "meta_window_id": "benchmark-single-map"
+      "meta_window_env": "WAYFINDER_BENCH_META_WINDOW"
     },
     {
       "id": "representative-nine-hour-broadcast",
       "kind": "long_broadcast",
       "source_env": "WAYFINDER_BENCH_LONG_BROADCAST",
       "target_team": "Fnatic",
-      "meta_window_id": "benchmark-long-broadcast"
+      "meta_window_env": "WAYFINDER_BENCH_META_WINDOW"
     }
   ]
 }

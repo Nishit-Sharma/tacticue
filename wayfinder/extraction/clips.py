@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
-from ..artifacts import ArtifactReference, ArtifactStore
+from ..artifacts import ArtifactReference, ArtifactStore, file_sha256
 from .contract import ContractError
 
 
@@ -98,7 +98,7 @@ def regenerate_clip(
     source = Path(source_path).resolve()
     if not source.is_file():
         raise FileNotFoundError(source)
-    if _file_sha256(source) != spec.source_sha256:
+    if file_sha256(source) != spec.source_sha256:
         raise ContractError("clip source content does not match the recorded fingerprint")
 
     duration_seconds = (spec.end_ms - spec.start_ms) / 1_000
@@ -128,11 +128,3 @@ def regenerate_clip(
         if not output.is_file():
             raise RuntimeError("ffmpeg completed without producing a clip")
         return store.put_file(output, "video/x-matroska")
-
-
-def _file_sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        while chunk := stream.read(1024 * 1024):
-            digest.update(chunk)
-    return digest.hexdigest()

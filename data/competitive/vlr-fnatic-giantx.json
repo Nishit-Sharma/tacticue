@@ -1,0 +1,27 @@
+{
+  "capture": {
+    "provider": "vlr",
+    "upstream_lineage": "Riot API via VLR",
+    "source_url": "https://www.vlr.gg/recorded-fixture/fnatic-giantx",
+    "retrieved_at": "2025-07-20T18:30:00Z",
+    "schema_version": "recorded-v1"
+  },
+  "match": {
+    "id": "vlr-9001",
+    "series_key": "vct-emea-2025-stage2-fnatic-giantx",
+    "best_of": 3,
+    "event": {
+      "name": "VCT EMEA 2025 Stage 2",
+      "patch": {"id": "vct-emea-stage2-patch-a", "name": "Stage 2 patch A", "start": "2025-07-15T00:00:00Z", "end": "2025-08-20T00:00:00Z"},
+      "phase": {"id": "vct-emea-2025-stage2-groups", "name": "Stage 2 Groups", "start": "2025-07-16T00:00:00Z", "end": "2025-08-18T00:00:00Z"}
+    },
+    "teams": [
+      {"id": "vlr-fnc", "team_key": "fnatic", "name": "FNATIC", "players": [{"handle": "Boaster"}, {"handle": "crashies"}, {"handle": "kaajak"}, {"handle": "Alfajer"}, {"handle": "Milan"}]},
+      {"id": "vlr-gx", "team_key": "giantx", "name": "GIANTX", "players": [{"handle": "Cloud"}, {"handle": "westside"}, {"handle": "ara"}, {"handle": "Flickless"}, {"handle": "GRUBINHO"}]}
+    ],
+    "maps": [
+      {"ordinal": 1, "map": "Ascent", "score": {"fnatic": 13, "giantx": 9}, "compositions": {"fnatic": {"Boaster": "Omen"}, "giantx": {"Cloud": "Omen"}}}
+    ],
+    "vetoes": [{"order": 1, "team": "fnatic", "action": "ban", "map": "Lotus"}]
+  }
+}

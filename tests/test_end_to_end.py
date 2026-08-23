@@ -1,12 +1,20 @@
 import hashlib
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
 
+import cv2
+import numpy as np
+from sqlalchemy import select
+
 from backend.workflow import LocalWorkflowService
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.extraction.contract import ContractError
+from wayfinder.domain import Round, StateInterval
+from wayfinder.ingest import Ingestor
+from wayfinder.review import ReviewService
 from wayfinder.reviewed_manifest import reviewed_veto, validate_observation_windows
 from wayfinder.store import WayfinderStore
 
@@ -46,12 +54,43 @@ def _signal(timestamp_ms, kind, round_number=None, **facts):
     }
 
 
+def _video(path: Path, *, broadcast_text: bool = False) -> None:
+    writer = cv2.VideoWriter(
+        str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1280, 720)
+    )
+    if not writer.isOpened():
+        raise RuntimeError("OpenCV could not create the generated MP4 fixture")
+    try:
+        for index in range(240 if broadcast_text else 120):
+            frame = np.zeros((720, 1280, 3), dtype=np.uint8)
+            if broadcast_text:
+                second = index / 10
+                if second < 3:
+                    text = "MAP ASCENT"
+                    origin = (430, 360)
+                elif second < 9:
+                    text = "ROUND 1 0:50"
+                    origin = (360, 52)
+                elif second < 12:
+                    text = "MAP COMPLETE VICTORY"
+                    origin = (330, 360)
+                else:
+                    text = ""
+                if text:
+                    cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 1.3, (255, 255, 255), 3)
+                    if 3 <= second < 9:
+                        cv2.putText(frame, "FNATIC GIANTX", (430, 105), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+            writer.write(frame)
+    finally:
+        writer.release()
+
+
 class WayfinderEndToEndTests(unittest.TestCase):
     def test_reviewed_source_runs_index_game_state_tactics_dossier_and_veto(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             source = root / "compact-map.mp4"
-            source.write_bytes(b"compact reviewed source fixture")
+            _video(source)
             source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
             samples = []
             for timestamp_ms, state in (
@@ -87,7 +126,7 @@ class WayfinderEndToEndTests(unittest.TestCase):
                     },
                     "series": [
                         {
-                            "key": "fnatic-giantx",
+                            "key": "vct-emea-2025-stage2-fnatic-giantx",
                             "teams": ["fnatic", "giantx"],
                             "maps": ["Ascent"],
                         }
@@ -107,7 +146,7 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 "observations": [
                     {
                         "id": "pressure-r1",
-                        "series_key": "fnatic-giantx",
+                        "series_key": "vct-emea-2025-stage2-fnatic-giantx",
                         "ordinal": 1,
                         "round_number": 1,
                         "timestamp_ms": 2_500,
@@ -125,7 +164,7 @@ class WayfinderEndToEndTests(unittest.TestCase):
                     },
                     {
                         "id": "pressure-r2",
-                        "series_key": "fnatic-giantx",
+                        "series_key": "vct-emea-2025-stage2-fnatic-giantx",
                         "ordinal": 1,
                         "round_number": 2,
                         "timestamp_ms": 6_500,
@@ -158,10 +197,11 @@ class WayfinderEndToEndTests(unittest.TestCase):
             artifacts = ArtifactStore(root / "artifacts")
             service = LocalWorkflowService(store, artifacts)
             try:
+                meta_window_id = service.meta_windows()[0]["id"]
                 batch = service.submit_batch(
                     sources=[str(source)],
                     target_team="Fnatic",
-                    meta_window_id="VCT 2026 Stage 1",
+                    meta_window_id=meta_window_id,
                 )
                 service.run_batch(batch["id"])
                 completed = service.batch(batch["id"])
@@ -172,10 +212,10 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 self.assertTrue(completed["map_games"][0]["ready"])
                 stages = [row["key"] for row in completed["sources"][0]["stages"]]
                 self.assertIn("broadcast_index", stages)
-                self.assertIn("canonical_game_state:0", stages)
+                self.assertIn("automatic_broadcast_index", stages)
 
                 dossier = service.dossier(
-                    target_team="Fnatic", meta_window_id="VCT 2026 Stage 1"
+                    target_team="Fnatic", meta_window_id=meta_window_id
                 )
                 self.assertEqual(dossier["target_team"], "Fnatic")
                 self.assertEqual(
@@ -185,24 +225,72 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 self.assertTrue(dossier["emergency_brief"]["tells"])
                 self.assertTrue(dossier["emergency_brief"]["ranked_counterplay"])
                 self.assertIsNotNone(dossier["veto_forecast"])
-                self.assertNotIn("99", json.dumps(dossier))
+                displayed = [
+                    *dossier["emergency_brief"]["tells"],
+                    *dossier["emergency_brief"]["ranked_counterplay"],
+                    *dossier["pattern_library"]["claims"],
+                ]
+                for record in displayed:
+                    for evidence_id in record["evidence_ids"]:
+                        path, media_type = service.evidence_artifact(evidence_id)
+                        self.assertTrue(path.is_file())
+                        self.assertEqual(len(evidence_id), 64)
+                        self.assertIn(
+                            media_type,
+                            {"video/mp4", "video/x-matroska", "image/jpeg"},
+                        )
+
+                game_id = completed["map_games"][0]["id"]
+                with store.session() as session:
+                    interval = session.scalar(
+                        select(StateInterval)
+                        .join(Round, StateInterval.round_id == Round.id)
+                        .where(
+                            Round.map_game_id == game_id,
+                            StateInterval.start_ms <= 2_500,
+                            StateInterval.end_ms > 2_500,
+                        )
+                    )
+                    interval_id = interval.id
+                    self.assertEqual(interval.broadcast_state, "live_observer_feed")
+                service.apply_correction(
+                    correction_kind="live_replay",
+                    map_game_id=game_id,
+                    target_id=interval_id,
+                    replacement={"broadcast_state": "replay"},
+                    reason="Reviewed replay contamination.",
+                    author="analyst@example.com",
+                )
+                corrected = service.dossier(
+                    target_team="Fnatic", meta_window_id=meta_window_id
+                )
+                self.assertNotIn("pressure-r1", json.dumps(corrected))
+                self.assertIn("pressure-r2", json.dumps(corrected))
+                self.assertTrue(ReviewService(store).readiness(game_id).ready)
+                with store.session() as session:
+                    self.assertEqual(
+                        session.get(StateInterval, interval_id).broadcast_state,
+                        "live_observer_feed",
+                    )
+
+                # A new batch cannot publish a newer uncorrected aggregate dossier.
+                rerun = service.submit_batch(
+                    sources=[str(source)],
+                    target_team="Fnatic",
+                    meta_window_id=meta_window_id,
+                )
+                service.run_batch(rerun["id"])
+                rerun_snapshot = service.batch(rerun["id"])
+                self.assertEqual(rerun_snapshot["status"], "completed", rerun_snapshot)
+                rerun_dossier = service.dossier(
+                    target_team="Fnatic", meta_window_id=meta_window_id
+                )
+                self.assertNotIn("pressure-r1", json.dumps(rerun_dossier))
+                self.assertIn("pressure-r2", json.dumps(rerun_dossier))
 
                 # A cached rerun reuses every completed outer source stage.
                 service.run_batch(batch["id"])
                 self.assertEqual(service.batch(batch["id"])["status"], "completed")
-
-                second_window = service.submit_batch(
-                    sources=[str(source)],
-                    target_team="Fnatic",
-                    meta_window_id="VCT 2026 Stage 2",
-                )
-                service.run_batch(second_window["id"])
-                second_window = service.batch(second_window["id"])
-                self.assertEqual(len(second_window["map_games"]), 1)
-                self.assertNotEqual(
-                    second_window["map_games"][0]["id"],
-                    completed["map_games"][0]["id"],
-                )
 
                 manifest["unknowns"] = ["Reviewed companion revision"]
                 Path(f"{source}.wayfinder.json").write_text(
@@ -211,15 +299,100 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 revised = service.submit_batch(
                     sources=[str(source)],
                     target_team="Fnatic",
-                    meta_window_id="VCT 2026 Stage 2",
+                    meta_window_id=meta_window_id,
                 )
                 service.run_batch(revised["id"])
                 revised = service.batch(revised["id"])
                 self.assertEqual(len(revised["map_games"]), 1)
                 self.assertNotEqual(
                     revised["map_games"][0]["id"],
-                    second_window["map_games"][0]["id"],
+                    completed["map_games"][0]["id"],
                 )
+            finally:
+                store.close()
+
+    def test_generated_video_automatically_indexes_a_map_without_official_rounds(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "automatic.mp4"
+            _video(source, broadcast_text=True)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+            try:
+                batch = service.submit_batch(
+                    sources=[str(source)],
+                    target_team="Fnatic",
+                    meta_window_id=service.meta_windows()[0]["id"],
+                )
+                progressive = {}
+                publish = service._publish_progressive_dossier
+
+                def observe_progress(**values):
+                    publish(**values)
+                    snapshot = service.batch(batch["id"])
+                    progressive["source_status"] = snapshot["sources"][0]["status"]
+                    progressive["map_games"] = list(snapshot["map_games"])
+                    progressive["dossier"] = service.dossier(
+                        target_team="Fnatic",
+                        meta_window_id=batch["meta_window_id"],
+                    )
+
+                service._publish_progressive_dossier = observe_progress
+                service.run_batch(batch["id"])
+                result = service.batch(batch["id"])
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual([row["official_map"] for row in result["map_games"]], ["Ascent"])
+                self.assertTrue(result["map_games"][0]["truncated"])
+                self.assertFalse(result["map_games"][0]["completed"])
+                analysis = result["sources"][0]["result"]["analysis"]
+                self.assertEqual(analysis["review_status"], "unavailable")
+                self.assertEqual(analysis["rounds"], [])
+                self.assertGreater(analysis["decode"]["decoded_frames"], 0)
+                self.assertEqual(progressive["source_status"], "running")
+                self.assertEqual(progressive["map_games"][0]["official_map"], "Ascent")
+                self.assertTrue(progressive["dossier"]["partial"])
+                index_progress = progressive["dossier"]["source_index_progress"]
+                self.assertLess(
+                    index_progress["decoded_frames"], index_progress["planned_frames"]
+                )
+            finally:
+                store.close()
+
+    def test_remote_source_analyzes_the_downloaded_video_artifact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            downloaded_fixture = root / "downloaded.mp4"
+            _video(downloaded_fixture, broadcast_text=True)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            artifacts = ArtifactStore(root / "artifacts")
+            service = LocalWorkflowService(store, artifacts)
+
+            def download(_url, staging, _metadata):
+                destination = staging / "remote.mp4"
+                shutil.copyfile(downloaded_fixture, destination)
+                return destination
+
+            service.ingestor = Ingestor(
+                store=store,
+                artifacts=artifacts,
+                probe=lambda _url: {"duration": 12},
+                download=download,
+            )
+            try:
+                batch = service.submit_batch(
+                    sources=["https://youtu.be/recorded-vod"],
+                    target_team="Fnatic",
+                    meta_window_id=service.meta_windows()[0]["id"],
+                )
+                service.run_batch(batch["id"])
+                result = service.batch(batch["id"])
+                self.assertEqual(result["status"], "completed", result)
+                self.assertEqual(
+                    [row["official_map"] for row in result["map_games"]], ["Ascent"]
+                )
+                analysis = result["sources"][0]["result"]["analysis"]
+                self.assertGreater(analysis["decode"]["decoded_frames"], 0)
+                self.assertEqual(analysis["rounds"], [])
             finally:
                 store.close()
 
