@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import hashlib
 import importlib
 import json
 import math
@@ -10,6 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence, Tuple
 
+from ..artifacts import file_sha256
 from ..extraction.contract import ContractError, Detection, Frame, RawDetection, RawModelOutput, Tensor
 from ..extraction.models import ModelManifest, postprocess_detections
 
@@ -27,14 +27,6 @@ class NvidiaError(ContractError):
 
 class NvidiaHardwareGate(NvidiaError):
     """The NVIDIA-only verification gate cannot run on this host."""
-
-
-def _sha256(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -115,7 +107,7 @@ class NvidiaArtifact:
             or artifact.output_names != expected_outputs
         ):
             raise NvidiaError("ONNX artifact does not match the reviewed checkpoint manifest")
-        if _sha256(onnx_path) != artifact.onnx_sha256:
+        if file_sha256(onnx_path) != artifact.onnx_sha256:
             raise NvidiaError("ONNX artifact hash does not match its manifest")
         return artifact
 
@@ -547,7 +539,7 @@ def export_reviewed_onnx(
         manifest.model_id,
         manifest.model_version,
         manifest.checkpoint_sha256,
-        _sha256(output),
+        file_sha256(output),
         opset,
         manifest.input.name,
         output_names,

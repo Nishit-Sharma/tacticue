@@ -39,7 +39,7 @@ That one command starts FastAPI and Next.js. SQLite and the artifact directory a
 created on demand; Postgres, Redis, Celery, Docker, accounts, and cloud services are
 not part of the local runtime.
 
-Open [http://localhost:3000/upload](http://localhost:3000/upload). Add one local path or supported YouTube/Twitch URL per line, then enter the Target Team and one exact Meta Window. The page reports every source/stage independently and exposes associated Map Games without waiting for the rest of the batch.
+Open [http://localhost:3000/upload](http://localhost:3000/upload). Add one local path or supported YouTube/Twitch URL per line, choose the Target Team and one exact Meta Window recorded from the checked-in VLR and rib.gg provider snapshots, then submit. The page reports every source/stage independently and exposes associated Map Games without waiting for the rest of a long broadcast. Free text is not accepted as proof of an exact Patch Window x Competition Phase.
 
 Local data defaults to:
 
@@ -48,18 +48,30 @@ Local data defaults to:
 
 Override those paths with `WAYFINDER_DB_PATH` and `WAYFINDER_ARTIFACTS_PATH`.
 
-### Reviewed signal companions
+### Automatic indexing and reviewed overrides
 
-The current detector checkpoints remain untrusted unless their reviewed manifests are
-supplied. A local source may therefore have a compact human-reviewed companion at
+Every source is automatically decoded from its acquired local artifact, including
+downloaded YouTube/Twitch sources. The selective VideoToolbox/OpenCV path samples the
+broadcast, emits conservative scoreboard/replay/slate candidates, temporally smooths
+them, and progressively indexes target Map Games. Insufficient or conflicting frame
+signals stay unknown and cannot create official Rounds.
+
+Named agents, utility, and official Round boundaries still require reviewed facts. A
+local source may provide a compact human-reviewed override/test adapter at
 `<source-path>.wayfinder.json`. The companion must use contract `1.0`, say
 `"review_status": "reviewed"`, and contain the exact SHA-256 of the source. It can
 carry sampled broadcast/HUD signals, official Round signals, reviewed Observations,
 and reviewed veto inputs. Wayfinder validates the whole companion before persisting
-it, then runs the normal Indexer, canonical Game State, tactics, dossier, and veto
-paths. A missing companion never fabricates facts: the source finishes with explicit
-unknowns. [The deterministic end-to-end test](tests/test_end_to_end.py) is the compact
-contract example.
+it, then runs the same Indexer, canonical Game State, tactics, dossier, and veto paths.
+The override does not replace automatic source indexing. A missing override never
+fabricates facts: automatic Map Game indexing can complete while unsupported details
+remain explicit unknowns. [The deterministic end-to-end test](tests/test_end_to_end.py)
+is the compact contract example.
+
+Confirmed claims and recommendations only display when every evidence identifier
+resolves to a persisted, content-addressed frame or clip regenerated from the hashed
+source. Arbitrary companion strings and original source files are never served as
+claim evidence.
 
 ## Analyst workflow
 
@@ -74,6 +86,7 @@ The Round explorer uses live stage intervals only. Replay and replay-transition 
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/health` | Check local SQLite connectivity and execution mode. |
+| `GET` | `/workflow/meta-windows` | List exact recorded Patch Window x Competition Phase choices and roster revisions. |
 | `POST` | `/workflow/batches` | Submit `sources`, `target_team`, and `meta_window_id`; returns a batch immediately. |
 | `GET` | `/workflow/batches/{batch_id}` | Read per-source/stage progress and progressively available Map Games. |
 | `GET` | `/workflow/review` | List unresolved ambiguity records and correction evidence. |
@@ -103,14 +116,16 @@ Release performance is measured separately:
 ```bash
 WAYFINDER_BENCH_SINGLE_MAP=/absolute/map.mp4 \
 WAYFINDER_BENCH_LONG_BROADCAST=/absolute/broadcast.mp4 \
+WAYFINDER_BENCH_META_WINDOW='exact-id-from-/workflow/meta-windows' \
 python tools/benchmark.py --output data/benchmark-report.json
 ```
 
 Both sources need hash-matched reviewed companions. The report checks the 30-minute
 first-map, 90-minute full-dossier, and 5x cached-rerun budgets. It records peak memory
-and temporary disk use. Without both representative sources on an actual M5 Pro the
-gate is `gated`, not passed; Core ML and NVIDIA hardware remain explicit external
-gates until measured.
+and temporary disk use. Without both representative sources, their reviewed inputs,
+an exact recorded Meta Window, real M5 Pro evidence, and a reviewed Core ML primary
+extraction run, the gate is `gated`, not passed. NVIDIA remains a separate explicit
+hardware gate.
 
 ## Tools
 

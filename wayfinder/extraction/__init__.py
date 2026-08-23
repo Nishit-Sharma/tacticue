@@ -25,6 +25,7 @@ from .decode import (
     DecodeResult,
     DecodeStats,
     decode_selective,
+    probe_duration_ms,
     videotoolbox_available,
 )
 from .hud import HUDSignal, TimerMode, annotate_hud_sequence
@@ -127,6 +128,7 @@ __all__ = [
     "add_trade_candidates",
     "annotate_hud_sequence",
     "decode_selective",
+    "probe_duration_ms",
     "evidence_clip",
     "derive_pressure_signals",
     "extract_broadcast_intervals",

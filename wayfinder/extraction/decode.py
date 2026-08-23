@@ -140,6 +140,34 @@ def videotoolbox_available() -> bool:
     return _videotoolbox_gate()[0]
 
 
+def probe_duration_ms(source: str | Path) -> int:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise ContractError("ffprobe is required to inspect video duration")
+    result = subprocess.run(
+        (
+            ffprobe,
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            str(source),
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        duration_ms = round(float(result.stdout.strip()) * 1_000)
+    except ValueError as error:
+        raise ContractError(result.stderr.strip() or "ffprobe returned no video duration") from error
+    if result.returncode or duration_ms < 1:
+        raise ContractError(result.stderr.strip() or "ffprobe returned an invalid video duration")
+    return duration_ms
+
+
 def _decode_opencv(
     source: str | Path,
     plan: DecodePlan,
@@ -290,7 +318,8 @@ def _decode_videotoolbox(
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise ContractError("ffmpeg is required for VideoToolbox decode")
-    selector = "+".join(f"eq(n\\,{index})" for index in indices)
+    first_index = indices[0]
+    selector = "+".join(f"eq(n\\,{index - first_index})" for index in indices)
     command = (
         ffmpeg,
         "-v",
@@ -299,6 +328,8 @@ def _decode_videotoolbox(
         "videotoolbox",
         "-hwaccel_output_format",
         "videotoolbox_vld",
+        "-ss",
+        f"{first_index / fps:.9f}",
         "-i",
         str(source),
         "-vf",
@@ -346,7 +377,7 @@ def _decode_videotoolbox(
         tuple(frames),
         DecodeStats(
             planned_frames=len(indices),
-            seeks=0,
+            seeks=int(first_index > 0),
             frames_read=len(frames),
             copies=len(frames),
             backend="ffmpeg-videotoolbox-corevideo",

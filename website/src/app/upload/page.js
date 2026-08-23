@@ -5,6 +5,13 @@ import React from "react";
 import { isWorkflowBatch } from "@/lib/schema";
 
 const TERMINAL = new Set(["completed", "partial", "failed"]);
+const STAGE_LABELS = {
+  source_probe: "Read source metadata",
+  source_acquire: "Acquire source locally",
+  reviewed_override_manifest: "Validate reviewed override",
+  automatic_broadcast_index: "Index decoded broadcast candidates",
+  broadcast_index: "Build canonical broadcast index",
+};
 
 function StatusBadge({ status }) {
   return <span className="status-badge" data-status={status}>{status}</span>;
@@ -30,7 +37,7 @@ function SourceProgress({ row }) {
             <li key={stage.key}>
               <span className="status-line">
                 <StatusBadge status={stage.status} />
-                <span>{stage.key === "source_probe" ? "Read source metadata" : "Acquire source"}</span>
+                <span>{STAGE_LABELS[stage.key] || stage.key.replaceAll("_", " ")}</span>
               </span>
               {stage.error ? <div className="alert" data-tone="error">{stage.error}</div> : null}
             </li>
@@ -46,12 +53,25 @@ export default function UploadPage() {
   const [sources, setSources] = React.useState("");
   const [targetTeam, setTargetTeam] = React.useState("");
   const [metaWindow, setMetaWindow] = React.useState("");
+  const [metaWindows, setMetaWindows] = React.useState([]);
   const [batch, setBatch] = React.useState(null);
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState("");
   const sourceRef = React.useRef(null);
   const teamRef = React.useRef(null);
   const windowRef = React.useRef(null);
+
+  React.useEffect(() => {
+    let cancelled = false;
+    fetch("/api/workflow/meta-windows", { cache: "no-store" })
+      .then(async (response) => {
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.detail || "Unable to load Meta Windows");
+        if (!cancelled) setMetaWindows(Array.isArray(payload.items) ? payload.items : []);
+      })
+      .catch((caught) => { if (!cancelled) setError(caught.message); });
+    return () => { cancelled = true; };
+  }, []);
 
   React.useEffect(() => {
     if (!batch?.id || TERMINAL.has(batch.status)) return undefined;
@@ -90,7 +110,7 @@ export default function UploadPage() {
       return;
     }
     if (!metaWindow.trim()) {
-      setError("Enter one exact Meta Window.");
+      setError("Select one exact recorded Meta Window.");
       windowRef.current?.focus();
       return;
     }
@@ -176,18 +196,23 @@ export default function UploadPage() {
               </label>
               <label className="field" htmlFor="meta-window">
                 <span className="field-label">Meta Window</span>
-                <input
+                <select
                   ref={windowRef}
                   id="meta-window"
                   name="meta_window_id"
                   className="input"
                   value={metaWindow}
                   onChange={(event) => setMetaWindow(event.target.value)}
-                  placeholder="VCT 2026 Stage 1 playoffs"
-                  autoComplete="off"
                   aria-invalid={Boolean(error) && !metaWindow.trim()}
                   aria-describedby="form-error"
-                />
+                >
+                  <option value="">Select a recorded Patch Window × Competition Phase</option>
+                  {metaWindows.map((row) => (
+                    <option key={row.id} value={row.id}>
+                      {row.patch_window_id} × {row.competition_phase_id}
+                    </option>
+                  ))}
+                </select>
               </label>
               <div id="form-error" role={error ? "alert" : undefined} className={error ? "alert" : undefined} data-tone="error">
                 {error}

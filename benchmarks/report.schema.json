@@ -31,7 +31,22 @@
       }
     },
     "synthetic_index": { "type": "object" },
-    "external_gates": { "type": "object" }
+    "external_gates": {
+      "type": "object",
+      "required": ["coreml_primary", "nvidia"],
+      "properties": {
+        "coreml_primary": {
+          "type": "object",
+          "required": ["status", "reason"],
+          "properties": {"status": {"enum": ["passed", "failed", "gated"]}, "reason": {"type": "string"}}
+        },
+        "nvidia": {
+          "type": "object",
+          "required": ["status", "reason"],
+          "properties": {"status": {"enum": ["passed", "failed", "gated"]}, "reason": {"type": "string"}}
+        }
+      }
+    }
   },
   "additionalProperties": true
 }

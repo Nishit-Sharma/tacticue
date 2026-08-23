@@ -10,30 +10,7 @@ from sqlalchemy import select
 from .domain import GroundTruthCorrection, MapGame, Round, Series, StageRun, StateInterval
 from .pipeline import downstream_stages_for_correction, recompute_keys
 from .store import WayfinderStore
-
-
-_TARGETS = {
-    "interval": "state_intervals",
-    "live_replay": "state_intervals",
-    "identity": "map_games",
-    "map_revision": "map_games",
-    "score": "rounds",
-    "round": "rounds",
-    "side": "rounds",
-}
-_FIELDS = {
-    "interval": frozenset({"start_ms", "end_ms"}),
-    "live_replay": frozenset({"broadcast_state"}),
-    "identity": frozenset(
-        {"target_team", "opponent", "target_broadcast_slot", "opponent_broadcast_slot"}
-    ),
-    "map_revision": frozenset({"official_map", "map_revision"}),
-    "score": frozenset({"score_before", "score_after", "winner"}),
-    "round": frozenset(
-        {"number", "setup_start_ms", "live_start_ms", "resolution_ms", "winner"}
-    ),
-    "side": frozenset({"side"}),
-}
+from .corrections import correction_policy
 
 
 @dataclass(frozen=True)
@@ -143,9 +120,7 @@ class ReviewService:
         review_item_key: str | None = None,
         supersedes_id: int | None = None,
     ) -> GroundTruthCorrection:
-        target_type = _TARGETS.get(correction_kind)
-        if target_type is None:
-            raise ValueError(f"unsupported correction kind: {correction_kind}")
+        target_type = correction_policy(correction_kind).target_type
         if not reason.strip() or not author.strip():
             raise ValueError("correction reason and author are required")
         replacement_json = dict(replacement)
@@ -341,8 +316,8 @@ def _matches_review_fact(
 ) -> bool:
     if not item.competing_facts:
         return (
-            item.correction_kind in (None, correction_kind)
-            and item.target_id in (None, target_id)
+            item.correction_kind == correction_kind
+            and item.target_id == target_id
         )
     for fact in item.competing_facts:
         fact_replacement = fact.get("replacement")
@@ -386,7 +361,7 @@ def _validate_scope(session: Any, game: MapGame, target_type: str, target: Any) 
 def _validate_replacement(correction_kind: str, replacement: Mapping[str, Any]) -> None:
     if not replacement:
         raise ValueError("correction replacement cannot be empty")
-    unknown = set(replacement) - _FIELDS[correction_kind]
+    unknown = set(replacement) - correction_policy(correction_kind).fields
     if unknown:
         raise ValueError(f"unsupported {correction_kind} fields: {', '.join(sorted(unknown))}")
 

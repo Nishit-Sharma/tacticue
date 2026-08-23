@@ -9,6 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence, Tuple
 
+from ..artifacts import file_sha256, update_file_sha256
 from ..extraction.contract import ContractError, Detection, Frame, RawDetection, RawModelOutput, Tensor, TensorSpec
 from ..extraction.models import ModelManifest, UntrustedCheckpointError, postprocess_model_output
 from .report import peak_rss_bytes
@@ -298,19 +299,14 @@ def _rows(value: object, *, width: int) -> list[list[object]]:
 def coreml_artifact_sha256(artifact: Path) -> str:
     digest = hashlib.sha256()
     if artifact.is_file():
-        with artifact.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
-        return digest.hexdigest()
+        return file_sha256(artifact)
     if not artifact.is_dir():
         raise UntrustedCheckpointError(f"Core ML artifact is missing: {artifact}")
     for child in sorted(path for path in artifact.rglob("*") if path.is_file()):
         if child.is_symlink():
             raise UntrustedCheckpointError("Core ML artifacts may not contain symlinks")
         digest.update(child.relative_to(artifact).as_posix().encode("utf-8"))
-        with child.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-                digest.update(chunk)
+        update_file_sha256(digest, child)
     return digest.hexdigest()
 
 
