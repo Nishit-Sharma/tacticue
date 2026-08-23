@@ -6,6 +6,8 @@ ffprobe.exe
 !/data/maps/**
 !/data/competitive/
 !/data/competitive/**
+!/data/vision/
+!/data/vision/**
 __pycache__/
 *.py[cod]
 .pytest_cache/

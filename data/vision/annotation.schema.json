@@ -1,0 +1,86 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "wayfinder.vision.annotation.1.0",
+  "title": "Wayfinder visual annotation row",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "source_sha256",
+    "broadcast_id",
+    "series_id",
+    "package_id",
+    "split",
+    "layout_id",
+    "layout_version",
+    "region",
+    "crop_sha256",
+    "coverage",
+    "review_status",
+    "derivation_version"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "source_sha256": { "$ref": "#/$defs/sha256" },
+    "broadcast_id": { "$ref": "#/$defs/nonEmpty" },
+    "series_id": { "$ref": "#/$defs/nonEmpty" },
+    "package_id": { "$ref": "#/$defs/nonEmpty" },
+    "split": { "enum": ["train", "validation", "test"] },
+    "layout_id": { "$ref": "#/$defs/nonEmpty" },
+    "layout_version": { "$ref": "#/$defs/nonEmpty" },
+    "region": { "$ref": "#/$defs/nonEmpty" },
+    "slot": { "type": ["integer", "null"], "minimum": 0, "maximum": 9 },
+    "timestamp_ms": { "type": ["integer", "null"], "minimum": 0 },
+    "start_ms": { "type": ["integer", "null"], "minimum": 0 },
+    "end_ms": { "type": ["integer", "null"], "minimum": 1 },
+    "crop_sha256": { "$ref": "#/$defs/sha256" },
+    "raw_label": { "$ref": "#/$defs/nullableNonEmpty" },
+    "coverage": {
+      "enum": ["visible", "hidden", "replay", "non_live", "unknown_layout", "unreadable"]
+    },
+    "player": { "$ref": "#/$defs/nullableNonEmpty" },
+    "team_role": { "enum": ["target_team", "opponent", "unknown"] },
+    "agent": { "$ref": "#/$defs/nullableNonEmpty" },
+    "ability": { "$ref": "#/$defs/nullableNonEmpty" },
+    "review_status": { "enum": ["unreviewed", "reviewed", "rejected"] },
+    "reviewer": { "$ref": "#/$defs/nullableNonEmpty" },
+    "derivation_version": { "$ref": "#/$defs/nonEmpty" }
+  },
+  "oneOf": [
+    {
+      "required": ["timestamp_ms"],
+      "properties": {
+        "timestamp_ms": { "type": "integer", "minimum": 0 },
+        "start_ms": { "type": "null" },
+        "end_ms": { "type": "null" }
+      }
+    },
+    {
+      "required": ["start_ms", "end_ms"],
+      "properties": {
+        "timestamp_ms": { "type": "null" },
+        "start_ms": { "type": "integer", "minimum": 0 },
+        "end_ms": { "type": "integer", "minimum": 1 }
+      }
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "required": ["review_status"],
+        "properties": { "review_status": { "const": "reviewed" } }
+      },
+      "then": {
+        "required": ["reviewer"],
+        "properties": { "reviewer": { "$ref": "#/$defs/nonEmpty" } }
+      }
+    }
+  ],
+  "$defs": {
+    "nonEmpty": { "type": "string", "minLength": 1 },
+    "nullableNonEmpty": {
+      "anyOf": [{ "$ref": "#/$defs/nonEmpty" }, { "type": "null" }]
+    },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}
