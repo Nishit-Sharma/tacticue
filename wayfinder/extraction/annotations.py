@@ -48,6 +48,7 @@ class AnnotationRow:
     team_role: TeamRole = TeamRole.UNKNOWN
     agent: str | None = None
     ability: str | None = None
+    round_id: str | None = None
     reviewer: str | None = None
     schema_version: str = ANNOTATION_SCHEMA_VERSION
 
@@ -110,6 +111,7 @@ class AnnotationRow:
             ("player", self.player),
             ("agent", self.agent),
             ("ability", self.ability),
+            ("round_id", self.round_id),
             ("reviewer", self.reviewer),
         ):
             if value is not None and (not isinstance(value, str) or not value.strip()):
@@ -196,6 +198,7 @@ def _sort_key(row: AnnotationRow) -> tuple[object, ...]:
         timestamp,
         row.region,
         -1 if row.slot is None else row.slot,
+        row.round_id or "",
         row.crop_sha256,
     )
 

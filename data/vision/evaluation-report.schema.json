@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "wayfinder.vision.evaluation-report.1.0",
+  "title": "Wayfinder reviewed vision evaluation report",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "status",
+    "baseline",
+    "split",
+    "truth_count",
+    "prediction_count",
+    "sampling_interval_ms",
+    "coverage",
+    "capabilities",
+    "capability_flags",
+    "critical_errors",
+    "timing",
+    "review_burden",
+    "parity"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "status": { "enum": ["passed", "failed", "gated"] },
+    "baseline": { "type": "object" },
+    "split": { "enum": ["train", "validation", "test"] },
+    "truth_count": { "type": "integer", "minimum": 1 },
+    "prediction_count": { "type": "integer", "minimum": 0 },
+    "sampling_interval_ms": { "type": "integer", "minimum": 1 },
+    "coverage": { "type": "object" },
+    "capabilities": { "type": "object" },
+    "capability_flags": { "type": "object" },
+    "critical_errors": { "type": "object" },
+    "timing": { "type": "object" },
+    "review_burden": { "type": "object" },
+    "parity": { "type": "object" }
+  }
+}

@@ -1,0 +1,79 @@
+{
+  "schema_version": "1.0",
+  "broadcast_id": "vlr-511554-game-226457-five-minute",
+  "series_id": "vlr-511554",
+  "package_id": "vct-emea-2025-stage2",
+  "split": "train",
+  "layout_id": "vct-emea-2025-stage2-mapfeed-1080p",
+  "hard_negative_requirements": [
+    "full_scoreboard",
+    "round_transition",
+    "replay",
+    "hidden_hud_desk",
+    "replay_transition",
+    "timeout",
+    "compression_artifact"
+  ],
+  "samples": [
+    {
+      "timestamp_ms": 0,
+      "coverage": "non_live",
+      "reason": "full_scoreboard",
+      "regions": ["side_rail", "killfeed", "objective"]
+    },
+    {
+      "timestamp_ms": 30000,
+      "coverage": "visible",
+      "reason": "live_candidate",
+      "regions": ["side_rail", "killfeed", "objective"]
+    },
+    {
+      "timestamp_ms": 65000,
+      "coverage": "non_live",
+      "reason": "round_transition",
+      "regions": ["side_rail", "killfeed", "objective"]
+    },
+    {
+      "timestamp_ms": 90000,
+      "coverage": "replay",
+      "reason": "replay",
+      "regions": ["side_rail", "killfeed", "objective", "replay_marker"]
+    },
+    {
+      "timestamp_ms": 120000,
+      "coverage": "visible",
+      "reason": "live_candidate",
+      "regions": ["side_rail", "killfeed", "objective"]
+    },
+    {
+      "timestamp_ms": 150000,
+      "coverage": "hidden",
+      "reason": "hidden_hud_desk",
+      "regions": ["side_rail", "killfeed", "objective"]
+    },
+    {
+      "timestamp_ms": 160000,
+      "coverage": "replay",
+      "reason": "replay",
+      "regions": ["side_rail", "killfeed", "objective", "replay_marker"]
+    },
+    {
+      "timestamp_ms": 170000,
+      "coverage": "replay",
+      "reason": "replay_transition",
+      "regions": ["side_rail", "killfeed", "objective", "replay_marker"]
+    },
+    {
+      "timestamp_ms": 220000,
+      "coverage": "visible",
+      "reason": "live_candidate",
+      "regions": ["side_rail", "killfeed", "objective"]
+    },
+    {
+      "timestamp_ms": 300000,
+      "coverage": "visible",
+      "reason": "live_candidate",
+      "regions": ["side_rail", "killfeed", "objective"]
+    }
+  ]
+}
