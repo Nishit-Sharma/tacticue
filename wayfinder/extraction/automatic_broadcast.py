@@ -59,7 +59,7 @@ class AutomaticCandidateStream:
         self.source = source
         self.source_sha256 = source_sha256
         self.timestamps = tuple(
-            DecodeInterval(0, max(0, duration_ms - 1), step_ms).timestamps()
+            DecodeInterval(0, max(0, duration_ms - step_ms), step_ms).timestamps()
         )
         self.chunk_size = min(chunk_size, max(8, len(self.timestamps) // 4))
         self.detector = BroadcastCandidateDetector(metadata, ocr=ocr)
