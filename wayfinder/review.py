@@ -14,6 +14,7 @@ from .corrections import (
     correction_policy,
     effective_correction_leaves,
     effective_replacement,
+    replacement_for_revision,
 )
 
 
@@ -152,6 +153,11 @@ class ReviewService:
                     corrections, target_type=target_type, target_id=target_id
                 ),
             )
+            reviewed_replacement = replacement_for_revision(
+                corrections,
+                supersedes_id=supersedes_id,
+                replacement=replacement_json,
+            )
         if review_item_key is not None:
             review_item = next(
                 (
@@ -166,7 +172,7 @@ class ReviewService:
             if review_item is None:
                 raise ValueError("review item does not belong to the affected Map Game")
             if not _matches_review_fact(
-                review_item, correction_kind, target_id, replacement_json
+                review_item, correction_kind, target_id, reviewed_replacement
             ):
                 raise ValueError("correction does not match a supported fact for the review item")
         return self.store.apply_correction(

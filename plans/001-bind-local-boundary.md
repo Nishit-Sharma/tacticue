@@ -11,6 +11,7 @@
 
 ## Status
 
+- **Status**: DONE
 - **Priority**: P1
 - **Effort**: S
 - **Risk**: LOW
@@ -165,12 +166,12 @@ request returns no local file content.
 
 ## Done criteria
 
-- [ ] Next dev and start commands bind to `127.0.0.1` explicitly.
-- [ ] All request-derived legacy filesystem reads use one fixed-root helper.
-- [ ] Traversal and same-prefix sibling cases are executable regression tests.
-- [ ] `cd website && npm test && npx eslint src && npm run build` exits 0.
-- [ ] `python tools/verify.py --output /tmp/wf-improve-001.json` exits 0.
-- [ ] No file outside Scope changed except the plan status row.
+- [x] Next dev and start commands bind to `127.0.0.1` explicitly.
+- [x] All request-derived legacy filesystem reads use one fixed-root helper.
+- [x] Traversal and same-prefix sibling cases are executable regression tests.
+- [x] `cd website && npm test && npx eslint src && npm run build` exits 0.
+- [x] `python tools/verify.py --output /tmp/wf-improve-001.json` exits 0.
+- [x] No file outside Scope changed except the plan status row.
 
 ## STOP conditions
 
