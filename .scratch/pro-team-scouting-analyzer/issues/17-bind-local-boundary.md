@@ -1,7 +1,7 @@
 # Bind the local analyst boundary and contain legacy file routes
 
 Type: implementation
-Status: planned
+Status: resolved
 Ticket: WF-018
 GitHub: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/20
 Source plan: `plans/001-bind-local-boundary.md`
