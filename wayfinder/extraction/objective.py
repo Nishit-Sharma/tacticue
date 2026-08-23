@@ -6,7 +6,7 @@ from typing import Any, Callable, Iterable
 
 from ..rounds import SpikeState
 from .contract import ContractError, CoverageState, Frame
-from .killfeed import OCRRead, RosterPlayer, resolve_roster_player
+from .killfeed import OCRRead, RosterPlayer, _validated_roster, resolve_roster_player
 from .layouts import LayoutProfile, crop_region
 from .observations import (
     DetectedFact,
@@ -100,10 +100,20 @@ class ObjectiveReader:
                 None,
                 0.0,
             )
-        players = tuple(roster)
-        if len({row.player.casefold() for row in players}) != len(players):
-            raise ContractError("roster player names must be unique")
-        pixels = crop_region(frame, layout, "objective").pixels
+        players = _validated_roster(roster)
+        try:
+            pixels = crop_region(frame, layout, "objective").pixels
+        except ContractError:
+            return ObjectiveSample(
+                frame.source_id,
+                frame.timestamp_ms,
+                round_id,
+                CoverageState.UNKNOWN_LAYOUT,
+                None,
+                None,
+                None,
+                0.0,
+            )
         try:
             indicator = self._indicator(pixels)
         except (ImportError, OSError, RuntimeError, ValueError):

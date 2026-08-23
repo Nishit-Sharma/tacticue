@@ -100,6 +100,35 @@ class KillfeedVisionTests(unittest.TestCase):
             no_ocr.read(_frame(1_000), _layout(), ROSTER, round_id="round-1").rows
         )
 
+        mismatched = replace(_frame(1_000), width=121)
+        result = reader.read(mismatched, _layout(), ROSTER, round_id="round-1")
+        self.assertEqual(result.coverage, CoverageState.UNKNOWN_LAYOUT)
+        self.assertFalse(result.rows)
+
+    def test_icon_jitter_does_not_duplicate_one_persistent_row(self):
+        reads = iter(
+            (
+                KillfeedIconRead(0.99, weapon="Vandal", headshot=True),
+                KillfeedIconRead(0.99, weapon="Vandal", headshot=None),
+            )
+        )
+        reader = KillfeedReader(
+            ocr=lambda _pixels, field: OCRRead(
+                "Alpha" if field == "killer" else "Charlie", 0.99
+            ),
+            row_presence=lambda _pixels: 1.0,
+            icons=lambda _pixels: next(reads),
+            row_count=1,
+        )
+        tracker = KillfeedTracker()
+        first = reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1")
+        second = reader.read(_frame(1_100), _layout(), ROSTER, round_id="round-1")
+        tracker.observe(first)
+        tracker.observe(second)
+        facts = tracker.observe(replace(second, timestamp_ms=1_200, rows=()))
+        self.assertEqual(len(facts), 1)
+        self.assertTrue(facts[0].value.headshot)
+
     def test_tracker_emits_one_visibility_interval_and_resets_on_replay(self):
         reader = KillfeedReader(
             ocr=lambda _pixels, field: OCRRead(

@@ -64,6 +64,12 @@ class ObjectiveVisionTests(unittest.TestCase):
         self.assertIsNone(sample.state)
         self.assertEqual(ObjectiveTracker(confirmations=1).observe(sample), ())
 
+        mismatched = replace(_frame(500), height=51)
+        sample = ObjectiveReader().read(
+            mismatched, _layout(), ROSTER, round_id="round-1"
+        )
+        self.assertEqual(sample.coverage, CoverageState.UNKNOWN_LAYOUT)
+
     def test_legal_sequence_emits_carrier_pickup_plant_defuse_and_terminal(self):
         tracker = ObjectiveTracker(confirmations=2)
         facts = []

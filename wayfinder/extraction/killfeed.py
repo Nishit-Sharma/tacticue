@@ -44,7 +44,9 @@ class RosterPlayer:
             object.__setattr__(self, "team_role", TeamRole(self.team_role))
         except (TypeError, ValueError) as error:
             raise ContractError("unknown roster team role") from error
-        if self.agent is not None and not self.agent.strip():
+        if self.agent is not None and (
+            not isinstance(self.agent, str) or not self.agent.strip()
+        ):
             raise ContractError("roster agent cannot be blank")
 
 
@@ -70,15 +72,9 @@ class KillfeedRow:
 
     @property
     def key(self) -> tuple[object, ...]:
-        icon = self.icon
         return (
             self.killer.player.casefold(),
             self.victim.player.casefold(),
-            icon.weapon.casefold() if icon and icon.weapon else None,
-            tuple(value.casefold() for value in self.assists or ()),
-            icon.headshot if icon else None,
-            icon.wallbang if icon else None,
-            icon.environmental if icon else None,
         )
 
 
@@ -151,10 +147,19 @@ class KillfeedReader:
                 None,
                 (),
             )
-        players = tuple(roster)
-        if len({row.player.casefold() for row in players}) != len(players):
-            raise ContractError("roster player names must be unique")
-        pixels = crop_region(frame, layout, "killfeed").pixels
+        players = _validated_roster(roster)
+        try:
+            pixels = crop_region(frame, layout, "killfeed").pixels
+        except ContractError:
+            return KillfeedSample(
+                frame.source_id,
+                frame.timestamp_ms,
+                round_id,
+                CoverageState.UNKNOWN_LAYOUT,
+                None,
+                None,
+                (),
+            )
         rows = []
         for index in range(self.row_count):
             start = round(index * pixels.shape[0] / self.row_count)
@@ -242,7 +247,14 @@ class KillfeedReader:
         if any(row is None for row in matches):
             return None
         names = tuple(dict.fromkeys(row.player for row in matches if row))
-        return names if names and killer.player not in names and victim.player not in names else None
+        return (
+            names
+            if names
+            and killer.player not in names
+            and victim.player not in names
+            and all(row and row.team_role == killer.team_role for row in matches)
+            else None
+        )
 
 
 @dataclass
@@ -379,6 +391,7 @@ def add_trade_candidates(
             or value.victim is None
             or value.killer_role == TeamRole.UNKNOWN
             or value.victim_role == TeamRole.UNKNOWN
+            or value.killer_role == value.victim_role
         ):
             continue
         second = next(
@@ -388,8 +401,13 @@ def add_trade_candidates(
                 if 0 < row.timestamp_ms - first.timestamp_ms <= max_trade_ms
                 and (group_key is None or group_key(row) == group_key(first))
                 and isinstance(row.value, CombatEvent)
-                and row.value.victim == value.killer
+                and row.value.killer is not None
+                and row.value.victim is not None
+                and row.value.killer_role != TeamRole.UNKNOWN
+                and row.value.victim_role != TeamRole.UNKNOWN
+                and row.value.victim.casefold() == value.killer.casefold()
                 and row.value.killer_role == value.victim_role
+                and row.value.victim_role == value.killer_role
             ),
             None,
         )
@@ -437,6 +455,19 @@ def resolve_roster_player(
         return None
     runner_up = ranked[1][0] if len(ranked) > 1 else 0.0
     return ranked[0][1] if ranked[0][0] - runner_up >= margin else None
+
+
+def _validated_roster(roster: Iterable[RosterPlayer]) -> tuple[RosterPlayer, ...]:
+    players = tuple(roster)
+    if not players or not all(isinstance(row, RosterPlayer) for row in players):
+        raise ContractError("roster requires unique players with known team roles")
+    names = [row.player.strip().casefold() for row in players]
+    if (
+        len(names) != len(set(names))
+        or any(row.team_role == TeamRole.UNKNOWN for row in players)
+    ):
+        raise ContractError("roster requires unique players with known team roles")
+    return players
 
 
 def _identity(value: str) -> str:
