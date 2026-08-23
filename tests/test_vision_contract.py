@@ -10,6 +10,8 @@ from wayfinder.extraction import (
     AbilityState,
     AbilityUse,
     AnnotationRow,
+    BroadcastInterval,
+    BroadcastState,
     CombatEvent,
     ContractError,
     CoverageState,
@@ -106,6 +108,43 @@ class VisionFactContractTests(unittest.TestCase):
         observation = observations[0]
         self.assertEqual((observation.start_ms, observation.end_ms), (3_000, 3_500))
 
+        with self.assertRaisesRegex(ContractError, "selected source"):
+            extract_observations(
+                (
+                    replace(
+                        interval,
+                        source_id="other-source",
+                        coverage=CoverageState.UNREADABLE,
+                    ),
+                ),
+                context=ObservationContext(
+                    "source", "a" * 64, "map-game", "Ascent", "ascent-r1", "FNC", "MKOI"
+                ),
+                game_state=_game_state(),
+            )
+
+        state = _game_state()
+        replay_gap = replace(
+            state,
+            broadcast_intervals=(
+                BroadcastInterval(0, 2_000, BroadcastState.PRE_MAP, 1.0),
+                BroadcastInterval(2_000, 4_000, BroadcastState.LIVE_OBSERVER_FEED, 1.0),
+                BroadcastInterval(4_000, 5_000, BroadcastState.REPLAY, 1.0),
+                BroadcastInterval(5_000, 12_000, BroadcastState.LIVE_OBSERVER_FEED, 1.0),
+                *state.broadcast_intervals[2:],
+            ),
+        )
+        self.assertEqual(
+            extract_observations(
+                (replace(interval, end_ms=6_000),),
+                context=ObservationContext(
+                    "source", "a" * 64, "map-game", "Ascent", "ascent-r1", "FNC", "MKOI"
+                ),
+                game_state=replay_gap,
+            ),
+            (),
+        )
+
         with self.assertRaisesRegex(ContractError, "end"):
             DetectedFact(
                 "bad",
@@ -163,7 +202,9 @@ class VisionLayoutContractTests(unittest.TestCase):
             pixels,
         )
 
-        match = identify_layout(frame, registry=registry)
+        match = identify_layout(
+            frame, registry=registry, coverage=CoverageState.VISIBLE
+        )
         self.assertEqual(match.coverage, CoverageState.VISIBLE)
         self.assertIsNotNone(match.layout)
         crop = crop_region(frame, match.layout, "side_rail", slot=9)
@@ -193,6 +234,15 @@ class VisionLayoutContractTests(unittest.TestCase):
         self.assertIsNone(replay.layout)
         self.assertEqual(replay.coverage, CoverageState.REPLAY)
 
+        reviewed_source_without_broadcast_state = replace(
+            frame,
+            source_id="f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64",
+        )
+        self.assertEqual(
+            identify_layout(reviewed_source_without_broadcast_state, registry=registry).coverage,
+            CoverageState.UNKNOWN_LAYOUT,
+        )
+
     def test_layout_registry_rejects_bad_version_and_coordinates(self):
         payload = json.loads(LAYOUTS.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as directory:
@@ -207,6 +257,21 @@ class VisionLayoutContractTests(unittest.TestCase):
             path.write_text(json.dumps(payload), encoding="utf-8")
             with self.assertRaisesRegex(ContractError, "normalized ROI"):
                 load_layout_registry(path)
+
+    def test_crop_requires_reviewed_geometry_and_matching_pixels(self):
+        layout = load_layout_registry(LAYOUTS).layouts[0]
+        with self.assertRaisesRegex(ContractError, "reviewed layout"):
+            crop_region(
+                Frame("source", 0, 0, 1280, 720, np.zeros((720, 1280, 3))),
+                layout,
+                "killfeed",
+            )
+        with self.assertRaisesRegex(ContractError, "frame metadata"):
+            crop_region(
+                Frame("source", 0, 0, 1920, 1080, np.zeros((2160, 3840, 3))),
+                layout,
+                "killfeed",
+            )
 
 
 class VisionAnnotationContractTests(unittest.TestCase):
@@ -252,6 +317,14 @@ class VisionAnnotationContractTests(unittest.TestCase):
             first.write_text(json.dumps(payload) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ContractError, "annotation schema"):
                 load_annotations(first)
+
+            payload.pop("schema_version")
+            first.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(ContractError, "schema_version"):
+                load_annotations(first)
+
+        with self.assertRaisesRegex(ContractError, "SHA-256"):
+            self._row(source_sha256="A" * 64)
 
     def test_reviewed_rows_require_reviewer_and_split_groups_cannot_leak(self):
         with self.assertRaisesRegex(ContractError, "reviewer"):

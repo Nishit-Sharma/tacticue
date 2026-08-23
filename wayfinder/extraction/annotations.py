@@ -178,6 +178,8 @@ def _row_from_mapping(value: Mapping[str, object]) -> AnnotationRow:
     unknown = set(value) - allowed
     if unknown:
         raise ContractError(f"unknown annotation fields: {sorted(unknown)}")
+    if "schema_version" not in value:
+        raise ContractError("annotation schema_version is required")
     try:
         return AnnotationRow(**value)
     except TypeError as error:
@@ -208,5 +210,5 @@ def _jsonable(value):
 
 def _is_sha256(value: str) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(
-        character in "0123456789abcdef" for character in value.casefold()
+        character in "0123456789abcdef" for character in value
     )

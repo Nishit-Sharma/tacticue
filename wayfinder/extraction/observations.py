@@ -527,14 +527,10 @@ def extract_observations(
 
     if dedupe_window_ms < 0:
         raise ContractError("dedupe_window_ms must be non-negative")
-    rows = tuple(
-        sorted(
-            (row for row in facts if row.coverage == CoverageState.VISIBLE),
-            key=lambda row: (row.timestamp_ms, row.detection_id),
-        )
-    )
+    rows = tuple(sorted(facts, key=lambda row: (row.timestamp_ms, row.detection_id)))
     if any(row.source_id != context.source_id for row in rows):
         raise ContractError("all detections must belong to the selected source")
+    rows = tuple(row for row in rows if row.coverage == CoverageState.VISIBLE)
 
     from .killfeed import add_trade_candidates
 
@@ -626,7 +622,38 @@ def _canonical_fact_owner(
     end = _canonical_owner(game_state, fact.end_ms - 1)
     if end is None or end[0].number != start[0].number:
         return None
+    if not _covers_interval(
+        (
+            interval
+            for interval in game_state.broadcast_intervals
+            if interval.state == BroadcastState.LIVE_OBSERVER_FEED
+        ),
+        fact.timestamp_ms,
+        fact.end_ms,
+    ) or not _covers_interval(
+        (
+            interval
+            for interval in start[0].intervals
+            if interval.kind != RoundIntervalKind.PAUSE
+        ),
+        fact.timestamp_ms,
+        fact.end_ms,
+    ):
+        return None
     return start
+
+
+def _covers_interval(intervals, start_ms: int, end_ms: int) -> bool:
+    cursor = start_ms
+    for interval in sorted(intervals, key=lambda row: (row.start_ms, row.end_ms)):
+        if interval.end_ms <= cursor:
+            continue
+        if interval.start_ms > cursor:
+            return False
+        cursor = max(cursor, interval.end_ms)
+        if cursor >= end_ms:
+            return True
+    return False
 
 
 def _assignment_support(

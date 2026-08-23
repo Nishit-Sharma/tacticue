@@ -34,20 +34,53 @@
     "start_ms": { "type": ["integer", "null"], "minimum": 0 },
     "end_ms": { "type": ["integer", "null"], "minimum": 1 },
     "crop_sha256": { "$ref": "#/$defs/sha256" },
-    "raw_label": { "type": ["string", "null"] },
+    "raw_label": { "$ref": "#/$defs/nullableNonEmpty" },
     "coverage": {
       "enum": ["visible", "hidden", "replay", "non_live", "unknown_layout", "unreadable"]
     },
-    "player": { "type": ["string", "null"] },
+    "player": { "$ref": "#/$defs/nullableNonEmpty" },
     "team_role": { "enum": ["target_team", "opponent", "unknown"] },
-    "agent": { "type": ["string", "null"] },
-    "ability": { "type": ["string", "null"] },
+    "agent": { "$ref": "#/$defs/nullableNonEmpty" },
+    "ability": { "$ref": "#/$defs/nullableNonEmpty" },
     "review_status": { "enum": ["unreviewed", "reviewed", "rejected"] },
-    "reviewer": { "type": ["string", "null"] },
+    "reviewer": { "$ref": "#/$defs/nullableNonEmpty" },
     "derivation_version": { "$ref": "#/$defs/nonEmpty" }
   },
+  "oneOf": [
+    {
+      "required": ["timestamp_ms"],
+      "properties": {
+        "timestamp_ms": { "type": "integer", "minimum": 0 },
+        "start_ms": { "type": "null" },
+        "end_ms": { "type": "null" }
+      }
+    },
+    {
+      "required": ["start_ms", "end_ms"],
+      "properties": {
+        "timestamp_ms": { "type": "null" },
+        "start_ms": { "type": "integer", "minimum": 0 },
+        "end_ms": { "type": "integer", "minimum": 1 }
+      }
+    }
+  ],
+  "allOf": [
+    {
+      "if": {
+        "required": ["review_status"],
+        "properties": { "review_status": { "const": "reviewed" } }
+      },
+      "then": {
+        "required": ["reviewer"],
+        "properties": { "reviewer": { "$ref": "#/$defs/nonEmpty" } }
+      }
+    }
+  ],
   "$defs": {
     "nonEmpty": { "type": "string", "minLength": 1 },
+    "nullableNonEmpty": {
+      "anyOf": [{ "$ref": "#/$defs/nonEmpty" }, { "type": "null" }]
+    },
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
   }
 }

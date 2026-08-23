@@ -169,7 +169,7 @@ def identify_layout(
     *,
     registry: LayoutRegistry | None = None,
     package_id: str | None = None,
-    coverage: CoverageState = CoverageState.VISIBLE,
+    coverage: CoverageState = CoverageState.UNKNOWN_LAYOUT,
 ) -> LayoutMatch:
     """Resolve only reviewed source/package bindings; geometry alone is never identity."""
 
@@ -200,6 +200,11 @@ def identify_layout(
 def crop_region(
     frame: Frame, layout: LayoutProfile, region: str, slot: int | None = None
 ) -> Crop:
+    if (frame.width, frame.height) != (layout.width, layout.height):
+        raise ContractError("frame dimensions do not match the reviewed layout")
+    frame_shape = getattr(frame.pixels, "shape", ())
+    if len(frame_shape) < 2 or tuple(frame_shape[:2]) != (frame.height, frame.width):
+        raise ContractError("frame pixel dimensions do not match frame metadata")
     reviewed = layout.region(region, slot)
     x, y, width, height = reviewed.roi.to_pixels(frame.width, frame.height)
     try:
@@ -209,8 +214,8 @@ def crop_region(
             "frame pixels do not support two-dimensional cropping"
         ) from error
     shape = getattr(pixels, "shape", ())
-    if len(shape) < 2 or tuple(shape[:2]) != (height, width):
-        raise ContractError("frame pixel dimensions do not match frame metadata")
+    if tuple(shape[:2]) != (height, width):
+        raise ContractError("cropped pixel dimensions do not match the reviewed ROI")
     return Crop(reviewed.name, (x, y, width, height), pixels)
 
 
