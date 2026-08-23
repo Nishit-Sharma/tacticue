@@ -2,7 +2,18 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, Optional, Tuple, Type
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Dict,
+    Iterable,
+    Iterator,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    Type,
+)
 
 from sqlalchemy import Engine, create_engine, event, select, update
 from sqlalchemy.exc import IntegrityError
@@ -25,7 +36,13 @@ from .domain import (
     Source,
     StageRun,
     StateInterval,
+    VetoForecastRecord,
+    VetoOutcomeRecord,
+    now_ms,
 )
+
+if TYPE_CHECKING:
+    from .analysis.veto import VetoForecast
 
 
 _CORRECTABLE: Dict[str, Type[Base]] = {
@@ -267,6 +284,79 @@ class WayfinderStore:
                     .order_by(StageRun.id)
                 )
             )
+
+    def record_veto_forecast(
+        self,
+        *,
+        series_key: str,
+        forecast: "VetoForecast",
+    ) -> VetoForecastRecord:
+        if not series_key:
+            raise ValueError("series_key must be non-empty")
+        record = VetoForecastRecord(
+            series_key=series_key,
+            forecast_json=forecast.to_dict(),
+        )
+        with self.session() as session:
+            session.add(record)
+            session.flush()
+            return record
+
+    def record_veto_outcome(
+        self,
+        *,
+        forecast_id: int,
+        actual_steps: Sequence[Mapping[str, Any]],
+        occurred_at_ms: int,
+    ) -> VetoOutcomeRecord:
+        recorded_at_ms = now_ms()
+        if occurred_at_ms < 0:
+            raise ValueError("outcome timestamp cannot be negative")
+        if recorded_at_ms < occurred_at_ms:
+            raise ValueError("a veto outcome cannot be recorded before it occurs")
+        from .analysis.veto import evaluate_serialized_forecast
+
+        outcome_json = [dict(step) for step in actual_steps]
+        with self.session() as session:
+            forecast = session.get(VetoForecastRecord, forecast_id)
+            if forecast is None:
+                raise ValueError(f"veto forecast {forecast_id} does not exist")
+            if session.scalar(
+                select(VetoOutcomeRecord).where(
+                    VetoOutcomeRecord.forecast_id == forecast_id
+                )
+            ) is not None:
+                raise ValueError("a veto outcome is already recorded for this forecast")
+            evaluation = evaluate_serialized_forecast(
+                forecast.forecast_json, outcome_json
+            )
+            outcome = VetoOutcomeRecord(
+                forecast_id=forecast_id,
+                outcome_json=outcome_json,
+                evaluation_json=evaluation.to_dict(),
+                occurred_at_ms=occurred_at_ms,
+                recorded_at_ms=recorded_at_ms,
+                backfilled=forecast.created_at_ms >= occurred_at_ms,
+            )
+            session.add(outcome)
+            session.flush()
+            return outcome
+
+    def veto_evaluation_summary(self) -> Dict[str, Any]:
+        from .analysis.veto import summarize_veto_evaluations
+
+        with self.session() as session:
+            outcomes = list(session.scalars(select(VetoOutcomeRecord)))
+        return {
+            "pre_match": summarize_veto_evaluations(
+                outcome.evaluation_json
+                for outcome in outcomes
+                if not outcome.backfilled
+            ),
+            "backfilled": summarize_veto_evaluations(
+                outcome.evaluation_json for outcome in outcomes if outcome.backfilled
+            ),
+        }
 
     def close(self) -> None:
         self.engine.dispose()

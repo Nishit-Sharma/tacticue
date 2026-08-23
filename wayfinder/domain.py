@@ -298,6 +298,48 @@ class StageRun(Base):
     output_artifact: Mapped[Optional[Artifact]] = relationship()
 
 
+class VetoForecastRecord(Base):
+    __tablename__ = "veto_forecasts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    series_key: Mapped[str] = mapped_column(String(255), index=True)
+    forecast_json: Mapped[Dict[str, Any]] = mapped_column(JSON)
+    created_at_ms: Mapped[int] = mapped_column(Integer, default=now_ms)
+
+    outcome: Mapped[Optional["VetoOutcomeRecord"]] = relationship(
+        back_populates="forecast"
+    )
+
+
+class VetoOutcomeRecord(Base):
+    __tablename__ = "veto_outcomes"
+    __table_args__ = (UniqueConstraint("forecast_id", name="veto_outcome_forecast"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    forecast_id: Mapped[int] = mapped_column(
+        ForeignKey("veto_forecasts.id", ondelete="RESTRICT"), index=True
+    )
+    outcome_json: Mapped[List[Dict[str, Any]]] = mapped_column(JSON)
+    evaluation_json: Mapped[Dict[str, Any]] = mapped_column(JSON)
+    occurred_at_ms: Mapped[int] = mapped_column(Integer)
+    recorded_at_ms: Mapped[int] = mapped_column(Integer, default=now_ms)
+    backfilled: Mapped[bool] = mapped_column(Boolean, index=True)
+
+    forecast: Mapped[VetoForecastRecord] = relationship(back_populates="outcome")
+
+
+for operation in ("UPDATE", "DELETE"):
+    event.listen(
+        VetoForecastRecord.__table__,
+        "after_create",
+        DDL(
+            f"CREATE TRIGGER IF NOT EXISTS veto_forecasts_no_{operation.lower()} "
+            f"BEFORE {operation} ON veto_forecasts BEGIN "
+            "SELECT RAISE(ABORT, 'stored veto forecasts are immutable'); END"
+        ).execute_if(dialect="sqlite"),
+    )
+
+
 event.listen(
     Detection.__table__,
     "after_create",

@@ -1,12 +1,110 @@
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, Iterable, Mapping, Tuple
+from typing import Any, Callable, Dict, Iterable, Mapping, Optional, Tuple
 
 
 class CompetitiveSnapshotError(ValueError):
     """Raised when a recorded provider snapshot does not satisfy its contract."""
+
+
+@dataclass(frozen=True)
+class TeamMapProfile:
+    """Opportunity-adjusted inputs for one team on one Official Map."""
+
+    team: str
+    official_map: str
+    meta_window_id: str
+    preference: Optional[float] = None
+    avoidance: Optional[float] = None
+    strength: Optional[float] = None
+    weakness: Optional[float] = None
+    attack_strength: Optional[float] = None
+    defense_strength: Optional[float] = None
+    opportunities: int = 0
+    days_since_played: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if any(
+            not isinstance(value, str) or not value
+            for value in (self.team, self.official_map, self.meta_window_id)
+        ):
+            raise ValueError("team, official_map, and meta_window_id must be non-empty")
+        for field in (
+            "preference",
+            "avoidance",
+            "strength",
+            "weakness",
+            "attack_strength",
+            "defense_strength",
+        ):
+            value = getattr(self, field)
+            if isinstance(value, bool):
+                raise ValueError(f"{field} must be numeric")
+            if value is not None and not 0.0 <= value <= 1.0:
+                raise ValueError(f"{field} must be between 0 and 1")
+        if (
+            isinstance(self.opportunities, bool)
+            or not isinstance(self.opportunities, int)
+            or self.opportunities < 0
+        ):
+            raise ValueError("opportunities must be a non-negative integer")
+        if isinstance(self.days_since_played, bool):
+            raise ValueError("days_since_played must be numeric")
+        if self.days_since_played is not None and self.days_since_played < 0:
+            raise ValueError("days_since_played cannot be negative")
+
+    @property
+    def recency_weight(self) -> float:
+        if self.days_since_played is None:
+            return 0.5
+        return math.exp(-self.days_since_played / 90.0)
+
+    @property
+    def sample_weight(self) -> float:
+        return self.opportunities / (self.opportunities + 5.0)
+
+    def adjusted(self, field: str) -> float:
+        value = getattr(self, field)
+        if value is None:
+            return 0.5
+        reliability = self.sample_weight * self.recency_weight
+        return 0.5 + (value - 0.5) * reliability
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "team": self.team,
+            "official_map": self.official_map,
+            "meta_window_id": self.meta_window_id,
+            "preference": self.preference,
+            "avoidance": self.avoidance,
+            "strength": self.strength,
+            "weakness": self.weakness,
+            "attack_strength": self.attack_strength,
+            "defense_strength": self.defense_strength,
+            "opportunities": self.opportunities,
+            "days_since_played": self.days_since_played,
+            "recency_weight": self.recency_weight,
+            "sample_weight": self.sample_weight,
+        }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> "TeamMapProfile":
+        return cls(
+            team=value["team"],
+            official_map=value["official_map"],
+            meta_window_id=value["meta_window_id"],
+            preference=_optional_float(value.get("preference")),
+            avoidance=_optional_float(value.get("avoidance")),
+            strength=_optional_float(value.get("strength")),
+            weakness=_optional_float(value.get("weakness")),
+            attack_strength=_optional_float(value.get("attack_strength")),
+            defense_strength=_optional_float(value.get("defense_strength")),
+            opportunities=_opportunity_count(value.get("opportunities", 0)),
+            days_since_played=_optional_float(value.get("days_since_played")),
+        )
 
 
 @dataclass(frozen=True)
@@ -330,6 +428,18 @@ def _required(payload: Mapping[str, Any], key: str) -> Any:
 
 def _canonical(value: Any) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"))
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    if isinstance(value, bool):
+        raise ValueError("profile values must be numeric")
+    return None if value is None else float(value)
+
+
+def _opportunity_count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError("opportunities must be an integer")
+    return value
 
 
 _ADAPTERS: Dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], Iterable[CompetitiveFact]]] = {

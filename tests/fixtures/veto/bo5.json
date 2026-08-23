@@ -1,0 +1,37 @@
+{
+  "id": "recorded-known-bo5",
+  "rules": {
+    "best_of": 5,
+    "map_pool": ["Abyss", "Ascent", "Bind", "Haven", "Icebox", "Lotus", "Sunset"],
+    "source": "fixture://riot-vct-known-bo5",
+    "exact": true,
+    "steps": [
+      {"action":"ban","actor":"team_a"},
+      {"action":"ban","actor":"team_b"},
+      {"action":"pick","actor":"team_a"},
+      {"action":"side_choice","actor":"team_b","map_from_step":3},
+      {"action":"pick","actor":"team_b"},
+      {"action":"side_choice","actor":"team_a","map_from_step":5},
+      {"action":"pick","actor":"team_a"},
+      {"action":"side_choice","actor":"team_b","map_from_step":7},
+      {"action":"pick","actor":"team_b"},
+      {"action":"side_choice","actor":"team_a","map_from_step":9},
+      {"action":"pick","actor":"automatic"},
+      {"action":"side_choice","actor":"team_a","map_from_step":11}
+    ]
+  },
+  "actual": [
+    {"action":"ban","team":"fnatic","map":"Lotus"},
+    {"action":"ban","team":"giantx","map":"Sunset"},
+    {"action":"pick","team":"fnatic","map":"Ascent"},
+    {"action":"side_choice","team":"giantx","map":"Ascent","side":"attack"},
+    {"action":"pick","team":"giantx","map":"Bind"},
+    {"action":"side_choice","team":"fnatic","map":"Bind","side":"defense"},
+    {"action":"pick","team":"fnatic","map":"Haven"},
+    {"action":"side_choice","team":"giantx","map":"Haven","side":"defense"},
+    {"action":"pick","team":"giantx","map":"Icebox"},
+    {"action":"side_choice","team":"fnatic","map":"Icebox","side":"attack"},
+    {"action":"pick","team":"automatic","map":"Abyss"},
+    {"action":"side_choice","team":"fnatic","map":"Abyss","side":"defense"}
+  ]
+}
