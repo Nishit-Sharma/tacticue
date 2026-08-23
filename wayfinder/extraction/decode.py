@@ -318,7 +318,8 @@ def _decode_videotoolbox(
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise ContractError("ffmpeg is required for VideoToolbox decode")
-    selector = "+".join(f"eq(n\\,{index})" for index in indices)
+    first_index = indices[0]
+    selector = "+".join(f"eq(n\\,{index - first_index})" for index in indices)
     command = (
         ffmpeg,
         "-v",
@@ -327,6 +328,8 @@ def _decode_videotoolbox(
         "videotoolbox",
         "-hwaccel_output_format",
         "videotoolbox_vld",
+        "-ss",
+        f"{first_index / fps:.9f}",
         "-i",
         str(source),
         "-vf",
@@ -374,7 +377,7 @@ def _decode_videotoolbox(
         tuple(frames),
         DecodeStats(
             planned_frames=len(indices),
-            seeks=0,
+            seeks=int(first_index > 0),
             frames_read=len(frames),
             copies=len(frames),
             backend="ffmpeg-videotoolbox-corevideo",

@@ -328,6 +328,7 @@ class VideoToolboxDecodeTests(unittest.TestCase):
         self.assertEqual(result.stats.backend, "ffmpeg-videotoolbox-corevideo")
         self.assertTrue(result.stats.hardware_decode)
         self.assertTrue(result.stats.optimized)
+        self.assertEqual(result.stats.seeks, 1)
         self.assertEqual(result.stats.copies, 2)
         self.assertTrue(all(frame.pixel_format == "rgb24" for frame in result.frames))
 
