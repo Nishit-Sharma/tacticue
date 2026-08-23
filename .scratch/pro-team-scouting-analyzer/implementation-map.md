@@ -1,7 +1,7 @@
 # Wayfinder MVP implementation graph
 
-Exploration date: 2026-08-23  
-Repository: `/Users/sharm1/Downloads/projects/valorant-vod-analyzer`  
+Exploration date: 2026-08-23
+Repository: `/Users/sharm1/Downloads/projects/valorant-vod-analyzer`
 Scope source: `CONTEXT.md` and `.scratch/pro-team-scouting-analyzer/`
 
 ## Outcome
@@ -59,8 +59,8 @@ WF-009 + WF-014 + WF-015 --------------------------------------------- WF-016 AP
 WF-002 + WF-007 + WF-012/013 + WF-014/015/016 ------------------------- WF-017 release gates
 ```
 
-Initial frontier: **WF-001, WF-002, WF-003**.  
-After WF-001: **WF-004 and WF-005** can run concurrently.  
+Initial frontier: **WF-001, WF-002, WF-003**.
+After WF-001: **WF-004 and WF-005** can run concurrently.
 After WF-002 + WF-003: **WF-006** can run while WF-004/WF-005 are underway.
 
 ## MVP tickets
@@ -84,7 +84,7 @@ Implement the accepted domain records, provenance chain, correction history, con
 - Applying a correction preserves the original record and records which downstream stage keys are stale.
 - No production path requires Postgres, Redis, or Celery.
 
-**Dependencies**: none.  
+**Dependencies**: none.
 **Concurrency**: initial-frontier ticket; can run with WF-002 and WF-003.
 
 ---
@@ -107,7 +107,7 @@ Turn the truth contract into small, distributable fixtures and metrics before re
 - Evaluation reports interval IoU/boundary error, round identity/order accuracy, replay leakage, completion/truncation accuracy, and claim evidence precision.
 - The corpus has at least one labeled example of every listed edge case and at least two broadcast packages/resolutions; unavailable local media produces a clear skip rather than a false pass.
 
-**Dependencies**: none.  
+**Dependencies**: none.
 **Concurrency**: initial-frontier ticket; can run with WF-001 and WF-003.
 
 ---
@@ -130,7 +130,7 @@ Create one versioned frame, tensor, model-output, and postprocessing contract th
 - Unknown model classes/checkpoint metadata fail closed; they are never reported as named players, agents, or utility.
 - Timestamp-selective decode reads only planned intervals and preserves source timestamp accuracy within one source frame.
 
-**Dependencies**: none.  
+**Dependencies**: none.
 **Concurrency**: initial-frontier ticket; can run with WF-001 and WF-002.
 
 ---
@@ -155,7 +155,7 @@ Accept local video files, YouTube/Twitch URLs, and newline/bulk URL lists. Probe
 - Killing and restarting a job resumes from the last completed idempotent stage without re-downloading or repeating completed artifacts.
 - Source paths/URLs are validated at the trust boundary and filenames cannot escape the artifact root.
 
-**Dependencies**: WF-001.  
+**Dependencies**: WF-001.
 **Concurrency**: can run with WF-005 and WF-006.
 
 ---
@@ -180,7 +180,7 @@ Normalize VLR and rib.gg snapshots independently into teams, rosters, Series, Ma
 - Meta Window is exactly Patch Window intersected with Competition Phase and can split on a roster change without deleting prior evidence.
 - Every map referenced by test competition data has an explicit revision/asset state; unknown revisions block geometry-dependent analysis.
 
-**Dependencies**: WF-001.  
+**Dependencies**: WF-001.
 **Concurrency**: can run with WF-004 and WF-006.
 
 ---
@@ -204,7 +204,7 @@ Extract cheap, timestamped candidate signals for Broadcast State and scoreboard/
 - Detector output on desk/intermission frames cannot be marked live merely because OCR finds digits.
 - Results satisfy the signal-level thresholds declared by WF-002.
 
-**Dependencies**: WF-002, WF-003.  
+**Dependencies**: WF-002, WF-003.
 **Concurrency**: can run with WF-004 and WF-005 once its dependencies finish.
 
 ---
@@ -228,7 +228,7 @@ Run a cheap full-source pass that segments Broadcast State, proposes Series/Map 
 - The first selected Map Game becomes available to downstream processing before the full broadcast index job finishes when confidence is sufficient.
 - Indexing a synthetic nine-hour timeline is bounded by sample count, not every source frame, and restart reuses the completed index.
 
-**Dependencies**: WF-004, WF-005, WF-006.  
+**Dependencies**: WF-004, WF-005, WF-006.
 **Concurrency**: single convergence ticket; after completion WF-008 becomes available.
 
 ---
@@ -252,7 +252,7 @@ Fuse interval-level VOD signals, metadata, and Ground Truth into the canonical S
 - A complete Map Game requires corroborated final-round outcome plus terminal score/post-map evidence; otherwise it is truncated at the last corroborated interval.
 - Boundary metrics and replay-leakage gates from WF-002 pass; legacy timer/gap fixtures remain diagnostic but cannot define official truth alone.
 
-**Dependencies**: WF-001, WF-002, WF-005, WF-007.  
+**Dependencies**: WF-001, WF-002, WF-005, WF-007.
 **Concurrency**: convergence ticket; WF-009, WF-010, and WF-011 open after it completes.
 
 ---
@@ -276,7 +276,7 @@ Expose unresolved critical boundaries/identity conflicts as review items; accept
 - A dossier cannot become ready while an affected Map Game has a Critical Ambiguity, but unrelated ready Map Games remain publishable.
 - Re-applying the same correction is idempotent.
 
-**Dependencies**: WF-004, WF-008.  
+**Dependencies**: WF-004, WF-008.
 **Concurrency**: can run with WF-010, WF-011, and WF-015.
 
 ---
@@ -300,7 +300,7 @@ On canonical target intervals only, extract Target Team/Opponent identity, playe
 - Duplicate on-screen kill/utility frames collapse to one event interval with retained supporting detections.
 - Clips are content-addressed and can be regenerated from source/timestamps.
 
-**Dependencies**: WF-003, WF-005, WF-008.  
+**Dependencies**: WF-003, WF-005, WF-008.
 **Concurrency**: can run with WF-009, WF-011, and WF-015.
 
 ---
@@ -324,7 +324,7 @@ Convert live-only minimap/HUD detections into player tracks and map-relative Obs
 - A reviewed A-main-pressure/B-split case reports participating-player count, util categories, revealed/running/gunfire footprint, duration/timing, pivot, and final commitment with evidence links.
 - Missing/unknown map geometry suppresses location and route claims while retaining raw detections.
 
-**Dependencies**: WF-003, WF-005, WF-008.  
+**Dependencies**: WF-003, WF-005, WF-008.
 **Concurrency**: can run with WF-009, WF-010, and WF-015.
 
 ---
@@ -346,7 +346,7 @@ Export validated models to Core ML ML Program, decode with VideoToolbox/Core Vid
 - The backend reports whether VideoToolbox/Core ML or fallback executed and never labels fallback timings as optimized.
 - On the representative M5 Pro corpus, measurements include wall time, peak memory, decode/inference/postprocess time, copies, thermals/energy where available, and progressive first-map latency.
 
-**Dependencies**: WF-003, WF-010, WF-011.  
+**Dependencies**: WF-003, WF-010, WF-011.
 **Concurrency**: can run with WF-013, WF-014, and WF-016 once dependencies permit.
 
 ---
@@ -368,7 +368,7 @@ Export the same accepted checkpoints to ONNX/TensorRT-compatible artifacts, keep
 - On a supported NVIDIA host, the job proves NVDEC plus TensorRT/CUDA provider selection, records copy counts/latency/memory, and passes decoded-event parity.
 - Without NVIDIA hardware the suite reports an explicit unverified hardware gate; it must not claim optimized NVIDIA performance from CPU-only execution.
 
-**Dependencies**: WF-003, WF-010, WF-011.  
+**Dependencies**: WF-003, WF-010, WF-011.
 **Concurrency**: can run with WF-012, WF-014, and WF-016 once dependencies permit.
 
 ---
@@ -393,7 +393,7 @@ Aggregate exact-Meta-Window Observations into general and opponent-specific map/
 - No Inference or Recommendation exists without linked Observations; no deterministic rule claims hidden intent or causation.
 - Every dossier section can render partial/unknown data without fabricated prose.
 
-**Dependencies**: WF-001, WF-002, WF-005, WF-010, WF-011.  
+**Dependencies**: WF-001, WF-002, WF-005, WF-010, WF-011.
 **Concurrency**: can run with WF-012, WF-013, and WF-015.
 
 ---
@@ -415,7 +415,7 @@ Simulate the complete ban/pick/side-choice sequence using applicable format/map-
 - Reasons expose both teams' input features, sample sizes, data recency, rule source, and missing-data fallback.
 - Historical replay evaluation records top-choice accuracy, sequence likelihood/Brier-style calibration, and separates predictions created before outcomes from backfilled tests.
 
-**Dependencies**: WF-005.  
+**Dependencies**: WF-005.
 **Concurrency**: can run early in parallel with WF-009, WF-010, and WF-011.
 
 ---
@@ -441,7 +441,7 @@ Expose local batch submission/progress, ambiguity review/correction, and progres
 - The Round explorer excludes replay/transition wall time and exposes Setup through Resolution plus Reaction/Pivot evidence.
 - `npm run build` and API contract tests pass.
 
-**Dependencies**: WF-009, WF-014, WF-015.  
+**Dependencies**: WF-009, WF-014, WF-015.
 **Concurrency**: backend endpoints and frontend shells can be separate implementer branches, but final contract integration is one ticket; can overlap WF-012/WF-013.
 
 ---
@@ -466,7 +466,7 @@ Package a reliable single-command local application, remove mandatory Postgres/R
 - NVIDIA hardware parity/performance is either proven by WF-013 or remains an explicit external gate; no unverified claim is made.
 - Python tests, API tests, Next build, fixture evaluation gates, and an end-to-end smoke all pass from a clean checkout.
 
-**Dependencies**: WF-002, WF-007, WF-012, WF-013, WF-014, WF-015, WF-016.  
+**Dependencies**: WF-002, WF-007, WF-012, WF-013, WF-014, WF-015, WF-016.
 **Concurrency**: final convergence/release ticket; documentation/launcher prep may start earlier but final acceptance cannot.
 
 ## Explicitly later, not hidden in the MVP tickets
