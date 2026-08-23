@@ -101,6 +101,12 @@ A human-reviewed correction or annotation accepted as the reference answer for e
 **Observation**:
 A fact directly supported by source evidence and linked to its Broadcast VOD timestamp or clip.
 
+**Ability State**:
+The broadcast-HUD-reported availability or remaining charges of each named player's abilities at a timestamp during live play.
+
+**Ability Use**:
+An observed change in a player's Ability State that records an activation or spent charge, supported by a stable player/agent HUD identity across time.
+
 **Inference**:
 A conclusion derived from one or more Observations and reported with confidence and sample size.
 
