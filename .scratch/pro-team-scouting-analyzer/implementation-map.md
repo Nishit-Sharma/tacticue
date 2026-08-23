@@ -469,6 +469,107 @@ Package a reliable single-command local application, remove mandatory Postgres/R
 **Dependencies**: WF-002, WF-007, WF-012, WF-013, WF-014, WF-015, WF-016.
 **Concurrency**: final convergence/release ticket; documentation/launcher prep may start earlier but final acceptance cannot.
 
+## Improve AIO second-wave tickets
+
+The first implementation wave completed through WF-017. A standard read-only
+Improve AIO audit at commit `30936fb` selected the following five non-blocked,
+highest-leverage follow-ups. Their self-contained executor plans live under
+`plans/`; other credible findings and product directions remain indexed in
+`plans/README.md` instead of being mixed into this defect frontier.
+
+### WF-018 — Bind the local analyst boundary and contain legacy file routes
+
+**Goal**
+
+Bind Next dev/start and FastAPI to loopback and route every request-derived
+legacy filesystem read through one fixed-root containment helper.
+
+**Acceptance checks**
+
+- Both local listeners bind only to `127.0.0.1`.
+- Visualization, conclusion, and mask reads reject traversal, absolute children,
+  same-prefix siblings, symlink escapes, and unsupported files.
+- Valid legacy contracts, full frontend lint/build, and release verification pass.
+
+**Dependencies**: none.
+**Plan**: `plans/001-bind-local-boundary.md`.
+
+---
+
+### WF-019 — Claim and recover durable stages atomically
+
+**Goal**
+
+Use SQLite compare-and-set stage ownership so one idempotency key executes once,
+then resume abandoned batches on application startup without Redis/Celery.
+
+**Acceptance checks**
+
+- A losing concurrent caller cannot execute or overwrite the owner's terminal state.
+- Startup resumes pending/abandoned batches once and reuses completed sub-stages.
+- Failed inputs are not retried automatically; concurrency/restart tests pass.
+
+**Dependencies**: none.
+**Plan**: `plans/002-claim-and-recover-stages.md`.
+
+---
+
+### WF-020 — Validate reviewed companions before persistence
+
+**Goal**
+
+Prepare and cross-check every reviewed companion fact, media bound, canonical
+Game State, Observation, and veto input before committing reviewed truth.
+
+**Acceptance checks**
+
+- Invalid reviewed input leaves no reviewed manifest/Map Game/Round/StateInterval
+  or derived stage, while valid acquired source artifacts remain immutable.
+- Reviewed analysis uses a small prepare/commit seam.
+- Automatic unreviewed indexing remains progressive and fail-closed for Rounds.
+
+**Dependencies**: WF-019.
+**Plan**: `plans/003-validate-reviewed-companions.md`.
+
+---
+
+### WF-021 — Make Observation and correction identities scope-safe
+
+**Goal**
+
+Namespace companion-local Observation IDs and constrain correction revision
+chains so independent facts, partial revisions, reruns, and duplicate source
+inputs remain deterministic and evidence-safe.
+
+**Acceptance checks**
+
+- Canonical Observation IDs are stable and source/Map Game scoped.
+- Exact repeated canonical Observations collapse; conflicts fail closed.
+- Supersession is same-kind/scope/active-leaf only and partial revisions preserve
+  predecessor fields; review/recompute output remains correct.
+
+**Dependencies**: WF-020.
+**Plan**: `plans/004-scope-provenance-identities.md`.
+
+---
+
+### WF-022 — Bound automatic broadcast indexing and reject false slates
+
+**Goal**
+
+Stream decoded frames, gate OCR behind conservative cheap evidence, and forbid
+structural layout guesses or transient HUD loss from ending a Map Game.
+
+**Acceptance checks**
+
+- Generated negative broadcast states cannot create PRE_MAP/MAP_END or Rounds.
+- MAP_END requires explicit repeated terminal evidence.
+- OCR calls and retained raw frames have executable bounds while public decode,
+  progressive publication, and truthful external benchmarks remain intact.
+
+**Dependencies**: none.
+**Plan**: `plans/005-bound-automatic-indexing.md`.
+
 ## Explicitly later, not hidden in the MVP tickets
 
 - Cloud deployment, object storage, distributed queues, multitenancy, accounts, permissions, synchronization, and collaboration.
@@ -490,5 +591,11 @@ Package a reliable single-command local application, remove mandatory Postgres/R
 6. Launch WF-012 and WF-013 after both observation extractors land; launch WF-014 as soon as WF-010/011 land.
 7. Launch WF-016 after review, dossier, and veto contracts land.
 8. Run WF-017 as the only final convergence ticket.
+9. Launch WF-018, WF-019, and WF-022 concurrently after the first wave is audited.
+10. Run WF-020 after WF-019 owns durable stage claims.
+11. Run WF-021 after WF-020 establishes the reviewed prepare/commit boundary.
+12. Re-run independent standards/spec review, browser QA, and release verification.
 
-This ordering keeps the known round-truth defect on the critical path and prevents downstream tactical/UI work from hard-coding the old timer-gap and replay model.
+The initial ordering kept round truth on the critical path. The second wave now
+hardens the local trust boundary, durable execution, reviewed provenance, and the
+automatic broadcast index before any deferred product-direction work.
