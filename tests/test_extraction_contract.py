@@ -11,6 +11,7 @@ import numpy as np
 
 from wayfinder.extraction import (
     CPUFP32Runner,
+    ContractError,
     DecodeInterval,
     DecodePlan,
     DecodeStats,
@@ -97,6 +98,34 @@ def manifest_payload(checkpoint_hash, *, labels=("target_player", "opponent_util
 
 
 class ExtractionContractTests(unittest.TestCase):
+    def test_videotoolbox_visitor_error_does_not_fall_back_and_repeat_frames(self):
+        frame = Frame("generated", 0, 0, 1, 1, np.zeros((1, 1, 3), dtype=np.uint8))
+
+        def visit_backend(_source, _plan, visitor, **_values):
+            visitor(frame)
+
+        def reject(_frame):
+            raise ContractError("visitor failed")
+
+        with (
+            mock.patch(
+                "wayfinder.extraction.decode._videotoolbox_gate",
+                return_value=(True, None),
+            ),
+            mock.patch(
+                "wayfinder.extraction.decode._visit_videotoolbox",
+                side_effect=visit_backend,
+            ),
+            mock.patch("wayfinder.extraction.decode._visit_opencv") as opencv,
+        ):
+            with self.assertRaisesRegex(ContractError, "visitor failed"):
+                visit_selective(
+                    "fixture.mp4",
+                    DecodePlan.requested(timestamps_ms=(0,)),
+                    reject,
+                )
+        opencv.assert_not_called()
+
     def test_decode_visitor_preserves_order_empty_plan_and_callback_cleanup(self):
         capture = ArrayCapture(fps=10.0)
         seen = []

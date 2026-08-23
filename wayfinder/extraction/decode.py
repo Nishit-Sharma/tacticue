@@ -22,6 +22,10 @@ _FRAME_HEIGHT = 4
 _FPS = 5
 
 
+class _VisitorError(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class DecodeInterval:
     start_ms: int
@@ -134,10 +138,20 @@ def visit_selective(
     if capture_factory is None and backend in {"auto", "videotoolbox"}:
         available, reason = _videotoolbox_gate()
         if available:
+            def protected_visitor(frame: Frame) -> None:
+                try:
+                    visitor(frame)
+                except Exception as error:
+                    raise _VisitorError from error
+
             try:
                 return _visit_videotoolbox(
-                    source, plan, visitor, source_id=source_id
+                    source, plan, protected_visitor, source_id=source_id
                 )
+            except _VisitorError as error:
+                if error.__cause__ is None:  # pragma: no cover - always raised above.
+                    raise
+                raise error.__cause__
             except (ContractError, OSError, subprocess.SubprocessError) as exc:
                 if backend == "videotoolbox":
                     raise ContractError(f"VideoToolbox decode failed: {exc}") from exc
