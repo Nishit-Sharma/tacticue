@@ -1,0 +1,35 @@
+{
+  "review": {
+    "reviewers": [
+      {"id": "wf006-reviewer-a", "status": "accepted"},
+      {"id": "wf006-reviewer-b", "status": "accepted"}
+    ]
+  },
+  "end_ms": 8000,
+  "samples": [
+    {"timestamp_ms": 0, "desk_layout": true, "overlay_present": false, "left_score": 12, "right_score": 8},
+    {"timestamp_ms": 500, "desk_layout": true, "overlay_present": false, "left_score": 12, "right_score": 8},
+    {"timestamp_ms": 1000, "observer_feed": true, "overlay_present": true, "left_score": 5, "right_score": 4},
+    {"timestamp_ms": 1500, "observer_feed": true, "overlay_present": true, "left_score": 5, "right_score": 4},
+    {"timestamp_ms": 2000, "wipe_transition": true, "overlay_present": false},
+    {"timestamp_ms": 2500, "wipe_transition": true, "overlay_present": false},
+    {"timestamp_ms": 3000, "replay_bug": true, "overlay_present": true, "left_score": 5, "right_score": 4},
+    {"timestamp_ms": 3500, "replay_bug": true, "overlay_present": true, "left_score": 5, "right_score": 4},
+    {"timestamp_ms": 4000, "replay_bug": true, "overlay_present": true, "left_score": 5, "right_score": 4},
+    {"timestamp_ms": 4500, "wipe_transition": true, "overlay_present": false},
+    {"timestamp_ms": 5000, "wipe_transition": true, "overlay_present": false},
+    {"timestamp_ms": 5500, "observer_feed": true, "overlay_present": true, "left_score": 5, "right_score": 4},
+    {"timestamp_ms": 6000, "observer_feed": true, "overlay_present": true, "left_score": 5, "right_score": 4},
+    {"timestamp_ms": 6500, "replay_bug": true, "overlay_present": true, "left_score": 5, "right_score": 4},
+    {"timestamp_ms": 7000, "observer_feed": true, "overlay_present": true, "left_score": 5, "right_score": 4},
+    {"timestamp_ms": 7500, "observer_feed": true, "overlay_present": true, "left_score": 5, "right_score": 4}
+  ],
+  "expected": [
+    [0, 1000, "desk_intermission"],
+    [1000, 2000, "live_observer_feed"],
+    [2000, 3000, "replay_transition"],
+    [3000, 4500, "replay"],
+    [4500, 5500, "replay_transition"],
+    [5500, 8000, "live_observer_feed"]
+  ]
+}
