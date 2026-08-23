@@ -12,3 +12,5 @@ ffprobe.exe
 website/.env.local
 .env
 .DS_Store
+*.onnx
+*.engine
