@@ -1,7 +1,7 @@
 # Validate reviewed companions before persistence
 
 Type: implementation
-Status: planned
+Status: resolved
 Ticket: WF-020
 GitHub: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/22
 Source plan: `plans/003-validate-reviewed-companions.md`

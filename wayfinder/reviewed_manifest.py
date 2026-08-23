@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from .analysis.aggregate import AnalysisObservation, RoundContext
 from .analysis.veto import VetoForecast, VetoRules, forecast_veto
@@ -17,6 +18,20 @@ from .rounds import RoundSignal
 
 MANIFEST_VERSION = "1.0"
 MAX_MANIFEST_BYTES = 10 * 1024 * 1024
+
+
+@dataclass(frozen=True)
+class PreparedObservation:
+    id: str
+    round_key: tuple[str, int, int]
+    timestamp_ms: int
+    kind: str
+    value: str
+    evidence_ids: tuple[str, ...]
+    location: str | None
+    player: str | None
+    team_role: str
+    attributes: Mapping[str, Any]
 
 
 def companion_path(source: str | Path) -> Path:
@@ -55,6 +70,7 @@ def load_companion(source: str | Path, source_sha256: str) -> dict[str, Any] | N
     metadata_catalog(payload, str(payload.get("target_team", "")))
     index_samples(payload)
     round_signals(payload)
+    prepare_observations(payload)
     return payload
 
 
@@ -118,10 +134,12 @@ def index_samples(payload: Mapping[str, Any]) -> tuple[IndexSample, ...]:
     for value in payload.get("index_samples", []):
         if not isinstance(value, Mapping):
             raise ContractError("companion index samples must be objects")
-        timestamp_ms = value.get("timestamp_ms")
-        hud_value = value.get("hud")
+        timestamp_ms = _non_negative_integer(
+            value.get("timestamp_ms"), "Index sample timestamp"
+        )
+        hud_value = value.get("hud", {})
         if not isinstance(hud_value, Mapping):
-            hud_value = {}
+            raise ContractError("companion index sample HUD must be an object")
         hud = HUDSignal(
             timestamp_ms=timestamp_ms,
             overlay_present=hud_value.get("overlay_present"),
@@ -178,10 +196,13 @@ def round_signals(payload: Mapping[str, Any]) -> tuple[RoundSignal, ...]:
             raise ContractError("companion round signals must be objects")
         if value.get("reviewed") is not True:
             raise ContractError("companion Round signals must be explicitly reviewed")
+        timestamp_ms = _non_negative_integer(
+            value.get("timestamp_ms"), "Round signal timestamp"
+        )
         score = value.get("score")
         rows.append(
             RoundSignal(
-                timestamp_ms=value.get("timestamp_ms"),
+                timestamp_ms=timestamp_ms,
                 kind=value.get("kind"),
                 source_id=str(value.get("source_id", "")).strip(),
                 round_number=value.get("round_number"),
@@ -198,41 +219,82 @@ def round_signals(payload: Mapping[str, Any]) -> tuple[RoundSignal, ...]:
     return tuple(rows)
 
 
-def reviewed_observations(
-    payload: Mapping[str, Any], contexts: Mapping[tuple[str, int, int], RoundContext]
-) -> tuple[AnalysisObservation, ...]:
+def prepare_observations(
+    payload: Mapping[str, Any],
+) -> tuple[PreparedObservation, ...]:
     rows = []
+    seen = set()
     for value in payload.get("observations", []):
         if not isinstance(value, Mapping) or value.get("reviewed") is not True:
             raise ContractError("companion observations must be explicitly reviewed objects")
-        key = (
-            str(value.get("series_key", "")),
-            int(value.get("ordinal", 0)),
-            int(value.get("round_number", 0)),
+        observation_id = _required_text(value.get("id"), "Observation id")
+        if observation_id in seen:
+            raise ContractError("companion observation identities must be unique and non-empty")
+        ordinal = _positive_integer(value.get("ordinal"), "Observation ordinal")
+        round_number = _positive_integer(
+            value.get("round_number"), "Observation round_number"
         )
-        context = contexts.get(key)
-        if context is None:
-            raise ContractError("companion observation does not match canonical Round truth")
-        timestamp_ms = value.get("timestamp_ms")
-        evidence = _strings(value.get("evidence_ids", []), "Observation evidence")
-        if not evidence:
+        timestamp_ms = _non_negative_integer(
+            value.get("timestamp_ms"), "Observation timestamp"
+        )
+        team_role = value.get("team_role", "target_team")
+        if team_role not in {"target_team", "opponent"}:
+            raise ContractError("Observation team_role must be target_team or opponent")
+        attributes = value.get("attributes", {})
+        if not isinstance(attributes, Mapping):
+            raise ContractError("Observation attributes must be an object")
+        evidence_ids = _strings(value.get("evidence_ids", []), "Observation evidence")
+        if not evidence_ids:
             raise ContractError("companion observations require evidence identifiers")
         rows.append(
-            AnalysisObservation(
-                id=str(value.get("id", "")).strip(),
-                context=context,
-                timestamp_ms=timestamp_ms,
-                kind=str(value.get("kind", "")).strip(),
-                value=str(value.get("value", "")).strip(),
-                evidence_ids=evidence,
-                location=_optional_text(value.get("location")),
-                player=_optional_text(value.get("player")),
-                team_role=str(value.get("team_role", "target_team")),
-                attributes=(
-                    dict(value.get("attributes", {}))
-                    if isinstance(value.get("attributes", {}), Mapping)
-                    else {}
+            PreparedObservation(
+                id=observation_id,
+                round_key=(
+                    _required_text(value.get("series_key"), "Observation series_key"),
+                    ordinal,
+                    round_number,
                 ),
+                timestamp_ms=timestamp_ms,
+                kind=_required_text(value.get("kind"), "Observation kind"),
+                value=_required_text(value.get("value"), "Observation value"),
+                evidence_ids=evidence_ids,
+                location=_optional_reviewed_text(value.get("location"), "Observation location"),
+                player=_optional_reviewed_text(value.get("player"), "Observation player"),
+                team_role=team_role,
+                attributes=dict(attributes),
+            )
+        )
+        seen.add(observation_id)
+    return tuple(rows)
+
+
+def reviewed_observations(
+    prepared: Iterable[PreparedObservation],
+    contexts: Mapping[tuple[str, int, int], RoundContext],
+    evidence_by_id: Mapping[str, tuple[str, ...]] | None = None,
+) -> tuple[AnalysisObservation, ...]:
+    rows = []
+    for value in prepared:
+        context = contexts.get(value.round_key)
+        if context is None:
+            raise ContractError("companion observation does not match canonical Round truth")
+        evidence = (
+            value.evidence_ids
+            if evidence_by_id is None
+            else evidence_by_id[value.id]
+        )
+        rows.append(
+            AnalysisObservation(
+                id=value.id,
+                context=context,
+                timestamp_ms=value.timestamp_ms,
+                kind=value.kind,
+                value=value.value,
+                evidence_ids=evidence,
+                location=value.location,
+                player=value.player,
+                team_role=value.team_role,
+                attributes=value.attributes,
                 reviewed=True,
             )
         )
@@ -240,38 +302,44 @@ def reviewed_observations(
 
 
 def validate_observation_windows(
-    payload: Mapping[str, Any],
+    prepared: Iterable[PreparedObservation],
     windows: Mapping[tuple[str, int, int], tuple[tuple[int, int], ...]],
 ) -> None:
-    seen = set()
-    for value in payload.get("observations", []):
-        if not isinstance(value, Mapping) or value.get("reviewed") is not True:
-            raise ContractError("companion observations must be explicitly reviewed objects")
-        try:
-            key = (
-                str(value.get("series_key", "")),
-                int(value.get("ordinal", 0)),
-                int(value.get("round_number", 0)),
-            )
-        except (TypeError, ValueError) as error:
-            raise ContractError("companion observation Round identity is invalid") from error
-        observation_id = str(value.get("id", "")).strip()
-        timestamp_ms = value.get("timestamp_ms")
-        if not observation_id or observation_id in seen:
-            raise ContractError("companion observation identities must be unique and non-empty")
-        if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, int):
-            raise ContractError("companion observation timestamp must be an integer")
-        if not any(start <= timestamp_ms < end for start, end in windows.get(key, ())):
+    for value in prepared:
+        if not any(
+            start <= value.timestamp_ms < end
+            for start, end in windows.get(value.round_key, ())
+        ):
             raise ContractError(
                 "companion observation is outside live canonical Round evidence"
             )
-        seen.add(observation_id)
+
+
+def validate_media_bounds(
+    payload: Mapping[str, Any],
+    *,
+    duration_ms: int,
+    samples: Iterable[IndexSample],
+    signals: Iterable[RoundSignal],
+    observations: Iterable[PreparedObservation],
+) -> None:
+    end_ms = int(payload["end_ms"])
+    if end_ms > duration_ms:
+        raise ContractError("companion end_ms exceeds the probed source duration")
+    timestamps = (
+        [("index sample", row.timestamp_ms) for row in samples]
+        + [("Round signal", row.timestamp_ms) for row in signals]
+        + [("observation", row.timestamp_ms) for row in observations]
+    )
+    for label, timestamp_ms in timestamps:
+        if timestamp_ms >= end_ms:
+            raise ContractError(f"companion {label} timestamp exceeds companion end_ms")
 
 
 def reviewed_veto(
     payloads: list[Mapping[str, Any]], *, meta_window_id: str, target_team: str
 ) -> VetoForecast | None:
-    values = [payload.get("veto") for payload in payloads if payload.get("veto")]
+    values = [payload.get("veto") for payload in payloads if payload.get("veto") is not None]
     if not values:
         return None
     value = values[0]
@@ -281,30 +349,47 @@ def reviewed_veto(
         raise ContractError("companion veto inputs disagree within the batch")
     if value.get("reviewed") is not True:
         raise ContractError("companion veto input must be explicitly reviewed")
-    team_a = str(value.get("team_a", "")).strip()
-    team_b = str(value.get("team_b", "")).strip()
+    team_a = _required_text(value.get("team_a"), "Veto team_a")
+    team_b = _required_text(value.get("team_b"), "Veto team_b")
+    if _identity(team_a) == _identity(team_b):
+        raise ContractError("companion veto input needs two distinct teams")
     if _identity(target_team) not in {_identity(team_a), _identity(team_b)}:
         raise ContractError("companion veto input does not include the Target Team")
     profiles = value.get("profiles", [])
     if not isinstance(profiles, list):
         raise ContractError("companion veto profiles must be an array")
-    rows = tuple(
-        TeamMapProfile.from_dict({**row, "meta_window_id": meta_window_id})
-        for row in profiles
-        if isinstance(row, Mapping)
-    )
+    if any(not isinstance(row, Mapping) for row in profiles):
+        raise ContractError("companion veto profiles must contain objects")
     rules_value = value.get("rules")
-    rules = VetoRules.from_dict(rules_value) if isinstance(rules_value, Mapping) else None
-    return forecast_veto(
-        team_a=team_a,
-        team_b=team_b,
-        meta_window_id=meta_window_id,
-        profiles=rows,
-        rules=rules,
-        best_of=(None if rules else int(value.get("best_of", 0))),
-        map_pool=(() if rules else tuple(value.get("map_pool", []))),
-        max_sequences=20,
-    )
+    if rules_value is not None and not isinstance(rules_value, Mapping):
+        raise ContractError("companion veto rules must be an object")
+    if rules_value is None:
+        best_of = value.get("best_of")
+        map_pool = value.get("map_pool")
+        if isinstance(best_of, bool) or not isinstance(best_of, int):
+            raise ContractError("companion veto best_of must be an integer")
+        if not isinstance(map_pool, list) or any(
+            not isinstance(item, str) or not item.strip() for item in map_pool
+        ):
+            raise ContractError("companion veto map_pool must be an array of Official Maps")
+    try:
+        rows = tuple(
+            TeamMapProfile.from_dict({**row, "meta_window_id": meta_window_id})
+            for row in profiles
+        )
+        rules = VetoRules.from_dict(rules_value) if rules_value is not None else None
+        return forecast_veto(
+            team_a=team_a,
+            team_b=team_b,
+            meta_window_id=meta_window_id,
+            profiles=rows,
+            rules=rules,
+            best_of=(None if rules else best_of),
+            map_pool=(() if rules else tuple(map_pool)),
+            max_sequences=20,
+        )
+    except (KeyError, TypeError, ValueError) as error:
+        raise ContractError(f"invalid companion veto input: {error}") from error
 
 
 def manifest_digest(payload: Mapping[str, Any]) -> str:
@@ -314,13 +399,39 @@ def manifest_digest(payload: Mapping[str, Any]) -> str:
 
 
 def _strings(value: Any, label: str) -> tuple[str, ...]:
-    if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
+    if not isinstance(value, list) or any(
+        not isinstance(item, str) or not item.strip() for item in value
+    ):
         raise ContractError(f"{label} must be an array of non-empty strings")
     return tuple(value)
 
 
 def _optional_text(value: Any) -> str | None:
     return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _required_text(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ContractError(f"{label} must be a non-empty string")
+    return value.strip()
+
+
+def _optional_reviewed_text(value: Any, label: str) -> str | None:
+    if value is None:
+        return None
+    return _required_text(value, label)
+
+
+def _positive_integer(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ContractError(f"{label} must be a positive integer")
+    return value
+
+
+def _non_negative_integer(value: Any, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ContractError(f"{label} must be a non-negative integer")
+    return value
 
 
 def _identity(value: str) -> str:

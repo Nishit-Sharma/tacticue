@@ -10,6 +10,7 @@
 
 ## Status
 
+- **Status**: DONE
 - **Priority**: P1
 - **Effort**: M
 - **Risk**: MED
@@ -180,12 +181,12 @@ Plan 002's concurrent owner cannot expose a partially prepared reviewed result.
 
 ## Done criteria
 
-- [ ] Every companion collection and timing value is validated before reviewed
+- [x] Every companion collection and timing value is validated before reviewed
   manifest or canonical truth persistence.
-- [ ] Invalid companions leave only valid acquired Source/artifact state.
-- [ ] Automatic unreviewed Map Game publication stays progressive.
-- [ ] Reviewed happy path, rerun, and correction behavior remain green.
-- [ ] `tools/verify.py` passes and no file outside Scope changed except plan status.
+- [x] Invalid companions leave only valid acquired Source/artifact state.
+- [x] Automatic unreviewed Map Game publication stays progressive.
+- [x] Reviewed happy path, rerun, and correction behavior remain green.
+- [x] `tools/verify.py` passes and no file outside Scope changed except plan status.
 
 ## STOP conditions
 
