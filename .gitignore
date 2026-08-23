@@ -2,6 +2,8 @@ ffmpeg.exe
 ffplay.exe
 ffprobe.exe
 /data/*
+!/data/maps/
+!/data/maps/**
 /*/__pycache__/*
 /__pycache__/*
 .vscode/*
