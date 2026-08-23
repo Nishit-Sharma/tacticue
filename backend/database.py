@@ -1,11 +1,19 @@
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, declarative_base
 import os
+from pathlib import Path
 
-DATABASE_URL = os.getenv("DB_URL", "postgresql+psycopg2://vodnet:vodnet@localhost:5432/vodnet")
+from sqlalchemy.orm import DeclarativeBase
 
-engine = create_engine(DATABASE_URL, pool_pre_ping=True)
-SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False)
-Base = declarative_base()
+from wayfinder.store import WayfinderStore
+
+DATABASE_PATH = Path(
+    os.getenv("WAYFINDER_DB_PATH", str(Path(__file__).resolve().parent.parent / "data" / "wayfinder.sqlite3"))
+)
+store = WayfinderStore(DATABASE_PATH)
+engine = store.engine
+SessionLocal = store.SessionLocal
+
+
+class Base(DeclarativeBase):
+    pass
 
 
