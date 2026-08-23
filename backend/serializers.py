@@ -3,6 +3,27 @@ from __future__ import annotations
 from typing import Any, Dict, Iterable, List
 
 
+def serialize_detection(detection: Any) -> Dict[str, Any]:
+    return {
+        "id": detection.id,
+        "label": detection.label,
+        "output": detection.output_json,
+        "detector_confidence": detection.detector_confidence,
+    }
+
+
+def serialize_inference(inference: Any) -> Dict[str, Any]:
+    return {
+        "id": inference.id,
+        "kind": inference.kind,
+        "summary": inference.summary,
+        "claim_confidence": inference.claim_confidence,
+        "sample_size": inference.sample_size,
+        "contradictions": inference.contradictions_json,
+        "unknowns": inference.unknowns_json,
+    }
+
+
 def serialize_event(event: Any) -> Dict[str, Any]:
     return {
         "timestamp_ms": event.timestamp_ms,

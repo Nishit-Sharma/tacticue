@@ -1,0 +1,56 @@
+from __future__ import annotations
+
+import hashlib
+import io
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import BinaryIO, Optional
+
+
+@dataclass(frozen=True)
+class ArtifactReference:
+    sha256: str
+    relative_path: str
+    size_bytes: int
+    media_type: Optional[str] = None
+
+
+class ArtifactStore:
+    def __init__(self, root: Path | str):
+        self.root = Path(root).expanduser().resolve()
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def put_bytes(self, data: bytes, media_type: Optional[str] = None) -> ArtifactReference:
+        return self._put_stream(io.BytesIO(data), media_type)
+
+    def put_file(self, source: Path | str, media_type: Optional[str] = None) -> ArtifactReference:
+        with Path(source).open("rb") as stream:
+            return self._put_stream(stream, media_type)
+
+    def resolve(self, reference: ArtifactReference) -> Path:
+        path = (self.root / reference.relative_path).resolve()
+        if self.root not in path.parents:
+            raise ValueError("artifact path escapes the artifact root")
+        return path
+
+    def _put_stream(self, stream: BinaryIO, media_type: Optional[str]) -> ArtifactReference:
+        digest = hashlib.sha256()
+        size = 0
+        with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as temporary:
+            temp_path = Path(temporary.name)
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+                temporary.write(chunk)
+                size += len(chunk)
+
+        sha256 = digest.hexdigest()
+        relative = Path(sha256[:2]) / sha256[2:4] / sha256
+        destination = self.root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists():
+            temp_path.unlink()
+        else:
+            os.replace(temp_path, destination)
+        return ArtifactReference(sha256, relative.as_posix(), size, media_type)

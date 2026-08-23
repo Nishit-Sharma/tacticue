@@ -1,6 +1,9 @@
 from sqlalchemy import Column, String, Integer, Float, JSON, ForeignKey, Boolean, Text
 from sqlalchemy.orm import relationship, Mapped, mapped_column
-from database import Base
+try:
+    from .database import Base
+except ImportError:  # Support running the backend directory as a script.
+    from database import Base
 from typing import Optional, List
 
 class Analysis(Base):
@@ -27,7 +30,7 @@ class Event(Base):
     analysis = relationship("Analysis", back_populates="events")
 
 class Round(Base):
-    __tablename__ = "rounds"
+    __tablename__ = "analysis_rounds"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     analysis_id: Mapped[int] = mapped_column(ForeignKey("analyses.id", ondelete="CASCADE"), index=True)
     number: Mapped[int] = mapped_column(Integer)
