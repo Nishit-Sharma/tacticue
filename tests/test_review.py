@@ -152,6 +152,18 @@ class ReviewCorrectionTests(unittest.TestCase):
                     reviewer="analyst@example.com",
                     stale_stage_keys=(),
                 )
+            with self.assertRaisesRegex(ValueError, "both own fields: score_after"):
+                store.apply_correction(
+                    correction_kind="score",
+                    map_game_id=game_ids[0],
+                    target_type="rounds",
+                    target_id=round_ids[0],
+                    replacement_json={"score_after": [2, 0]},
+                    reason="Competing review-item score root.",
+                    reviewer="analyst@example.com",
+                    stale_stage_keys=(),
+                    review_item_key="distinct-review-item",
+                )
 
             other = WayfinderStore(store.database_path)
             barrier = threading.Barrier(2)

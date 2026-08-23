@@ -104,7 +104,6 @@ def validate_active_correction_ownership(corrections: Iterable[Any]) -> None:
             leaf.target_type,
             leaf.target_id,
             leaf.map_game_id,
-            leaf.review_item_key,
         )
         fields = frozenset(
             field for row in chain for field in dict(row.replacement_json)
