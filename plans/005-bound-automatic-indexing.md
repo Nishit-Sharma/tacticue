@@ -10,6 +10,7 @@
 
 ## Status
 
+- **Status**: DONE
 - **Priority**: P1
 - **Effort**: M
 - **Risk**: MED
@@ -192,14 +193,14 @@ budgets or external gates in this plan.
 
 ## Done criteria
 
-- [ ] Structural evidence alone never creates MAP_END.
-- [ ] Generated colorful/desk/replay/HUD-loss negatives do not create a terminal
+- [x] Structural evidence alone never creates MAP_END.
+- [x] Generated colorful/desk/replay/HUD-loss negatives do not create a terminal
   selected Map Game.
-- [ ] OCR call count is zero for most negatives and bounded for candidates.
-- [ ] Automatic indexing does not retain all raw frames in a decode chunk.
-- [ ] Progressive publication, nonzero seek, decode stats, and fail-closed Round
+- [x] OCR call count is zero for most negatives and bounded for candidates.
+- [x] Automatic indexing does not retain all raw frames in a decode chunk.
+- [x] Progressive publication, nonzero seek, decode stats, and fail-closed Round
   behavior remain green.
-- [ ] Full verify passes; real benchmark remains explicitly gated.
+- [x] Full verify passes; real benchmark remains explicitly gated.
 
 ## STOP conditions
 

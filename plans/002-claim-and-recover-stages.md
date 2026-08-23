@@ -9,6 +9,7 @@
 
 ## Status
 
+- **Status**: DONE
 - **Priority**: P1
 - **Effort**: M
 - **Risk**: MED
@@ -166,12 +167,12 @@ stays failed.
 
 ## Done criteria
 
-- [ ] One idempotency key executes at most once concurrently.
-- [ ] A non-owner cannot overwrite completed or failed state.
-- [ ] Startup resumes pending/abandoned batches once and reuses completed stages.
-- [ ] Legitimately failed batches remain failed until an explicit retry path.
-- [ ] Focused tests and `tools/verify.py` pass.
-- [ ] No distributed runtime or files outside Scope were added.
+- [x] One idempotency key executes at most once concurrently.
+- [x] A non-owner cannot overwrite completed or failed state.
+- [x] Startup resumes pending/abandoned batches once and reuses completed stages.
+- [x] Legitimately failed batches remain failed until an explicit retry path.
+- [x] Focused tests and `tools/verify.py` pass.
+- [x] No distributed runtime or files outside Scope were added.
 
 ## STOP conditions
 

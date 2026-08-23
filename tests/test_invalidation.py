@@ -72,6 +72,22 @@ class SelectiveInvalidationTests(unittest.TestCase):
             },
         )
 
+        historical_score = correction(8, {"winner": "Fnatic"})
+        historical_round = correction(9, {"winner": "GIANTX"}, kind="round")
+        historical_revision = correction(
+            10,
+            {"score_after": [0, 1]},
+            supersedes_id=8,
+        )
+        self.assertEqual(
+            effective_replacement(
+                [historical_score, historical_round, historical_revision],
+                target_type="rounds",
+                target_id=7,
+            ),
+            {"winner": "GIANTX", "score_after": [0, 1]},
+        )
+
         malformed = (
             ([correction(4, {}, supersedes_id=99)], "missing predecessor"),
             (
