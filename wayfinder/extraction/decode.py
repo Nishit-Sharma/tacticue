@@ -138,11 +138,15 @@ def visit_selective(
     if capture_factory is None and backend in {"auto", "videotoolbox"}:
         available, reason = _videotoolbox_gate()
         if available:
+            delivered_frames = 0
+
             def protected_visitor(frame: Frame) -> None:
+                nonlocal delivered_frames
                 try:
                     visitor(frame)
                 except Exception as error:
                     raise _VisitorError from error
+                delivered_frames += 1
 
             try:
                 return _visit_videotoolbox(
@@ -155,6 +159,8 @@ def visit_selective(
             except (ContractError, OSError, subprocess.SubprocessError) as exc:
                 if backend == "videotoolbox":
                     raise ContractError(f"VideoToolbox decode failed: {exc}") from exc
+                if delivered_frames:
+                    raise
                 reason = str(exc)
         elif backend == "videotoolbox":
             raise ContractError(f"VideoToolbox decode is unavailable: {reason}")

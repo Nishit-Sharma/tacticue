@@ -62,18 +62,61 @@ def correction_policy(kind: str) -> CorrectionPolicy:
 def effective_replacement(
     corrections: Iterable[Any], *, target_type: str, target_id: int
 ) -> dict[str, Any]:
-    chains = _correction_chains(corrections)
+    rows = tuple(corrections)
+    _correction_chains(rows)
     merged: dict[str, Any] = {}
-    for chain in chains:
-        if (chain[-1].target_type, chain[-1].target_id) != (target_type, target_id):
-            continue
-        for row in chain:
+    for row in sorted(rows, key=lambda correction: correction.id):
+        if (row.target_type, row.target_id) == (target_type, target_id):
             merged.update(dict(row.replacement_json))
     return merged
 
 
 def effective_correction_leaves(corrections: Iterable[Any]) -> tuple[Any, ...]:
     return tuple(chain[-1] for chain in _correction_chains(corrections))
+
+
+def replacement_for_revision(
+    corrections: Iterable[Any],
+    *,
+    supersedes_id: int | None,
+    replacement: dict[str, Any],
+) -> dict[str, Any]:
+    chains = _correction_chains(corrections)
+    merged: dict[str, Any] = {}
+    if supersedes_id is not None:
+        for chain in chains:
+            for row in chain:
+                merged.update(dict(row.replacement_json))
+                if row.id == supersedes_id:
+                    merged.update(replacement)
+                    return merged
+            merged.clear()
+        raise ValueError("superseded correction does not exist")
+    merged.update(replacement)
+    return merged
+
+
+def validate_active_correction_ownership(corrections: Iterable[Any]) -> None:
+    owners: dict[tuple[Any, ...], list[tuple[frozenset[str], int]]] = {}
+    for chain in _correction_chains(corrections):
+        leaf = chain[-1]
+        scope = (
+            leaf.target_type,
+            leaf.target_id,
+            leaf.map_game_id,
+        )
+        fields = frozenset(
+            field for row in chain for field in dict(row.replacement_json)
+        )
+        for owned_fields, owner_id in owners.setdefault(scope, []):
+            overlap = fields & owned_fields
+            if overlap:
+                names = ", ".join(sorted(overlap))
+                raise ValueError(
+                    f"active correction histories {owner_id} and {leaf.id} "
+                    f"both own fields: {names}"
+                )
+        owners[scope].append((fields, leaf.id))
 
 
 def _correction_chains(corrections: Iterable[Any]) -> tuple[tuple[Any, ...], ...]:

@@ -17,11 +17,12 @@ from typing import (
     Type,
 )
 
-from sqlalchemy import Engine, create_engine, event, select, update
+from sqlalchemy import Engine, create_engine, event, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
 from .artifacts import ArtifactReference
+from .corrections import validate_active_correction_ownership
 from .domain import (
     Artifact,
     Base,
@@ -238,6 +239,7 @@ class WayfinderStore:
             supersedes_id=supersedes_id,
         )
         with self.session() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
             if session.get(model, target_id) is None:
                 raise ValueError(f"{target_type} {target_id} does not exist")
             existing = session.scalar(
@@ -289,6 +291,13 @@ class WayfinderStore:
                 stale_stage_keys=stale_keys,
             )
             session.add(correction)
+            session.flush()
+            history = list(
+                session.scalars(
+                    select(GroundTruthCorrection).order_by(GroundTruthCorrection.id)
+                )
+            )
+            validate_active_correction_ownership(history)
             if stale_keys:
                 stage_filter = StageRun.stage_key.in_(stale_keys)
                 if map_game_id is not None:
@@ -296,7 +305,6 @@ class WayfinderStore:
                 session.execute(update(StageRun).where(stage_filter).values(stale=True))
             if map_game_id is not None:
                 _invalidate_claims(session, map_game_id)
-            session.flush()
             return correction
 
     def corrections_for_map_game(self, map_game_id: int) -> list[GroundTruthCorrection]:
@@ -424,13 +432,23 @@ class WayfinderStore:
                 raise ValueError(f"stage run {stage_run_id} does not exist")
             return refreshed
 
-    def reset_running_stage_runs(self, job_key_prefix: str) -> int:
+    def reset_running_stage_runs(
+        self,
+        job_key_prefix: str,
+        *,
+        map_game_ids: Iterable[int] = (),
+    ) -> int:
+        map_game_ids = tuple(map_game_ids)
+        job_scope = (StageRun.job_key == job_key_prefix) | StageRun.job_key.startswith(
+            f"{job_key_prefix}:"
+        )
+        if map_game_ids:
+            job_scope |= StageRun.map_game_id.in_(map_game_ids)
         with self.session() as session:
             rows = list(
                 session.scalars(
                     select(StageRun).where(
-                        (StageRun.job_key == job_key_prefix)
-                        | StageRun.job_key.startswith(f"{job_key_prefix}:"),
+                        job_scope,
                         StageRun.status == "running",
                     )
                 )

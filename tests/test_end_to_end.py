@@ -75,7 +75,14 @@ def _signal(timestamp_ms, kind, round_number=None, **facts):
     }
 
 
-def _video(path: Path, *, broadcast_text: bool = False, terminal: bool = True) -> None:
+def _video(
+    path: Path,
+    *,
+    broadcast_text: bool = False,
+    terminal: bool = True,
+    terminal_text: str | None = None,
+    terminal_overlay: bool = False,
+) -> None:
     writer = cv2.VideoWriter(
         str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1280, 720)
     )
@@ -110,8 +117,15 @@ def _video(path: Path, *, broadcast_text: bool = False, terminal: bool = True) -
                     text = ""
                     origin = (0, 0)
                 elif second < 14:
-                    text = "MAP COMPLETE VICTORY" if terminal else "DESK 12 8"
+                    text = terminal_text or (
+                        "MAP COMPLETE VICTORY" if terminal else "DESK 12 8"
+                    )
                     origin = (330, 360)
+                    if terminal_overlay:
+                        cv2.putText(
+                            frame, "ROUND 1 0:50", (360, 52),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.3, (255, 255, 255), 3,
+                        )
                 else:
                     text = ""
                 if text:
@@ -129,11 +143,14 @@ def _video(path: Path, *, broadcast_text: bool = False, terminal: bool = True) -
         writer.release()
 
 
-def _generated_ocr(*, terminal=True):
+def _generated_ocr(
+    *, terminal=True, terminal_text: str | None = None, replay_text: str = "REPLAY"
+):
+    final_text = terminal_text or ("MAP COMPLETE VICTORY" if terminal else "DESK 12 8")
     context = iter(
         ["MAP ASCENT"] * 3
-        + ["REPLAY"] * 2
-        + (["MAP COMPLETE VICTORY"] if terminal else ["DESK 12 8"]) * 3
+        + [replay_text] * 2
+        + [final_text] * 3
     )
 
     def ocr(_pixels, config):
@@ -282,12 +299,14 @@ class WayfinderEndToEndTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             first = root / "first.mp4"
+            repeated_path = root / "first-copy.mp4"
             second = root / "second.mp4"
             _video(first)
+            shutil.copyfile(first, repeated_path)
             shutil.copyfile(first, second)
             with second.open("ab") as stream:
                 stream.write(b"source-two")
-            for source in (first, second):
+            for source in (first, repeated_path, second):
                 digest = hashlib.sha256(source.read_bytes()).hexdigest()
                 Path(f"{source}.wayfinder.json").write_text(
                     json.dumps(_reviewed_manifest(digest)), encoding="utf-8"
@@ -298,16 +317,54 @@ class WayfinderEndToEndTests(unittest.TestCase):
             try:
                 meta_window_id = service.meta_windows()[0]["id"]
                 repeated = service.submit_batch(
-                    sources=[str(first), str(first)],
+                    sources=[str(first), str(repeated_path)],
                     target_team="Fnatic",
                     meta_window_id=meta_window_id,
                 )
                 service.run_batch(repeated["id"])
-                self.assertEqual(service.batch(repeated["id"])["status"], "completed")
+                repeated = service.batch(repeated["id"])
+                self.assertEqual(repeated["status"], "completed")
+                self.assertEqual(len(repeated["map_games"]), 1)
+                self.assertEqual(
+                    repeated["sources"][0]["result"]["analysis"]["observations"],
+                    repeated["sources"][1]["result"]["analysis"]["observations"],
+                )
                 dossier = service.dossier(
                     target_team="Fnatic", meta_window_id=meta_window_id
                 )
                 self.assertEqual(len(dossier["round_explorer"]["rounds"]), 2)
+
+                conflicting_manifest = _reviewed_manifest(
+                    hashlib.sha256(repeated_path.read_bytes()).hexdigest()
+                )
+                conflicting_manifest["observations"][0]["value"] = "A Main->A Site"
+                Path(f"{repeated_path}.wayfinder.json").write_text(
+                    json.dumps(conflicting_manifest), encoding="utf-8"
+                )
+                conflicting = service.submit_batch(
+                    sources=[str(repeated_path)],
+                    target_team="Fnatic",
+                    meta_window_id=meta_window_id,
+                )
+                service.run_batch(conflicting["id"])
+                conflicting = service.batch(conflicting["id"])
+                self.assertEqual(conflicting["status"], "partial")
+                self.assertIn(
+                    "conflicts with accepted canonical source truth",
+                    conflicting["sources"][0]["error"],
+                )
+                self.assertEqual(len(conflicting["map_games"]), 0)
+                self.assertNotIn(
+                    "reviewed_override_manifest",
+                    {
+                        row.stage_key
+                        for row in store.stage_runs_for_job(
+                            service._source_job_key(conflicting["id"], 0)
+                        )
+                    },
+                )
+                with store.session() as session:
+                    self.assertEqual(len(list(session.scalars(select(MapGame)))), 1)
 
                 batch = service.submit_batch(
                     sources=[str(first), str(second)],
@@ -658,6 +715,54 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 self.assertEqual(result["sources"][0]["result"]["analysis"]["rounds"], [])
             finally:
                 store.close()
+
+    def test_generated_victory_replay_and_live_overlay_banners_never_end_map(self):
+        cases = (
+            ("VICTORY", False, True, "REPLAY"),
+            (None, False, False, "VICTORY REPLAY"),
+            ("MAP COMPLETE", True, True, "REPLAY"),
+        )
+        for terminal_text, terminal_overlay, terminal, replay_text in cases:
+            with (
+                self.subTest(terminal_text=terminal_text, replay_text=replay_text),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                source = root / "automatic-false-terminal.mp4"
+                _video(
+                    source,
+                    broadcast_text=True,
+                    terminal=terminal,
+                    terminal_text=terminal_text,
+                    terminal_overlay=terminal_overlay,
+                )
+                store = WayfinderStore(root / "wayfinder.sqlite3")
+                service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+                try:
+                    batch = service.submit_batch(
+                        sources=[str(source)],
+                        target_team="Fnatic",
+                        meta_window_id=service.meta_windows()[0]["id"],
+                    )
+                    with mock.patch(
+                        "wayfinder.extraction.automatic_broadcast._tesseract",
+                        _generated_ocr(
+                            terminal=terminal,
+                            terminal_text=terminal_text,
+                            replay_text=replay_text,
+                        ),
+                    ):
+                        service.run_batch(batch["id"])
+                    result = service.batch(batch["id"])
+                    self.assertEqual(result["status"], "completed")
+                    self.assertEqual(len(result["map_games"]), 1)
+                    self.assertTrue(result["map_games"][0]["truncated"])
+                    self.assertFalse(result["map_games"][0]["completed"])
+                    self.assertEqual(
+                        result["sources"][0]["result"]["analysis"]["rounds"], []
+                    )
+                finally:
+                    store.close()
 
     def test_remote_source_analyzes_the_downloaded_video_artifact(self):
         with tempfile.TemporaryDirectory() as directory:

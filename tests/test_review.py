@@ -1,5 +1,7 @@
 import tempfile
+import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from sqlalchemy import select
@@ -105,6 +107,133 @@ class ReviewCorrectionTests(unittest.TestCase):
                 store.corrections_for_map_game(game_ids[0])[0].replacement_json,
                 {"score_before": [0, 0], "score_after": [1, 0]},
             )
+
+            timing = store.apply_correction(
+                correction_kind="round",
+                map_game_id=game_ids[0],
+                target_type="rounds",
+                target_id=round_ids[0],
+                replacement_json={"setup_start_ms": 500},
+                reason="Independent timing review.",
+                reviewer="analyst@example.com",
+                stale_stage_keys=(),
+            )
+            winner = store.apply_correction(
+                correction_kind="round",
+                map_game_id=game_ids[0],
+                target_type="rounds",
+                target_id=round_ids[0],
+                replacement_json={"winner": "GIANTX"},
+                reason="Independent winner review.",
+                reviewer="analyst@example.com",
+                stale_stage_keys=(),
+            )
+            self.assertNotEqual(timing.id, winner.id)
+            with self.assertRaisesRegex(ValueError, "both own fields: winner"):
+                store.apply_correction(
+                    correction_kind="score",
+                    map_game_id=game_ids[0],
+                    target_type="rounds",
+                    target_id=round_ids[0],
+                    replacement_json={"winner": "Fnatic"},
+                    reason="Conflicting score winner.",
+                    reviewer="analyst@example.com",
+                    stale_stage_keys=(),
+                    supersedes_id=leaf.id,
+                )
+            with self.assertRaisesRegex(ValueError, "both own fields: score_after"):
+                store.apply_correction(
+                    correction_kind="score",
+                    map_game_id=game_ids[0],
+                    target_type="rounds",
+                    target_id=round_ids[0],
+                    replacement_json={"score_after": [2, 0]},
+                    reason="Competing score root.",
+                    reviewer="analyst@example.com",
+                    stale_stage_keys=(),
+                )
+            with self.assertRaisesRegex(ValueError, "both own fields: score_after"):
+                store.apply_correction(
+                    correction_kind="score",
+                    map_game_id=game_ids[0],
+                    target_type="rounds",
+                    target_id=round_ids[0],
+                    replacement_json={"score_after": [2, 0]},
+                    reason="Competing review-item score root.",
+                    reviewer="analyst@example.com",
+                    stale_stage_keys=(),
+                    review_item_key="distinct-review-item",
+                )
+
+            other = WayfinderStore(store.database_path)
+            barrier = threading.Barrier(2)
+
+            def competing_root(owner_store, score):
+                barrier.wait()
+                return owner_store.apply_correction(
+                    correction_kind="score",
+                    map_game_id=game_ids[1],
+                    target_type="rounds",
+                    target_id=round_ids[1],
+                    replacement_json={"score_after": score},
+                    reason=f"Concurrent root {score}.",
+                    reviewer="analyst@example.com",
+                    stale_stage_keys=(),
+                )
+
+            try:
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    futures = [
+                        executor.submit(competing_root, owner_store, score)
+                        for owner_store, score in zip(
+                            (store, other), ([1, 0], [0, 1])
+                        )
+                    ]
+                    outcomes = [future.exception(timeout=5) for future in futures]
+                self.assertEqual(sum(outcome is None for outcome in outcomes), 1)
+                self.assertTrue(
+                    any(
+                        isinstance(outcome, ValueError)
+                        and "both own fields: score_after" in str(outcome)
+                        for outcome in outcomes
+                    )
+                )
+                concurrent_root = store.corrections_for_map_game(game_ids[1])[0]
+                barrier = threading.Barrier(2)
+
+                def competing_child(owner_store, score):
+                    barrier.wait()
+                    return owner_store.apply_correction(
+                        correction_kind="score",
+                        map_game_id=game_ids[1],
+                        target_type="rounds",
+                        target_id=round_ids[1],
+                        replacement_json={"score_after": score},
+                        reason=f"Concurrent child {score}.",
+                        reviewer="analyst@example.com",
+                        stale_stage_keys=(),
+                        supersedes_id=concurrent_root.id,
+                    )
+
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    futures = [
+                        executor.submit(competing_child, owner_store, score)
+                        for owner_store, score in zip(
+                            (store, other), ([2, 0], [0, 2])
+                        )
+                    ]
+                    outcomes = [future.exception(timeout=5) for future in futures]
+                self.assertEqual(sum(outcome is None for outcome in outcomes), 1)
+                self.assertTrue(
+                    any(
+                        isinstance(outcome, ValueError)
+                        and "active leaf" in str(outcome)
+                        for outcome in outcomes
+                    )
+                )
+                self.assertEqual(len(store.corrections_for_map_game(game_ids[1])), 2)
+            finally:
+                other.close()
             store.close()
 
     def test_review_resolution_uses_the_effective_leaf(self):
@@ -142,6 +271,12 @@ class ReviewCorrectionTests(unittest.TestCase):
                                         "score_before": [0, 0],
                                         "score_after": [1, 0],
                                     }
+                                },
+                                {
+                                    "replacement": {
+                                        "score_before": [0, 0],
+                                        "score_after": [0, 1],
+                                    }
                                 }
                             ],
                         }
@@ -163,12 +298,13 @@ class ReviewCorrectionTests(unittest.TestCase):
                 correction_kind="score",
                 map_game_id=game_id,
                 target_id=round_id,
-                replacement={"score_before": [0, 0], "score_after": [1, 0]},
-                reason="Confirmed on a second pass.",
+                replacement={"score_after": [0, 1]},
+                reason="Revised the supported post-round score.",
                 author="analyst@example.com",
                 review_item_key=item.key,
                 supersedes_id=root.id,
             )
+            self.assertEqual(leaf.replacement_json, {"score_after": [0, 1]})
             resolved = service.review_items(
                 map_game_id=game_id, include_resolved=True
             )[0]
