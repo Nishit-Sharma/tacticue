@@ -1,0 +1,72 @@
+{
+  "schema_version": "1.0",
+  "maps": [
+    {
+      "id": "ascent",
+      "riot_map_id": "Ascent",
+      "display_name": "Ascent",
+      "revisions": [
+        {
+          "id": "vct-emea-2025-stage-2-legacy-seed",
+          "valid_from": "2025-07-16",
+          "valid_to": "2025-09-01",
+          "patch_windows": ["vct-emea-stage2-patch-a"],
+          "layout_revision": null,
+          "provenance": {
+            "source": "data/site_masks/ascent.json",
+            "source_sha256": "44f6af7e3ec4e12d7b545bb934ae039e3e42b9cf27218387d19bdd496ea31774",
+            "status": "migrated_unreviewed"
+          },
+          "assets": {
+            "geometry": {
+              "state": "partial",
+              "path": "ascent/legacy-site-mask-v1/site-mask.json",
+              "sha256": "2fbcda1b49939cf6d9d2e2af0b69883b350476cc55759d209587275eb84914cc",
+              "note": "Legacy site polygons only; full geometry is not present."
+            },
+            "callouts": {
+              "state": "partial",
+              "path": "ascent/legacy-site-mask-v1/site-mask.json",
+              "sha256": "2fbcda1b49939cf6d9d2e2af0b69883b350476cc55759d209587275eb84914cc",
+              "note": "Labels are limited to the legacy site-mask polygons."
+            },
+            "orientation": {"state": "unknown", "path": null, "sha256": null, "note": "Not recorded by the legacy seed."},
+            "minimap_transform": {"state": "unknown", "path": null, "sha256": null, "note": "Not calibrated or reviewed."},
+            "masks": {
+              "state": "partial",
+              "path": "ascent/legacy-site-mask-v1/site-mask.json",
+              "sha256": "2fbcda1b49939cf6d9d2e2af0b69883b350476cc55759d209587275eb84914cc",
+              "note": "Migrated without inventing missing regions."
+            },
+            "templates": {"state": "missing", "path": null, "sha256": null, "note": "No versioned template was available."},
+            "validation_fixtures": {"state": "missing", "path": null, "sha256": null, "note": "Requires reviewed attacker/defender HUD fixtures."}
+          }
+        }
+      ]
+    },
+    {
+      "id": "lotus",
+      "riot_map_id": "Lotus",
+      "display_name": "Lotus",
+      "revisions": [
+        {
+          "id": "vct-emea-2025-stage-2-unresolved",
+          "valid_from": "2025-07-16",
+          "valid_to": "2025-09-01",
+          "patch_windows": ["vct-emea-stage2-patch-a"],
+          "layout_revision": null,
+          "provenance": {"source": "recorded competitive fixtures", "status": "identity_only"},
+          "assets": {
+            "geometry": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed geometry available."},
+            "callouts": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed callouts available."},
+            "orientation": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed orientation available."},
+            "minimap_transform": {"state": "missing", "path": null, "sha256": null, "note": "No calibrated transform available."},
+            "masks": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed masks available."},
+            "templates": {"state": "missing", "path": null, "sha256": null, "note": "No versioned template available."},
+            "validation_fixtures": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed fixtures available."}
+          }
+        }
+      ]
+    }
+  ]
+}

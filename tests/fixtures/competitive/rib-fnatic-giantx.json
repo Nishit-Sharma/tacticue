@@ -1,0 +1,33 @@
+{
+  "capture": {
+    "provider": "rib",
+    "upstream_lineage": "Riot API via rib.gg",
+    "source_url": "https://www.rib.gg/recorded-fixture/fnatic-giantx",
+    "retrieved_at": "2025-07-20T18:35:00Z",
+    "schema_version": "recorded-v1"
+  },
+  "series": {
+    "uid": "rib-4401",
+    "key": "vct-emea-2025-stage2-fnatic-giantx",
+    "format": "BO3",
+    "event_name": "VCT EMEA 2025 Stage 2",
+    "patch_context": {"id": "vct-emea-stage2-patch-a", "name": "Stage 2 patch A", "start": "2025-07-15T00:00:00Z", "end": "2025-08-20T00:00:00Z"},
+    "phase": {"id": "vct-emea-2025-stage2-groups", "name": "Stage 2 Groups", "start": "2025-07-16T00:00:00Z", "end": "2025-08-18T00:00:00Z"},
+    "rosters": {
+      "fnatic": {"team_uid": "rib-fnc", "display_name": "FNATIC", "members": ["Boaster", "crashies", "kaajak", "Alfajer", "Milan"]},
+      "giantx": {"team_uid": "rib-gx", "display_name": "GIANTX", "members": ["Cloud", "westside", "ara", "Flickless", "GRUBINHO"]}
+    },
+    "games": [
+      {
+        "number": 1,
+        "map_name": "Ascent",
+        "score_by_team": {"fnatic": 13, "giantx": 10},
+        "agents_by_team": {
+          "fnatic": {"Boaster": "Omen", "crashies": "Sova", "kaajak": "Jett", "Alfajer": "Killjoy", "Milan": "Kayo"},
+          "giantx": {"Cloud": "Omen", "westside": "Sova", "ara": "Jett", "Flickless": "Killjoy", "GRUBINHO": "Kayo"}
+        }
+      }
+    ],
+    "veto": [{"sequence": 1, "by": "fnatic", "type": "ban", "map_name": "Lotus"}]
+  }
+}
