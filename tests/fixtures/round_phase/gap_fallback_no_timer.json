@@ -1,4 +1,6 @@
 {
+  "truth_status": "legacy_regression_only",
+  "limitations": "Timer gaps are diagnostic signals, not official Round boundaries or completion evidence.",
   "samples": [
     {
       "timestamp_ms": 10000
