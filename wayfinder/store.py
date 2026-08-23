@@ -384,6 +384,7 @@ class WayfinderStore:
                     StageRun.id == stage_run_id,
                     StageRun.status == "running",
                     StageRun.updated_at_ms == owner_updated_at_ms,
+                    StageRun.stale.is_(False),
                 )
                 .values(
                     status="failed",

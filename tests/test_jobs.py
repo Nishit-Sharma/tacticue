@@ -5,12 +5,47 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+from sqlalchemy import update
+
 from wayfinder.artifacts import ArtifactStore
+from wayfinder.domain import StageRun
 from wayfinder.jobs import JobRunner, StageBusyError
 from wayfinder.store import WayfinderStore
 
 
 class JobRunnerTests(unittest.TestCase):
+    def test_stale_owner_cannot_record_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = WayfinderStore(Path(directory) / "wayfinder.sqlite3")
+            try:
+                stage, _ = store.get_or_create_stage_run(
+                    job_key="job-stale",
+                    stage_key="index",
+                    idempotency_key="index:stale",
+                )
+                owner, acquired = store.claim_stage_run(
+                    stage.id,
+                    expected_updated_at_ms=stage.updated_at_ms,
+                )
+                self.assertTrue(acquired)
+                with store.session() as session:
+                    session.execute(
+                        update(StageRun)
+                        .where(StageRun.id == stage.id)
+                        .values(stale=True, updated_at_ms=owner.updated_at_ms)
+                    )
+
+                with self.assertRaisesRegex(RuntimeError, "not owned"):
+                    store.fail_stage_run(
+                        stage.id,
+                        "late failure",
+                        owner_updated_at_ms=owner.updated_at_ms,
+                    )
+                current = store.stage_run(stage.id)
+                self.assertEqual((current.status, current.stale), ("running", True))
+            finally:
+                store.close()
+
     def test_previous_owner_cannot_overwrite_a_completed_retry(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
