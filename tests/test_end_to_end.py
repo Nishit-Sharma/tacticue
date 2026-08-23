@@ -4,6 +4,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -54,7 +55,7 @@ def _signal(timestamp_ms, kind, round_number=None, **facts):
     }
 
 
-def _video(path: Path, *, broadcast_text: bool = False) -> None:
+def _video(path: Path, *, broadcast_text: bool = False, terminal: bool = True) -> None:
     writer = cv2.VideoWriter(
         str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1280, 720)
     )
@@ -68,21 +69,59 @@ def _video(path: Path, *, broadcast_text: bool = False) -> None:
                 if second < 3:
                     text = "MAP ASCENT"
                     origin = (430, 360)
+                elif second < 6:
+                    text = "ROUND 1 0:50"
+                    origin = (360, 52)
+                elif second < 8:
+                    text = "ROUND 1 0:50"
+                    origin = (360, 52)
+                    cv2.putText(
+                        frame, "REPLAY", (980, 650), cv2.FONT_HERSHEY_SIMPLEX,
+                        1.0, (255, 255, 255), 2,
+                    )
                 elif second < 9:
                     text = "ROUND 1 0:50"
                     origin = (360, 52)
-                elif second < 12:
-                    text = "MAP COMPLETE VICTORY"
+                elif second < 11:
+                    rows, columns = np.indices((720, 1280))
+                    frame[:, :, 0] = (columns + rows * 2) % 255
+                    frame[:, :, 1] = (columns * 2 + rows) % 255
+                    frame[:, :, 2] = (columns * 3 + rows * 2) % 255
+                    text = ""
+                    origin = (0, 0)
+                elif second < 14:
+                    text = "MAP COMPLETE VICTORY" if terminal else "DESK 12 8"
                     origin = (330, 360)
                 else:
                     text = ""
                 if text:
-                    cv2.putText(frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 1.3, (255, 255, 255), 3)
+                    cv2.putText(
+                        frame, text, origin, cv2.FONT_HERSHEY_SIMPLEX, 1.3,
+                        (255, 255, 255), 3,
+                    )
                     if 3 <= second < 9:
-                        cv2.putText(frame, "FNATIC GIANTX", (430, 105), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2)
+                        cv2.putText(
+                            frame, "FNATIC GIANTX", (430, 105),
+                            cv2.FONT_HERSHEY_SIMPLEX, 1.0, (255, 255, 255), 2,
+                        )
             writer.write(frame)
     finally:
         writer.release()
+
+
+def _generated_ocr(*, terminal=True):
+    context = iter(
+        ["MAP ASCENT"] * 3
+        + ["REPLAY"] * 2
+        + (["MAP COMPLETE VICTORY"] if terminal else ["DESK 12 8"]) * 3
+    )
+
+    def ocr(_pixels, config):
+        if "whitelist" in config:
+            return "ROUND 1 0:50 FNATIC GIANTX"
+        return next(context, "")
+
+    return ocr
 
 
 class WayfinderEndToEndTests(unittest.TestCase):
@@ -338,7 +377,11 @@ class WayfinderEndToEndTests(unittest.TestCase):
                     )
 
                 service._publish_progressive_dossier = observe_progress
-                service.run_batch(batch["id"])
+                with mock.patch(
+                    "wayfinder.extraction.automatic_broadcast._tesseract",
+                    _generated_ocr(),
+                ):
+                    service.run_batch(batch["id"])
                 result = service.batch(batch["id"])
                 self.assertEqual(result["status"], "completed")
                 self.assertEqual([row["official_map"] for row in result["map_games"]], ["Ascent"])
@@ -355,6 +398,33 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 self.assertLess(
                     index_progress["decoded_frames"], index_progress["planned_frames"]
                 )
+            finally:
+                store.close()
+
+    def test_generated_negative_broadcast_never_gets_a_terminal_map_end(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "automatic-negative.mp4"
+            _video(source, broadcast_text=True, terminal=False)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+            try:
+                batch = service.submit_batch(
+                    sources=[str(source)],
+                    target_team="Fnatic",
+                    meta_window_id=service.meta_windows()[0]["id"],
+                )
+                with mock.patch(
+                    "wayfinder.extraction.automatic_broadcast._tesseract",
+                    _generated_ocr(terminal=False),
+                ):
+                    service.run_batch(batch["id"])
+                result = service.batch(batch["id"])
+                self.assertEqual(result["status"], "completed")
+                self.assertEqual(len(result["map_games"]), 1)
+                self.assertTrue(result["map_games"][0]["truncated"])
+                self.assertFalse(result["map_games"][0]["completed"])
+                self.assertEqual(result["sources"][0]["result"]["analysis"]["rounds"], [])
             finally:
                 store.close()
 
@@ -384,7 +454,11 @@ class WayfinderEndToEndTests(unittest.TestCase):
                     target_team="Fnatic",
                     meta_window_id=service.meta_windows()[0]["id"],
                 )
-                service.run_batch(batch["id"])
+                with mock.patch(
+                    "wayfinder.extraction.automatic_broadcast._tesseract",
+                    _generated_ocr(),
+                ):
+                    service.run_batch(batch["id"])
                 result = service.batch(batch["id"])
                 self.assertEqual(result["status"], "completed", result)
                 self.assertEqual(
