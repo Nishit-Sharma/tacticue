@@ -71,6 +71,7 @@ def load_companion(source: str | Path, source_sha256: str) -> dict[str, Any] | N
     index_samples(payload)
     round_signals(payload)
     prepare_observations(payload)
+    _strings(payload.get("unknowns", []), "Companion unknowns")
     return payload
 
 

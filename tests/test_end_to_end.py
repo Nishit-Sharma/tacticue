@@ -287,6 +287,7 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 "invalid veto profile",
                 lambda row: row["veto"].update(profiles=["invalid"]),
             ),
+            ("invalid unknowns", lambda row: row.update(unknowns="not-an-array")),
         )
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
