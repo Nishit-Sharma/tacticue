@@ -23,5 +23,44 @@ export function isMaskJson(obj) {
   return true;
 }
 
+function isRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+
+export function isWorkflowBatch(value) {
+  return (
+    isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.status === "string" &&
+    typeof value.progress === "number" &&
+    typeof value.target_team === "string" &&
+    typeof value.meta_window_id === "string" &&
+    Array.isArray(value.sources) &&
+    Array.isArray(value.map_games)
+  );
+}
+
+export function isReviewQueue(value) {
+  return (
+    isRecord(value) &&
+    typeof value.critical_count === "number" &&
+    Array.isArray(value.items) &&
+    value.items.every((item) => isRecord(item) && typeof item.key === "string")
+  );
+}
+
+export function isDossier(value) {
+  return (
+    isRecord(value) &&
+    typeof value.target_team === "string" &&
+    typeof value.meta_window_id === "string" &&
+    isRecord(value.emergency_brief) &&
+    Array.isArray(value.map_playbooks) &&
+    isRecord(value.pattern_library) &&
+    isRecord(value.round_explorer) &&
+    Array.isArray(value.unknowns)
+  );
+}
+
 
 
