@@ -3,6 +3,7 @@
 Type: implementation
 Status: planned
 Ticket: WF-022
+GitHub: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/24
 Source plan: `plans/005-bound-automatic-indexing.md`
 Blocked by: none
 

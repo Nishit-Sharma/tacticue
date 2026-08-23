@@ -16,6 +16,7 @@
 - **Depends on**: none
 - **Category**: perf
 - **Planned at**: commit `30936fb`, 2026-08-23
+- **Issue**: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/24
 
 ## Why this matters
 

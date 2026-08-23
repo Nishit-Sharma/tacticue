@@ -3,6 +3,7 @@
 Type: implementation
 Status: planned
 Ticket: WF-019
+GitHub: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/21
 Source plan: `plans/002-claim-and-recover-stages.md`
 Blocked by: none
 

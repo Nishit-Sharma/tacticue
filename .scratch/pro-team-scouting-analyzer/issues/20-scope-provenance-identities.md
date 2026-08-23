@@ -3,6 +3,7 @@
 Type: implementation
 Status: planned
 Ticket: WF-021
+GitHub: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/23
 Source plan: `plans/004-scope-provenance-identities.md`
 Blocked by: 19
 

@@ -493,6 +493,7 @@ legacy filesystem read through one fixed-root containment helper.
 
 **Dependencies**: none.
 **Plan**: `plans/001-bind-local-boundary.md`.
+**Issue**: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/20.
 
 ---
 
@@ -511,6 +512,7 @@ then resume abandoned batches on application startup without Redis/Celery.
 
 **Dependencies**: none.
 **Plan**: `plans/002-claim-and-recover-stages.md`.
+**Issue**: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/21.
 
 ---
 
@@ -530,6 +532,7 @@ Game State, Observation, and veto input before committing reviewed truth.
 
 **Dependencies**: WF-019.
 **Plan**: `plans/003-validate-reviewed-companions.md`.
+**Issue**: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/22.
 
 ---
 
@@ -550,6 +553,7 @@ inputs remain deterministic and evidence-safe.
 
 **Dependencies**: WF-020.
 **Plan**: `plans/004-scope-provenance-identities.md`.
+**Issue**: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/23.
 
 ---
 
@@ -569,6 +573,7 @@ structural layout guesses or transient HUD loss from ending a Map Game.
 
 **Dependencies**: none.
 **Plan**: `plans/005-bound-automatic-indexing.md`.
+**Issue**: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/24.
 
 ## Explicitly later, not hidden in the MVP tickets
 

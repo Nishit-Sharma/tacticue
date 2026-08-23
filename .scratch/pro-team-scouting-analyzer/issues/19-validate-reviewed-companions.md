@@ -3,6 +3,7 @@
 Type: implementation
 Status: planned
 Ticket: WF-020
+GitHub: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/22
 Source plan: `plans/003-validate-reviewed-companions.md`
 Blocked by: 18
 

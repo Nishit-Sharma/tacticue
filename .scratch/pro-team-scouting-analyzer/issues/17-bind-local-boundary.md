@@ -3,6 +3,7 @@
 Type: implementation
 Status: planned
 Ticket: WF-018
+GitHub: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/20
 Source plan: `plans/001-bind-local-boundary.md`
 Blocked by: none
 

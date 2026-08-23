@@ -16,6 +16,7 @@
 - **Depends on**: `plans/002-claim-and-recover-stages.md`
 - **Category**: bug
 - **Planned at**: commit `30936fb`, 2026-08-23
+- **Issue**: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/22
 
 ## Why this matters
 
