@@ -9,6 +9,29 @@ export function resolveDir(envVar, fallback) {
   return path.resolve(p);
 }
 
+export function resolveWithinRoot(root, ...segments) {
+  const trustedRoot = path.resolve(root);
+  for (const segment of segments) {
+    if (
+      typeof segment !== "string" ||
+      !segment ||
+      segment.includes("\0") ||
+      segment.includes("/") ||
+      segment.includes("\\") ||
+      path.isAbsolute(segment) ||
+      segment === "." ||
+      segment === ".."
+    ) {
+      return null;
+    }
+  }
+  const candidate = path.resolve(trustedRoot, ...segments);
+  const relative = path.relative(trustedRoot, candidate);
+  return relative === "" || (!relative.startsWith(`..${path.sep}`) && relative !== ".." && !path.isAbsolute(relative))
+    ? candidate
+    : null;
+}
+
 export function backendUrl(pathname) {
   const base = process.env.BACKEND_URL || process.env.NEXT_PUBLIC_BACKEND_URL || "http://localhost:8000";
   return `${base.replace(/\/$/, "")}${pathname}`;

@@ -55,6 +55,13 @@ class ReleaseToolTests(unittest.TestCase):
         )
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("local Wayfinder API and UI", completed.stdout)
+        package = json.loads(
+            (ROOT / "website" / "package.json").read_text(encoding="utf-8")
+        )
+        for script in ("dev", "start"):
+            self.assertIn("--hostname 127.0.0.1", package["scripts"][script])
+        launcher = (ROOT / "tools" / "dev.py").read_text(encoding="utf-8")
+        self.assertIn('"--host",\n        "127.0.0.1"', launcher)
 
 
 if __name__ == "__main__":

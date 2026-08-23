@@ -1,41 +1,73 @@
 import { promises as fs } from "fs";
-import path from "path";
 import mime from "mime";
 
-function repoPath(rel){ return path.resolve(process.cwd(), "..", rel); }
-function getVizDirFor(id){ return path.join(repoPath("data"), id, "visualizations"); }
+import { repoPath, resolveWithinRoot } from "../../../_utils.js";
 
-function safeDecode(str){ try { return decodeURIComponent(str); } catch { return str; } }
+const IMAGE_EXTENSION = /\.(png|jpe?g|gif|webp)$/i;
 
-export async function GET(req,{ params }){
-  const { searchParams } = new URL(req.url);
-  const img = searchParams.get("img");
-  const rawId = await params?.id; const idParam = Array.isArray(rawId) ? rawId[0] : rawId || ""; const id = idParam.includes("%") ? safeDecode(idParam) : idParam;
-  if (img) {
-    try {
-      const folder = getVizDirFor(id);
-      const filePath = path.join(folder, img);
-      // Prevent path traversal
-      const safePath = path.resolve(filePath);
-      const base = path.resolve(folder) + path.sep;
-      if (!safePath.startsWith(base)) {
-        return new Response("Forbidden", { status: 403 });
-      }
-      const data = await fs.readFile(filePath);
-      const contentType = mime.getType(filePath) || "application/octet-stream";
-      return new Response(data, { headers: { "Content-Type": contentType, "Cache-Control": "public, max-age=60" } });
-    } catch {
-      return new Response(JSON.stringify({ error: "Image not found." }), { status: 404 });
-    }
-  }
+function safeDecode(value) {
   try {
-    const folder = getVizDirFor(id);
-    let files = [];
-    try { files = await fs.readdir(folder); } catch { return Response.json({ images: [], message: "No visualization folder." }); }
-    const images = files.filter((f)=>/(png|jpg|jpeg|gif|webp)$/i.test(f));
-    const urls = images.map((name)=>({ name, url: `/api/analysis/${encodeURIComponent(id)}/visualizations?img=${encodeURIComponent(name)}` }));
-    return Response.json({ images: urls });
-  } catch (e) { return Response.json({ images: [], error: e.message }); }
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
 }
 
+async function visualizationDir(id) {
+  const dataRoot = repoPath("data");
+  const analysisDir = resolveWithinRoot(dataRoot, id);
+  const folder = resolveWithinRoot(dataRoot, id, "visualizations");
+  if (!analysisDir || !folder) return null;
+  const [analysisStat, folderStat] = await Promise.all([
+    fs.lstat(analysisDir),
+    fs.lstat(folder),
+  ]);
+  return analysisStat.isDirectory() && folderStat.isDirectory() ? folder : null;
+}
 
+export async function GET(req, { params }) {
+  const { id: rawId } = await params;
+  const idParam = Array.isArray(rawId) ? rawId[0] : rawId || "";
+  const id = idParam.includes("%") ? safeDecode(idParam) : idParam;
+  let folder;
+  try {
+    folder = await visualizationDir(id);
+  } catch {
+    folder = null;
+  }
+
+  const img = new URL(req.url).searchParams.get("img");
+  if (img) {
+    try {
+      const filePath = folder && IMAGE_EXTENSION.test(img)
+        ? resolveWithinRoot(folder, img)
+        : null;
+      if (!filePath || !(await fs.lstat(filePath)).isFile()) throw new Error();
+      const data = await fs.readFile(filePath);
+      return new Response(data, {
+        headers: {
+          "Content-Type": mime.getType(filePath),
+          "Cache-Control": "public, max-age=60",
+        },
+      });
+    } catch {
+      return Response.json({ error: "Image not found." }, { status: 404 });
+    }
+  }
+
+  if (!folder) {
+    return Response.json({ images: [], message: "No visualization folder." });
+  }
+  try {
+    const files = await fs.readdir(folder, { withFileTypes: true });
+    const images = files
+      .filter((entry) => entry.isFile() && IMAGE_EXTENSION.test(entry.name))
+      .map(({ name }) => ({
+        name,
+        url: `/api/analysis/${encodeURIComponent(id)}/visualizations?img=${encodeURIComponent(name)}`,
+      }));
+    return Response.json({ images });
+  } catch {
+    return Response.json({ images: [], message: "No visualization folder." });
+  }
+}
