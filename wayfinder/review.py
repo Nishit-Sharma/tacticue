@@ -48,6 +48,11 @@ class ReviewItem:
     end_ms: int | None
     critical: bool
     resolved_by_correction_id: int | None = None
+    correction_kind: str | None = None
+    target_id: int | None = None
+    source_evidence: tuple[dict[str, Any], ...] = ()
+    competing_facts: tuple[dict[str, Any], ...] = ()
+    effect: str | None = None
 
     @property
     def resolved(self) -> bool:
@@ -66,6 +71,11 @@ class ReviewItem:
             "critical": self.critical,
             "resolved": self.resolved,
             "resolved_by_correction_id": self.resolved_by_correction_id,
+            "correction_kind": self.correction_kind,
+            "target_id": self.target_id,
+            "source_evidence": list(self.source_evidence),
+            "competing_facts": list(self.competing_facts),
+            "effect": self.effect,
         }
 
 
@@ -284,6 +294,11 @@ def _metadata_items(
                     end_ms,
                     critical,
                     resolved.get(key),
+                    _optional_text(value.get("correction_kind")),
+                    _optional_int(value.get("target_id")),
+                    _mapping_rows(value.get("source_evidence", value.get("evidence", []))),
+                    _mapping_rows(value.get("competing_facts", value.get("candidates", []))),
+                    _optional_text(value.get("effect")),
                 )
             )
     return items
@@ -296,6 +311,16 @@ def _item_key(*parts: Any) -> str:
 
 def _optional_int(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _optional_text(value: Any) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _mapping_rows(value: Any) -> tuple[dict[str, Any], ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(dict(row) for row in value if isinstance(row, Mapping))
 
 
 def _load_target(session: Any, target_type: str, target_id: int) -> Any:

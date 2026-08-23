@@ -1,0 +1,293 @@
+"use client";
+
+import Link from "next/link";
+import { useParams, useSearchParams } from "next/navigation";
+import React from "react";
+import { isDossier } from "@/lib/schema";
+
+const STAGE_ORDER = ["setup", "opening", "mid_round", "commitment", "resolution"];
+
+function list(value) {
+  return Array.isArray(value) ? value : [];
+}
+
+function percent(value) {
+  return Number.isFinite(value) ? `${Math.round(value * 100)}%` : "Unknown";
+}
+
+function duration(value) {
+  if (!Number.isFinite(value)) return "Unknown";
+  const seconds = Math.max(0, Math.round(value / 1000));
+  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+}
+
+function EvidenceList({ values, empty = "None recorded" }) {
+  return list(values).length ? <ul className="evidence-list">{values.map((value, index) => <li key={typeof value === "string" ? value : index} className="mono">{typeof value === "string" ? value : JSON.stringify(value)}</li>)}</ul> : <div className="muted">{empty}</div>;
+}
+
+function EvidenceDetails({ claim }) {
+  const contradictions = list(claim.contradictory_evidence_ids);
+  const unknowns = list(claim.unknowns);
+  return (
+    <div className="detail-body stack">
+      <div className="metric-grid">
+        <div className="metric"><span className="section-label">Sample</span><strong>{claim.sample_size ?? claim.numerator ?? "Unknown"}</strong></div>
+        <div className="metric"><span className="section-label">Opportunities</span><strong>{claim.denominator ?? "Unknown"}</strong></div>
+        <div className="metric"><span className="section-label">Confidence</span><strong>{percent(claim.confidence)}</strong></div>
+        <div className="metric"><span className="section-label">Contradictions</span><strong>{contradictions.length}</strong></div>
+      </div>
+      <section>
+        <h4>Evidence clips and timestamps</h4>
+        <EvidenceList values={claim.evidence_ids} empty="No source clip or timestamp is linked" />
+      </section>
+      <section>
+        <h4>Observations</h4>
+        <EvidenceList values={claim.supporting_observation_ids} empty="No supporting Observation is linked" />
+      </section>
+      <section>
+        <h4>Supporting rounds</h4>
+        <EvidenceList values={list(claim.supporting_rounds).map((row) => `${row.map_game_id} · Round ${row.round_number}`)} empty="No supporting Round is linked" />
+      </section>
+      <section>
+        <h4>Contradictions</h4>
+        <EvidenceList values={contradictions} empty="No contradictory evidence recorded" />
+      </section>
+      <section>
+        <h4>Unknowns</h4>
+        <EvidenceList values={unknowns} empty="No additional unknowns recorded" />
+      </section>
+    </div>
+  );
+}
+
+function ClaimCard({ claim }) {
+  return (
+    <details className="claim">
+      <summary>
+        <span className="status-line">
+          <span className="status-badge" data-status={claim.status === "confirmed_tell" ? "ready" : "unknown"}>{String(claim.status || claim.claim_type || "Inference").replaceAll("_", " ")}</span>
+          <strong>{claim.label || "Unlabeled inference"}</strong>
+          <span className="muted">{claim.numerator ?? "?"}/{claim.denominator ?? "?"} · {percent(claim.confidence)}</span>
+        </span>
+      </summary>
+      <EvidenceDetails claim={claim} />
+    </details>
+  );
+}
+
+function RecommendationCard({ recommendation }) {
+  return (
+    <details className="claim recommendation">
+      <summary>
+        <span className="status-line">
+          <span className="section-label">Recommendation</span>
+          <strong>{recommendation.proposed_response || "Response unavailable"}</strong>
+          <span className="muted">{percent(recommendation.confidence)} confidence</span>
+        </span>
+      </summary>
+      <div className="detail-body stack">
+        <div><span className="section-label">Trigger</span><p>{recommendation.trigger || "Trigger unknown"}</p></div>
+        <div><span className="section-label">Tradeoff</span><p>{recommendation.expected_tradeoff || "Tradeoff unknown"}</p></div>
+        <EvidenceDetails claim={recommendation} />
+      </div>
+    </details>
+  );
+}
+
+function Unknowns({ values }) {
+  return list(values).length ? <div className="alert" data-tone="warning"><strong>Unknown</strong><EvidenceList values={values} /></div> : null;
+}
+
+function BriefColumn({ title, rows }) {
+  return (
+    <section className="stack">
+      <h3>{title}</h3>
+      {list(rows).length ? list(rows).map((row) => <ClaimCard key={row.id} claim={row} />) : <div className="empty-state">No evidence-backed {title.toLowerCase()} in this Meta Window.</div>}
+    </section>
+  );
+}
+
+function EmergencyBrief({ brief }) {
+  return (
+    <section id="brief" className="panel dossier-section" aria-labelledby="brief-heading">
+      <div className="panel-header"><div className="section-label">Start here</div><h2 id="brief-heading">Emergency brief</h2></div>
+      <div className="panel-body stack">
+        <div className="workflow-grid">
+          <div className="stack">
+            <BriefColumn title="Strengths" rows={brief?.strengths} />
+            <BriefColumn title="Weaknesses" rows={brief?.weaknesses} />
+            <BriefColumn title="Tells" rows={brief?.tells} />
+          </div>
+          <aside className="stack" aria-labelledby="counterplay-heading">
+            <h3 id="counterplay-heading">Ranked counterplay</h3>
+            {list(brief?.ranked_counterplay).length ? list(brief.ranked_counterplay).map((row) => <RecommendationCard key={row.id} recommendation={row} />) : <div className="empty-state">No repeated pattern supports counterplay yet.</div>}
+          </aside>
+        </div>
+        <Unknowns values={brief?.unknowns} />
+      </div>
+    </section>
+  );
+}
+
+function MapPlaybooks({ playbooks }) {
+  return (
+    <section id="maps" className="panel dossier-section" aria-labelledby="maps-heading">
+      <div className="panel-header"><div className="section-label">By Official Map</div><h2 id="maps-heading">Map playbooks</h2></div>
+      <div className="panel-body stack">
+        {list(playbooks).length ? list(playbooks).map((playbook) => (
+          <article key={playbook.official_map} className="stack">
+            <div className="status-line"><h3>{playbook.official_map}</h3><span className="status-badge">{playbook.round_count ?? 0} rounds</span><span className="muted">{list(playbook.map_games).length} Map Games</span></div>
+            {list(playbook.claims).map((row) => <ClaimCard key={row.id} claim={row} />)}
+            {list(playbook.ranked_counterplay).map((row) => <RecommendationCard key={row.id} recommendation={row} />)}
+            {!list(playbook.claims).length && !list(playbook.ranked_counterplay).length ? <div className="empty-state">No reviewed tendency or counterplay is available for this map.</div> : null}
+            <Unknowns values={playbook.unknowns} />
+          </article>
+        )) : <div className="empty-state">No Official Map playbooks are available in this Meta Window.</div>}
+      </div>
+    </section>
+  );
+}
+
+function PatternLibrary({ library }) {
+  return (
+    <section id="patterns" className="panel dossier-section" aria-labelledby="patterns-heading">
+      <div className="panel-header"><div className="section-label">Evidence library</div><h2 id="patterns-heading">Patterns and tells</h2></div>
+      <div className="panel-body stack">
+        {list(library?.claims).length ? list(library.claims).map((row) => <ClaimCard key={row.id} claim={row} />) : <div className="empty-state">No repeated pattern has enough evidence to display.</div>}
+        <Unknowns values={library?.unknowns} />
+      </div>
+    </section>
+  );
+}
+
+function RoundCard({ round }) {
+  const stages = list(round.stages)
+    .filter((stage) => !["replay", "replay_transition"].includes(stage.broadcast_state))
+    .sort((a, b) => STAGE_ORDER.indexOf(a.stage) - STAGE_ORDER.indexOf(b.stage));
+  const liveDuration = stages.reduce((total, stage) => total + Math.max(0, (stage.end_ms || 0) - (stage.start_ms || 0)), 0);
+  return (
+    <details className="round-card">
+      <summary>
+        <span className="status-line">
+          <strong>{round.official_map} · Round {round.round_number}</strong>
+          <span className="status-badge">{round.side || "Side unknown"}</span>
+          <span className="muted">vs {round.opponent || "unknown opponent"} · {duration(liveDuration)} live</span>
+        </span>
+      </summary>
+      <div className="detail-body stack">
+        <div className="timeline-stages" aria-label="Live round stages; replay and transition time excluded">
+          {STAGE_ORDER.map((name) => {
+            const stage = stages.find((row) => row.stage === name);
+            return <div key={name} className="timeline-stage"><strong>{name.replace("_", " ")}</strong><div>{stage ? duration(stage.end_ms - stage.start_ms) : "Unknown"}</div></div>;
+          })}
+        </div>
+        <section><h4>Observations</h4><EvidenceList values={list(round.observations).map((row) => `${duration(row.timestamp_ms)} · ${row.kind}: ${row.value}`)} empty="No reviewed Observations" /></section>
+        <section><h4>Reactions</h4><EvidenceList values={list(round.reactions).map((row) => `${duration(row.elapsed_ms)} after opponent action · ${list(row.evidence_ids).join(", ") || "evidence unknown"}`)} empty="No Reaction association observed" /></section>
+        <section><h4>Pivots</h4><EvidenceList values={list(round.pivots).map((row) => `${duration(row.timestamp_ms)} · ${row.from_location || "unknown"} → ${row.to_location || "unknown"} · ${list(row.evidence_ids).join(", ") || "evidence unknown"}`)} empty="No Pivot observed" /></section>
+        <Unknowns values={round.unknowns} />
+      </div>
+    </details>
+  );
+}
+
+function RoundExplorer({ explorer }) {
+  return (
+    <section id="rounds" className="panel dossier-section" aria-labelledby="rounds-heading">
+      <div className="panel-header"><div className="section-label">Replay excluded</div><h2 id="rounds-heading">Round explorer</h2></div>
+      <div className="panel-body stack">
+        {list(explorer?.rounds).length ? list(explorer.rounds).map((round) => <RoundCard key={`${round.map_game_id}:${round.round_number}`} round={round} />) : <div className="empty-state">No reviewed rounds are available. Replay and transition footage is never substituted for live round evidence.</div>}
+        <Unknowns values={explorer?.unknowns} />
+      </div>
+    </section>
+  );
+}
+
+function VetoForecast({ forecast }) {
+  const sequences = list(forecast?.sequences);
+  return (
+    <section id="veto" className="panel dossier-section" aria-labelledby="veto-heading">
+      <div className="panel-header"><div className="section-label">Probabilistic</div><h2 id="veto-heading">Veto Forecast</h2></div>
+      <div className="panel-body stack">
+        {!forecast ? <div className="empty-state">No Veto Forecast is available for this matchup and Meta Window.</div> : (
+          <>
+            <div className="metric-grid">
+              <div className="metric"><span className="section-label">Format</span><strong>BO{forecast.best_of || "?"}</strong></div>
+              <div className="metric"><span className="section-label">Rule confidence</span><strong>{percent(forecast.rule_confidence)}</strong></div>
+              <div className="metric"><span className="section-label">Opponent</span><strong>{forecast.team_b || "Unknown"}</strong></div>
+              <div className="metric"><span className="section-label">Sequences</span><strong>{sequences.length}</strong></div>
+            </div>
+            {sequences.slice(0, 5).map((sequence, index) => (
+              <details className="veto-sequence" key={index} open={index === 0}>
+                <summary><strong>Sequence {index + 1}</strong> <span className="muted">{percent(sequence.probability)}</span></summary>
+                <div className="detail-body"><ol className="plain-list">{list(sequence.steps).map((step) => <li key={step.number}><strong>{step.team}</strong> {String(step.action).replace("_", " ")} {step.map || step.map_name || step.side || "unknown"} <span className="muted">· {percent(step.probability)}</span></li>)}</ol></div>
+              </details>
+            ))}
+            <Unknowns values={forecast.warnings} />
+          </>
+        )}
+      </div>
+    </section>
+  );
+}
+
+export default function DossierPage() {
+  const params = useParams();
+  const searchParams = useSearchParams();
+  const team = typeof params?.team === "string" ? decodeURIComponent(params.team) : "";
+  const metaWindow = searchParams.get("meta_window_id") || "";
+  const [dossier, setDossier] = React.useState(null);
+  const [loading, setLoading] = React.useState(Boolean(team && metaWindow));
+  const [error, setError] = React.useState("");
+
+  React.useEffect(() => {
+    if (!team || !metaWindow) return;
+    let cancelled = false;
+    async function load() {
+      try {
+        const response = await fetch(`/api/workflow/dossier/${encodeURIComponent(team)}?meta_window_id=${encodeURIComponent(metaWindow)}`, { cache: "no-store" });
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.detail || "Unable to load the dossier");
+        if (!isDossier(payload)) throw new Error("The local analyzer returned an invalid dossier");
+        if (!cancelled) setDossier(payload);
+      } catch (caught) {
+        if (!cancelled) setError(caught.message);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+    load();
+    return () => { cancelled = true; };
+  }, [team, metaWindow]);
+
+  const veto = dossier?.veto_forecast || dossier?.emergency_brief?.veto_forecast;
+  return (
+    <main id="main-content" className="workflow-page">
+      <header className="page-header">
+        <div>
+          <div className="eyebrow">Dossier</div>
+          <h1>{team || "Target Team unknown"}</h1>
+          <p>{metaWindow || "Choose one exact Meta Window from an ingest batch."}</p>
+        </div>
+        {dossier ? <span className="status-badge" data-status={dossier.partial ? "partial" : "ready"}>{dossier.partial ? "Partial dossier" : "Ready"}</span> : null}
+      </header>
+
+      {!metaWindow ? <div role="alert" className="alert" data-tone="warning">A Meta Window is required. <Link href="/upload">Start an ingest batch</Link> with the correct competitive phase.</div> : null}
+      {loading ? <div role="status" className="panel panel-body">Loading evidence-backed dossier…</div> : null}
+      {error ? <div role="alert" className="alert" data-tone="error">{error}</div> : null}
+      {dossier ? (
+        <div className="stack">
+          <nav className="surface-nav" aria-label="Dossier sections">
+            <a href="#brief">Emergency brief</a><a href="#maps">Map playbooks</a><a href="#patterns">Patterns</a><a href="#rounds">Rounds</a><a href="#veto">Veto Forecast</a>
+          </nav>
+          {dossier.partial ? <div className="alert" data-tone="warning">This dossier is partial. Critical review or analysis stages are still incomplete; unknowns remain explicit below.</div> : null}
+          <EmergencyBrief brief={dossier.emergency_brief} />
+          <MapPlaybooks playbooks={dossier.map_playbooks} />
+          <PatternLibrary library={dossier.pattern_library} />
+          <RoundExplorer explorer={dossier.round_explorer} />
+          <VetoForecast forecast={veto} />
+          <Unknowns values={dossier.unknowns} />
+        </div>
+      ) : null}
+    </main>
+  );
+}

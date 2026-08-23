@@ -1,162 +1,255 @@
 "use client";
 
-import React, { useState, useEffect } from "react";
-import { useRouter } from "next/navigation";
-import { motion } from "motion/react";
+import Link from "next/link";
+import React from "react";
+import { isWorkflowBatch } from "@/lib/schema";
+
+const TERMINAL = new Set(["completed", "partial", "failed"]);
+
+function StatusBadge({ status }) {
+  return <span className="status-badge" data-status={status}>{status}</span>;
+}
+
+function SourceProgress({ row }) {
+  return (
+    <details className="source-row">
+      <summary>
+        <span className="status-line">
+          <StatusBadge status={row.status} />
+          <strong>Source {row.index + 1}</strong>
+          <span className="muted mono">{row.progress}%</span>
+        </span>
+      </summary>
+      <div className="detail-body stack">
+        <div className="mono">{row.source}</div>
+        <div className="progress-track" role="progressbar" aria-label={`Source ${row.index + 1}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={row.progress}>
+          <span style={{ width: `${row.progress}%` }} />
+        </div>
+        <ol className="plain-list">
+          {row.stages.map((stage) => (
+            <li key={stage.key}>
+              <span className="status-line">
+                <StatusBadge status={stage.status} />
+                <span>{stage.key === "source_probe" ? "Read source metadata" : "Acquire source"}</span>
+              </span>
+              {stage.error ? <div className="alert" data-tone="error">{stage.error}</div> : null}
+            </li>
+          ))}
+        </ol>
+        {row.error ? <div className="alert" data-tone="error">{row.error}</div> : null}
+      </div>
+    </details>
+  );
+}
 
 export default function UploadPage() {
-  const [links, setLinks] = useState("");
-  const [map, setMap] = useState("ascent");
-  const [jobId, setJobId] = useState(null);
-  const [status, setStatus] = useState(null); // pending, processing, completed, failed
-  const [error, setError] = useState(null);
-  const router = useRouter();
+  const [sources, setSources] = React.useState("");
+  const [targetTeam, setTargetTeam] = React.useState("");
+  const [metaWindow, setMetaWindow] = React.useState("");
+  const [batch, setBatch] = React.useState(null);
+  const [submitting, setSubmitting] = React.useState(false);
+  const [error, setError] = React.useState("");
+  const sourceRef = React.useRef(null);
+  const teamRef = React.useRef(null);
+  const windowRef = React.useRef(null);
 
-  // Polling effect
-  useEffect(() => {
-    if (!jobId || status === "completed" || status === "failed") return;
-
-    const interval = setInterval(async () => {
+  React.useEffect(() => {
+    if (!batch?.id || TERMINAL.has(batch.status)) return undefined;
+    let cancelled = false;
+    async function refresh() {
       try {
-        // In a real app, you'd create a proxy endpoint for this too, 
-        // or configure CORS on backend to allow direct access.
-        // Here we assume Next.js proxy or direct access.
-        const res = await fetch(`${process.env.NEXT_PUBLIC_BACKEND_URL || 'http://localhost:8000'}/jobs/${jobId}`);
-        const data = await res.json();
-        
-        setStatus(data.status);
-        
-        if (data.status === "completed" && data.result_id) {
-          router.push(`/analysis/${data.result_id}`);
-        } else if (data.status === "failed") {
-          setError(data.error || "Analysis failed");
-        }
-      } catch (e) {
-        console.error("Polling error", e);
+        const response = await fetch(`/api/workflow/batches/${encodeURIComponent(batch.id)}`, { cache: "no-store" });
+        const payload = await response.json();
+        if (!response.ok) throw new Error(payload.detail || "Unable to refresh batch progress");
+        if (!isWorkflowBatch(payload)) throw new Error("The local analyzer returned invalid batch progress");
+        if (!cancelled) setBatch(payload);
+      } catch (caught) {
+        if (!cancelled) setError(caught.message);
       }
-    }, 2000);
+    }
+    const timer = window.setInterval(refresh, 1500);
+    refresh();
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [batch?.id, batch?.status]);
 
-    return () => clearInterval(interval);
-  }, [jobId, status, router]);
+  async function submit(event) {
+    event.preventDefault();
+    setError("");
+    const list = sources.split("\n").map((value) => value.trim()).filter(Boolean);
+    if (!list.length) {
+      setError("Add at least one local path or YouTube or Twitch URL.");
+      sourceRef.current?.focus();
+      return;
+    }
+    if (!targetTeam.trim()) {
+      setError("Enter the Target Team to analyze.");
+      teamRef.current?.focus();
+      return;
+    }
+    if (!metaWindow.trim()) {
+      setError("Enter one exact Meta Window.");
+      windowRef.current?.focus();
+      return;
+    }
 
-  async function handleSubmit(e) {
-    e.preventDefault();
-    setError(null);
-    setStatus("submitting");
-    
-    const list = links
-      .split("\n")
-      .map((s) => s.trim())
-      .filter((s) => s);
-
-    if (list.length === 0) return;
-
+    setSubmitting(true);
     try {
-      const res = await fetch("/api/run", {
+      const response = await fetch("/api/workflow/batches", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ links: list, map }),
+        body: JSON.stringify({ sources: list, target_team: targetTeam, meta_window_id: metaWindow }),
       });
-      
-      if (!res.ok) {
-        const err = await res.json();
-        throw new Error(err.error || "Failed to start");
-      }
-
-      const data = await res.json();
-      setJobId(data.job_id);
-      setStatus(data.status);
-    } catch (err) {
-      setError(err.message);
-      setStatus(null);
+      const payload = await response.json();
+      if (!response.ok) throw new Error(payload.detail || "Unable to start the batch");
+      if (!isWorkflowBatch(payload)) throw new Error("The local analyzer returned an invalid batch response");
+      setBatch(payload);
+    } catch (caught) {
+      setError(caught.message);
+    } finally {
+      setSubmitting(false);
     }
   }
 
-  return (
-    <div className="min-h-screen flex items-center justify-center bg-bg p-4">
-      <motion.div 
-        initial={{ opacity: 0, y: 20 }}
-        animate={{ opacity: 1, y: 0 }}
-        className="max-w-lg w-full card p-6 rounded-xl shadow-xl"
-      >
-        <h1 className="text-2xl font-bold mb-4">Run Analysis</h1>
-        
-        {!jobId ? (
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div>
-              <label className="block text-sm font-medium mb-1 text-gray-300">Video Link (YouTube)</label>
-              <textarea
-                className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded focus:outline-none focus:border-primary h-24"
-                placeholder="https://youtube.com/..."
-                value={links}
-                onChange={(e) => setLinks(e.target.value)}
-              />
-            </div>
-            
-            <div>
-              <label className="block text-sm font-medium mb-1 text-gray-300">Map</label>
-              <select 
-                value={map}
-                onChange={(e) => setMap(e.target.value)}
-                className="w-full px-3 py-2 bg-gray-900 border border-gray-700 rounded focus:outline-none focus:border-primary"
-              >
-                <option value="ascent">Ascent</option>
-                <option value="bind">Bind</option>
-                <option value="haven">Haven</option>
-                <option value="split">Split</option>
-              </select>
-            </div>
+  function reset() {
+    setBatch(null);
+    setError("");
+    window.requestAnimationFrame(() => sourceRef.current?.focus());
+  }
 
-            {error && (
-              <div className="p-3 bg-red-900/30 border border-red-800 rounded text-red-200 text-sm">
+  const availableGames = Array.isArray(batch?.map_games) ? batch.map_games : [];
+  const dossierHref = `/dossier/${encodeURIComponent(batch?.target_team || targetTeam)}?meta_window_id=${encodeURIComponent(batch?.meta_window_id || metaWindow)}`;
+
+  return (
+    <main id="main-content" className="workflow-page">
+      <header className="page-header">
+        <div>
+          <div className="eyebrow">Ingest</div>
+          <h1>Build an opponent batch</h1>
+          <p>Add individual map VODs or a full broadcast. Wayfinder acquires every source locally and exposes each Map Game as soon as it becomes available.</p>
+        </div>
+        {batch ? <button type="button" className="secondary-button" onClick={reset}>Start another batch</button> : null}
+      </header>
+
+      {!batch ? (
+        <form className="workflow-grid" onSubmit={submit} noValidate>
+          <section className="panel" aria-labelledby="source-heading">
+            <div className="panel-header"><h2 id="source-heading">Sources</h2></div>
+            <div className="panel-body stack">
+              <label className="field" htmlFor="sources">
+                <span className="field-label">Local paths or remote URLs</span>
+                <textarea
+                  ref={sourceRef}
+                  id="sources"
+                  name="sources"
+                  className="input"
+                  value={sources}
+                  onChange={(event) => setSources(event.target.value)}
+                  placeholder={"/Volumes/VODs/fnatic-vs-giantx-map-1.mp4\nhttps://youtube.com/watch?v=..."}
+                  aria-invalid={Boolean(error) && !sources.trim()}
+                  aria-describedby="source-help form-error"
+                />
+              </label>
+              <small id="source-help" className="muted">Enter one source per line. Supported remote sources are YouTube and Twitch.</small>
+            </div>
+          </section>
+
+          <aside className="panel" aria-labelledby="scope-heading">
+            <div className="panel-header"><h2 id="scope-heading">Analysis scope</h2></div>
+            <div className="panel-body stack">
+              <label className="field" htmlFor="target-team">
+                <span className="field-label">Target Team</span>
+                <input
+                  ref={teamRef}
+                  id="target-team"
+                  name="target_team"
+                  className="input"
+                  value={targetTeam}
+                  onChange={(event) => setTargetTeam(event.target.value)}
+                  placeholder="Fnatic"
+                  autoComplete="off"
+                  aria-invalid={Boolean(error) && !targetTeam.trim()}
+                />
+              </label>
+              <label className="field" htmlFor="meta-window">
+                <span className="field-label">Meta Window</span>
+                <input
+                  ref={windowRef}
+                  id="meta-window"
+                  name="meta_window_id"
+                  className="input"
+                  value={metaWindow}
+                  onChange={(event) => setMetaWindow(event.target.value)}
+                  placeholder="VCT 2026 Stage 1 playoffs"
+                  autoComplete="off"
+                  aria-invalid={Boolean(error) && !metaWindow.trim()}
+                />
+              </label>
+              <div id="form-error" role={error ? "alert" : undefined} className={error ? "alert" : undefined} data-tone="error">
                 {error}
               </div>
-            )}
-
-            <button
-              type="submit"
-              disabled={!links || status === "submitting"}
-              className="w-full py-2 bg-primary hover:bg-primary-hover text-white rounded font-medium transition-colors disabled:opacity-50"
-            >
-              {status === "submitting" ? "Starting..." : "Start Analysis"}
-            </button>
-          </form>
-        ) : (
-          <div className="text-center py-8 space-y-4">
-            <div className="text-xl font-semibold capitalize">
-              {status === "pending" ? "Queued" : status === "processing" ? "Processing" : status}
+              <button type="submit" className="primary-button" disabled={submitting}>
+                {submitting ? "Starting batch…" : "Start batch"}
+              </button>
             </div>
-            
-            {status === "processing" && (
-              <div className="w-full bg-gray-800 rounded-full h-2.5 overflow-hidden">
-                <motion.div 
-                  className="bg-blue-600 h-2.5 rounded-full"
-                  initial={{ width: "0%" }}
-                  animate={{ width: "100%" }}
-                  transition={{ duration: 2, repeat: Infinity, ease: "linear" }}
-                />
+          </aside>
+        </form>
+      ) : (
+        <div className="workflow-grid">
+          <section className="panel" aria-labelledby="progress-heading">
+            <div className="panel-header status-line">
+              <h2 id="progress-heading">Batch progress</h2>
+              <StatusBadge status={batch.status} />
+              <span className="mono">{batch.progress}%</span>
+            </div>
+            <div className="panel-body stack">
+              <div className="progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={batch.progress}>
+                <span style={{ width: `${batch.progress}%` }} />
               </div>
-            )}
-            
-            {status === "failed" && (
-               <div className="text-red-400">{error}</div>
-            )}
-            
-            <div className="text-sm text-gray-400">
-              Job ID: {jobId}
+              <div className="stack">
+                {(batch.sources || []).map((row) => <SourceProgress key={row.index} row={row} />)}
+              </div>
+              {batch.status === "partial" ? <div className="alert" data-tone="warning">Some sources failed. Available Map Games and dossiers remain usable.</div> : null}
+              {batch.error || error ? <div role="alert" className="alert" data-tone="error">{batch.error || error}</div> : null}
+              <div role="status" aria-live="polite" className="muted">
+                {batch.status === "processing" ? `Processing ${batch.sources.length} sources. ${availableGames.length} Map Games available.` : `Batch ${batch.status}. ${availableGames.length} Map Games available.`}
+              </div>
             </div>
-            
-            {status === "failed" && (
-                <button 
-                    onClick={() => { setJobId(null); setStatus(null); }}
-                    className="text-sm text-blue-400 hover:underline"
-                >
-                    Try again
-                </button>
-            )}
-          </div>
-        )}
-      </motion.div>
-    </div>
+          </section>
+
+          <aside className="panel" aria-labelledby="available-heading">
+            <div className="panel-header"><h2 id="available-heading">Available now</h2></div>
+            <div className="panel-body stack">
+              <div>
+                <div className="section-label">Target Team</div>
+                <strong>{batch.target_team}</strong>
+              </div>
+              <div>
+                <div className="section-label">Meta Window</div>
+                <strong>{batch.meta_window_id}</strong>
+              </div>
+              {availableGames.length ? (
+                <ul className="plain-list">
+                  {availableGames.map((game) => (
+                    <li key={game.id}>
+                      <span className="status-line">
+                        <StatusBadge status={game.ready ? "ready" : "partial"} />
+                        <span>{game.official_map} vs {game.opponent}</span>
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              ) : (
+                <div className="empty-state">No Map Games yet. This list updates while the batch runs.</div>
+              )}
+              <Link href={dossierHref} className="primary-button">Open dossier</Link>
+              {availableGames.some((game) => !game.ready) ? <Link href="/review" className="secondary-button">Review ambiguities</Link> : null}
+            </div>
+          </aside>
+        </div>
+      )}
+    </main>
   );
 }

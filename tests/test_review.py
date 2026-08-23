@@ -34,6 +34,24 @@ class ReviewCorrectionTests(unittest.TestCase):
                                 "message": "Replay transition boundary is unresolved.",
                                 "start_ms": 20_000,
                                 "end_ms": 22_000,
+                                "correction_kind": "live_replay",
+                                "target_id": 1,
+                                "source_evidence": [
+                                    {
+                                        "label": "Replay wipe",
+                                        "timestamp_ms": 20_000,
+                                        "clip_url": "/clips/replay-boundary.mp4",
+                                    }
+                                ],
+                                "competing_facts": [
+                                    {
+                                        "label": "Live observer feed",
+                                        "replacement": {
+                                            "broadcast_state": "live_observer_feed"
+                                        },
+                                    }
+                                ],
+                                "effect": "Recomputes the canonical round timeline.",
                             }
                         ],
                         "ambiguities": ["target_team_identity_unresolved"],
@@ -74,6 +92,13 @@ class ReviewCorrectionTests(unittest.TestCase):
                 {item.kind for item in items}, {"critical_boundary", "identity_conflict"}
             )
             replay_item = next(item for item in items if item.code == "replay_boundary")
+            replay_payload = replay_item.to_dict()
+            self.assertEqual(replay_payload["correction_kind"], "live_replay")
+            self.assertEqual(replay_payload["source_evidence"][0]["timestamp_ms"], 20_000)
+            self.assertEqual(
+                replay_payload["competing_facts"][0]["replacement"]["broadcast_state"],
+                "live_observer_feed",
+            )
             corrections = [
                 service.apply_correction(
                     correction_kind="live_replay",
