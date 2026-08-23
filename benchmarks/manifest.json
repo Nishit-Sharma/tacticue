@@ -1,0 +1,26 @@
+{
+  "schema_version": "1.0",
+  "budgets_ms": {
+    "coarse_index_nine_hour_min": 1200000,
+    "coarse_index_nine_hour_max": 1800000,
+    "first_relevant_map_max": 1800000,
+    "full_dossier_max": 5400000,
+    "cached_speedup_min": 5
+  },
+  "cases": [
+    {
+      "id": "representative-single-map",
+      "kind": "single_map",
+      "source_env": "WAYFINDER_BENCH_SINGLE_MAP",
+      "target_team": "Fnatic",
+      "meta_window_id": "benchmark-single-map"
+    },
+    {
+      "id": "representative-nine-hour-broadcast",
+      "kind": "long_broadcast",
+      "source_env": "WAYFINDER_BENCH_LONG_BROADCAST",
+      "target_team": "Fnatic",
+      "meta_window_id": "benchmark-long-broadcast"
+    }
+  ]
+}

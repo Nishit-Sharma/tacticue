@@ -3,7 +3,7 @@
 import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import React from "react";
-import { isDossier } from "@/lib/schema";
+import { evidenceArtifactHref, isDossier } from "@/lib/schema";
 
 const STAGE_ORDER = ["setup", "opening", "mid_round", "commitment", "resolution"];
 
@@ -22,7 +22,11 @@ function duration(value) {
 }
 
 function EvidenceList({ values, empty = "None recorded" }) {
-  return list(values).length ? <ul className="evidence-list">{values.map((value, index) => <li key={typeof value === "string" ? value : index} className="mono">{typeof value === "string" ? value : JSON.stringify(value)}</li>)}</ul> : <div className="muted">{empty}</div>;
+  return list(values).length ? <ul className="evidence-list">{values.map((value, index) => {
+    const label = typeof value === "string" ? value : JSON.stringify(value);
+    const href = evidenceArtifactHref(value);
+    return <li key={typeof value === "string" ? value : index} className="mono">{href ? <a href={href} target="_blank" rel="noreferrer">Open evidence {value.slice(0, 12)}…</a> : label}</li>;
+  })}</ul> : <div className="muted">{empty}</div>;
 }
 
 function EvidenceDetails({ claim }) {

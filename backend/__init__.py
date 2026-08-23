@@ -1,1 +1,1 @@
-# Backend Python package (FastAPI app + Celery worker).
+# Backend Python package for the local FastAPI application.

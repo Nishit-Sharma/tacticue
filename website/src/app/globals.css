@@ -104,6 +104,9 @@ summary {
 }
 
 .brand {
+  display: inline-flex;
+  min-height: 1.5rem;
+  align-items: center;
   color: var(--text);
   font-size: 0.95rem;
   font-weight: 700;

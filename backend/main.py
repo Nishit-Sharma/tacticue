@@ -1,5 +1,6 @@
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 from typing import Any, List, Optional
 import os
@@ -164,6 +165,22 @@ def workflow_dossier(target_team: str, meta_window_id: str):
     return workflow.dossier(
         target_team=" ".join(target_team.split()),
         meta_window_id=" ".join(meta_window_id.split()),
+    )
+
+
+@app.get("/workflow/evidence/{sha256}")
+def workflow_evidence(sha256: str):
+    try:
+        path, media_type = workflow.evidence_artifact(sha256)
+    except ValueError as error:
+        raise HTTPException(status_code=404, detail=str(error)) from error
+    return FileResponse(
+        path,
+        media_type=media_type,
+        headers={
+            "Cache-Control": "private, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+        },
     )
 
 @app.get("/analyses", response_model=List[AnalysisOut])

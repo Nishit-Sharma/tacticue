@@ -60,6 +60,12 @@ export function safeEvidenceHref(value) {
   }
 }
 
+export function evidenceArtifactHref(value) {
+  return typeof value === "string" && /^[0-9a-f]{64}$/.test(value)
+    ? `/api/workflow/evidence/${value}`
+    : null;
+}
+
 export function isDossier(value) {
   if (!(
     isRecord(value) &&
