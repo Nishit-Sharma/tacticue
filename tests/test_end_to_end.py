@@ -299,12 +299,14 @@ class WayfinderEndToEndTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             first = root / "first.mp4"
+            repeated_path = root / "first-copy.mp4"
             second = root / "second.mp4"
             _video(first)
+            shutil.copyfile(first, repeated_path)
             shutil.copyfile(first, second)
             with second.open("ab") as stream:
                 stream.write(b"source-two")
-            for source in (first, second):
+            for source in (first, repeated_path, second):
                 digest = hashlib.sha256(source.read_bytes()).hexdigest()
                 Path(f"{source}.wayfinder.json").write_text(
                     json.dumps(_reviewed_manifest(digest)), encoding="utf-8"
@@ -315,16 +317,54 @@ class WayfinderEndToEndTests(unittest.TestCase):
             try:
                 meta_window_id = service.meta_windows()[0]["id"]
                 repeated = service.submit_batch(
-                    sources=[str(first), str(first)],
+                    sources=[str(first), str(repeated_path)],
                     target_team="Fnatic",
                     meta_window_id=meta_window_id,
                 )
                 service.run_batch(repeated["id"])
-                self.assertEqual(service.batch(repeated["id"])["status"], "completed")
+                repeated = service.batch(repeated["id"])
+                self.assertEqual(repeated["status"], "completed")
+                self.assertEqual(len(repeated["map_games"]), 1)
+                self.assertEqual(
+                    repeated["sources"][0]["result"]["analysis"]["observations"],
+                    repeated["sources"][1]["result"]["analysis"]["observations"],
+                )
                 dossier = service.dossier(
                     target_team="Fnatic", meta_window_id=meta_window_id
                 )
                 self.assertEqual(len(dossier["round_explorer"]["rounds"]), 2)
+
+                conflicting_manifest = _reviewed_manifest(
+                    hashlib.sha256(repeated_path.read_bytes()).hexdigest()
+                )
+                conflicting_manifest["observations"][0]["value"] = "A Main->A Site"
+                Path(f"{repeated_path}.wayfinder.json").write_text(
+                    json.dumps(conflicting_manifest), encoding="utf-8"
+                )
+                conflicting = service.submit_batch(
+                    sources=[str(repeated_path)],
+                    target_team="Fnatic",
+                    meta_window_id=meta_window_id,
+                )
+                service.run_batch(conflicting["id"])
+                conflicting = service.batch(conflicting["id"])
+                self.assertEqual(conflicting["status"], "partial")
+                self.assertIn(
+                    "conflicts with accepted canonical source truth",
+                    conflicting["sources"][0]["error"],
+                )
+                self.assertEqual(len(conflicting["map_games"]), 0)
+                self.assertNotIn(
+                    "reviewed_override_manifest",
+                    {
+                        row.stage_key
+                        for row in store.stage_runs_for_job(
+                            service._source_job_key(conflicting["id"], 0)
+                        )
+                    },
+                )
+                with store.session() as session:
+                    self.assertEqual(len(list(session.scalars(select(MapGame)))), 1)
 
                 batch = service.submit_batch(
                     sources=[str(first), str(second)],

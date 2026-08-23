@@ -152,7 +152,35 @@ class LocalWorkflowService:
             raise ValueError("Batch not found")
         if batch_run.status not in {"pending", "running"}:
             return 0
-        return self.store.reset_running_stage_runs(job_key)
+        source_ids = {
+            source_id
+            for run in runs
+            if run.stage_key.startswith("source:")
+            for source_id in (self._source_payload(batch_id, run).get("source_id"),)
+            if isinstance(source_id, int)
+        }
+        map_game_ids: list[int] = []
+        if source_ids:
+            with self.store.session() as session:
+                games = list(
+                    session.scalars(
+                        select(MapGame)
+                        .join(Series, MapGame.series_id == Series.id)
+                        .join(Segment, Series.segment_id == Segment.id)
+                        .where(Segment.source_id.in_(source_ids))
+                    )
+                )
+                map_game_ids = [
+                    game.id
+                    for game in games
+                    if game.series.target_team.casefold()
+                    == str(batch_run.input_json.get("target_team", "")).casefold()
+                    and game.metadata_json.get("meta_window_id")
+                    == batch_run.input_json.get("meta_window_id")
+                ]
+        return self.store.reset_running_stage_runs(
+            job_key, map_game_ids=map_game_ids
+        )
 
     def run_batch(self, batch_id: str) -> None:
         batch = self.batch(batch_id)
@@ -579,6 +607,13 @@ class LocalWorkflowService:
             )
 
         digest = manifest_digest(manifest)
+        if reviewed_override is not None:
+            self._validate_canonical_reviewed_truth(
+                source_id=source_id,
+                target_team=target_team,
+                meta_window_id=meta_window_id,
+                observations=prepared_observations,
+            )
         manifest_result = self.runner.run_stage(
             job_key=job_key,
             stage_key="reviewed_override_manifest",
@@ -943,6 +978,49 @@ class LocalWorkflowService:
                 None,
             )
             return game.id if game is not None else None
+
+    def _validate_canonical_reviewed_truth(
+        self,
+        *,
+        source_id: int,
+        target_team: str,
+        meta_window_id: str,
+        observations: Iterable[Any],
+    ) -> None:
+        with self.store.session() as session:
+            artifact_ids = {
+                artifact_id
+                for game in session.scalars(
+                    select(MapGame)
+                    .join(Series, MapGame.series_id == Series.id)
+                    .join(Segment, Series.segment_id == Segment.id)
+                    .where(Segment.source_id == source_id)
+                )
+                if game.series.target_team.casefold() == target_team.casefold()
+                and game.metadata_json.get("meta_window_id") == meta_window_id
+                for artifact_id in (
+                    game.metadata_json.get("reviewed_override_artifact_id"),
+                )
+                if isinstance(artifact_id, int)
+            }
+        accepted = {}
+        for artifact_id in artifact_ids:
+            payload = self._artifact_json(artifact_id)
+            if not isinstance(payload, Mapping):
+                raise ContractError("accepted canonical source truth is unreadable")
+            for row in prepare_observations(payload):
+                key = (*row.round_key[:2], row.local_id)
+                previous = accepted.setdefault(key, row)
+                if previous != row:
+                    raise ContractError(
+                        "accepted canonical source truth contains conflicting reviewed facts"
+                    )
+        for row in observations:
+            previous = accepted.get((*row.round_key[:2], row.local_id))
+            if previous is not None and previous != row:
+                raise ContractError(
+                    "reviewed companion conflicts with accepted canonical source truth"
+                )
 
     def _source_artifact_path(self, sha256: str) -> Path:
         with self.store.session() as session:
