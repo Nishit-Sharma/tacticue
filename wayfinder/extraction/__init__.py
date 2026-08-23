@@ -19,11 +19,23 @@ from .broadcast_signals import (
     extract_broadcast_intervals,
     iter_broadcast_intervals,
 )
-from .decode import DecodeInterval, DecodePlan, DecodeResult, decode_selective
+from .decode import (
+    DecodeInterval,
+    DecodePlan,
+    DecodeResult,
+    DecodeStats,
+    decode_selective,
+    videotoolbox_available,
+)
 from .hud import HUDSignal, TimerMode, annotate_hud_sequence
 from .clips import ClipSpec, evidence_clip, regenerate_clip, store_clip_spec
 from .killfeed import add_trade_candidates
-from .models import CPUFP32Runner, ModelManifest, UntrustedCheckpointError
+from .models import (
+    CPUFP32Runner,
+    ModelManifest,
+    UntrustedCheckpointError,
+    postprocess_model_output,
+)
 from .observations import (
     CombatEvent,
     Composition,
@@ -75,6 +87,7 @@ __all__ = [
     "DecodeInterval",
     "DecodePlan",
     "DecodeResult",
+    "DecodeStats",
     "Detection",
     "DetectedFact",
     "DetectorVersion",
@@ -120,6 +133,8 @@ __all__ = [
     "iter_broadcast_intervals",
     "regenerate_clip",
     "store_clip_spec",
+    "postprocess_model_output",
     "SetupPosition",
     "track_minimap_detections",
+    "videotoolbox_available",
 ]
