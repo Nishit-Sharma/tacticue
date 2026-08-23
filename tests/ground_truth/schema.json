@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wayfinder.local/schemas/ground-truth-v1.json",
+  "title": "Wayfinder Ground Truth fixture",
+  "type": "object",
+  "required": ["schema_version", "id", "broadcast_package", "source", "map_game", "review"],
+  "properties": {
+    "schema_version": { "const": "1" },
+    "id": { "type": "string", "minLength": 1 },
+    "broadcast_package": {
+      "type": "object",
+      "required": ["id", "width", "height"],
+      "properties": {
+        "id": { "type": "string" },
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false
+    },
+    "source": {
+      "type": "object",
+      "required": ["sha256"],
+      "properties": {
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "media_path": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "map_game": {
+      "type": "object",
+      "required": ["id", "completion", "broadcast_intervals", "rounds", "terminal_evidence", "evidence", "claims"],
+      "properties": {
+        "id": { "type": "string" },
+        "completion": { "enum": ["complete", "truncated"] },
+        "broadcast_intervals": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/broadcastInterval" }
+        },
+        "rounds": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/round" }
+        },
+        "terminal_evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["kind", "timestamp_ms"],
+            "properties": {
+              "kind": { "enum": ["final_round_outcome", "terminal_score", "post_map_slate"] },
+              "timestamp_ms": { "type": "integer", "minimum": 0 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "start_ms", "end_ms"],
+            "properties": {
+              "id": { "type": "string" },
+              "start_ms": { "type": "integer", "minimum": 0 },
+              "end_ms": { "type": "integer", "minimum": 1 }
+            },
+            "additionalProperties": false
+          }
+        },
+        "claims": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["id", "evidence_ids"],
+            "properties": {
+              "id": { "type": "string" },
+              "evidence_ids": { "type": "array", "items": { "type": "string" } }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "review": {
+      "type": "object",
+      "required": ["reviewers"],
+      "properties": {
+        "reviewers": {
+          "type": "array",
+          "minItems": 2,
+          "items": {
+            "type": "object",
+            "required": ["id", "status"],
+            "properties": {
+              "id": { "type": "string" },
+              "status": { "const": "accepted" }
+            },
+            "additionalProperties": false
+          }
+        }
+      },
+      "additionalProperties": false
+    }
+  },
+  "$defs": {
+    "interval": {
+      "type": "object",
+      "required": ["start_ms", "end_ms"],
+      "properties": {
+        "start_ms": { "type": "integer", "minimum": 0 },
+        "end_ms": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "broadcastInterval": {
+      "allOf": [
+        { "$ref": "#/$defs/interval" },
+        {
+          "type": "object",
+          "required": ["state"],
+          "properties": {
+            "state": {
+              "enum": ["live_observer_feed", "replay", "replay_transition", "desk_intermission", "pause_timeout", "halftime", "map_end"]
+            }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "stage": {
+      "allOf": [
+        { "$ref": "#/$defs/interval" },
+        {
+          "type": "object",
+          "required": ["round_id", "name"],
+          "properties": {
+            "round_id": { "type": "string" },
+            "name": { "enum": ["Setup", "Opening", "Mid-round", "Commitment", "Resolution"] }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    },
+    "round": {
+      "allOf": [
+        { "$ref": "#/$defs/interval" },
+        {
+          "type": "object",
+          "required": ["id", "number", "live_start_ms", "resolution_ms", "stages"],
+          "properties": {
+            "id": { "type": "string" },
+            "number": { "type": "integer", "minimum": 1 },
+            "live_start_ms": { "type": "integer", "minimum": 0 },
+            "resolution_ms": { "type": "integer", "minimum": 0 },
+            "source_truncated_start": { "type": "boolean" },
+            "overtime": { "type": "boolean" },
+            "stages": { "type": "array", "items": { "$ref": "#/$defs/stage" } }
+          }
+        }
+      ],
+      "unevaluatedProperties": false
+    }
+  },
+  "additionalProperties": false
+}

@@ -1,0 +1,84 @@
+{
+  "schema_version": "1",
+  "id": "package-a-complete-map",
+  "broadcast_package": { "id": "emea-cleanfeed-a", "width": 1920, "height": 1080 },
+  "source": {
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "media_path": "local_media/package-a.mp4"
+  },
+  "map_game": {
+    "id": "map-game-a",
+    "completion": "complete",
+    "broadcast_intervals": [
+      { "start_ms": 0, "end_ms": 1000, "state": "desk_intermission" },
+      { "start_ms": 1000, "end_ms": 12000, "state": "live_observer_feed" },
+      { "start_ms": 12000, "end_ms": 12500, "state": "replay_transition" },
+      { "start_ms": 12500, "end_ms": 15500, "state": "replay" },
+      { "start_ms": 15500, "end_ms": 16000, "state": "replay_transition" },
+      { "start_ms": 16000, "end_ms": 30000, "state": "live_observer_feed" },
+      { "start_ms": 30000, "end_ms": 34000, "state": "pause_timeout" },
+      { "start_ms": 34000, "end_ms": 50000, "state": "live_observer_feed" },
+      { "start_ms": 50000, "end_ms": 54000, "state": "halftime" },
+      { "start_ms": 54000, "end_ms": 75000, "state": "live_observer_feed" },
+      { "start_ms": 75000, "end_ms": 77000, "state": "map_end" }
+    ],
+    "rounds": [
+      {
+        "id": "round-a-1", "number": 1, "start_ms": 1000, "end_ms": 12000,
+        "live_start_ms": 3000, "resolution_ms": 11000,
+        "stages": [
+          { "round_id": "round-a-1", "name": "Setup", "start_ms": 1000, "end_ms": 3000 },
+          { "round_id": "round-a-1", "name": "Opening", "start_ms": 3000, "end_ms": 6000 },
+          { "round_id": "round-a-1", "name": "Mid-round", "start_ms": 6000, "end_ms": 9000 },
+          { "round_id": "round-a-1", "name": "Commitment", "start_ms": 9000, "end_ms": 11000 },
+          { "round_id": "round-a-1", "name": "Resolution", "start_ms": 11000, "end_ms": 12000 }
+        ]
+      },
+      {
+        "id": "round-a-2", "number": 2, "start_ms": 16000, "end_ms": 30000,
+        "live_start_ms": 19000, "resolution_ms": 28500,
+        "stages": [
+          { "round_id": "round-a-2", "name": "Setup", "start_ms": 16000, "end_ms": 19000 },
+          { "round_id": "round-a-2", "name": "Opening", "start_ms": 19000, "end_ms": 22000 },
+          { "round_id": "round-a-2", "name": "Mid-round", "start_ms": 22000, "end_ms": 25000 },
+          { "round_id": "round-a-2", "name": "Commitment", "start_ms": 25000, "end_ms": 28500 },
+          { "round_id": "round-a-2", "name": "Resolution", "start_ms": 28500, "end_ms": 30000 }
+        ]
+      },
+      {
+        "id": "round-a-3", "number": 3, "start_ms": 34000, "end_ms": 50000,
+        "live_start_ms": 37000, "resolution_ms": 48500,
+        "stages": [
+          { "round_id": "round-a-3", "name": "Setup", "start_ms": 34000, "end_ms": 37000 },
+          { "round_id": "round-a-3", "name": "Opening", "start_ms": 37000, "end_ms": 40000 },
+          { "round_id": "round-a-3", "name": "Mid-round", "start_ms": 40000, "end_ms": 44000 },
+          { "round_id": "round-a-3", "name": "Commitment", "start_ms": 44000, "end_ms": 48500 },
+          { "round_id": "round-a-3", "name": "Resolution", "start_ms": 48500, "end_ms": 50000 }
+        ]
+      },
+      {
+        "id": "round-a-25", "number": 25, "start_ms": 54000, "end_ms": 75000,
+        "live_start_ms": 57000, "resolution_ms": 73000, "overtime": true,
+        "stages": [
+          { "round_id": "round-a-25", "name": "Setup", "start_ms": 54000, "end_ms": 57000 },
+          { "round_id": "round-a-25", "name": "Opening", "start_ms": 57000, "end_ms": 61000 },
+          { "round_id": "round-a-25", "name": "Mid-round", "start_ms": 61000, "end_ms": 67000 },
+          { "round_id": "round-a-25", "name": "Commitment", "start_ms": 67000, "end_ms": 73000 },
+          { "round_id": "round-a-25", "name": "Resolution", "start_ms": 73000, "end_ms": 75000 }
+        ]
+      }
+    ],
+    "terminal_evidence": [
+      { "kind": "final_round_outcome", "timestamp_ms": 74500 },
+      { "kind": "post_map_slate", "timestamp_ms": 75500 }
+    ],
+    "evidence": [{ "id": "obs-a-pressure", "start_ms": 9000, "end_ms": 10000 }],
+    "claims": [{ "id": "claim-a-split", "evidence_ids": ["obs-a-pressure"] }]
+  },
+  "review": {
+    "reviewers": [
+      { "id": "reviewer-a", "status": "accepted" },
+      { "id": "reviewer-b", "status": "accepted" }
+    ]
+  }
+}

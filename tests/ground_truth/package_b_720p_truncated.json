@@ -1,0 +1,52 @@
+{
+  "schema_version": "1",
+  "id": "package-b-truncated-map",
+  "broadcast_package": { "id": "americas-cleanfeed-b", "width": 1280, "height": 720 },
+  "source": {
+    "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "media_path": "local_media/package-b.mp4"
+  },
+  "map_game": {
+    "id": "map-game-b",
+    "completion": "truncated",
+    "broadcast_intervals": [
+      { "start_ms": 0, "end_ms": 5000, "state": "live_observer_feed" },
+      { "start_ms": 5000, "end_ms": 5500, "state": "replay_transition" },
+      { "start_ms": 5500, "end_ms": 7000, "state": "replay" },
+      { "start_ms": 7000, "end_ms": 7500, "state": "replay_transition" },
+      { "start_ms": 7500, "end_ms": 20000, "state": "live_observer_feed" }
+    ],
+    "rounds": [
+      {
+        "id": "round-b-7", "number": 7, "start_ms": 0, "end_ms": 5000,
+        "live_start_ms": 0, "resolution_ms": 4500, "source_truncated_start": true,
+        "stages": [
+          { "round_id": "round-b-7", "name": "Opening", "start_ms": 0, "end_ms": 1500 },
+          { "round_id": "round-b-7", "name": "Mid-round", "start_ms": 1500, "end_ms": 3000 },
+          { "round_id": "round-b-7", "name": "Commitment", "start_ms": 3000, "end_ms": 4500 },
+          { "round_id": "round-b-7", "name": "Resolution", "start_ms": 4500, "end_ms": 5000 }
+        ]
+      },
+      {
+        "id": "round-b-8", "number": 8, "start_ms": 7500, "end_ms": 20000,
+        "live_start_ms": 9000, "resolution_ms": 19000,
+        "stages": [
+          { "round_id": "round-b-8", "name": "Setup", "start_ms": 7500, "end_ms": 9000 },
+          { "round_id": "round-b-8", "name": "Opening", "start_ms": 9000, "end_ms": 12000 },
+          { "round_id": "round-b-8", "name": "Mid-round", "start_ms": 12000, "end_ms": 16000 },
+          { "round_id": "round-b-8", "name": "Commitment", "start_ms": 16000, "end_ms": 19000 },
+          { "round_id": "round-b-8", "name": "Resolution", "start_ms": 19000, "end_ms": 20000 }
+        ]
+      }
+    ],
+    "terminal_evidence": [],
+    "evidence": [{ "id": "obs-b-opening", "start_ms": 9000, "end_ms": 10000 }],
+    "claims": [{ "id": "claim-b-opening", "evidence_ids": ["obs-b-opening"] }]
+  },
+  "review": {
+    "reviewers": [
+      { "id": "reviewer-c", "status": "accepted" },
+      { "id": "reviewer-d", "status": "accepted" }
+    ]
+  }
+}

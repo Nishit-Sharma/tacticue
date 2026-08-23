@@ -1,4 +1,6 @@
 {
+  "truth_status": "legacy_regression_only",
+  "limitations": "OCR and timer resets are diagnostic signals; replay samples cannot own Game State.",
   "samples": [
     {
       "timestamp_ms": 0,
