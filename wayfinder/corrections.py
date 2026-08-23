@@ -62,14 +62,74 @@ def correction_policy(kind: str) -> CorrectionPolicy:
 def effective_replacement(
     corrections: Iterable[Any], *, target_type: str, target_id: int
 ) -> dict[str, Any]:
-    rows = [
-        row
-        for row in corrections
-        if row.target_type == target_type and row.target_id == target_id
-    ]
-    superseded = {row.supersedes_id for row in rows if row.supersedes_id is not None}
+    chains = _correction_chains(corrections)
     merged: dict[str, Any] = {}
-    for row in rows:
-        if row.id not in superseded:
+    for chain in chains:
+        if (chain[-1].target_type, chain[-1].target_id) != (target_type, target_id):
+            continue
+        for row in chain:
             merged.update(dict(row.replacement_json))
     return merged
+
+
+def effective_correction_leaves(corrections: Iterable[Any]) -> tuple[Any, ...]:
+    return tuple(chain[-1] for chain in _correction_chains(corrections))
+
+
+def _correction_chains(corrections: Iterable[Any]) -> tuple[tuple[Any, ...], ...]:
+    rows = tuple(corrections)
+    by_id = {row.id: row for row in rows}
+    if len(by_id) != len(rows) or None in by_id:
+        raise ValueError("correction history contains missing or duplicate identities")
+
+    children: dict[int, list[Any]] = {}
+    for row in rows:
+        if row.supersedes_id is None:
+            continue
+        previous = by_id.get(row.supersedes_id)
+        if previous is None:
+            raise ValueError(
+                f"correction {row.id} has missing predecessor {row.supersedes_id}"
+            )
+        if _chain_scope(previous) != _chain_scope(row):
+            raise ValueError(
+                f"correction {row.id} has a predecessor outside its correction scope"
+            )
+        children.setdefault(previous.id, []).append(row)
+    branch = next((key for key, values in children.items() if len(values) > 1), None)
+    if branch is not None:
+        raise ValueError(f"correction history branches at correction {branch}")
+
+    chains = []
+    visited = set()
+    for leaf in sorted(
+        (row for row in rows if row.id not in children), key=lambda row: row.id
+    ):
+        chain = []
+        seen = set()
+        current = leaf
+        while current is not None:
+            if current.id in seen:
+                raise ValueError(f"correction history contains a cycle at {current.id}")
+            seen.add(current.id)
+            visited.add(current.id)
+            chain.append(current)
+            current = (
+                by_id.get(current.supersedes_id)
+                if current.supersedes_id is not None
+                else None
+            )
+        chains.append(tuple(reversed(chain)))
+    if len(visited) != len(rows):
+        raise ValueError("correction history contains a cycle")
+    return tuple(chains)
+
+
+def _chain_scope(row: Any) -> tuple[Any, ...]:
+    return (
+        row.target_type,
+        row.target_id,
+        row.correction_kind,
+        row.map_game_id,
+        row.review_item_key,
+    )

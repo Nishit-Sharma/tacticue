@@ -10,7 +10,7 @@ from sqlalchemy import select
 from .domain import GroundTruthCorrection, MapGame, Round, Series, StageRun, StateInterval
 from .pipeline import downstream_stages_for_correction, recompute_keys
 from .store import WayfinderStore
-from .corrections import correction_policy
+from .corrections import correction_policy, effective_correction_leaves
 
 
 @dataclass(frozen=True)
@@ -86,13 +86,15 @@ class ReviewService:
             map_games = list(session.scalars(query))
             if map_game_id is not None and not map_games:
                 raise ValueError(f"map game {map_game_id} does not exist")
+            corrections = list(
+                session.scalars(
+                    select(GroundTruthCorrection).order_by(GroundTruthCorrection.id)
+                )
+            )
             resolved = {
                 correction.review_item_key: correction.id
-                for correction in session.scalars(
-                    select(GroundTruthCorrection)
-                    .where(GroundTruthCorrection.review_item_key.is_not(None))
-                    .order_by(GroundTruthCorrection.id)
-                )
+                for correction in effective_correction_leaves(corrections)
+                if correction.review_item_key is not None
             }
             items: list[ReviewItem] = []
             for game in map_games:

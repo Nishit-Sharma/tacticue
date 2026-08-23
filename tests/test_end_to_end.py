@@ -3,6 +3,7 @@ import json
 import shutil
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -11,6 +12,7 @@ import numpy as np
 from sqlalchemy import select
 
 from backend.workflow import LocalWorkflowService
+from wayfinder.analysis import RoundContext
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.extraction.contract import ContractError
 from wayfinder.domain import (
@@ -26,8 +28,10 @@ from wayfinder.domain import (
 from wayfinder.ingest import Ingestor
 from wayfinder.review import ReviewService
 from wayfinder.reviewed_manifest import (
+    collapse_repeated_observations,
     index_samples,
     prepare_observations,
+    reviewed_observations,
     reviewed_veto,
     round_signals,
     validate_media_bounds,
@@ -241,6 +245,100 @@ def _reviewed_manifest(source_sha256: str) -> dict:
 
 
 class WayfinderEndToEndTests(unittest.TestCase):
+    def test_reviewed_observation_identity_is_source_and_map_game_scoped(self):
+        manifest = _reviewed_manifest("a" * 64)
+        prepared = prepare_observations(manifest)[:1]
+
+        def observations(source_sha256, map_game_id):
+            context = RoundContext(
+                meta_window_id="patch-a&stage-1",
+                map_game_id=map_game_id,
+                round_number=1,
+                observed_at_ms=3_500,
+                official_map="Ascent",
+                target_team="Fnatic",
+                opponent="GiantX",
+                side="attack",
+            )
+            return reviewed_observations(
+                prepared,
+                {(prepared[0].round_key): context},
+                source_sha256=source_sha256,
+            )
+
+        first = observations("a" * 64, "41")[0]
+        rerun = observations("a" * 64, "41")[0]
+        other_source = observations("b" * 64, "41")[0]
+        other_game = observations("a" * 64, "42")[0]
+        self.assertEqual(first.id, rerun.id)
+        self.assertTrue(first.id.startswith("obs-v1:"))
+        self.assertEqual(first.local_id, "pressure-r1")
+        self.assertEqual(len({first.id, other_source.id, other_game.id}), 3)
+        self.assertEqual(collapse_repeated_observations([first, rerun]), (first,))
+        with self.assertRaisesRegex(ContractError, "conflicting reviewed observations"):
+            collapse_repeated_observations([first, replace(first, value="B Main")])
+
+    def test_two_reviewed_sources_can_reuse_local_observation_ids(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            first = root / "first.mp4"
+            second = root / "second.mp4"
+            _video(first)
+            shutil.copyfile(first, second)
+            with second.open("ab") as stream:
+                stream.write(b"source-two")
+            for source in (first, second):
+                digest = hashlib.sha256(source.read_bytes()).hexdigest()
+                Path(f"{source}.wayfinder.json").write_text(
+                    json.dumps(_reviewed_manifest(digest)), encoding="utf-8"
+                )
+
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+            try:
+                meta_window_id = service.meta_windows()[0]["id"]
+                repeated = service.submit_batch(
+                    sources=[str(first), str(first)],
+                    target_team="Fnatic",
+                    meta_window_id=meta_window_id,
+                )
+                service.run_batch(repeated["id"])
+                self.assertEqual(service.batch(repeated["id"])["status"], "completed")
+                dossier = service.dossier(
+                    target_team="Fnatic", meta_window_id=meta_window_id
+                )
+                self.assertEqual(len(dossier["round_explorer"]["rounds"]), 2)
+
+                batch = service.submit_batch(
+                    sources=[str(first), str(second)],
+                    target_team="Fnatic",
+                    meta_window_id=meta_window_id,
+                )
+                service.run_batch(batch["id"])
+                completed = service.batch(batch["id"])
+                self.assertEqual(completed["status"], "completed", completed)
+                source_observations = [
+                    row["result"]["analysis"]["observations"]
+                    for row in completed["sources"]
+                ]
+                self.assertEqual(
+                    [{row["local_id"] for row in rows} for rows in source_observations],
+                    [{"pressure-r1", "pressure-r2"}] * 2,
+                )
+                self.assertTrue(
+                    {row["id"] for row in source_observations[0]}.isdisjoint(
+                        row["id"] for row in source_observations[1]
+                    )
+                )
+                for rows in source_observations:
+                    for row in rows:
+                        for evidence_id in row["evidence_ids"]:
+                            path, _ = service.evidence_artifact(evidence_id)
+                            self.assertTrue(path.is_file())
+
+            finally:
+                store.close()
+
     def test_invalid_reviewed_companions_leave_no_reviewed_truth(self):
         cases = (
             (

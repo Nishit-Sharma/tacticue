@@ -35,7 +35,8 @@ from wayfinder.extraction.broadcast_signals import (
     BroadcastState,
     extract_broadcast_intervals,
 )
-from wayfinder.extraction.clips import evidence_clip, regenerate_clip
+from wayfinder.extraction.clips import ClipSpec, evidence_clip, regenerate_clip
+from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.decode import probe_duration_ms
 from wayfinder.game_state import reconstruct_game_state
 from wayfinder.ingest import Ingestor
@@ -43,6 +44,7 @@ from wayfinder.jobs import JobRunner
 from wayfinder.indexer import MetadataCatalog, build_broadcast_index
 from wayfinder.pipeline import BroadcastIndexPipeline
 from wayfinder.reviewed_manifest import (
+    collapse_repeated_observations,
     index_samples,
     load_companion,
     manifest_digest,
@@ -85,6 +87,7 @@ class LocalWorkflowService:
         self.artifacts = artifacts
         self.runner = JobRunner(store)
         self.ingestor = Ingestor(store=store, artifacts=artifacts)
+        self._evidence_clip_cache: dict[str, ArtifactReference] = {}
         self.recorded_context = recorded_context or default_recorded_context(
             Path(__file__).resolve().parents[1]
         )
@@ -569,7 +572,11 @@ class LocalWorkflowService:
                 target_team=target_team,
                 meta_window_id=meta_window_id,
             )[0]
-            reviewed_observations(prepared_observations, prepared_contexts)
+            reviewed_observations(
+                prepared_observations,
+                prepared_contexts,
+                source_sha256=source_sha256,
+            )
 
         digest = manifest_digest(manifest)
         manifest_result = self.runner.run_stage(
@@ -732,6 +739,7 @@ class LocalWorkflowService:
             reviewed_observations(
                 prepared_observations,
                 contexts,
+                source_sha256=source_sha256,
                 evidence_by_id=observation_evidence,
             )
             if reviewed_override is not None
@@ -1053,9 +1061,8 @@ class LocalWorkflowService:
                 interval_start_ms=interval[0],
                 interval_end_ms=interval[1],
             )
-            clip = regenerate_clip(spec, source_path, self.artifacts)
-            self.store.register_artifact(clip)
-            result[row.id] = (clip.sha256,)
+            clip = self._materialize_evidence_clip(spec, source_path)
+            result[row.local_id] = (clip.sha256,)
         return result
 
     def _materialize_round_evidence(
@@ -1078,9 +1085,18 @@ class LocalWorkflowService:
             interval_start_ms=start_ms,
             interval_end_ms=end_ms,
         )
-        clip = regenerate_clip(spec, source_path, self.artifacts)
-        self.store.register_artifact(clip)
+        clip = self._materialize_evidence_clip(spec, source_path)
         return clip.sha256
+
+    def _materialize_evidence_clip(
+        self, spec: ClipSpec, source_path: Path
+    ) -> ArtifactReference:
+        clip = self._evidence_clip_cache.get(spec.sha256)
+        if clip is None:
+            clip = regenerate_clip(spec, source_path, self.artifacts)
+            self.store.register_artifact(clip)
+            self._evidence_clip_cache[spec.sha256] = clip
+        return clip
 
     def _publish_progressive_dossier(
         self,
@@ -1152,6 +1168,7 @@ class LocalWorkflowService:
         meta_window_id: str,
     ) -> dict[str, Any]:
         contexts = []
+        contexts_by_key: dict[tuple[str, int], RoundContext] = {}
         bounds: dict[tuple[str, int], tuple[int, int]] = {}
         observations = []
         official_maps = []
@@ -1173,10 +1190,20 @@ class LocalWorkflowService:
                 for field in ("composition", "evidence_ids", "players"):
                     value[field] = tuple(value.get(field, []))
                 context = RoundContext(**value)
-                contexts.append(context)
                 key = (context.map_game_id, context.round_number)
+                context_bounds = (int(row["live_start_ms"]), int(row["end_ms"]))
+                previous = contexts_by_key.get(key)
+                if previous is not None:
+                    if previous != context or bounds[key] != context_bounds:
+                        raise ContractError(
+                            "repeated canonical Round context disagrees across sources"
+                        )
+                    context_index[key] = previous
+                    continue
+                contexts.append(context)
+                contexts_by_key[key] = context
                 context_index[key] = context
-                bounds[key] = (int(row["live_start_ms"]), int(row["end_ms"]))
+                bounds[key] = context_bounds
             for row in analysis.get("observations", []):
                 if not isinstance(row, Mapping):
                     continue
@@ -1187,6 +1214,7 @@ class LocalWorkflowService:
                 observations.append(
                     AnalysisObservation(
                         id=str(row["id"]),
+                        local_id=row.get("local_id"),
                         context=context,
                         timestamp_ms=int(row["timestamp_ms"]),
                         kind=str(row["kind"]),
@@ -1199,6 +1227,7 @@ class LocalWorkflowService:
                         reviewed=bool(row.get("reviewed")),
                     )
                 )
+        observations = list(collapse_repeated_observations(observations))
         tactical_rounds = tuple(
             derive_round_tactics(
                 context,

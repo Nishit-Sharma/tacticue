@@ -10,6 +10,7 @@
 
 ## Status
 
+- **Status**: DONE
 - **Priority**: P1
 - **Effort**: M
 - **Risk**: MED
@@ -183,12 +184,12 @@ and all links still resolve.
 
 ## Done criteria
 
-- [ ] Canonical observation IDs are stable and source/Map Game scoped.
-- [ ] Byte-identical repeated observations do not double-count; conflicts fail.
-- [ ] Supersession is same-kind, same-scope, and active-leaf only.
-- [ ] Partial correction revisions retain predecessor fields.
-- [ ] Review resolution reflects effective active chains.
-- [ ] Focused tests and `tools/verify.py` pass.
+- [x] Canonical observation IDs are stable and source/Map Game scoped.
+- [x] Byte-identical repeated observations do not double-count; conflicts fail.
+- [x] Supersession is same-kind, same-scope, and active-leaf only.
+- [x] Partial correction revisions retain predecessor fields.
+- [x] Review resolution reflects effective active chains.
+- [x] Focused tests and `tools/verify.py` pass.
 
 ## STOP conditions
 

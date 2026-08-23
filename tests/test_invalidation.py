@@ -2,6 +2,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from sqlalchemy import select
 
@@ -15,6 +16,7 @@ from wayfinder.analysis import (
     rank_counterplay,
 )
 from wayfinder.artifacts import ArtifactStore
+from wayfinder.corrections import effective_replacement
 from wayfinder.domain import (
     Detection,
     Inference,
@@ -35,6 +37,63 @@ from wayfinder.store import WayfinderStore
 
 
 class SelectiveInvalidationTests(unittest.TestCase):
+    def test_effective_replacement_merges_chains_and_fails_closed(self):
+        def correction(
+            id,
+            replacement,
+            *,
+            kind="score",
+            supersedes_id=None,
+            map_game_id=1,
+            review_item_key=None,
+        ):
+            return SimpleNamespace(
+                id=id,
+                target_type="rounds",
+                target_id=7,
+                correction_kind=kind,
+                map_game_id=map_game_id,
+                review_item_key=review_item_key,
+                replacement_json=replacement,
+                supersedes_id=supersedes_id,
+            )
+
+        root = correction(1, {"score_before": [0, 0], "score_after": [1, 0]})
+        leaf = correction(2, {"score_after": [0, 1]}, supersedes_id=1)
+        side = correction(3, {"side": "defense"}, kind="side")
+        self.assertEqual(
+            effective_replacement(
+                [root, leaf, side], target_type="rounds", target_id=7
+            ),
+            {
+                "score_before": [0, 0],
+                "score_after": [0, 1],
+                "side": "defense",
+            },
+        )
+
+        malformed = (
+            ([correction(4, {}, supersedes_id=99)], "missing predecessor"),
+            (
+                [root, leaf, correction(4, {}, supersedes_id=1)],
+                "branches",
+            ),
+            (
+                [
+                    correction(5, {}, supersedes_id=6),
+                    correction(6, {}, supersedes_id=5),
+                ],
+                "cycle",
+            ),
+            (
+                [root, correction(7, {}, kind="side", supersedes_id=1)],
+                "outside its correction scope",
+            ),
+        )
+        for rows, message in malformed:
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                effective_replacement(rows, target_type="rounds", target_id=7)
+
     def test_recompute_filters_replay_evidence_and_preserves_unrelated_map(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -225,6 +284,46 @@ class SelectiveInvalidationTests(unittest.TestCase):
                     )
                 }
             self.assertEqual(unrelated_after, unrelated_before)
+
+            score = service.apply_correction(
+                correction_kind="score",
+                map_game_id=game_ids[0],
+                target_id=round_ids[0],
+                replacement={"score_before": [0, 0], "score_after": [1, 0]},
+                reason="Reviewed the score HUD.",
+                author="analyst@example.com",
+            )
+            service.apply_correction(
+                correction_kind="score",
+                map_game_id=game_ids[0],
+                target_id=round_ids[0],
+                replacement={"score_after": [0, 1]},
+                reason="Revised the post-round score only.",
+                author="analyst@example.com",
+                supersedes_id=score["id"],
+            )
+            service.apply_correction(
+                correction_kind="side",
+                map_game_id=game_ids[0],
+                target_id=round_ids[0],
+                replacement={"side": "defense"},
+                reason="Reviewed the team side.",
+                author="analyst@example.com",
+            )
+            revised = service.dossier(
+                target_team="Fnatic", meta_window_id=meta_window_id
+            )["effective_ground_truth"][str(game_ids[0])]["rounds"][0]
+            self.assertEqual(revised["score_before"], [0, 0])
+            self.assertEqual(revised["score_after"], [0, 1])
+            self.assertEqual(revised["side"], "defense")
+            with store.session() as session:
+                unrelated_after_revision = {
+                    row.stage_key: row.id
+                    for row in session.scalars(
+                        select(StageRun).where(StageRun.map_game_id == game_ids[1])
+                    )
+                }
+            self.assertEqual(unrelated_after_revision, unrelated_before)
 
             service.apply_correction(
                 correction_kind="live_replay",
