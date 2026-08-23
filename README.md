@@ -171,6 +171,8 @@ python -m unittest discover -s tests -p "test_*.py"
 
 - `tools/site_mask_builder.py` — draw minimap polygons; save to `site_masks/<map>.json`.
 - `tools/convert_mask_coords.py` — convert mask coordinates to normalized minimap space.
+- `tools/export_coreml.py` — export a reviewed TorchScript checkpoint to a fail-closed Core ML ML Program plus provenance sidecar (optional `coremltools`).
+- `tools/benchmark_m5.py` — select VideoToolbox when it actually runs and emit the WF-012 timing/copy/memory report; inference remains explicitly gated until a reviewed checkpoint is supplied.
 
 ---
 

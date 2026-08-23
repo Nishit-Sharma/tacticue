@@ -168,17 +168,21 @@ class CPUFP32Runner:
         raw = self.infer(tensor.data)
         if not isinstance(raw, RawModelOutput):
             raise ContractError("model must return RawModelOutput")
-        return postprocess_detections(self.manifest, frame, tensor, raw)
+        return postprocess_model_output(self.manifest, frame, tensor, raw)
 
 
-def postprocess_detections(
+def postprocess_model_output(
     manifest: ModelManifest,
     frame: Frame,
     tensor: Tensor,
     raw: RawModelOutput,
 ) -> Tuple[Detection, ...]:
-    """Apply the one shared threshold/NMS/coordinate contract for every backend."""
+    """Apply the shared, deterministic CPU FP32 output contract to any backend."""
 
+    if tensor.spec != manifest.input:
+        raise ContractError("preprocessor returned a tensor that does not match the manifest")
+    if not isinstance(raw, RawModelOutput):
+        raise ContractError("model must return RawModelOutput")
     unknown_ids = sorted(
         {item.class_id for item in raw.detections if item.class_id >= len(manifest.class_labels)}
     )
@@ -196,20 +200,26 @@ def postprocess_detections(
         if _float32(item.confidence) >= manifest.postprocessing.confidence_threshold
     )
     kept = _non_maximum_suppression(candidates, manifest.postprocessing)
-    return tuple(
-        Detection(
-            source_id=frame.source_id,
-            timestamp_ms=frame.timestamp_ms,
-            class_id=item.class_id,
-            class_label=manifest.class_labels[item.class_id],
-            confidence=item.confidence,
-            box_xyxy_source=tensor.source_box(item.box_xyxy, frame),
-            model_id=manifest.model_id,
-            model_version=manifest.model_version,
-            checkpoint_sha256=manifest.checkpoint_sha256,
+    detections = []
+    for item in kept:
+        detections.append(
+            Detection(
+                source_id=frame.source_id,
+                timestamp_ms=frame.timestamp_ms,
+                class_id=item.class_id,
+                class_label=manifest.class_labels[item.class_id],
+                confidence=item.confidence,
+                box_xyxy_source=tensor.source_box(item.box_xyxy, frame),
+                model_id=manifest.model_id,
+                model_version=manifest.model_version,
+                checkpoint_sha256=manifest.checkpoint_sha256,
+            )
         )
-        for item in kept
-    )
+    return tuple(detections)
+
+
+# Backwards-compatible name used by the NVIDIA adapter; both paths share one implementation.
+postprocess_detections = postprocess_model_output
 
 
 def _iou(left: RawDetection, right: RawDetection) -> float:

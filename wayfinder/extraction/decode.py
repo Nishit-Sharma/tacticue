@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import json
 import math
+import platform
+import shutil
+import subprocess
+import time
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -67,6 +72,11 @@ class DecodeStats:
     seeks: int
     frames_read: int
     copies: int
+    backend: str = "opencv"
+    optimized: bool = False
+    hardware_decode: bool = False
+    decode_ms: float = 0.0
+    fallback_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -90,8 +100,55 @@ def decode_selective(
     *,
     source_id: str | None = None,
     capture_factory: Callable[[str], object] | None = None,
+    backend: str = "auto",
 ) -> DecodeResult:
-    """Seek directly to planned constant-frame-rate timestamps and decode only them."""
+    """Decode planned CFR frames, preferring verified VideoToolbox on Apple hosts."""
+
+    if backend not in {"auto", "opencv", "videotoolbox"}:
+        raise ContractError(f"unknown decode backend: {backend}")
+    if capture_factory is not None and backend == "videotoolbox":
+        raise ContractError("capture_factory cannot provide the VideoToolbox backend")
+    if capture_factory is None and backend in {"auto", "videotoolbox"}:
+        available, reason = _videotoolbox_gate()
+        if available:
+            try:
+                return _decode_videotoolbox(source, plan, source_id=source_id)
+            except (ContractError, OSError, subprocess.SubprocessError) as exc:
+                if backend == "videotoolbox":
+                    raise ContractError(f"VideoToolbox decode failed: {exc}") from exc
+                reason = str(exc)
+        elif backend == "videotoolbox":
+            raise ContractError(f"VideoToolbox decode is unavailable: {reason}")
+        return _decode_opencv(
+            source,
+            plan,
+            source_id=source_id,
+            capture_factory=None,
+            fallback_reason=reason,
+        )
+    return _decode_opencv(
+        source,
+        plan,
+        source_id=source_id,
+        capture_factory=capture_factory,
+    )
+
+
+def videotoolbox_available() -> bool:
+    """Return whether this host can attempt FFmpeg's VideoToolbox decoder."""
+
+    return _videotoolbox_gate()[0]
+
+
+def _decode_opencv(
+    source: str | Path,
+    plan: DecodePlan,
+    *,
+    source_id: str | None,
+    capture_factory: Callable[[str], object] | None,
+    fallback_reason: str | None = None,
+) -> DecodeResult:
+    started = time.perf_counter()
 
     factory = capture_factory or _opencv_capture
     capture = factory(str(source))
@@ -140,8 +197,174 @@ def decode_selective(
                 seeks=seeks,
                 frames_read=reads,
                 copies=sum(frame.copy_count for frame in frames),
+                backend="opencv",
+                optimized=False,
+                hardware_decode=False,
+                decode_ms=(time.perf_counter() - started) * 1_000,
+                fallback_reason=fallback_reason,
             ),
             fps=fps,
         )
     finally:
         capture.release()
+
+
+def _videotoolbox_gate() -> tuple[bool, str | None]:
+    if platform.system() != "Darwin":
+        return False, "VideoToolbox is only available on macOS"
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not shutil.which("ffprobe"):
+        return False, "ffmpeg and ffprobe are required"
+    result = subprocess.run(
+        (ffmpeg, "-hide_banner", "-hwaccels"),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode or "videotoolbox" not in result.stdout.lower():
+        return False, "this ffmpeg build does not expose VideoToolbox"
+    return True, None
+
+
+def _probe_video(source: str | Path) -> tuple[float, int, int]:
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise ContractError("ffprobe is required for VideoToolbox decode")
+    result = subprocess.run(
+        (
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=avg_frame_rate,width,height",
+            "-of",
+            "json",
+            str(source),
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        raise ContractError(result.stderr.strip() or f"could not probe video source: {source}")
+    try:
+        stream = json.loads(result.stdout)["streams"][0]
+        numerator, denominator = stream["avg_frame_rate"].split("/", 1)
+        fps = float(Fraction(int(numerator), int(denominator)))
+        width, height = int(stream["width"]), int(stream["height"])
+    except (IndexError, KeyError, TypeError, ValueError, ZeroDivisionError) as exc:
+        raise ContractError("ffprobe did not return valid CFR video metadata") from exc
+    if not math.isfinite(fps) or fps <= 0 or width <= 0 or height <= 0:
+        raise ContractError("ffprobe returned invalid video geometry or FPS")
+    return fps, width, height
+
+
+def _decode_videotoolbox(
+    source: str | Path,
+    plan: DecodePlan,
+    *,
+    source_id: str | None,
+) -> DecodeResult:
+    """Use VideoToolbox-backed Core Video frames, then one explicit host download."""
+
+    started = time.perf_counter()
+    fps, width, height = _probe_video(source)
+    indices = plan.frame_indices(fps)
+    if not indices:
+        return DecodeResult(
+            (),
+            DecodeStats(
+                0,
+                0,
+                0,
+                0,
+                backend="ffmpeg-probe",
+                optimized=False,
+                decode_ms=(time.perf_counter() - started) * 1_000,
+                fallback_reason="no frames were planned, so hardware decode was not exercised",
+            ),
+            fps,
+        )
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise ContractError("ffmpeg is required for VideoToolbox decode")
+    selector = "+".join(f"eq(n\\,{index})" for index in indices)
+    command = (
+        ffmpeg,
+        "-v",
+        "error",
+        "-hwaccel",
+        "videotoolbox",
+        "-hwaccel_output_format",
+        "videotoolbox_vld",
+        "-i",
+        str(source),
+        "-vf",
+        f"hwdownload,format=nv12,select='{selector}',format=rgb24",
+        "-fps_mode",
+        "passthrough",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "pipe:1",
+    )
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if process.stdout is None or process.stderr is None:
+        process.kill()
+        raise ContractError("ffmpeg pipes were not created")
+    frame_size = width * height * 3
+    frames = []
+    for frame_index in indices:
+        pixels = _read_exact(process.stdout, frame_size)
+        if pixels is None:
+            break
+        frames.append(
+            Frame(
+                source_id=source_id or str(source),
+                timestamp_ms=round(frame_index * 1_000 / fps),
+                frame_index=frame_index,
+                width=width,
+                height=height,
+                pixels=pixels,
+                pixel_format="rgb24",
+                copy_count=1,
+            )
+        )
+    stderr = process.stderr.read().decode("utf-8", errors="replace").strip()
+    process.stdout.close()
+    process.stderr.close()
+    returncode = process.wait()
+    if returncode or len(frames) != len(indices):
+        raise ContractError(
+            stderr
+            or f"VideoToolbox returned {len(frames)} of {len(indices)} planned frames"
+        )
+    return DecodeResult(
+        tuple(frames),
+        DecodeStats(
+            planned_frames=len(indices),
+            seeks=0,
+            frames_read=len(frames),
+            copies=len(frames),
+            backend="ffmpeg-videotoolbox-corevideo",
+            optimized=True,
+            hardware_decode=True,
+            decode_ms=(time.perf_counter() - started) * 1_000,
+        ),
+        fps,
+    )
+
+
+def _read_exact(stream, size: int) -> memoryview | None:
+    buffer = bytearray(size)
+    view = memoryview(buffer)
+    offset = 0
+    while offset < size:
+        read = stream.readinto(view[offset:])
+        if not read:
+            return None
+        offset += read
+    return view
