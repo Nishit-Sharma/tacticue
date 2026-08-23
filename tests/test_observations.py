@@ -215,6 +215,63 @@ class ObservationExtractionTests(unittest.TestCase):
         self.assertIsNone(observation.value.agent)
         self.assertIn("player_agent_conflict:Jett|Raze", observation.conflicts)
 
+    def test_assignment_support_stays_in_round_and_out_of_replay(self):
+        facts = (
+            DetectedFact(
+                "select-jett",
+                self.context.source_id,
+                1_000,
+                ObservationKind.PLAYER_AGENT,
+                PlayerAgentAssignment(TeamRole.TARGET, "Derke", "Jett"),
+                DetectorVersion("select", "1"),
+                0.95,
+                "agent_select",
+            ),
+            DetectedFact(
+                "live-jett",
+                self.context.source_id,
+                2_500,
+                ObservationKind.PLAYER_AGENT,
+                PlayerAgentAssignment(TeamRole.TARGET, "Derke", "Jett"),
+                DetectorVersion("hud", "1"),
+                0.9,
+                "live_hud",
+            ),
+            DetectedFact(
+                "replay-raze",
+                self.context.source_id,
+                13_000,
+                ObservationKind.PLAYER_AGENT,
+                PlayerAgentAssignment(TeamRole.TARGET, "Derke", "Raze"),
+                DetectorVersion("hud", "1"),
+                0.99,
+                "live_hud",
+            ),
+            DetectedFact(
+                "round-two-raze",
+                self.context.source_id,
+                16_500,
+                ObservationKind.PLAYER_AGENT,
+                PlayerAgentAssignment(TeamRole.TARGET, "Derke", "Raze"),
+                DetectorVersion("hud", "1"),
+                0.9,
+                "live_hud",
+            ),
+        )
+
+        observations = extract_observations(
+            facts, context=self.context, game_state=_game_state()
+        )
+        round_one = next(row for row in observations if row.round_number == 1)
+        round_two = next(row for row in observations if row.round_number == 2)
+
+        self.assertEqual(round_one.value.agent, "Jett")
+        self.assertEqual(set(round_one.supporting_detection_ids), {"select-jett", "live-jett"})
+        self.assertFalse(round_one.conflicts)
+        self.assertIsNone(round_two.value.agent)
+        self.assertNotIn("replay-raze", round_two.supporting_detection_ids)
+        self.assertIn("player_agent_conflict:Jett|Raze", round_two.conflicts)
+
     def test_clip_spec_and_regenerated_clip_are_content_addressed(self):
         observation = extract_observations(
             self.facts, context=self.context, game_state=_game_state()

@@ -301,14 +301,16 @@ def extract_observations(
 
     # Agent-select facts may corroborate live HUD values but never become evidence
     # on their own because they do not have canonical Round ownership.
-    supports = _assignment_support(rows)
+    supports = _assignment_support(rows, game_state)
     pending: list[_Pending] = []
     for row in rows:
         ownership = _canonical_owner(game_state, row.timestamp_ms)
         if ownership is None:
             continue
         round_, interval_start, interval_end = ownership
-        value, conflicts, extra_support = _reconcile(row, supports, context, round_)
+        value, conflicts, extra_support = _reconcile(
+            row, supports, context, round_, game_state
+        )
         key = (round_.number, row.kind, _stable_value(value))
         previous = next(
             (
@@ -363,10 +365,14 @@ def _canonical_owner(
 
 
 def _assignment_support(
-    rows: tuple[DetectedFact, ...]
+    rows: tuple[DetectedFact, ...], game_state: MapGameState
 ) -> Mapping[tuple[ObservationKind, TeamRole, str], tuple[DetectedFact, ...]]:
     grouped: dict[tuple[ObservationKind, TeamRole, str], list[DetectedFact]] = {}
     for row in rows:
+        if row.channel != "agent_select" and _canonical_owner(
+            game_state, row.timestamp_ms
+        ) is None:
+            continue
         if isinstance(row.value, PlayerAgentAssignment) and row.value.player:
             key = (row.kind, row.value.team_role, row.value.player.casefold())
         elif isinstance(row.value, Composition):
@@ -382,6 +388,7 @@ def _reconcile(
     supports: Mapping[tuple[ObservationKind, TeamRole, str], tuple[DetectedFact, ...]],
     context: ObservationContext,
     round_: OfficialRound,
+    game_state: MapGameState,
 ) -> tuple[ObservationValue, tuple[str, ...], tuple[DetectedFact, ...]]:
     conflicts = list(row.conflicts)
     if isinstance(row.value, TeamIdentity):
@@ -409,7 +416,7 @@ def _reconcile(
 
     if isinstance(row.value, PlayerAgentAssignment) and row.value.player:
         key = (row.kind, row.value.team_role, row.value.player.casefold())
-        candidates = supports.get(key, ())
+        candidates = _round_support(supports.get(key, ()), game_state, round_.number)
         agents = {item.value.agent for item in candidates if item.value.agent is not None}
         channels = {item.channel for item in candidates if item.value.agent is not None}
         if len(agents) > 1:
@@ -426,7 +433,7 @@ def _reconcile(
 
     if isinstance(row.value, Composition):
         key = (row.kind, row.value.team_role, "composition")
-        candidates = supports.get(key, ())
+        candidates = _round_support(supports.get(key, ()), game_state, round_.number)
         compositions = {
             tuple(sorted(item.value.agents))
             for item in candidates
@@ -443,6 +450,20 @@ def _reconcile(
             value = Composition(row.value.team_role, None)
         return value, tuple(conflicts), tuple(item for item in candidates if item is not row)
     return row.value, tuple(conflicts), ()
+
+
+def _round_support(
+    candidates: tuple[DetectedFact, ...], game_state: MapGameState, round_number: int
+) -> tuple[DetectedFact, ...]:
+    return tuple(
+        row
+        for row in candidates
+        if row.channel == "agent_select"
+        or (
+            (owner := _canonical_owner(game_state, row.timestamp_ms)) is not None
+            and owner[0].number == round_number
+        )
+    )
 
 
 def _finalize(row: _Pending, context: ObservationContext) -> ExtractedObservation:
