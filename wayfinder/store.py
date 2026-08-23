@@ -86,6 +86,65 @@ class WayfinderStore:
             session.flush()
             return artifact
 
+    def artifact(self, artifact_id: int) -> Optional[Artifact]:
+        with self.session() as session:
+            return session.get(Artifact, artifact_id)
+
+    def get_or_create_source(
+        self,
+        *,
+        kind: str,
+        locator: str,
+        content_sha256: str,
+        duration_ms: Optional[int] = None,
+        metadata_json: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[Source, bool]:
+        with self.session() as session:
+            source = session.scalar(
+                select(Source).where(Source.content_sha256 == content_sha256)
+            )
+            if source is not None:
+                incoming = dict(metadata_json or {})
+                merged = {**source.metadata_json, **incoming}
+                aliases = list(source.metadata_json.get("locators", []))
+                alias = {"kind": kind, "locator": locator}
+                if alias not in aliases:
+                    aliases.append(alias)
+                merged["locators"] = aliases
+                for key in ("probes", "target_team_hints"):
+                    values = list(source.metadata_json.get(key, []))
+                    for value in incoming.get(key, []):
+                        if value not in values:
+                            values.append(value)
+                    if values:
+                        merged[key] = values
+                source.metadata_json = merged
+                if source.duration_ms is None and duration_ms is not None:
+                    source.duration_ms = duration_ms
+                return source, False
+
+            metadata = dict(metadata_json or {})
+            metadata["locators"] = [{"kind": kind, "locator": locator}]
+            source = Source(
+                kind=kind,
+                locator=locator,
+                content_sha256=content_sha256,
+                duration_ms=duration_ms,
+                metadata_json=metadata,
+            )
+            session.add(source)
+            try:
+                session.flush()
+            except IntegrityError:
+                session.rollback()
+                source = session.scalar(
+                    select(Source).where(Source.content_sha256 == content_sha256)
+                )
+                if source is None:
+                    raise
+                return source, False
+            return source, True
+
     def get_or_create_stage_run(
         self,
         *,
@@ -178,6 +237,36 @@ class WayfinderStore:
             stage_run.stale = False
             session.flush()
             return stage_run
+
+    def start_stage_run(self, stage_run_id: int) -> StageRun:
+        with self.session() as session:
+            stage_run = session.get(StageRun, stage_run_id)
+            if stage_run is None:
+                raise ValueError(f"stage run {stage_run_id} does not exist")
+            stage_run.status = "running"
+            stage_run.error = None
+            session.flush()
+            return stage_run
+
+    def fail_stage_run(self, stage_run_id: int, error: str) -> StageRun:
+        with self.session() as session:
+            stage_run = session.get(StageRun, stage_run_id)
+            if stage_run is None:
+                raise ValueError(f"stage run {stage_run_id} does not exist")
+            stage_run.status = "failed"
+            stage_run.error = error
+            session.flush()
+            return stage_run
+
+    def stage_runs_for_job(self, job_key: str) -> list[StageRun]:
+        with self.session() as session:
+            return list(
+                session.scalars(
+                    select(StageRun)
+                    .where(StageRun.job_key == job_key)
+                    .order_by(StageRun.id)
+                )
+            )
 
     def close(self) -> None:
         self.engine.dispose()
