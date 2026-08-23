@@ -285,6 +285,18 @@ def reconstruct_game_state(
 
     official_rounds = _check_round_order_and_sides(official_rounds)
 
+    if not official_rounds:
+        start = intervals[0].start_ms if intervals else 0
+        end = intervals[-1].end_ms if intervals else start + 1
+        map_ambiguities.append(
+            CriticalAmbiguity(
+                "no_corroborated_round_truth",
+                "No reviewed or independently corroborated Round boundary evidence is available.",
+                start,
+                end,
+            )
+        )
+
     for row in fused:
         if row.accepted:
             continue

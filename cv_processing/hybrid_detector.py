@@ -12,9 +12,11 @@ from shapely.errors import TopologicalError
 from shapely.validation import make_valid
 from .round_phase import (
     SampleSignal,
-    attach_round_phase_metadata,
     segment_match_rounds,
 )
+from wayfinder.extraction import BroadcastInterval, BroadcastState
+from wayfinder.game_state import reconstruct_game_state
+from wayfinder.rounds import MapGameState
 
 try:
     from ultralytics import YOLO
@@ -33,6 +35,49 @@ class Detection:
     timestamp_ms: int
     detection_method: str  # "yolo" or "template"
     additional_info: Dict = None
+
+
+def _canonical_game_state_from_legacy_samples(
+    samples: List[SampleSignal],
+) -> MapGameState:
+    """Fail closed until extraction emits canonical interval and boundary evidence."""
+
+    ordered = sorted(samples, key=lambda sample: sample.timestamp_ms)
+    intervals = ()
+    if ordered:
+        intervals = (
+            BroadcastInterval(
+                ordered[0].timestamp_ms,
+                max(ordered[0].timestamp_ms + 1, ordered[-1].timestamp_ms + 1),
+                BroadcastState.UNKNOWN,
+                0.0,
+                evidence=("legacy_scoreboard_samples",),
+                conflicts=("legacy_timer_gap_and_replay_samples_are_diagnostic_only",),
+            ),
+        )
+    return reconstruct_game_state(intervals, ())
+
+
+def _canonical_round_rows(game_state: MapGameState, events: List[Dict]) -> List[Dict]:
+    rows = []
+    for round_ in game_state.rounds:
+        round_events = [
+            event
+            for event in events
+            if event.get("event_type") != "game_state_status"
+            and round_.start_ms <= int(event.get("timestamp_ms", 0)) < round_.end_ms
+        ]
+        details = round_.to_dict()
+        rows.append(
+            {
+                "round": round_.number,
+                "start_ts": round_.start_ms,
+                "end_ts": round_.end_ms,
+                "events": round_events,
+                "details": details,
+            }
+        )
+    return rows
 
 # Minimap crop constants - originally calibrated for 1920x1080
 MINIMAP_X0 = 70
@@ -394,6 +439,7 @@ class HybridGameEventExtractor:
         self.map_name = map_name
         self.site_polygons = self._load_site_polygons(map_name)
         self.round_segmentation = None
+        self.game_state: Optional[MapGameState] = None
         self.rounds_data: List[Dict] = []
         
         # Validate video
@@ -437,46 +483,20 @@ class HybridGameEventExtractor:
         # Append scoreboard events directly (spike events from scoreboard parse)
         events.extend(scoreboard_events)
 
-        segmentation = segment_match_rounds(sample_signals)
-        self.round_segmentation = segmentation
-        self.rounds_data = []
-        for rec in segmentation.rounds:
-            phase_intervals = [
-                {
-                    "phase": p.phase.value,
-                    "start_ts": p.start_ms,
-                    "end_ts": p.end_ms,
-                }
-                for p in segmentation.phase_intervals
-                if p.round_number == rec.number
-            ]
-            self.rounds_data.append(
-                {
-                    "round": rec.number,
-                    "start_ts": rec.start_ts,
-                    "end_ts": rec.end_ts,
-                    "events": [],
-                    "details": {
-                        "start_reason": rec.start_reason,
-                        "ocr_round_label": rec.ocr_round_label,
-                        "confidence": rec.confidence,
-                        "phase_intervals": phase_intervals,
-                    },
-                }
-            )
-            events.append(
-                {
-                    "timestamp_ms": rec.start_ts,
-                    "event_type": "round_start",
-                    "details": {
-                        "round_number": rec.number,
-                        "source": f"round_phase::{rec.start_reason}",
-                        "confidence": rec.confidence,
-                    },
-                }
-            )
-
-        events = attach_round_phase_metadata(events, segmentation)
+        # Timer/gap segmentation remains available for diagnostics, but it never
+        # supplies canonical or persisted Round truth.
+        self.round_segmentation = segment_match_rounds(sample_signals)
+        self.game_state = _canonical_game_state_from_legacy_samples(sample_signals)
+        self.rounds_data = _canonical_round_rows(self.game_state, events)
+        events.append(
+            {
+                "timestamp_ms": self.game_state.start_ms,
+                "event_type": "game_state_status",
+                "confidence": 0.0,
+                "detection_method": "canonical_game_state",
+                "details": self.game_state.to_dict()["map_game"],
+            }
+        )
         
         # Filter duplicates
         events = self._filter_duplicate_events(events)

@@ -139,8 +139,8 @@ celery -A backend.worker.celery_app worker --loglevel=info
 
 1. **Download** — `yt-dlp` writes video under `data/temp_downloads/<job_id>/`.
 2. **Extract** — `HybridGameEventExtractor` runs `HybridDetector` on sampled frames, scoreboard + replay handling, and builds `SampleSignal` streams.
-3. **Rounds / phases** — `cv_processing/round_phase.py` (`segment_match_rounds`) infers round boundaries and early/mid/late/end from OCR timer (with fallbacks), then attaches metadata to events.
-4. **Analytics** — `cv_processing/analytics.py` produces round-summary strings and strategic conclusions; the worker stores **events**, **rounds** (with `details.summary` and phase info), and **conclusions** in PostgreSQL.
+3. **Rounds / phases** — `wayfinder/game_state.py` reconstructs canonical Rounds from corroborated evidence. `cv_processing/round_phase.py` keeps timer/gap output for diagnostics only.
+4. **Analytics** — `cv_processing/analytics.py` uses canonical Rounds only; unresolved sources persist a `game_state_status` event instead of legacy fallback Rounds.
 5. **UI** — Next.js calls the backend for analyses, rounds, and conclusions (with filesystem fallbacks for legacy local `data/.../report` layouts).
 
 Re-running a job (or a new analysis) re-executes the full extraction; **old JSON files or old DB rows** from before a logic change will not update until you process again.
