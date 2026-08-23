@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from enum import Enum
 from typing import Any, Mapping, Optional, Tuple
 
 
@@ -10,6 +11,17 @@ DETECTION_SCHEMA_VERSION = "1.0"
 
 class ContractError(ValueError):
     """An extraction value does not satisfy the shared semantic contract."""
+
+
+class CoverageState(str, Enum):
+    """Whether a visual lane can support a claim for an interval."""
+
+    VISIBLE = "visible"
+    HIDDEN = "hidden"
+    REPLAY = "replay"
+    NON_LIVE = "non_live"
+    UNKNOWN_LAYOUT = "unknown_layout"
+    UNREADABLE = "unreadable"
 
 
 def _positive_shape(shape: Tuple[int, ...]) -> None:

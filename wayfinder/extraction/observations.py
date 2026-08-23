@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Iterable, Mapping, Tuple, Union
@@ -9,7 +10,7 @@ from typing import Iterable, Mapping, Tuple, Union
 from ..rounds import MapGameState, OfficialRound, RoundIntervalKind, RoundSide, SpikeState
 from .broadcast_signals import BroadcastState
 from .clips import ClipSpec, evidence_clip
-from .contract import ContractError
+from .contract import ContractError, CoverageState
 
 
 OBSERVATION_SCHEMA_VERSION = "1.0"
@@ -31,6 +32,56 @@ class ObservationKind(str, Enum):
     KILL = "kill"
     TRADE = "trade"
     UTILITY_USE = "utility_use"
+    ABILITY_STATE = "ability_state"
+    ABILITY_USE = "ability_use"
+
+
+class ObjectiveEvent(str, Enum):
+    CARRIER = "carrier"
+    PICKUP = "pickup"
+    DROP = "drop"
+    PLANT = "plant"
+    DEFUSE = "defuse"
+    DETONATION = "detonation"
+    TERMINAL = "terminal"
+
+
+class VisionCapabilityName(str, Enum):
+    IDENTITY = "identity"
+    ABILITY_STATE = "ability_state"
+    ABILITY_USE = "ability_use"
+    KILL = "kill"
+    OBJECTIVE = "objective"
+    ASSISTS = "assists"
+    CONTINUOUS_RESOURCES = "continuous_resources"
+    TARGET = "target"
+    LOCATION = "location"
+
+
+class VisionCapabilityStatus(str, Enum):
+    SUPPORTED = "supported"
+    GATED = "gated"
+    UNSUPPORTED = "unsupported"
+
+
+@dataclass(frozen=True)
+class VisionCapability:
+    name: VisionCapabilityName
+    status: VisionCapabilityStatus
+    reason: str | None = None
+
+    def __post_init__(self) -> None:
+        try:
+            object.__setattr__(self, "name", VisionCapabilityName(self.name))
+            object.__setattr__(self, "status", VisionCapabilityStatus(self.status))
+        except (TypeError, ValueError) as error:
+            raise ContractError("unknown vision capability or status") from error
+        if self.reason is not None and not isinstance(self.reason, str):
+            raise ContractError("vision capability reason must be text or None")
+        if self.status != VisionCapabilityStatus.SUPPORTED and not (
+            self.reason and self.reason.strip()
+        ):
+            raise ContractError("gated and unsupported capabilities require a reason")
 
 
 @dataclass(frozen=True)
@@ -72,11 +123,126 @@ class EconomyState:
 
 
 @dataclass(frozen=True)
+class IdentityBinding:
+    team_role: TeamRole
+    roster_id: str
+    rail_slot: int
+    player: str | None
+    agent: str | None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "team_role", _team_role(self.team_role))
+        if not isinstance(self.roster_id, str) or not self.roster_id.strip():
+            raise ContractError("identity roster_id is required")
+        if (
+            isinstance(self.rail_slot, bool)
+            or not isinstance(self.rail_slot, int)
+            or not 0 <= self.rail_slot < 5
+        ):
+            raise ContractError("identity rail_slot must be between 0 and 4")
+        _optional_text("identity player", self.player)
+        _optional_text("identity agent", self.agent)
+
+
+@dataclass(frozen=True)
+class AbilityState:
+    team_role: TeamRole
+    player: str | None
+    agent: str | None
+    ability: str | None
+    state: str | None = None
+    available: bool | None = None
+    charges: int | None = None
+    ultimate_points: int | None = None
+    ultimate_ready: bool | None = None
+    continuous_resource: float | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "team_role", _team_role(self.team_role))
+        for name, value in (
+            ("player", self.player),
+            ("agent", self.agent),
+            ("ability", self.ability),
+            ("state", self.state),
+        ):
+            _optional_text(f"ability {name}", value)
+        for name, value in (
+            ("available", self.available),
+            ("ultimate_ready", self.ultimate_ready),
+        ):
+            if value is not None and not isinstance(value, bool):
+                raise ContractError(f"ability {name} must be boolean or None")
+        for name, value in (
+            ("charges", self.charges),
+            ("ultimate_points", self.ultimate_points),
+        ):
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value < 0
+            ):
+                raise ContractError(
+                    f"ability {name} must be a non-negative integer or None"
+                )
+        if self.continuous_resource is not None and (
+            isinstance(self.continuous_resource, bool)
+            or not isinstance(self.continuous_resource, (int, float))
+            or not math.isfinite(self.continuous_resource)
+            or self.continuous_resource < 0
+        ):
+            raise ContractError("ability continuous_resource must be non-negative or None")
+
+
+@dataclass(frozen=True)
+class AbilityUse:
+    team_role: TeamRole
+    player: str | None
+    agent: str | None
+    ability: str | None
+    before_state: str | None = None
+    after_state: str | None = None
+    target: str | None = None
+    location: str | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "team_role", _team_role(self.team_role))
+        for name, value in (
+            ("player", self.player),
+            ("agent", self.agent),
+            ("ability", self.ability),
+            ("before_state", self.before_state),
+            ("after_state", self.after_state),
+            ("target", self.target),
+            ("location", self.location),
+        ):
+            _optional_text(f"ability use {name}", value)
+        if self.before_state is None or self.after_state is None:
+            raise ContractError("ability use requires before_state and after_state")
+
+
+@dataclass(frozen=True)
 class ObjectiveState:
     spike_state: SpikeState | None
     team_role: TeamRole = TeamRole.UNKNOWN
     player: str | None = None
     site: str | None = None
+    event: ObjectiveEvent | None = None
+    terminal: bool | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "team_role", _team_role(self.team_role))
+        if self.spike_state is not None:
+            try:
+                object.__setattr__(self, "spike_state", SpikeState(self.spike_state))
+            except (TypeError, ValueError) as error:
+                raise ContractError(f"unknown spike state: {self.spike_state}") from error
+        _optional_text("objective player", self.player)
+        _optional_text("objective site", self.site)
+        if self.event is not None:
+            try:
+                object.__setattr__(self, "event", ObjectiveEvent(self.event))
+            except (TypeError, ValueError) as error:
+                raise ContractError(f"unknown objective event: {self.event}") from error
+        if self.terminal is not None and not isinstance(self.terminal, bool):
+            raise ContractError("objective terminal must be boolean or None")
 
 
 @dataclass(frozen=True)
@@ -87,6 +253,50 @@ class CombatEvent:
     victim_role: TeamRole = TeamRole.UNKNOWN
     weapon: str | None = None
     assists: Tuple[str, ...] | None = None
+    killer_agent: str | None = None
+    victim_agent: str | None = None
+    headshot: bool | None = None
+    wallbang: bool | None = None
+    environmental: bool | None = None
+    first_seen_ms: int | None = None
+    last_visible_ms: int | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "killer_role", _team_role(self.killer_role))
+        object.__setattr__(self, "victim_role", _team_role(self.victim_role))
+        for name, value in (
+            ("killer", self.killer),
+            ("victim", self.victim),
+            ("weapon", self.weapon),
+            ("killer_agent", self.killer_agent),
+            ("victim_agent", self.victim_agent),
+        ):
+            _optional_text(f"combat {name}", value)
+        if self.assists is not None and (
+            not isinstance(self.assists, tuple)
+            or any(not isinstance(item, str) or not item.strip() for item in self.assists)
+        ):
+            raise ContractError("combat assists must be a tuple of non-empty player names or None")
+        for name, value in (
+            ("headshot", self.headshot),
+            ("wallbang", self.wallbang),
+            ("environmental", self.environmental),
+        ):
+            if value is not None and not isinstance(value, bool):
+                raise ContractError(f"combat {name} must be boolean or None")
+        if self.first_seen_ms is not None and (
+            isinstance(self.first_seen_ms, bool)
+            or not isinstance(self.first_seen_ms, int)
+            or self.first_seen_ms < 0
+        ):
+            raise ContractError("combat first_seen_ms must be non-negative or None")
+        if self.last_visible_ms is not None and (
+            isinstance(self.last_visible_ms, bool)
+            or not isinstance(self.last_visible_ms, int)
+            or self.first_seen_ms is None
+            or self.last_visible_ms < self.first_seen_ms
+        ):
+            raise ContractError("combat visibility interval is invalid")
 
 
 @dataclass(frozen=True)
@@ -116,6 +326,8 @@ ObservationValue = Union[
     CombatEvent,
     TradeEvent,
     UtilityUse,
+    AbilityState,
+    AbilityUse,
 ]
 
 
@@ -129,6 +341,8 @@ _VALUE_TYPES = {
     ObservationKind.KILL: CombatEvent,
     ObservationKind.TRADE: TradeEvent,
     ObservationKind.UTILITY_USE: UtilityUse,
+    ObservationKind.ABILITY_STATE: AbilityState,
+    ObservationKind.ABILITY_USE: AbilityUse,
 }
 
 
@@ -166,12 +380,32 @@ class DetectedFact:
     evidence: Tuple[str, ...] = ()
     conflicts: Tuple[str, ...] = ()
     supporting_detection_ids: Tuple[str, ...] = ()
+    end_ms: int | None = None
+    coverage: CoverageState = CoverageState.VISIBLE
+    layout_id: str | None = None
+    layout_version: str | None = None
+    rule_version: str | None = None
+    identity: IdentityBinding | None = None
+    region: str | None = None
 
     def __post_init__(self) -> None:
-        if not self.detection_id.strip() or not self.source_id.strip():
+        if not all(
+            isinstance(value, str) and value.strip()
+            for value in (self.detection_id, self.source_id)
+        ):
             raise ContractError("detection and source ids are required")
-        if self.timestamp_ms < 0:
+        if (
+            isinstance(self.timestamp_ms, bool)
+            or not isinstance(self.timestamp_ms, int)
+            or self.timestamp_ms < 0
+        ):
             raise ContractError("detection timestamp must be non-negative")
+        if self.end_ms is not None and (
+            isinstance(self.end_ms, bool)
+            or not isinstance(self.end_ms, int)
+            or self.end_ms <= self.timestamp_ms
+        ):
+            raise ContractError("detection end_ms must be after timestamp_ms")
         try:
             object.__setattr__(self, "kind", ObservationKind(self.kind))
         except ValueError as error:
@@ -180,8 +414,22 @@ class DetectedFact:
             raise ContractError(f"{self.kind.value} has the wrong value type")
         if not 0.0 <= self.confidence <= 1.0:
             raise ContractError("detector confidence must be in [0, 1]")
-        if not self.channel.strip():
+        if not isinstance(self.channel, str) or not self.channel.strip():
             raise ContractError("detection channel is required")
+        try:
+            object.__setattr__(self, "coverage", CoverageState(self.coverage))
+        except (TypeError, ValueError) as error:
+            raise ContractError(f"unknown coverage state: {self.coverage}") from error
+        if (self.layout_id is None) != (self.layout_version is None):
+            raise ContractError("layout id and version must be supplied together")
+        for name, value in (
+            ("layout_id", self.layout_id),
+            ("layout_version", self.layout_version),
+            ("rule_version", self.rule_version),
+            ("region", self.region),
+        ):
+            if value is not None and (not isinstance(value, str) or not value.strip()):
+                raise ContractError(f"{name} cannot be blank")
 
 
 @dataclass(frozen=True)
@@ -279,7 +527,12 @@ def extract_observations(
 
     if dedupe_window_ms < 0:
         raise ContractError("dedupe_window_ms must be non-negative")
-    rows = tuple(sorted(facts, key=lambda row: (row.timestamp_ms, row.detection_id)))
+    rows = tuple(
+        sorted(
+            (row for row in facts if row.coverage == CoverageState.VISIBLE),
+            key=lambda row: (row.timestamp_ms, row.detection_id),
+        )
+    )
     if any(row.source_id != context.source_id for row in rows):
         raise ContractError("all detections must belong to the selected source")
 
@@ -291,7 +544,7 @@ def extract_observations(
                 rows,
                 group_key=lambda fact: (
                     owner[0].number
-                    if (owner := _canonical_owner(game_state, fact.timestamp_ms))
+                    if (owner := _canonical_fact_owner(game_state, fact))
                     else None
                 ),
             ),
@@ -304,7 +557,7 @@ def extract_observations(
     supports = _assignment_support(rows, game_state)
     pending: list[_Pending] = []
     for row in rows:
-        ownership = _canonical_owner(game_state, row.timestamp_ms)
+        ownership = _canonical_fact_owner(game_state, row)
         if ownership is None:
             continue
         round_, interval_start, interval_end = ownership
@@ -322,7 +575,7 @@ def extract_observations(
             None,
         )
         if previous is not None and row.timestamp_ms - previous.end_ms <= dedupe_window_ms:
-            previous.end_ms = max(previous.end_ms, row.timestamp_ms + 1)
+            previous.end_ms = max(previous.end_ms, row.end_ms or row.timestamp_ms + 1)
             previous.detections.append(row)
             previous.detections.extend(extra_support)
             previous.conflicts.extend(conflicts)
@@ -335,7 +588,7 @@ def extract_observations(
                 row.kind,
                 value,
                 row.timestamp_ms,
-                row.timestamp_ms + 1,
+                row.end_ms or row.timestamp_ms + 1,
                 [row, *extra_support],
                 list(conflicts),
             )
@@ -364,14 +617,27 @@ def _canonical_owner(
     return None
 
 
+def _canonical_fact_owner(
+    game_state: MapGameState, fact: DetectedFact
+) -> tuple[OfficialRound, int, int] | None:
+    start = _canonical_owner(game_state, fact.timestamp_ms)
+    if start is None or fact.end_ms is None:
+        return start
+    end = _canonical_owner(game_state, fact.end_ms - 1)
+    if end is None or end[0].number != start[0].number:
+        return None
+    return start
+
+
 def _assignment_support(
     rows: tuple[DetectedFact, ...], game_state: MapGameState
 ) -> Mapping[tuple[ObservationKind, TeamRole, str], tuple[DetectedFact, ...]]:
     grouped: dict[tuple[ObservationKind, TeamRole, str], list[DetectedFact]] = {}
     for row in rows:
-        if row.channel != "agent_select" and _canonical_owner(
-            game_state, row.timestamp_ms
-        ) is None:
+        if (
+            row.channel != "agent_select"
+            and _canonical_fact_owner(game_state, row) is None
+        ):
             continue
         if isinstance(row.value, PlayerAgentAssignment) and row.value.player:
             key = (row.kind, row.value.team_role, row.value.player.casefold())
@@ -460,7 +726,7 @@ def _round_support(
         for row in candidates
         if row.channel == "agent_select"
         or (
-            (owner := _canonical_owner(game_state, row.timestamp_ms)) is not None
+            (owner := _canonical_fact_owner(game_state, row)) is not None
             and owner[0].number == round_number
         )
     )
@@ -543,3 +809,15 @@ def _jsonable(value):
     if isinstance(value, (tuple, list)):
         return [_jsonable(item) for item in value]
     return value
+
+
+def _team_role(value: TeamRole) -> TeamRole:
+    try:
+        return TeamRole(value)
+    except (TypeError, ValueError) as error:
+        raise ContractError(f"unknown team role: {value}") from error
+
+
+def _optional_text(name: str, value: str | None) -> None:
+    if value is not None and (not isinstance(value, str) or not value.strip()):
+        raise ContractError(f"{name} must be non-empty text or None")
