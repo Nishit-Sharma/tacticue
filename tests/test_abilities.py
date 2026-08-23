@@ -101,6 +101,24 @@ def _sample(
 
 
 class AbilityRailReaderTests(unittest.TestCase):
+    def test_duplicate_player_binding_is_rejected(self):
+        bindings = _bindings()
+        bindings[1] = replace(bindings[1], player=bindings[0].player)
+        with self.assertRaisesRegex(ValueError, "uniquely"):
+            read_ability_slots(
+                Frame(
+                    "source-a",
+                    1_000,
+                    30,
+                    1920,
+                    1080,
+                    np.zeros((1080, 1920, 3), dtype=np.uint8),
+                ),
+                LAYOUT,
+                bindings,
+                lambda *_args: None,
+            )
+
     def test_reads_all_ten_reviewed_crops_and_abstains_on_identity_mismatch(self):
         frame = Frame(
             LAYOUT.source_sha256[0],

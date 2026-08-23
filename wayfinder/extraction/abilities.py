@@ -594,7 +594,16 @@ def _validate_bindings(
     }
     actual = {(value.team_role, value.rail_slot) for value in bindings.values()}
     roster_ids = [value.roster_id for value in bindings.values()]
-    if actual != expected or len(roster_ids) != len(set(roster_ids)):
+    players = [
+        value.player.strip().casefold()
+        for value in bindings.values()
+        if value.player is not None
+    ]
+    if (
+        actual != expected
+        or len(roster_ids) != len(set(roster_ids))
+        or len(players) != len(set(players))
+    ):
         raise ContractError("rail bindings must uniquely cover five slots per team")
     return dict(sorted(bindings.items()))
 
