@@ -193,6 +193,9 @@ class LocalWorkflowService:
                 index = source["index"]
                 raw_source = source["source"]
                 stage_key = f"source:{index}"
+                source_job_key = self._source_analysis_job_key(
+                    raw_source, batch["target_team"], batch["meta_window_id"]
+                )
                 if source["status"] == "failed":
                     outcomes.append({"index": index, "error": source["error"]})
                     continue
@@ -201,7 +204,7 @@ class LocalWorkflowService:
                     result = self.ingestor.ingest(
                         raw_source,
                         target_team_hint=batch["target_team"],
-                        job_key=self._source_job_key(batch_id, index),
+                        job_key=source_job_key,
                     )
                     analysis = self._analyze_source(
                         raw_source=raw_source,
@@ -210,7 +213,7 @@ class LocalWorkflowService:
                         source_sha256=result.content_sha256,
                         target_team=batch["target_team"],
                         meta_window_id=batch["meta_window_id"],
-                        job_key=self._source_job_key(batch_id, index),
+                        job_key=source_job_key,
                     )
                     return self.artifacts.put_bytes(
                         json.dumps(
@@ -1343,7 +1346,13 @@ class LocalWorkflowService:
         source = str(run.input_json.get("source", ""))
         inner_runs = {
             row.stage_key: row
-            for row in self.store.stage_runs_for_job(self._source_job_key(batch_id, index))
+            for row in self.store.stage_runs_for_job(
+                self._source_analysis_job_key(
+                    source,
+                    str(run.input_json.get("target_team", "")),
+                    str(run.input_json.get("meta_window_id", "")),
+                )
+            )
         }
         planned = ["source_probe", "source_acquire"] if source.startswith(("http://", "https://")) else ["source_acquire"]
         planned.extend(
@@ -1481,9 +1490,31 @@ class LocalWorkflowService:
         except ValueError as error:
             raise ValueError("Batch not found") from error
 
+    def _source_job_key(self, batch_id: str, index: int) -> str:
+        run = next(
+            (
+                row
+                for row in self.store.stage_runs_for_job(self._batch_key(batch_id))
+                if row.stage_key == f"source:{index}"
+            ),
+            None,
+        )
+        if run is None:
+            raise ValueError("Batch not found")
+        return self._source_analysis_job_key(
+            str(run.input_json.get("source", "")),
+            str(run.input_json.get("target_team", "")),
+            str(run.input_json.get("meta_window_id", "")),
+        )
+
     @staticmethod
-    def _source_job_key(batch_id: str, index: int) -> str:
-        return f"batch:{batch_id}:source:{index}:ingest"
+    def _source_analysis_job_key(
+        source: str, target_team: str, meta_window_id: str
+    ) -> str:
+        scope = json.dumps(
+            [source, target_team.casefold(), meta_window_id], separators=(",", ":")
+        )
+        return f"source-analysis:{_digest(scope)}"
 
 
 def _digest(value: str) -> str:
