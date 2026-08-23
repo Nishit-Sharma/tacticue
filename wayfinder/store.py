@@ -249,8 +249,32 @@ class WayfinderStore:
                 return existing
             if supersedes_id is not None:
                 previous = session.get(GroundTruthCorrection, supersedes_id)
-                if previous is None or (previous.target_type, previous.target_id) != (target_type, target_id):
-                    raise ValueError("superseded correction must revise the same target")
+                if previous is None:
+                    raise ValueError("superseded correction does not exist")
+                expected_scope = (
+                    target_type,
+                    target_id,
+                    correction_kind,
+                    map_game_id,
+                    review_item_key,
+                )
+                previous_scope = (
+                    previous.target_type,
+                    previous.target_id,
+                    previous.correction_kind,
+                    previous.map_game_id,
+                    previous.review_item_key,
+                )
+                if previous_scope != expected_scope:
+                    raise ValueError(
+                        "superseded correction must match target, kind, Map Game, and review item"
+                    )
+                if session.scalar(
+                    select(GroundTruthCorrection.id).where(
+                        GroundTruthCorrection.supersedes_id == supersedes_id
+                    )
+                ) is not None:
+                    raise ValueError("superseded correction is not an active leaf")
             correction = GroundTruthCorrection(
                 correction_kind=correction_kind,
                 map_game_id=map_game_id,

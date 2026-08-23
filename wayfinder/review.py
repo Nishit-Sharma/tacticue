@@ -10,7 +10,11 @@ from sqlalchemy import select
 from .domain import GroundTruthCorrection, MapGame, Round, Series, StageRun, StateInterval
 from .pipeline import downstream_stages_for_correction, recompute_keys
 from .store import WayfinderStore
-from .corrections import correction_policy
+from .corrections import (
+    correction_policy,
+    effective_correction_leaves,
+    effective_replacement,
+)
 
 
 @dataclass(frozen=True)
@@ -86,13 +90,15 @@ class ReviewService:
             map_games = list(session.scalars(query))
             if map_game_id is not None and not map_games:
                 raise ValueError(f"map game {map_game_id} does not exist")
+            corrections = list(
+                session.scalars(
+                    select(GroundTruthCorrection).order_by(GroundTruthCorrection.id)
+                )
+            )
             resolved = {
                 correction.review_item_key: correction.id
-                for correction in session.scalars(
-                    select(GroundTruthCorrection)
-                    .where(GroundTruthCorrection.review_item_key.is_not(None))
-                    .order_by(GroundTruthCorrection.id)
-                )
+                for correction in effective_correction_leaves(corrections)
+                if correction.review_item_key is not None
             }
             items: list[ReviewItem] = []
             for game in map_games:
@@ -131,7 +137,21 @@ class ReviewService:
                 raise ValueError(f"map game {map_game_id} does not exist")
             target = _load_target(session, target_type, target_id)
             _validate_scope(session, game, target_type, target)
-            _validate_values(correction_kind, target, replacement_json)
+            corrections = list(
+                session.scalars(
+                    select(GroundTruthCorrection)
+                    .where(GroundTruthCorrection.map_game_id == map_game_id)
+                    .order_by(GroundTruthCorrection.id)
+                )
+            )
+            _validate_values(
+                correction_kind,
+                target,
+                replacement_json,
+                effective_replacement(
+                    corrections, target_type=target_type, target_id=target_id
+                ),
+            )
         if review_item_key is not None:
             review_item = next(
                 (
@@ -366,10 +386,15 @@ def _validate_replacement(correction_kind: str, replacement: Mapping[str, Any]) 
         raise ValueError(f"unsupported {correction_kind} fields: {', '.join(sorted(unknown))}")
 
 
-def _validate_values(correction_kind: str, target: Any, replacement: Mapping[str, Any]) -> None:
+def _validate_values(
+    correction_kind: str,
+    target: Any,
+    replacement: Mapping[str, Any],
+    effective: Mapping[str, Any],
+) -> None:
     if correction_kind == "interval":
-        start = replacement.get("start_ms", target.start_ms)
-        end = replacement.get("end_ms", target.end_ms)
+        start = replacement.get("start_ms", effective.get("start_ms", target.start_ms))
+        end = replacement.get("end_ms", effective.get("end_ms", target.end_ms))
         if not _is_non_negative_int(start) or not _is_non_negative_int(end) or end <= start:
             raise ValueError("corrected interval must have non-negative start_ms < end_ms")
     elif correction_kind == "live_replay":
@@ -403,10 +428,16 @@ def _validate_values(correction_kind: str, target: Any, replacement: Mapping[str
             value = replacement.get(key)
             if value is not None and not _is_non_negative_int(value):
                 raise ValueError(f"{key} must be a non-negative integer or null")
-        setup = replacement.get("setup_start_ms", target.setup_start_ms)
-        live = replacement.get("live_start_ms", target.live_start_ms)
-        resolution = replacement.get("resolution_ms", target.resolution_ms)
-        if live is not None and live < setup:
+        setup = replacement.get(
+            "setup_start_ms", effective.get("setup_start_ms", target.setup_start_ms)
+        )
+        live = replacement.get(
+            "live_start_ms", effective.get("live_start_ms", target.live_start_ms)
+        )
+        resolution = replacement.get(
+            "resolution_ms", effective.get("resolution_ms", target.resolution_ms)
+        )
+        if live is not None and setup is not None and live < setup:
             raise ValueError("live_start_ms cannot precede setup_start_ms")
         if resolution is not None and live is not None and resolution < live:
             raise ValueError("resolution_ms cannot precede live_start_ms")

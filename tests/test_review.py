@@ -10,6 +10,171 @@ from wayfinder.store import WayfinderStore
 
 
 class ReviewCorrectionTests(unittest.TestCase):
+    def test_supersession_is_same_scope_and_active_leaf_only(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = WayfinderStore(Path(directory) / "wayfinder.sqlite3")
+            with store.session() as session:
+                source = Source(
+                    kind="local_file", locator="match.mp4", content_sha256="b" * 64
+                )
+                segment = Segment(source=source, start_ms=0, end_ms=60_000)
+                series = Series(segment=segment, target_team="Fnatic", opponent="GIANTX")
+                games = [
+                    MapGame(
+                        series=series,
+                        ordinal=ordinal,
+                        official_map=name,
+                        completed=True,
+                    )
+                    for ordinal, name in enumerate(("Ascent", "Haven"), 1)
+                ]
+                rounds = [
+                    Round(
+                        map_game=game,
+                        number=1,
+                        setup_start_ms=0,
+                        live_start_ms=1_000,
+                        resolution_ms=10_000,
+                    )
+                    for game in games
+                ]
+                session.add_all(rounds)
+                session.flush()
+                game_ids = [row.id for row in games]
+                round_ids = [row.id for row in rounds]
+
+            root = store.apply_correction(
+                correction_kind="score",
+                map_game_id=game_ids[0],
+                target_type="rounds",
+                target_id=round_ids[0],
+                replacement_json={"score_before": [0, 0], "score_after": [1, 0]},
+                reason="Initial score review.",
+                reviewer="analyst@example.com",
+                stale_stage_keys=(),
+            )
+            leaf = store.apply_correction(
+                correction_kind="score",
+                map_game_id=game_ids[0],
+                target_type="rounds",
+                target_id=round_ids[0],
+                replacement_json={"score_after": [0, 1]},
+                reason="Revised score review.",
+                reviewer="analyst@example.com",
+                stale_stage_keys=(),
+                supersedes_id=root.id,
+            )
+            self.assertEqual(leaf.supersedes_id, root.id)
+
+            invalid = (
+                ({"supersedes_id": 999_999}, "does not exist"),
+                ({"supersedes_id": root.id}, "active leaf"),
+                (
+                    {"supersedes_id": leaf.id, "correction_kind": "round"},
+                    "match target, kind, Map Game, and review item",
+                ),
+                (
+                    {"supersedes_id": leaf.id, "map_game_id": game_ids[1]},
+                    "match target, kind, Map Game, and review item",
+                ),
+                (
+                    {"supersedes_id": leaf.id, "review_item_key": "other-item"},
+                    "match target, kind, Map Game, and review item",
+                ),
+                (
+                    {"supersedes_id": leaf.id, "target_id": round_ids[1]},
+                    "match target, kind, Map Game, and review item",
+                ),
+            )
+            for index, (changes, message) in enumerate(invalid):
+                values = {
+                    "correction_kind": "score",
+                    "map_game_id": game_ids[0],
+                    "target_type": "rounds",
+                    "target_id": round_ids[0],
+                    "replacement_json": {"score_after": [1, 1]},
+                    "reason": f"Invalid revision {index}.",
+                    "reviewer": "analyst@example.com",
+                    "stale_stage_keys": (),
+                    **changes,
+                }
+                with self.subTest(index=index), self.assertRaisesRegex(ValueError, message):
+                    store.apply_correction(**values)
+
+            self.assertEqual(
+                store.corrections_for_map_game(game_ids[0])[0].replacement_json,
+                {"score_before": [0, 0], "score_after": [1, 0]},
+            )
+            store.close()
+
+    def test_review_resolution_uses_the_effective_leaf(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = WayfinderStore(Path(directory) / "wayfinder.sqlite3")
+            with store.session() as session:
+                source = Source(
+                    kind="local_file", locator="match.mp4", content_sha256="c" * 64
+                )
+                segment = Segment(source=source, start_ms=0, end_ms=60_000)
+                series = Series(segment=segment, target_team="Fnatic", opponent="GIANTX")
+                game = MapGame(
+                    series=series, ordinal=1, official_map="Ascent", completed=True
+                )
+                round_obj = Round(
+                    map_game=game,
+                    number=1,
+                    setup_start_ms=0,
+                    live_start_ms=1_000,
+                    resolution_ms=10_000,
+                )
+                session.add(round_obj)
+                session.flush()
+                game_id, round_id = game.id, round_obj.id
+                game.metadata_json = {
+                    "critical_ambiguities": [
+                        {
+                            "code": "score_conflict",
+                            "message": "Score sources disagree.",
+                            "correction_kind": "score",
+                            "target_id": round_id,
+                            "competing_facts": [
+                                {
+                                    "replacement": {
+                                        "score_before": [0, 0],
+                                        "score_after": [1, 0],
+                                    }
+                                }
+                            ],
+                        }
+                    ]
+                }
+
+            service = ReviewService(store)
+            item = service.review_items(map_game_id=game_id)[0]
+            root = service.apply_correction(
+                correction_kind="score",
+                map_game_id=game_id,
+                target_id=round_id,
+                replacement={"score_before": [0, 0], "score_after": [1, 0]},
+                reason="Initial review.",
+                author="analyst@example.com",
+                review_item_key=item.key,
+            )
+            leaf = service.apply_correction(
+                correction_kind="score",
+                map_game_id=game_id,
+                target_id=round_id,
+                replacement={"score_before": [0, 0], "score_after": [1, 0]},
+                reason="Confirmed on a second pass.",
+                author="analyst@example.com",
+                review_item_key=item.key,
+                supersedes_id=root.id,
+            )
+            resolved = service.review_items(
+                map_game_id=game_id, include_resolved=True
+            )[0]
+            self.assertEqual(resolved.resolved_by_correction_id, leaf.id)
+            store.close()
+
     def test_every_ground_truth_correction_is_validated_audited_and_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             store = WayfinderStore(Path(directory) / "wayfinder.sqlite3")
@@ -170,6 +335,16 @@ class ReviewCorrectionTests(unittest.TestCase):
 
             self.assertEqual(duplicate.id, corrections[0].id)
             self.assertEqual(len(service.corrections(game_id)), 7)
+            with self.assertRaisesRegex(ValueError, "start_ms < end_ms"):
+                service.apply_correction(
+                    correction_kind="interval",
+                    map_game_id=game_id,
+                    target_id=replay_id,
+                    replacement={"end_ms": 20_050},
+                    reason="Invalid partial interval revision.",
+                    author="analyst@example.com",
+                    supersedes_id=corrections[1].id,
+                )
             audit = service.correction_dict(corrections[0])
             self.assertEqual(audit["author"], "analyst@example.com")
             self.assertGreater(audit["created_at_ms"], 0)
