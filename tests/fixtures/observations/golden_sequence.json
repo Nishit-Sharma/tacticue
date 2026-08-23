@@ -1,0 +1,27 @@
+{
+  "source_id": "source-fnatic-gx",
+  "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+  "map_game_id": "vlr:fnatic-gx:1",
+  "target_team": "Fnatic",
+  "opponent": "GIANTX",
+  "facts": [
+    {"id":"select-derke","timestamp_ms":1000,"kind":"player_agent","channel":"agent_select","confidence":0.99,"value":{"team_role":"target_team","player":"Derke","agent":"Jett"}},
+    {"id":"select-comp","timestamp_ms":1000,"kind":"composition","channel":"agent_select","confidence":0.99,"value":{"team_role":"target_team","agents":["Jett","Omen","Killjoy","KAY/O","Sova"]}},
+    {"id":"team-target","timestamp_ms":2200,"kind":"team_identity","channel":"live_hud","confidence":0.97,"value":{"team_role":"target_team","team_name":"Fnatic"}},
+    {"id":"team-opponent","timestamp_ms":2200,"kind":"team_identity","channel":"live_hud","confidence":0.97,"value":{"team_role":"opponent","team_name":"GIANTX"}},
+    {"id":"hud-derke-1","timestamp_ms":2400,"kind":"player_agent","channel":"live_hud","confidence":0.94,"value":{"team_role":"target_team","player":"Derke","agent":"Jett"}},
+    {"id":"hud-derke-2","timestamp_ms":2600,"kind":"player_agent","channel":"live_hud","confidence":0.95,"value":{"team_role":"target_team","player":"Derke","agent":"Jett"}},
+    {"id":"hud-comp","timestamp_ms":2500,"kind":"composition","channel":"live_hud","confidence":0.94,"value":{"team_role":"target_team","agents":["Sova","KAY/O","Killjoy","Omen","Jett"]}},
+    {"id":"hud-side","timestamp_ms":2700,"kind":"side","channel":"live_hud","confidence":0.96,"value":{"team_role":"target_team","side":"attack"}},
+    {"id":"hud-economy","timestamp_ms":2750,"kind":"economy","channel":"live_hud","confidence":0.72,"value":{"team_role":"target_team","buy":null,"credits":null,"loadout_value":null}},
+    {"id":"spike-carried","timestamp_ms":3500,"kind":"objective","channel":"objective_hud","confidence":0.91,"value":{"spike_state":"carried","team_role":"target_team","player":"Boaster","site":null}},
+    {"id":"util-1","timestamp_ms":4500,"kind":"utility_use","channel":"utility_hud","confidence":0.88,"value":{"team_role":"target_team","player":"Derke","agent":"Jett","utility":"Cloudburst","target":"A Main"}},
+    {"id":"util-2","timestamp_ms":4800,"kind":"utility_use","channel":"utility_hud","confidence":0.90,"value":{"team_role":"target_team","player":"Derke","agent":"Jett","utility":"Cloudburst","target":"A Main"}},
+    {"id":"kill-1a","timestamp_ms":5000,"kind":"kill","channel":"killfeed","confidence":0.93,"value":{"killer":"Boaster","victim":"Cloud","killer_role":"target_team","victim_role":"opponent","weapon":"Vandal","assists":[]}},
+    {"id":"kill-1b","timestamp_ms":5500,"kind":"kill","channel":"killfeed","confidence":0.95,"value":{"killer":"Boaster","victim":"Cloud","killer_role":"target_team","victim_role":"opponent","weapon":"Vandal","assists":[]}},
+    {"id":"kill-2a","timestamp_ms":7000,"kind":"kill","channel":"killfeed","confidence":0.90,"value":{"killer":"Westside","victim":"Boaster","killer_role":"opponent","victim_role":"target_team","weapon":null,"assists":null}},
+    {"id":"kill-2b","timestamp_ms":7200,"kind":"kill","channel":"killfeed","confidence":0.92,"value":{"killer":"Westside","victim":"Boaster","killer_role":"opponent","victim_role":"target_team","weapon":null,"assists":null}},
+    {"id":"spike-planted","timestamp_ms":8000,"kind":"objective","channel":"objective_hud","confidence":0.97,"value":{"spike_state":"planted","team_role":"target_team","player":null,"site":"A"}},
+    {"id":"replay-kill","timestamp_ms":13000,"kind":"kill","channel":"killfeed","confidence":0.99,"value":{"killer":"ReplayPlayer","victim":"ReplayVictim","killer_role":"target_team","victim_role":"opponent","weapon":"Vandal","assists":[]}}
+  ]
+}
