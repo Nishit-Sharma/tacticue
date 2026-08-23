@@ -2,23 +2,43 @@ from __future__ import annotations
 
 import math
 import re
+import time
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 import cv2
 import numpy as np
 import pytesseract
 
-from cv_processing.scoreboard_detector import ReplayDetector, ScoreboardDetector
+from cv_processing.scoreboard_detector import ReplayDetector, ScoreboardDetector, ScoreboardInfo
 
 from ..indexer import IndexSample, MetadataCatalog
 from .broadcast_signals import BroadcastSample
 from .contract import Frame
-from .decode import DecodeInterval, DecodePlan, decode_selective
+from .decode import DecodeInterval, DecodePlan, visit_selective
 from .hud import HUDSignal, TimerMode
 
 
 _TOKEN = re.compile(r"[^a-z0-9]+")
+_SCOREBOARD_OCR = "--psm 7 --oem 3 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:"
+_CONTEXT_OCR = "--psm 6 --oem 3"
+
+# ponytail: generated fail-closed thresholds; tune only against a reviewed broadcast corpus.
+_TEXT_EDGE_DENSITY = (0.002, 0.16)
+_TEXT_FOREGROUND_DENSITY = (0.002, 0.35)
+_TEXT_CONTRAST_MIN = 0.035
+
+OCRFunction = Callable[[np.ndarray, str], str]
+
+
+@dataclass(frozen=True)
+class LayoutEvidence:
+    hud_candidate: bool
+    slate_candidate: bool
+    replay_candidate: bool
+    confidence: float
+    evidence: tuple[str, ...]
 
 
 class AutomaticCandidateStream:
@@ -31,6 +51,7 @@ class AutomaticCandidateStream:
         metadata: MetadataCatalog,
         max_samples: int = 4_000,
         chunk_size: int = 128,
+        ocr: OCRFunction | None = None,
     ):
         if duration_ms < 1:
             raise ValueError("video duration must be positive")
@@ -41,13 +62,17 @@ class AutomaticCandidateStream:
             DecodeInterval(0, max(0, duration_ms - 1), step_ms).timestamps()
         )
         self.chunk_size = min(chunk_size, max(8, len(self.timestamps) // 4))
-        self.detector = BroadcastCandidateDetector(metadata)
+        self.detector = BroadcastCandidateDetector(metadata, ocr=ocr)
         self.summary: dict[str, object] = {
             "planned_frames": len(self.timestamps),
             "decoded_frames": 0,
             "chunks": 0,
             "decode_ms": 0.0,
+            "wall_ms": 0.0,
             "backends": [],
+            "ocr_calls": 0,
+            "peak_retained_frames": 0,
+            "candidate_outputs": 0,
         }
         self._consumed = False
 
@@ -56,82 +81,109 @@ class AutomaticCandidateStream:
             raise RuntimeError("automatic candidate stream can only be consumed once")
         self._consumed = True
         for offset in range(0, len(self.timestamps), self.chunk_size):
+            started = time.perf_counter()
             plan = DecodePlan.requested(
                 timestamps_ms=self.timestamps[offset : offset + self.chunk_size]
             )
-            decoded = decode_selective(
-                self.source, plan, source_id=self.source_sha256
+            samples: list[IndexSample] = []
+            stats, _fps = visit_selective(
+                self.source,
+                plan,
+                lambda frame: samples.append(
+                    self.detector.detect(frame, source_sha256=self.source_sha256)
+                ),
+                source_id=self.source_sha256,
             )
             self.summary["chunks"] = int(self.summary["chunks"]) + 1
-            self.summary["decoded_frames"] = int(self.summary["decoded_frames"]) + len(
-                decoded.frames
-            )
-            self.summary["decode_ms"] = float(self.summary["decode_ms"]) + decoded.stats.decode_ms
+            self.summary["decoded_frames"] = int(self.summary["decoded_frames"]) + stats.frames_read
+            self.summary["decode_ms"] = float(self.summary["decode_ms"]) + stats.decode_ms
+            self.summary["ocr_calls"] = self.detector.ocr_calls
+            self.summary["candidate_outputs"] = int(
+                self.summary["candidate_outputs"]
+            ) + len(samples)
+            self.summary["wall_ms"] = float(self.summary["wall_ms"]) + (
+                time.perf_counter() - started
+            ) * 1_000
+            if stats.frames_read:
+                self.summary["peak_retained_frames"] = 1
             backends = self.summary["backends"]
-            if isinstance(backends, list) and decoded.stats.backend not in backends:
-                backends.append(decoded.stats.backend)
-            for frame in decoded.frames:
-                yield self.detector.detect(frame, source_sha256=self.source_sha256)
+            if isinstance(backends, list) and stats.backend not in backends:
+                backends.append(stats.backend)
+            yield from samples
 
 
 class BroadcastCandidateDetector:
     """Conservative OCR/template adapter; outputs candidates, never official Rounds."""
 
-    def __init__(self, metadata: MetadataCatalog):
+    def __init__(self, metadata: MetadataCatalog, *, ocr: OCRFunction | None = None):
         self.metadata = metadata
         self.replay = ReplayDetector()
-        self.seen_live = False
         self.maps = tuple(
             dict.fromkeys(name for series in metadata.series for name in series.maps)
         )
+        self._ocr = ocr or _tesseract
+        self.ocr_calls = 0
 
     def detect(self, frame: Frame, *, source_sha256: str) -> IndexSample:
         pixels = _bgr(frame)
-        scoreboard = _scoreboard(pixels)
         gray = cv2.cvtColor(pixels, cv2.COLOR_BGR2GRAY)
-        text = _ocr(ScoreboardDetector._preprocess(self, gray_to_bgr(gray)))
-        token = _identity(text)
-        replay = _replay(self.replay, pixels)
-        structural_overlay, structural_slate = _layout_candidates(gray)
+        layout = _layout_evidence(gray)
+        scoreboard_text = ""
+        if layout.hud_candidate:
+            scoreboard_text = self._read(_scoreboard_crop(pixels), _SCOREBOARD_OCR)
+        scoreboard = _scoreboard_from_text(scoreboard_text)
+        template_replay = self.replay.matches_template(pixels)
+        context_text = ""
+        if layout.slate_candidate or (layout.replay_candidate and not template_replay):
+            context_text = self._read(ScoreboardDetector._preprocess(self, pixels), _CONTEXT_OCR)
+        token = _identity(f"{scoreboard_text} {context_text}")
+        replay = template_replay or "replay" in token or "highlight" in token
         official_map = next(
             (name for name in self.maps if _identity(name) in token), None
         )
         teams = _matched_teams(token, self.metadata)
         unique_series = self.metadata.series[0] if len(self.metadata.series) == 1 else None
-        overlay = (
-            scoreboard.round_number is not None
-            or scoreboard.time_seconds is not None
-            or structural_overlay
-        )
-        if overlay:
-            self.seen_live = True
+        overlay = scoreboard.round_number is not None or scoreboard.time_seconds is not None
         if not teams and unique_series is not None and overlay:
             teams = tuple(sorted(unique_series.teams))
-        if official_map is None and unique_series is not None and len(unique_series.maps) == 1:
+        if (
+            official_map is None
+            and unique_series is not None
+            and len(unique_series.maps) == 1
+            and (
+                overlay
+                or replay
+                or "agentselect" in token
+                or "mappick" in token
+            )
+        ):
             official_map = unique_series.maps[0]
+        terminal_marker = any(
+            marker in token for marker in ("mapcomplete", "finalscore", "victory")
+        )
         pre_map = (
             official_map is not None
-            and any(marker in token for marker in ("map", "agentselect", "pick"))
+            and (
+                "agentselect" in token
+                or "mappick" in token
+                or ("map" in token and _identity(official_map) in token)
+            )
             and not overlay
-        ) or (structural_slate and not self.seen_live)
-        post_map = any(
-            marker in token for marker in ("mapcomplete", "finalscore", "victory")
-        ) or (structural_slate and self.seen_live and not overlay)
+            and not terminal_marker
+        )
+        # Structural layout and HUD loss are never terminal evidence.
+        post_map = terminal_marker
         confidence = 0.0
-        evidence = [f"timestamp:{source_sha256}:{frame.timestamp_ms}"]
+        evidence = [f"timestamp:{source_sha256}:{frame.timestamp_ms}", *layout.evidence]
         if replay:
             confidence = 0.9
-            evidence.append("replay_detector")
+            evidence.append("replay_template" if template_replay else "replay_ocr")
         elif overlay:
             confidence = 0.85
-            evidence.append(
-                "scoreboard_ocr"
-                if scoreboard.round_number is not None or scoreboard.time_seconds is not None
-                else "scoreboard_layout_candidate"
-            )
+            evidence.append("scoreboard_ocr")
         elif pre_map or post_map:
             confidence = 0.85
-            evidence.append("slate_ocr" if token else "slate_layout_candidate")
+            evidence.append("slate_ocr")
         else:
             evidence.append("broadcast_candidates_insufficient")
         hud = HUDSignal(
@@ -161,37 +213,87 @@ class BroadcastCandidateDetector:
             ),
         )
 
-
-def _scoreboard(pixels: np.ndarray):
-    try:
-        return ScoreboardDetector(pixels.shape).parse(pixels)
-    except (pytesseract.TesseractNotFoundError, RuntimeError):
-        from cv_processing.scoreboard_detector import ScoreboardInfo
-
-        return ScoreboardInfo(None, None, False)
+    def _read(self, pixels: np.ndarray, config: str) -> str:
+        self.ocr_calls += 1
+        try:
+            return self._ocr(pixels, config) or ""
+        except (pytesseract.TesseractNotFoundError, RuntimeError):
+            return ""
 
 
-def _ocr(pixels: np.ndarray) -> str:
-    try:
-        return pytesseract.image_to_string(pixels, config="--psm 6 --oem 3") or ""
-    except (pytesseract.TesseractNotFoundError, RuntimeError):
-        return ""
+def _scoreboard_from_text(text: str) -> ScoreboardInfo:
+    round_number = None
+    time_seconds = None
+    match = ScoreboardDetector._ROUND_RE.search(text)
+    if match:
+        round_number = int(match.group(1))
+    match = ScoreboardDetector._TIME_RE.search(text)
+    if match:
+        minutes, seconds = (int(value) for value in match.groups())
+        if seconds < 60:
+            time_seconds = minutes * 60 + seconds
+    return ScoreboardInfo(round_number, time_seconds, False)
 
 
-def _replay(detector: ReplayDetector, pixels: np.ndarray) -> bool:
-    try:
-        return detector.is_replay(pixels)
-    except (pytesseract.TesseractNotFoundError, RuntimeError):
-        return False
+def _tesseract(pixels: np.ndarray, config: str) -> str:
+    return pytesseract.image_to_string(pixels, config=config) or ""
 
 
-def _layout_candidates(gray: np.ndarray) -> tuple[bool, bool]:
+def _scoreboard_crop(pixels: np.ndarray) -> np.ndarray:
+    detector = ScoreboardDetector(pixels.shape)
+    x, y, width, height = detector.roi
+    return detector._preprocess(pixels[y : y + height, x : x + width])
+
+
+def _layout_evidence(gray: np.ndarray) -> LayoutEvidence:
     height, width = gray.shape
-    top = gray[: max(1, int(height * 0.12)), int(width * 0.2) : int(width * 0.8)]
+    hud = gray[: max(1, int(height * 0.14)), int(width * 0.2) : int(width * 0.8)]
     center = gray[int(height * 0.2) : int(height * 0.8), int(width * 0.15) : int(width * 0.85)]
-    top_ink = cv2.countNonZero(top) / top.size
-    center_ink = cv2.countNonZero(center) / center.size
-    return 0.005 <= top_ink <= 0.35, center_ink >= 0.002
+    replay_bottom = gray[int(height * 0.6) :, int(width * 0.6) :]
+    replay_mid = gray[
+        int(height * 0.35) : int(height * 0.65),
+        int(width * 0.25) : int(width * 0.75),
+    ]
+    hud_candidate, hud_values = _text_layout(hud)
+    slate_candidate, slate_values = _text_layout(center)
+    replay_bottom_candidate, replay_bottom_values = _text_layout(replay_bottom)
+    replay_mid_candidate, replay_mid_values = _text_layout(replay_mid)
+    replay_candidate = replay_bottom_candidate or replay_mid_candidate
+    candidates = sum((hud_candidate, slate_candidate, replay_candidate))
+    evidence = (
+        f"layout:hud:{hud_values[0]:.4f}:{hud_values[1]:.4f}:{hud_values[2]:.4f}",
+        f"layout:slate:{slate_values[0]:.4f}:{slate_values[1]:.4f}:{slate_values[2]:.4f}",
+        "layout:replay:"
+        f"{max(replay_bottom_values[0], replay_mid_values[0]):.4f}:"
+        f"{max(replay_bottom_values[1], replay_mid_values[1]):.4f}:"
+        f"{max(replay_bottom_values[2], replay_mid_values[2]):.4f}",
+    )
+    return LayoutEvidence(
+        hud_candidate,
+        slate_candidate,
+        replay_candidate,
+        min(0.9, candidates * 0.3),
+        evidence,
+    )
+
+
+def _text_layout(gray: np.ndarray) -> tuple[bool, tuple[float, float, float]]:
+    if not gray.size:
+        return False, (0.0, 0.0, 0.0)
+    edges = cv2.Canny(gray, 80, 180)
+    edge_density = cv2.countNonZero(edges) / edges.size
+    _threshold, binary = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    ink = cv2.countNonZero(binary) / binary.size
+    foreground_density = min(ink, 1.0 - ink)
+    contrast = float(gray.std()) / 127.5
+    candidate = (
+        _TEXT_EDGE_DENSITY[0] <= edge_density <= _TEXT_EDGE_DENSITY[1]
+        and _TEXT_FOREGROUND_DENSITY[0]
+        <= foreground_density
+        <= _TEXT_FOREGROUND_DENSITY[1]
+        and contrast >= _TEXT_CONTRAST_MIN
+    )
+    return candidate, (edge_density, foreground_density, contrast)
 
 
 def _bgr(frame: Frame) -> np.ndarray:
@@ -201,10 +303,6 @@ def _bgr(frame: Frame) -> np.ndarray:
     if pixels.shape != (frame.height, frame.width, 3):
         raise ValueError("decoded frame has an unexpected shape")
     return cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR) if frame.pixel_format == "rgb24" else pixels
-
-
-def gray_to_bgr(gray: np.ndarray) -> np.ndarray:
-    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
 
 
 def _matched_teams(text: str, metadata: MetadataCatalog) -> tuple[str, ...]:

@@ -1,7 +1,7 @@
 # Bound automatic broadcast indexing and reject false slates
 
 Type: implementation
-Status: planned
+Status: resolved
 Ticket: WF-022
 GitHub: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/24
 Source plan: `plans/005-bound-automatic-indexing.md`

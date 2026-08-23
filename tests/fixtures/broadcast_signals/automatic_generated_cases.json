@@ -1,0 +1,11 @@
+{
+  "cases": [
+    {"kind": "colorful_gameplay", "expected": "unknown", "max_ocr_calls": 0},
+    {"kind": "desk_digits", "expected": "unknown", "max_ocr_calls": 2},
+    {"kind": "replayed_hud", "expected": "replay", "max_ocr_calls": 2},
+    {"kind": "transient_hud_loss", "expected": "unknown", "max_ocr_calls": 0},
+    {"kind": "map_slate", "expected": "pre_map", "max_ocr_calls": 2},
+    {"kind": "agent_select", "expected": "pre_map", "max_ocr_calls": 2},
+    {"kind": "final_slate", "expected": "map_end", "max_ocr_calls": 2}
+  ]
+}

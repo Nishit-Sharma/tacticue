@@ -22,6 +22,10 @@ _FRAME_HEIGHT = 4
 _FPS = 5
 
 
+class _VisitorError(Exception):
+    pass
+
+
 @dataclass(frozen=True)
 class DecodeInterval:
     start_ms: int
@@ -104,6 +108,29 @@ def decode_selective(
 ) -> DecodeResult:
     """Decode planned CFR frames, preferring verified VideoToolbox on Apple hosts."""
 
+    frames: list[Frame] = []
+    stats, fps = visit_selective(
+        source,
+        plan,
+        frames.append,
+        source_id=source_id,
+        capture_factory=capture_factory,
+        backend=backend,
+    )
+    return DecodeResult(tuple(frames), stats, fps)
+
+
+def visit_selective(
+    source: str | Path,
+    plan: DecodePlan,
+    visitor: Callable[[Frame], None],
+    *,
+    source_id: str | None = None,
+    capture_factory: Callable[[str], object] | None = None,
+    backend: str = "auto",
+) -> tuple[DecodeStats, float]:
+    """Visit planned CFR frames without retaining them in the decoder."""
+
     if backend not in {"auto", "opencv", "videotoolbox"}:
         raise ContractError(f"unknown decode backend: {backend}")
     if capture_factory is not None and backend == "videotoolbox":
@@ -111,24 +138,38 @@ def decode_selective(
     if capture_factory is None and backend in {"auto", "videotoolbox"}:
         available, reason = _videotoolbox_gate()
         if available:
+            def protected_visitor(frame: Frame) -> None:
+                try:
+                    visitor(frame)
+                except Exception as error:
+                    raise _VisitorError from error
+
             try:
-                return _decode_videotoolbox(source, plan, source_id=source_id)
+                return _visit_videotoolbox(
+                    source, plan, protected_visitor, source_id=source_id
+                )
+            except _VisitorError as error:
+                if error.__cause__ is None:  # pragma: no cover - always raised above.
+                    raise
+                raise error.__cause__
             except (ContractError, OSError, subprocess.SubprocessError) as exc:
                 if backend == "videotoolbox":
                     raise ContractError(f"VideoToolbox decode failed: {exc}") from exc
                 reason = str(exc)
         elif backend == "videotoolbox":
             raise ContractError(f"VideoToolbox decode is unavailable: {reason}")
-        return _decode_opencv(
+        return _visit_opencv(
             source,
             plan,
+            visitor,
             source_id=source_id,
             capture_factory=None,
             fallback_reason=reason,
         )
-    return _decode_opencv(
+    return _visit_opencv(
         source,
         plan,
+        visitor,
         source_id=source_id,
         capture_factory=capture_factory,
     )
@@ -168,14 +209,15 @@ def probe_duration_ms(source: str | Path) -> int:
     return duration_ms
 
 
-def _decode_opencv(
+def _visit_opencv(
     source: str | Path,
     plan: DecodePlan,
+    visitor: Callable[[Frame], None],
     *,
     source_id: str | None,
     capture_factory: Callable[[str], object] | None,
     fallback_reason: str | None = None,
-) -> DecodeResult:
+) -> tuple[DecodeStats, float]:
     started = time.perf_counter()
 
     factory = capture_factory or _opencv_capture
@@ -188,8 +230,7 @@ def _decode_opencv(
         width = int(capture.get(_FRAME_WIDTH))
         height = int(capture.get(_FRAME_HEIGHT))
         indices = plan.frame_indices(fps)
-        frames = []
-        seeks = reads = 0
+        seeks = reads = copies = 0
         for frame_index in indices:
             if not capture.set(_POS_FRAMES, frame_index):
                 raise ContractError(f"decoder could not seek to frame {frame_index}")
@@ -206,32 +247,31 @@ def _decode_opencv(
                 raise ContractError(
                     f"decoder timestamp for frame {frame_index} is outside one source frame"
                 )
-            frames.append(
-                Frame(
-                    source_id=source_id or str(source),
-                    timestamp_ms=round(observed_timestamp_ms),
-                    frame_index=frame_index,
-                    width=width,
-                    height=height,
-                    pixels=pixels,
-                    pixel_format="bgr24",
-                    copy_count=0,
-                )
+            frame = Frame(
+                source_id=source_id or str(source),
+                timestamp_ms=round(observed_timestamp_ms),
+                frame_index=frame_index,
+                width=width,
+                height=height,
+                pixels=pixels,
+                pixel_format="bgr24",
+                copy_count=0,
             )
-        return DecodeResult(
-            frames=tuple(frames),
-            stats=DecodeStats(
+            visitor(frame)
+            copies += frame.copy_count
+        return (
+            DecodeStats(
                 planned_frames=len(indices),
                 seeks=seeks,
                 frames_read=reads,
-                copies=sum(frame.copy_count for frame in frames),
+                copies=copies,
                 backend="opencv",
                 optimized=False,
                 hardware_decode=False,
                 decode_ms=(time.perf_counter() - started) * 1_000,
                 fallback_reason=fallback_reason,
             ),
-            fps=fps,
+            fps,
         )
     finally:
         capture.release()
@@ -289,20 +329,20 @@ def _probe_video(source: str | Path) -> tuple[float, int, int]:
     return fps, width, height
 
 
-def _decode_videotoolbox(
+def _visit_videotoolbox(
     source: str | Path,
     plan: DecodePlan,
+    visitor: Callable[[Frame], None],
     *,
     source_id: str | None,
-) -> DecodeResult:
+) -> tuple[DecodeStats, float]:
     """Use VideoToolbox-backed Core Video frames, then one explicit host download."""
 
     started = time.perf_counter()
     fps, width, height = _probe_video(source)
     indices = plan.frame_indices(fps)
     if not indices:
-        return DecodeResult(
-            (),
+        return (
             DecodeStats(
                 0,
                 0,
@@ -347,13 +387,13 @@ def _decode_videotoolbox(
         process.kill()
         raise ContractError("ffmpeg pipes were not created")
     frame_size = width * height * 3
-    frames = []
-    for frame_index in indices:
-        pixels = _read_exact(process.stdout, frame_size)
-        if pixels is None:
-            break
-        frames.append(
-            Frame(
+    frames_read = copies = 0
+    try:
+        for frame_index in indices:
+            pixels = _read_exact(process.stdout, frame_size)
+            if pixels is None:
+                break
+            frame = Frame(
                 source_id=source_id or str(source),
                 timestamp_ms=round(frame_index * 1_000 / fps),
                 frame_index=frame_index,
@@ -363,23 +403,30 @@ def _decode_videotoolbox(
                 pixel_format="rgb24",
                 copy_count=1,
             )
-        )
+            visitor(frame)
+            frames_read += 1
+            copies += frame.copy_count
+    except BaseException:
+        process.kill()
+        process.stdout.close()
+        process.stderr.close()
+        process.wait()
+        raise
     stderr = process.stderr.read().decode("utf-8", errors="replace").strip()
     process.stdout.close()
     process.stderr.close()
     returncode = process.wait()
-    if returncode or len(frames) != len(indices):
+    if returncode or frames_read != len(indices):
         raise ContractError(
             stderr
-            or f"VideoToolbox returned {len(frames)} of {len(indices)} planned frames"
+            or f"VideoToolbox returned {frames_read} of {len(indices)} planned frames"
         )
-    return DecodeResult(
-        tuple(frames),
+    return (
         DecodeStats(
             planned_frames=len(indices),
             seeks=int(first_index > 0),
-            frames_read=len(frames),
-            copies=len(frames),
+            frames_read=frames_read,
+            copies=copies,
             backend="ffmpeg-videotoolbox-corevideo",
             optimized=True,
             hardware_decode=True,

@@ -125,6 +125,31 @@ class LocalWorkflowService:
             )
         return self.batch(batch_id)
 
+    def recoverable_batch_ids(self) -> list[str]:
+        with self.store.session() as session:
+            job_keys = list(
+                session.scalars(
+                    select(StageRun.job_key)
+                    .where(
+                        StageRun.stage_key == "batch",
+                        StageRun.status.in_(("pending", "running")),
+                        StageRun.stale.is_(False),
+                    )
+                    .order_by(StageRun.id)
+                )
+            )
+        return [job_key.removeprefix("batch:") for job_key in job_keys]
+
+    def prepare_batch_recovery(self, batch_id: str) -> int:
+        job_key = self._batch_key(batch_id)
+        runs = self.store.stage_runs_for_job(job_key)
+        batch_run = next((row for row in runs if row.stage_key == "batch"), None)
+        if batch_run is None:
+            raise ValueError("Batch not found")
+        if batch_run.status not in {"pending", "running"}:
+            return 0
+        return self.store.reset_running_stage_runs(job_key)
+
     def run_batch(self, batch_id: str) -> None:
         batch = self.batch(batch_id)
         job_key = self._batch_key(batch_id)
@@ -136,6 +161,9 @@ class LocalWorkflowService:
                 index = source["index"]
                 raw_source = source["source"]
                 stage_key = f"source:{index}"
+                if source["status"] == "failed":
+                    outcomes.append({"index": index, "error": source["error"]})
+                    continue
 
                 def ingest_one() -> ArtifactReference:
                     result = self.ingestor.ingest(

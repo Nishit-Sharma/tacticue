@@ -1,7 +1,7 @@
 # Claim and recover durable stages atomically
 
 Type: implementation
-Status: planned
+Status: resolved
 Ticket: WF-019
 GitHub: https://github.com/Nishit-Sharma/valorant-vod-analyzer/issues/21
 Source plan: `plans/002-claim-and-recover-stages.md`
