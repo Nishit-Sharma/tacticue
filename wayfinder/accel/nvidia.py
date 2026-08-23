@@ -515,6 +515,7 @@ def export_reviewed_onnx(
             output_names=list(output_names),
             opset_version=opset,
             do_constant_folding=True,
+            dynamo=False,
         )
         graph = onnx.load(str(temporary))
         onnx.checker.check_model(graph)
