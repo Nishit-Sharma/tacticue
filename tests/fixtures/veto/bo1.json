@@ -1,0 +1,29 @@
+{
+  "id": "recorded-known-bo1",
+  "rules": {
+    "best_of": 1,
+    "map_pool": ["Abyss", "Ascent", "Bind", "Haven", "Icebox", "Lotus", "Sunset"],
+    "source": "fixture://riot-vct-known-bo1",
+    "exact": true,
+    "steps": [
+      {"action":"ban","actor":"team_a"},
+      {"action":"ban","actor":"team_b"},
+      {"action":"ban","actor":"team_a"},
+      {"action":"ban","actor":"team_b"},
+      {"action":"ban","actor":"team_a"},
+      {"action":"ban","actor":"team_b"},
+      {"action":"pick","actor":"automatic"},
+      {"action":"side_choice","actor":"team_a","map_from_step":7}
+    ]
+  },
+  "actual": [
+    {"action":"ban","team":"fnatic","map":"Lotus"},
+    {"action":"ban","team":"giantx","map":"Ascent"},
+    {"action":"ban","team":"fnatic","map":"Abyss"},
+    {"action":"ban","team":"giantx","map":"Sunset"},
+    {"action":"ban","team":"fnatic","map":"Icebox"},
+    {"action":"ban","team":"giantx","map":"Bind"},
+    {"action":"pick","team":"automatic","map":"Haven"},
+    {"action":"side_choice","team":"fnatic","map":"Haven","side":"attack"}
+  ]
+}

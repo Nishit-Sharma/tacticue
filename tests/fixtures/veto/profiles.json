@@ -1,0 +1,21 @@
+{
+  "source": "recorded Wayfinder competitive profile fixture",
+  "meta_window_id": "patch-stage2&emea-stage2-groups",
+  "teams": ["fnatic", "giantx"],
+  "profiles": [
+    {"team":"fnatic","official_map":"Abyss","preference":0.25,"avoidance":0.80,"strength":0.35,"weakness":0.70,"attack_strength":0.40,"defense_strength":0.36,"opportunities":5,"days_since_played":45},
+    {"team":"fnatic","official_map":"Ascent","preference":0.90,"avoidance":0.10,"strength":0.85,"weakness":0.15,"attack_strength":0.76,"defense_strength":0.88,"opportunities":18,"days_since_played":4},
+    {"team":"fnatic","official_map":"Bind","preference":0.65,"avoidance":0.25,"strength":0.70,"weakness":0.30,"attack_strength":0.68,"defense_strength":0.72,"opportunities":12,"days_since_played":12},
+    {"team":"fnatic","official_map":"Haven","preference":0.55,"avoidance":0.45,"strength":0.58,"weakness":0.42,"attack_strength":0.62,"defense_strength":0.54,"opportunities":9,"days_since_played":25},
+    {"team":"fnatic","official_map":"Icebox","preference":0.35,"avoidance":0.65,"strength":0.40,"weakness":0.60,"attack_strength":0.44,"defense_strength":0.38,"opportunities":7,"days_since_played":32},
+    {"team":"fnatic","official_map":"Lotus","preference":0.20,"avoidance":0.90,"strength":0.30,"weakness":0.78,"attack_strength":0.34,"defense_strength":0.28,"opportunities":11,"days_since_played":8},
+    {"team":"fnatic","official_map":"Sunset","preference":0.72,"avoidance":0.20,"strength":0.75,"weakness":0.25,"attack_strength":0.78,"defense_strength":0.70,"opportunities":14,"days_since_played":7},
+    {"team":"giantx","official_map":"Abyss","preference":0.48,"avoidance":0.52,"strength":0.50,"weakness":0.50,"attack_strength":0.55,"defense_strength":0.45,"opportunities":4,"days_since_played":50},
+    {"team":"giantx","official_map":"Ascent","preference":0.38,"avoidance":0.62,"strength":0.42,"weakness":0.58,"attack_strength":0.46,"defense_strength":0.38,"opportunities":10,"days_since_played":9},
+    {"team":"giantx","official_map":"Bind","preference":0.82,"avoidance":0.12,"strength":0.80,"weakness":0.20,"attack_strength":0.84,"defense_strength":0.76,"opportunities":16,"days_since_played":5},
+    {"team":"giantx","official_map":"Haven","preference":0.70,"avoidance":0.28,"strength":0.72,"weakness":0.28,"attack_strength":0.74,"defense_strength":0.70,"opportunities":12,"days_since_played":15},
+    {"team":"giantx","official_map":"Icebox","preference":0.58,"avoidance":0.40,"strength":0.60,"weakness":0.40,"attack_strength":0.63,"defense_strength":0.57,"opportunities":8,"days_since_played":28},
+    {"team":"giantx","official_map":"Lotus","preference":0.68,"avoidance":0.25,"strength":0.66,"weakness":0.34,"attack_strength":0.70,"defense_strength":0.62,"opportunities":13,"days_since_played":11},
+    {"team":"giantx","official_map":"Sunset","preference":0.30,"avoidance":0.75,"strength":0.36,"weakness":0.64,"attack_strength":0.40,"defense_strength":0.32,"opportunities":9,"days_since_played":6}
+  ]
+}
