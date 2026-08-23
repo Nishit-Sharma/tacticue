@@ -233,7 +233,7 @@ function VetoForecast({ forecast }) {
 export default function DossierPage() {
   const params = useParams();
   const searchParams = useSearchParams();
-  const team = typeof params?.team === "string" ? decodeURIComponent(params.team) : "";
+  const team = typeof params?.team === "string" ? params.team : "";
   const metaWindow = searchParams.get("meta_window_id") || "";
   const [dossier, setDossier] = React.useState(null);
   const [loading, setLoading] = React.useState(Boolean(team && metaWindow));

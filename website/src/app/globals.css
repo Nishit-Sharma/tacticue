@@ -134,11 +134,6 @@ summary {
   text-decoration: none;
 }
 
-.nav-links a:hover {
-  color: var(--text);
-  background: var(--panel-raised);
-}
-
 .workflow-page {
   width: min(100% - 2rem, 90rem);
   margin: 0 auto;
@@ -252,19 +247,10 @@ textarea.input {
   color: white;
 }
 
-.primary-button:hover {
-  background: var(--v-red-dark);
-}
-
 .secondary-button {
   background: var(--panel-raised);
   border-color: var(--v-line);
   color: var(--text);
-}
-
-.primary-button:active,
-.secondary-button:active {
-  scale: 0.96;
 }
 
 button:disabled {
@@ -437,11 +423,6 @@ button:disabled {
   text-decoration: none;
 }
 
-.surface-nav a:hover {
-  color: var(--text);
-  background: var(--panel-raised);
-}
-
 .dossier-section {
   scroll-margin-top: 8rem;
 }
@@ -501,12 +482,29 @@ button:disabled {
 }
 
 @media (hover: hover) {
+  .nav-links a:hover,
+  .surface-nav a:hover {
+    color: var(--text);
+    background: var(--panel-raised);
+  }
+
+  .primary-button:hover {
+    background: var(--v-red-dark);
+  }
+
   .source-row > summary:hover,
   .review-item > summary:hover,
   .claim > summary:hover,
   .round-card > summary:hover,
   .veto-sequence > summary:hover {
     background: var(--panel-raised);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .primary-button:active,
+  .secondary-button:active {
+    scale: 0.96;
   }
 }
 

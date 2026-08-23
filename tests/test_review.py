@@ -181,6 +181,17 @@ class ReviewCorrectionTests(unittest.TestCase):
                 {item.key for item in service.review_items(map_game_id=game_id)},
             )
 
+            with self.assertRaisesRegex(ValueError, "supported fact"):
+                service.apply_correction(
+                    correction_kind="live_replay",
+                    map_game_id=game_id,
+                    target_id=replay_id,
+                    replacement={"broadcast_state": "replay_transition"},
+                    reason="This valid state was not the reviewed fact.",
+                    author="analyst@example.com",
+                    review_item_key=replay_item.key,
+                )
+
             with store.session() as session:
                 original_replay = session.get(StateInterval, replay_id)
                 original_round = session.get(Round, round_id)

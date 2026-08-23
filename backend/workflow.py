@@ -4,7 +4,7 @@ import hashlib
 import json
 import uuid
 from dataclasses import asdict
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping
 
 from sqlalchemy import select
 
@@ -177,7 +177,27 @@ class LocalWorkflowService:
             ):
                 continue
             payload = self._artifact_json(run.output_artifact_id)
-            if isinstance(payload, dict):
+            if _valid_dossier_payload(payload, target_team, meta_window_id):
+                review = ReviewService(self.store)
+                blocked = []
+                for map_game_id in _dossier_map_game_ids(payload):
+                    try:
+                        ready = review.readiness(map_game_id).ready
+                    except ValueError:
+                        ready = False
+                    if not ready:
+                        blocked.append(map_game_id)
+                if blocked:
+                    unknowns = list(payload["unknowns"])
+                    unknowns.append(
+                        "Critical review or recomputation is still required for one or more Map Games"
+                    )
+                    return {
+                        **payload,
+                        "unknowns": list(dict.fromkeys(unknowns)),
+                        "blocking_map_game_ids": blocked,
+                        "partial": True,
+                    }
                 return {**payload, "partial": False}
         return {
             "target_team": target_team,
@@ -206,15 +226,21 @@ class LocalWorkflowService:
             row.stage_key: row
             for row in self.store.stage_runs_for_job(self._source_job_key(batch_id, index))
         }
+        result = self._artifact_json(run.output_artifact_id) if run.output_artifact_id else None
         stages = [
             {
                 "key": key,
-                "status": inner_runs[key].status if key in inner_runs else "pending",
+                "status": (
+                    inner_runs[key].status
+                    if key in inner_runs
+                    else "completed"
+                    if run.status == "completed" and result is not None
+                    else "pending"
+                ),
                 "error": inner_runs[key].error if key in inner_runs else None,
             }
             for key in planned
         ]
-        result = self._artifact_json(run.output_artifact_id) if run.output_artifact_id else None
         return {
             "index": index,
             "source": source,
@@ -294,3 +320,120 @@ class LocalWorkflowService:
 
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _valid_dossier_payload(
+    payload: Any, target_team: str, meta_window_id: str
+) -> bool:
+    if not isinstance(payload, Mapping):
+        return False
+    if str(payload.get("target_team", "")).casefold() != target_team.casefold():
+        return False
+    if payload.get("meta_window_id") != meta_window_id:
+        return False
+    brief = payload.get("emergency_brief")
+    patterns = payload.get("pattern_library")
+    rounds = payload.get("round_explorer")
+    playbooks = payload.get("map_playbooks")
+    if not all(
+        (
+            isinstance(brief, Mapping),
+            isinstance(patterns, Mapping),
+            isinstance(rounds, Mapping),
+            isinstance(playbooks, list),
+            isinstance(payload.get("unknowns"), list),
+        )
+    ):
+        return False
+    claim_groups = (
+        brief.get("strengths"),
+        brief.get("weaknesses"),
+        brief.get("tells"),
+        patterns.get("claims"),
+    )
+    recommendation_groups = (brief.get("ranked_counterplay"),)
+    if not all(isinstance(rows, list) for rows in claim_groups + recommendation_groups):
+        return False
+    if not isinstance(brief.get("unknowns"), list) or not isinstance(
+        patterns.get("unknowns"), list
+    ):
+        return False
+    if not isinstance(rounds.get("rounds"), list) or not isinstance(
+        rounds.get("unknowns"), list
+    ):
+        return False
+    for playbook in playbooks:
+        if not isinstance(playbook, Mapping):
+            return False
+        if not all(
+            isinstance(playbook.get(key), list)
+            for key in ("map_games", "claims", "ranked_counterplay", "unknowns")
+        ):
+            return False
+        claim_groups += (playbook["claims"],)
+        recommendation_groups += (playbook["ranked_counterplay"],)
+    return all(_valid_claim(row) for rows in claim_groups for row in rows) and all(
+        _valid_recommendation(row) for rows in recommendation_groups for row in rows
+    )
+
+
+def _valid_claim(value: Any) -> bool:
+    return _valid_evidence_record(value, "inference") and isinstance(
+        value.get("label"), str
+    )
+
+
+def _valid_recommendation(value: Any) -> bool:
+    return _valid_evidence_record(value, "recommendation") and all(
+        isinstance(value.get(key), str) and value[key]
+        for key in ("inference_id", "trigger", "proposed_response", "expected_tradeoff")
+    )
+
+
+def _valid_evidence_record(value: Any, record_type: str) -> bool:
+    if not isinstance(value, Mapping) or value.get("record_type") != record_type:
+        return False
+    if not isinstance(value.get("id"), str) or not value["id"]:
+        return False
+    if not all(
+        isinstance(value.get(key), list)
+        for key in (
+            "supporting_observation_ids",
+            "evidence_ids",
+            "supporting_rounds",
+            "contradictory_evidence_ids",
+            "unknowns",
+        )
+    ):
+        return False
+    confidence = value.get("confidence")
+    return (
+        isinstance(value.get("sample_size"), int)
+        and not isinstance(value["sample_size"], bool)
+        and value["sample_size"] > 0
+        and isinstance(value.get("denominator"), int)
+        and not isinstance(value["denominator"], bool)
+        and value["denominator"] > 0
+        and isinstance(confidence, (int, float))
+        and not isinstance(confidence, bool)
+        and 0 <= confidence <= 1
+        and bool(value["supporting_observation_ids"])
+        and bool(value["evidence_ids"])
+    )
+
+
+def _dossier_map_game_ids(payload: Mapping[str, Any]) -> list[int]:
+    values = []
+    for playbook in payload.get("map_playbooks", []):
+        values.extend(playbook.get("map_games", []))
+    values.extend(
+        row.get("map_game_id") for row in payload["round_explorer"].get("rounds", [])
+    )
+    return sorted(
+        {
+            int(value)
+            for value in values
+            if (isinstance(value, int) and not isinstance(value, bool))
+            or (isinstance(value, str) and value.isdigit())
+        }
+    )

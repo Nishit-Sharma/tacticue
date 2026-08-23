@@ -32,6 +32,15 @@ class WorkflowApiTests(unittest.TestCase):
                     ["completed", "failed"],
                 )
 
+                duplicate = service.submit_batch(
+                    sources=[str(vod), str(vod)],
+                    target_team="Fnatic",
+                    meta_window_id="VCT 2026 Stage 1",
+                )
+                service.run_batch(duplicate["id"])
+                duplicate = service.batch(duplicate["id"])
+                self.assertEqual([row["progress"] for row in duplicate["sources"]], [100, 100])
+
                 source_id = batch["sources"][0]["result"]["source_id"]
                 with store.session() as session:
                     source = session.get(Source, source_id)
@@ -41,14 +50,15 @@ class WorkflowApiTests(unittest.TestCase):
                         target_team="Fnatic",
                         opponent="GIANTX",
                     )
-                    session.add(
-                        MapGame(
-                            series=series,
-                            ordinal=1,
-                            official_map="Ascent",
-                            completed=True,
-                        )
+                    game = MapGame(
+                        series=series,
+                        ordinal=1,
+                        official_map="Ascent",
+                        completed=True,
                     )
+                    session.add(game)
+                    session.flush()
+                    game_id = game.id
                 progressive = service.batch(batch_id)
                 self.assertEqual(progressive["map_games"][0]["official_map"], "Ascent")
                 self.assertTrue(progressive["map_games"][0]["ready"])
@@ -79,6 +89,69 @@ class WorkflowApiTests(unittest.TestCase):
                     target_team="fnatic", meta_window_id="VCT 2026 Stage 1"
                 )
                 self.assertFalse(complete["partial"])
+
+                invalid_payload = {
+                    **complete_payload,
+                    "emergency_brief": {
+                        **complete_payload["emergency_brief"],
+                        "ranked_counterplay": [{"record_type": "inference"}],
+                    },
+                }
+                service.runner.run_stage(
+                    job_key="dossier:fnatic:stage-1:invalid",
+                    stage_key="dossier",
+                    idempotency_key="dossier:fnatic:stage-1:invalid:v1",
+                    input_json={
+                        "target_team": "Fnatic",
+                        "meta_window_id": "VCT 2026 Stage 1",
+                    },
+                    operation=lambda: service.artifacts.put_bytes(
+                        json.dumps(invalid_payload).encode(), "application/json"
+                    ),
+                )
+                self.assertFalse(
+                    service.dossier(
+                        target_team="Fnatic", meta_window_id="VCT 2026 Stage 1"
+                    )["partial"]
+                )
+
+                with store.session() as session:
+                    game = session.get(MapGame, game_id)
+                    game.metadata_json = {
+                        "critical_ambiguities": [
+                            {
+                                "code": "round_boundary",
+                                "message": "Round boundary is unresolved.",
+                            }
+                        ]
+                    }
+                complete_payload["map_playbooks"] = [
+                    {
+                        "official_map": "Ascent",
+                        "map_games": [str(game_id)],
+                        "round_count": 0,
+                        "claims": [],
+                        "ranked_counterplay": [],
+                        "unknowns": [],
+                    }
+                ]
+                service.runner.run_stage(
+                    job_key="dossier:fnatic:stage-1:blocked",
+                    stage_key="dossier",
+                    idempotency_key="dossier:fnatic:stage-1:blocked:v1",
+                    input_json={
+                        "target_team": "Fnatic",
+                        "meta_window_id": "VCT 2026 Stage 1",
+                    },
+                    operation=lambda: service.artifacts.put_bytes(
+                        json.dumps(complete_payload).encode(), "application/json"
+                    ),
+                )
+                blocked = service.dossier(
+                    target_team="Fnatic", meta_window_id="VCT 2026 Stage 1"
+                )
+                self.assertTrue(blocked["partial"])
+                self.assertEqual(blocked["blocking_map_game_ids"], [game_id])
             finally:
                 store.close()
 

@@ -1,7 +1,7 @@
 "use client";
 
 import React from "react";
-import { isReviewQueue } from "@/lib/schema";
+import { isReviewQueue, safeEvidenceHref } from "@/lib/schema";
 
 function formatTime(value) {
   if (!Number.isFinite(value)) return "Timestamp unknown";
@@ -10,7 +10,7 @@ function formatTime(value) {
 }
 
 function EvidenceSource({ row, index }) {
-  const href = typeof row.clip_url === "string" ? row.clip_url : typeof row.frame_url === "string" ? row.frame_url : null;
+  const href = safeEvidenceHref(row.clip_url) || safeEvidenceHref(row.frame_url);
   return (
     <li>
       <strong>{row.label || `Source evidence ${index + 1}`}</strong>
@@ -28,8 +28,11 @@ function ReviewItem({ item, onSaved }) {
   const [saving, setSaving] = React.useState(false);
   const [message, setMessage] = React.useState("");
   const statusRef = React.useRef(null);
+  const choiceRef = React.useRef(null);
+  const reasonRef = React.useRef(null);
+  const authorRef = React.useRef(null);
   const choices = Array.isArray(item.competing_facts) ? item.competing_facts : [];
-  const selected = choices[Number(choice)];
+  const selected = choice === "" ? undefined : choices[Number(choice)];
   const correctionKind = selected?.correction_kind || item.correction_kind;
   const targetId = selected?.target_id || item.target_id;
   const canCorrect = selected?.replacement && correctionKind && Number.isInteger(targetId);
@@ -37,9 +40,19 @@ function ReviewItem({ item, onSaved }) {
   async function submit(event) {
     event.preventDefault();
     setMessage("");
-    if (!canCorrect || !reason.trim() || !author.trim()) {
-      setMessage("Select a supported fact, enter a correction reason, and identify the analyst.");
-      window.requestAnimationFrame(() => statusRef.current?.focus());
+    if (!canCorrect) {
+      setMessage("Select a supported fact.");
+      window.requestAnimationFrame(() => choiceRef.current?.focus());
+      return;
+    }
+    if (!reason.trim()) {
+      setMessage("Enter what you verified in the source footage.");
+      window.requestAnimationFrame(() => reasonRef.current?.focus());
+      return;
+    }
+    if (!author.trim()) {
+      setMessage("Enter the analyst name or team email.");
+      window.requestAnimationFrame(() => authorRef.current?.focus());
       return;
     }
     setSaving(true);
@@ -63,9 +76,9 @@ function ReviewItem({ item, onSaved }) {
       await onSaved(item.key);
     } catch (caught) {
       setMessage(caught.message);
+      window.requestAnimationFrame(() => statusRef.current?.focus());
     } finally {
       setSaving(false);
-      window.requestAnimationFrame(() => statusRef.current?.focus());
     }
   }
 
@@ -97,11 +110,11 @@ function ReviewItem({ item, onSaved }) {
 
         {choices.length ? (
           <form className="stack" onSubmit={submit} noValidate>
-            <fieldset className="stack">
+            <fieldset className="stack" aria-describedby={`status-${item.key}`}>
               <legend className="field-label">Choose the observed fact</legend>
               {choices.map((fact, index) => (
                 <label key={fact.id || index} className="source-row panel-body">
-                  <input type="radio" name={`fact-${item.key}`} value={index} checked={choice === String(index)} onChange={(event) => setChoice(event.target.value)} />{" "}
+                  <input ref={index === 0 ? choiceRef : undefined} type="radio" name={`fact-${item.key}`} value={index} checked={choice === String(index)} onChange={(event) => setChoice(event.target.value)} />{" "}
                   <strong>{fact.label || `Candidate ${index + 1}`}</strong>
                   {fact.evidence ? <div className="muted">{fact.evidence}</div> : null}
                 </label>
@@ -109,11 +122,11 @@ function ReviewItem({ item, onSaved }) {
             </fieldset>
             <label className="field" htmlFor={`reason-${item.key}`}>
               <span className="field-label">Correction reason</span>
-              <textarea id={`reason-${item.key}`} className="input" value={reason} onChange={(event) => setReason(event.target.value)} placeholder="State what you verified in the source footage" />
+              <textarea ref={reasonRef} id={`reason-${item.key}`} className="input" value={reason} onChange={(event) => setReason(event.target.value)} placeholder="State what you verified in the source footage" aria-invalid={Boolean(message) && !reason.trim()} aria-describedby={`status-${item.key}`} />
             </label>
             <label className="field" htmlFor={`author-${item.key}`}>
               <span className="field-label">Analyst</span>
-              <input id={`author-${item.key}`} className="input" value={author} onChange={(event) => setAuthor(event.target.value)} placeholder="Name or team email" autoComplete="name" />
+              <input ref={authorRef} id={`author-${item.key}`} name="analyst" className="input" value={author} onChange={(event) => setAuthor(event.target.value)} placeholder="Name or team email" autoComplete="name" aria-invalid={Boolean(message) && !author.trim()} aria-describedby={`status-${item.key}`} />
             </label>
             <div className="form-actions">
               <button type="submit" className="primary-button" disabled={saving}>{saving ? "Saving correction…" : "Save correction"}</button>
@@ -123,7 +136,7 @@ function ReviewItem({ item, onSaved }) {
         ) : (
           <div className="alert" data-tone="warning">Competing facts or a correction target are unavailable. Inspect the source footage before resolving this item.</div>
         )}
-        <div ref={statusRef} role="status" tabIndex={-1}>{message}</div>
+        <div id={`status-${item.key}`} ref={statusRef} role="status" tabIndex={-1}>{message}</div>
       </div>
     </details>
   );
@@ -133,6 +146,8 @@ export default function ReviewPage() {
   const [payload, setPayload] = React.useState(null);
   const [loading, setLoading] = React.useState(true);
   const [error, setError] = React.useState("");
+  const [notice, setNotice] = React.useState("");
+  const headingRef = React.useRef(null);
 
   const load = React.useCallback(async () => {
     setError("");
@@ -152,7 +167,16 @@ export default function ReviewPage() {
   React.useEffect(() => { load(); }, [load]);
 
   async function onSaved(key) {
-    setPayload((current) => ({ ...current, items: current.items.filter((item) => item.key !== key), critical_count: Math.max(0, current.critical_count - 1) }));
+    setPayload((current) => {
+      const removed = current.items.find((item) => item.key === key);
+      return {
+        ...current,
+        items: current.items.filter((item) => item.key !== key),
+        critical_count: Math.max(0, current.critical_count - Number(Boolean(removed?.critical))),
+      };
+    });
+    setNotice("Correction saved. Affected analysis stages are marked for recomputation.");
+    window.requestAnimationFrame(() => headingRef.current?.focus());
   }
 
   const items = Array.isArray(payload?.items) ? payload.items : [];
@@ -161,13 +185,14 @@ export default function ReviewPage() {
       <header className="page-header">
         <div>
           <div className="eyebrow">Review</div>
-          <h1>Resolve critical ambiguities</h1>
+          <h1 ref={headingRef} tabIndex={-1}>Resolve critical ambiguities</h1>
           <p>Compare detector facts against source evidence. Corrections are append-only and invalidate only the affected downstream stages.</p>
         </div>
         {payload ? <span className="status-badge" data-status={payload.critical_count ? "critical" : "ready"}>{payload.critical_count} critical</span> : null}
       </header>
 
       {loading ? <div role="status" className="panel panel-body">Loading the review queue…</div> : null}
+      <div role="status" className="muted">{notice}</div>
       {error ? (
         <div role="alert" className="panel panel-body stack">
           <div className="alert" data-tone="error">{error}</div>

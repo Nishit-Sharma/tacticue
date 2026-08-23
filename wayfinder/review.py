@@ -158,12 +158,22 @@ class ReviewService:
             _validate_scope(session, game, target_type, target)
             _validate_values(correction_kind, target, replacement_json)
         if review_item_key is not None:
-            keys = {
-                item.key
-                for item in self.review_items(map_game_id=map_game_id, include_resolved=True)
-            }
-            if review_item_key not in keys:
+            review_item = next(
+                (
+                    item
+                    for item in self.review_items(
+                        map_game_id=map_game_id, include_resolved=True
+                    )
+                    if item.key == review_item_key
+                ),
+                None,
+            )
+            if review_item is None:
                 raise ValueError("review item does not belong to the affected Map Game")
+            if not _matches_review_fact(
+                review_item, correction_kind, target_id, replacement_json
+            ):
+                raise ValueError("correction does not match a supported fact for the review item")
         return self.store.apply_correction(
             correction_kind=correction_kind,
             map_game_id=map_game_id,
@@ -321,6 +331,32 @@ def _mapping_rows(value: Any) -> tuple[dict[str, Any], ...]:
     if not isinstance(value, list):
         return ()
     return tuple(dict(row) for row in value if isinstance(row, Mapping))
+
+
+def _matches_review_fact(
+    item: ReviewItem,
+    correction_kind: str,
+    target_id: int,
+    replacement: Mapping[str, Any],
+) -> bool:
+    if not item.competing_facts:
+        return (
+            item.correction_kind in (None, correction_kind)
+            and item.target_id in (None, target_id)
+        )
+    for fact in item.competing_facts:
+        fact_replacement = fact.get("replacement")
+        if not isinstance(fact_replacement, Mapping):
+            continue
+        if (
+            _optional_text(fact.get("correction_kind")) or item.correction_kind
+        ) != correction_kind:
+            continue
+        if (_optional_int(fact.get("target_id")) or item.target_id) != target_id:
+            continue
+        if dict(fact_replacement) == dict(replacement):
+            return True
+    return False
 
 
 def _load_target(session: Any, target_type: str, target_id: int) -> Any:

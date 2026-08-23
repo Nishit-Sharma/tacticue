@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { isDossier, isReviewQueue, isWorkflowBatch } from "./schema.js";
+import { isDossier, isReviewQueue, isWorkflowBatch, safeEvidenceHref } from "./schema.js";
 
 test("workflow payload guards reject partial transport data", () => {
   assert.equal(isWorkflowBatch({ id: "batch-1" }), false);
@@ -19,11 +19,30 @@ test("workflow payload guards reject partial transport data", () => {
   assert.equal(isDossier({
     target_team: "Fnatic",
     meta_window_id: "stage-1",
-    emergency_brief: {},
+    emergency_brief: { strengths: [], weaknesses: [], tells: [], ranked_counterplay: [], unknowns: [] },
     map_playbooks: [],
-    pattern_library: {},
-    round_explorer: {},
+    pattern_library: { claims: [], unknowns: [] },
+    round_explorer: { rounds: [], unknowns: [] },
     unknowns: [],
   }), true);
+  assert.equal(isDossier({
+    target_team: "Fnatic",
+    meta_window_id: "stage-1",
+    emergency_brief: {
+      strengths: [],
+      weaknesses: [],
+      tells: [],
+      ranked_counterplay: [{ record_type: "inference" }],
+      unknowns: [],
+    },
+    map_playbooks: [],
+    pattern_library: { claims: [], unknowns: [] },
+    round_explorer: { rounds: [], unknowns: [] },
+    unknowns: [],
+  }), false);
   assert.equal(isDossier({ target_team: "Fnatic" }), false);
+  assert.equal(safeEvidenceHref("/clips/round-1.mp4"), "/clips/round-1.mp4");
+  assert.equal(safeEvidenceHref("https://example.com/round-1.mp4"), "https://example.com/round-1.mp4");
+  assert.equal(safeEvidenceHref("javascript:alert(1)"), null);
+  assert.equal(safeEvidenceHref("//example.com/round-1.mp4"), null);
 });

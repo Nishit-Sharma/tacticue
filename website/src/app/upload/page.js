@@ -171,6 +171,7 @@ export default function UploadPage() {
                   placeholder="Fnatic"
                   autoComplete="off"
                   aria-invalid={Boolean(error) && !targetTeam.trim()}
+                  aria-describedby="form-error"
                 />
               </label>
               <label className="field" htmlFor="meta-window">
@@ -185,6 +186,7 @@ export default function UploadPage() {
                   placeholder="VCT 2026 Stage 1 playoffs"
                   autoComplete="off"
                   aria-invalid={Boolean(error) && !metaWindow.trim()}
+                  aria-describedby="form-error"
                 />
               </label>
               <div id="form-error" role={error ? "alert" : undefined} className={error ? "alert" : undefined} data-tone="error">

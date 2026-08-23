@@ -49,8 +49,19 @@ export function isReviewQueue(value) {
   );
 }
 
+export function safeEvidenceHref(value) {
+  if (typeof value !== "string") return null;
+  if (value.startsWith("/") && !value.startsWith("//")) return value;
+  try {
+    const url = new URL(value);
+    return url.protocol === "http:" || url.protocol === "https:" ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 export function isDossier(value) {
-  return (
+  if (!(
     isRecord(value) &&
     typeof value.target_team === "string" &&
     typeof value.meta_window_id === "string" &&
@@ -59,8 +70,41 @@ export function isDossier(value) {
     isRecord(value.pattern_library) &&
     isRecord(value.round_explorer) &&
     Array.isArray(value.unknowns)
+  )) return false;
+  const claims = [
+    value.emergency_brief.strengths,
+    value.emergency_brief.weaknesses,
+    value.emergency_brief.tells,
+    value.pattern_library.claims,
+    ...value.map_playbooks.map((playbook) => playbook?.claims),
+  ];
+  const recommendations = [
+    value.emergency_brief.ranked_counterplay,
+    ...value.map_playbooks.map((playbook) => playbook?.ranked_counterplay),
+  ];
+  return (
+    claims.every((rows) => Array.isArray(rows) && rows.every((row) => isEvidenceRecord(row, "inference"))) &&
+    recommendations.every((rows) => Array.isArray(rows) && rows.every((row) => isEvidenceRecord(row, "recommendation"))) &&
+    value.map_playbooks.every((playbook) => isRecord(playbook) && Array.isArray(playbook.map_games) && Array.isArray(playbook.unknowns)) &&
+    Array.isArray(value.emergency_brief.unknowns) &&
+    Array.isArray(value.pattern_library.unknowns) &&
+    Array.isArray(value.round_explorer.rounds) &&
+    Array.isArray(value.round_explorer.unknowns)
   );
 }
 
-
-
+function isEvidenceRecord(value, recordType) {
+  if (!isRecord(value) || value.record_type !== recordType) return false;
+  if (typeof value.id !== "string" || !value.id) return false;
+  if (!Number.isFinite(value.confidence) || value.confidence < 0 || value.confidence > 1) return false;
+  if (!Number.isInteger(value.sample_size) || value.sample_size < 1) return false;
+  if (!Number.isInteger(value.denominator) || value.denominator < 1) return false;
+  for (const key of ["supporting_observation_ids", "evidence_ids", "supporting_rounds", "contradictory_evidence_ids", "unknowns"]) {
+    if (!Array.isArray(value[key])) return false;
+  }
+  if (!value.supporting_observation_ids.length || !value.evidence_ids.length) return false;
+  if (recordType === "inference") return typeof value.label === "string" && Boolean(value.label);
+  return ["inference_id", "trigger", "proposed_response", "expected_tradeoff"].every(
+    (key) => typeof value[key] === "string" && Boolean(value[key]),
+  );
+}
