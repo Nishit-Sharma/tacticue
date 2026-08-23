@@ -1,0 +1,50 @@
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ReleaseToolTests(unittest.TestCase):
+    def test_benchmark_is_gated_without_real_sources_and_labels_synthetic_scope(self):
+        environment = os.environ.copy()
+        environment.pop("WAYFINDER_BENCH_SINGLE_MAP", None)
+        environment.pop("WAYFINDER_BENCH_LONG_BROADCAST", None)
+        completed = subprocess.run(
+            [sys.executable, "tools/benchmark.py"],
+            cwd=ROOT,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        report = json.loads(completed.stdout)
+        self.assertEqual(report["status"], "gated")
+        self.assertEqual(
+            [row["status"] for row in report["cases"]], ["gated", "gated"]
+        )
+        self.assertIn("not VOD", report["synthetic_index"]["measurement_scope"])
+
+    def test_report_schema_and_local_launcher_are_available(self):
+        schema = json.loads(
+            (ROOT / "benchmarks" / "report.schema.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("status", schema["required"])
+        completed = subprocess.run(
+            [sys.executable, "tools/dev.py", "--help"],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertIn("local Wayfinder API and UI", completed.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

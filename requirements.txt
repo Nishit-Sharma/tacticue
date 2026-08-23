@@ -14,12 +14,9 @@ shapely
 fastapi
 uvicorn[standard]
 
-# Database (for future phases)
-psycopg2-binary
+# Local database
 SQLAlchemy
 
 # Utilities
 # Add any other utility libraries here in the future
 yt-dlp
-
-celery
