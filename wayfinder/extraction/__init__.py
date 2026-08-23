@@ -23,7 +23,12 @@ from .decode import DecodeInterval, DecodePlan, DecodeResult, decode_selective
 from .hud import HUDSignal, TimerMode, annotate_hud_sequence
 from .clips import ClipSpec, evidence_clip, regenerate_clip, store_clip_spec
 from .killfeed import add_trade_candidates
-from .models import CPUFP32Runner, ModelManifest, UntrustedCheckpointError
+from .models import (
+    CPUFP32Runner,
+    ModelManifest,
+    UntrustedCheckpointError,
+    postprocess_detections,
+)
 from .observations import (
     CombatEvent,
     Composition,
@@ -122,4 +127,5 @@ __all__ = [
     "store_clip_spec",
     "SetupPosition",
     "track_minimap_detections",
+    "postprocess_detections",
 ]
