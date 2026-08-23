@@ -239,8 +239,37 @@ def reviewed_observations(
     return tuple(rows)
 
 
+def validate_observation_windows(
+    payload: Mapping[str, Any],
+    windows: Mapping[tuple[str, int, int], tuple[tuple[int, int], ...]],
+) -> None:
+    seen = set()
+    for value in payload.get("observations", []):
+        if not isinstance(value, Mapping) or value.get("reviewed") is not True:
+            raise ContractError("companion observations must be explicitly reviewed objects")
+        try:
+            key = (
+                str(value.get("series_key", "")),
+                int(value.get("ordinal", 0)),
+                int(value.get("round_number", 0)),
+            )
+        except (TypeError, ValueError) as error:
+            raise ContractError("companion observation Round identity is invalid") from error
+        observation_id = str(value.get("id", "")).strip()
+        timestamp_ms = value.get("timestamp_ms")
+        if not observation_id or observation_id in seen:
+            raise ContractError("companion observation identities must be unique and non-empty")
+        if isinstance(timestamp_ms, bool) or not isinstance(timestamp_ms, int):
+            raise ContractError("companion observation timestamp must be an integer")
+        if not any(start <= timestamp_ms < end for start, end in windows.get(key, ())):
+            raise ContractError(
+                "companion observation is outside live canonical Round evidence"
+            )
+        seen.add(observation_id)
+
+
 def reviewed_veto(
-    payloads: list[Mapping[str, Any]], *, meta_window_id: str
+    payloads: list[Mapping[str, Any]], *, meta_window_id: str, target_team: str
 ) -> VetoForecast | None:
     values = [payload.get("veto") for payload in payloads if payload.get("veto")]
     if not values:
@@ -252,6 +281,10 @@ def reviewed_veto(
         raise ContractError("companion veto inputs disagree within the batch")
     if value.get("reviewed") is not True:
         raise ContractError("companion veto input must be explicitly reviewed")
+    team_a = str(value.get("team_a", "")).strip()
+    team_b = str(value.get("team_b", "")).strip()
+    if _identity(target_team) not in {_identity(team_a), _identity(team_b)}:
+        raise ContractError("companion veto input does not include the Target Team")
     profiles = value.get("profiles", [])
     if not isinstance(profiles, list):
         raise ContractError("companion veto profiles must be an array")
@@ -263,8 +296,8 @@ def reviewed_veto(
     rules_value = value.get("rules")
     rules = VetoRules.from_dict(rules_value) if isinstance(rules_value, Mapping) else None
     return forecast_veto(
-        team_a=str(value.get("team_a", "")),
-        team_b=str(value.get("team_b", "")),
+        team_a=team_a,
+        team_b=team_b,
         meta_window_id=meta_window_id,
         profiles=rows,
         rules=rules,

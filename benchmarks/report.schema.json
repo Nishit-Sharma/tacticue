@@ -5,7 +5,7 @@
   "required": ["schema_version", "status", "host", "budgets_ms", "cases", "synthetic_index", "external_gates"],
   "properties": {
     "schema_version": { "const": "1.0" },
-    "status": { "enum": ["passed", "gated"] },
+    "status": { "enum": ["passed", "failed", "gated"] },
     "host": {
       "type": "object",
       "required": ["system", "release", "machine", "target_m5_pro"],

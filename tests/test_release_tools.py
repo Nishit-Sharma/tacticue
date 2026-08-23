@@ -5,11 +5,18 @@ import sys
 import unittest
 from pathlib import Path
 
+from tools.benchmark import _report_status
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleaseToolTests(unittest.TestCase):
+    def test_failed_measurements_are_not_downgraded_to_external_gates(self):
+        self.assertEqual(_report_status([{"status": "failed"}], True), "failed")
+        self.assertEqual(_report_status([{"status": "passed"}], False), "gated")
+        self.assertEqual(_report_status([{"status": "passed"}], True), "passed")
+
     def test_benchmark_is_gated_without_real_sources_and_labels_synthetic_scope(self):
         environment = os.environ.copy()
         environment.pop("WAYFINDER_BENCH_SINGLE_MAP", None)

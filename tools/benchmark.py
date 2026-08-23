@@ -43,12 +43,7 @@ def main() -> int:
             "nvidia": "not_verified; requires CUDA/TensorRT/NVDEC target hardware",
         },
     }
-    report["status"] = (
-        "passed"
-        if all(row["status"] == "passed" for row in cases)
-        and report["host"]["target_m5_pro"] is True
-        else "gated"
-    )
+    report["status"] = _report_status(cases, report["host"]["target_m5_pro"])
     encoded = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.output:
         args.output.parent.mkdir(parents=True, exist_ok=True)
@@ -109,6 +104,35 @@ def _real_case(case):
                 target_team=case["target_team"],
                 meta_window_id=case["meta_window_id"],
             )
+            outer_runs = service.store.stage_runs_for_job(
+                service._batch_key(batch["id"])
+            )
+            source_runs = service.store.stage_runs_for_job(
+                service._source_job_key(batch["id"], 0)
+            )
+            batch_run = next(row for row in outer_runs if row.stage_key == "batch")
+            dossier_run = next(row for row in outer_runs if row.stage_key == "dossier")
+            canonical_runs = [
+                row
+                for row in source_runs
+                if row.stage_key.startswith("canonical_game_state:")
+            ]
+            index_run = next(
+                (row for row in source_runs if row.stage_key == "broadcast_index"), None
+            )
+            stage_wall_ms = {
+                row.stage_key: max(0, row.updated_at_ms - row.created_at_ms)
+                for row in outer_runs + source_runs
+            }
+            first_map_completed_at = min(
+                (row.updated_at_ms for row in canonical_runs), default=None
+            )
+            first_map_ms = (
+                first_map_completed_at - batch_run.created_at_ms
+                if first_map_completed_at is not None
+                else None
+            )
+            full_dossier_ms = dossier_run.updated_at_ms - batch_run.created_at_ms
             started = time.perf_counter()
             service.run_batch(batch["id"])
             warm_ms = (time.perf_counter() - started) * 1_000
@@ -121,8 +145,18 @@ def _real_case(case):
     passed = (
         result["status"] == "completed"
         and bool(result["map_games"])
-        and cold_ms <= first_budget
-        and cold_ms <= dossier_budget
+        and all(row["completed"] for row in result["map_games"])
+        and dossier.get("partial") is False
+        and dossier.get("veto_forecast") is not None
+        and first_map_ms is not None
+        and first_map_ms <= first_budget
+        and full_dossier_ms <= dossier_budget
+        and (
+            case["kind"] != "long_broadcast"
+            or index_run is not None
+            and stage_wall_ms["broadcast_index"]
+            <= 30 * 60 * 1_000
+        )
         and speedup is not None
         and speedup >= 5
     )
@@ -131,10 +165,11 @@ def _real_case(case):
         "kind": case["kind"],
         "status": "passed" if passed else "failed",
         "source": str(source),
-        "measurement_scope": "source acquisition through completed local dossier; first-map time is a synchronous upper bound",
+        "measurement_scope": "source acquisition through completed local dossier using persisted stage timestamps",
         "cold_wall_ms": round(cold_ms, 3),
-        "first_relevant_map_upper_bound_ms": round(cold_ms, 3),
-        "full_dossier_ms": round(cold_ms, 3),
+        "first_relevant_map_ms": first_map_ms,
+        "full_dossier_ms": full_dossier_ms,
+        "stage_wall_ms": stage_wall_ms,
         "warm_wall_ms": round(warm_ms, 3),
         "cached_speedup": round(speedup, 3) if speedup is not None else None,
         "peak_rss_bytes": peak_rss_bytes(),
@@ -171,6 +206,14 @@ def _synthetic_index():
         "sample_count": index.sample_count,
         "video_duration_ms": 9 * 60 * 60 * 1_000,
     }
+
+
+def _report_status(cases, target_m5_pro):
+    if any(row["status"] == "failed" for row in cases):
+        return "failed"
+    if target_m5_pro is not True or any(row["status"] != "passed" for row in cases):
+        return "gated"
+    return "passed"
 
 
 def _host():

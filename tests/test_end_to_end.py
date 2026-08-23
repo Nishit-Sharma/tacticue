@@ -6,6 +6,8 @@ from pathlib import Path
 
 from backend.workflow import LocalWorkflowService
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
+from wayfinder.extraction.contract import ContractError
+from wayfinder.reviewed_manifest import reviewed_veto, validate_observation_windows
 from wayfinder.store import WayfinderStore
 
 
@@ -188,6 +190,36 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 # A cached rerun reuses every completed outer source stage.
                 service.run_batch(batch["id"])
                 self.assertEqual(service.batch(batch["id"])["status"], "completed")
+
+                second_window = service.submit_batch(
+                    sources=[str(source)],
+                    target_team="Fnatic",
+                    meta_window_id="VCT 2026 Stage 2",
+                )
+                service.run_batch(second_window["id"])
+                second_window = service.batch(second_window["id"])
+                self.assertEqual(len(second_window["map_games"]), 1)
+                self.assertNotEqual(
+                    second_window["map_games"][0]["id"],
+                    completed["map_games"][0]["id"],
+                )
+
+                manifest["unknowns"] = ["Reviewed companion revision"]
+                Path(f"{source}.wayfinder.json").write_text(
+                    json.dumps(manifest), encoding="utf-8"
+                )
+                revised = service.submit_batch(
+                    sources=[str(source)],
+                    target_team="Fnatic",
+                    meta_window_id="VCT 2026 Stage 2",
+                )
+                service.run_batch(revised["id"])
+                revised = service.batch(revised["id"])
+                self.assertEqual(len(revised["map_games"]), 1)
+                self.assertNotEqual(
+                    revised["map_games"][0]["id"],
+                    second_window["map_games"][0]["id"],
+                )
             finally:
                 store.close()
 
@@ -209,6 +241,9 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 path, media_type = service.evidence_artifact(frame.sha256)
                 self.assertEqual(path.read_bytes(), b"jpeg frame")
                 self.assertEqual(media_type, "image/jpeg")
+                path.write_bytes(b"tampered frame")
+                with self.assertRaisesRegex(ValueError, "not found"):
+                    service.evidence_artifact(frame.sha256)
 
                 unsafe = artifacts.put_bytes(b"json", "application/json")
                 store.register_artifact(unsafe)
@@ -221,8 +256,53 @@ class WayfinderEndToEndTests(unittest.TestCase):
                     service.evidence_artifact(traversal.sha256)
                 with self.assertRaisesRegex(ValueError, "not found"):
                     service.evidence_artifact("../outside")
+                with self.assertRaisesRegex(ValueError, "not found"):
+                    service.evidence_artifact("A" * 64)
+
+                outside = root / "outside.png"
+                outside.write_bytes(b"outside")
+                link = artifacts.root / "evidence-link"
+                link.symlink_to(outside)
+                linked = ArtifactReference("e" * 64, link.name, 7, "image/png")
+                store.register_artifact(linked)
+                with self.assertRaisesRegex(ValueError, "escapes"):
+                    service.evidence_artifact(linked.sha256)
             finally:
                 store.close()
+
+    def test_reviewed_facts_stay_in_live_round_and_target_scope(self):
+        observation = {
+            "id": "reviewed-observation",
+            "series_key": "fnatic-giantx",
+            "ordinal": 1,
+            "round_number": 1,
+            "timestamp_ms": 2_500,
+            "reviewed": True,
+        }
+        payload = {"observations": [observation]}
+        windows = {("fnatic-giantx", 1, 1): ((2_000, 4_000),)}
+        validate_observation_windows(payload, windows)
+        payload["observations"][0]["timestamp_ms"] = 4_500
+        with self.assertRaisesRegex(ContractError, "outside live canonical Round"):
+            validate_observation_windows(payload, windows)
+
+        with self.assertRaisesRegex(ContractError, "Target Team"):
+            reviewed_veto(
+                [
+                    {
+                        "veto": {
+                            "reviewed": True,
+                            "team_a": "Sentinels",
+                            "team_b": "G2",
+                            "best_of": 1,
+                            "map_pool": ["Ascent"],
+                            "profiles": [],
+                        }
+                    }
+                ],
+                meta_window_id="VCT 2026 Stage 1",
+                target_team="Fnatic",
+            )
 
 
 if __name__ == "__main__":

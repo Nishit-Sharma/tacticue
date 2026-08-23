@@ -94,9 +94,9 @@ python tools/verify.py --output data/verification-report.json
 The verification tool runs Python/API/end-to-end tests, Ground Truth validation, the
 website tests, focused ESLint, the production build, and `npm audit`. Core ML and ONNX
 hardware tests skip explicitly when their optional runtime dependencies are
-unavailable. The current non-breaking dependency remediation leaves three high
-advisories in Next 15's bundled PostCSS/Sharp tree; npm only offers a breaking Next 16
-upgrade, so the audit gate remains failed rather than being force-upgraded.
+unavailable. The website remains on Next 15.5.23 and pins its vulnerable transitive
+PostCSS and Sharp packages to patched releases; `npm audit --audit-level=high` is a
+required gate.
 
 Release performance is measured separately:
 

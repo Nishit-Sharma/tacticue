@@ -42,6 +42,9 @@ class WorkflowApiTests(unittest.TestCase):
                 self.assertEqual([row["progress"] for row in duplicate["sources"]], [100, 100])
 
                 source_id = batch["sources"][0]["result"]["source_id"]
+                manifest_artifact_id = batch["sources"][0]["result"]["analysis"][
+                    "manifest_artifact_id"
+                ]
                 with store.session() as session:
                     source = session.get(Source, source_id)
                     segment = Segment(source=source, start_ms=0, end_ms=60_000)
@@ -55,6 +58,10 @@ class WorkflowApiTests(unittest.TestCase):
                         ordinal=1,
                         official_map="Ascent",
                         completed=True,
+                        metadata_json={
+                            "meta_window_id": "VCT 2026 Stage 1",
+                            "reviewed_signal_manifest_artifact_id": manifest_artifact_id,
+                        },
                     )
                     session.add(game)
                     session.flush()
@@ -69,8 +76,41 @@ class WorkflowApiTests(unittest.TestCase):
                 self.assertTrue(dossier["partial"])
                 self.assertIn("unknowns", dossier["emergency_brief"])
 
+                service.runner.run_stage(
+                    job_key="dossier:fnatic:stage-1:unknown",
+                    stage_key="dossier",
+                    idempotency_key="dossier:fnatic:stage-1:unknown:v1",
+                    input_json={
+                        "target_team": "Fnatic",
+                        "meta_window_id": "VCT 2026 Stage 1",
+                    },
+                    operation=lambda: service.artifacts.put_bytes(
+                        json.dumps(dossier).encode(), "application/json"
+                    ),
+                )
+                self.assertTrue(
+                    service.dossier(
+                        target_team="Fnatic", meta_window_id="VCT 2026 Stage 1"
+                    )["partial"]
+                )
+
                 complete_payload = {
                     **dossier,
+                    "emergency_brief": {
+                        **dossier["emergency_brief"],
+                        "unknowns": [],
+                    },
+                    "pattern_library": {
+                        **dossier["pattern_library"],
+                        "unknowns": [],
+                    },
+                    "round_explorer": {
+                        **dossier["round_explorer"],
+                        "unknowns": [],
+                    },
+                    "map_playbooks": [
+                        {**row, "unknowns": []} for row in dossier["map_playbooks"]
+                    ],
                     "unknowns": [],
                 }
                 service.runner.run_stage(
@@ -152,6 +192,61 @@ class WorkflowApiTests(unittest.TestCase):
                 )
                 self.assertTrue(blocked["partial"])
                 self.assertEqual(blocked["blocking_map_game_ids"], [game_id])
+            finally:
+                store.close()
+
+    def test_map_games_are_visible_before_the_outer_source_stage_finishes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            vod = root / "fnatic.mp4"
+            vod.write_bytes(b"local vod")
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+            try:
+                submitted = service.submit_batch(
+                    sources=[str(vod)],
+                    target_team="Fnatic",
+                    meta_window_id="VCT 2026 Stage 1",
+                )
+                source = service.ingestor.ingest(
+                    vod,
+                    target_team_hint="Fnatic",
+                    job_key=service._source_job_key(submitted["id"], 0),
+                )
+                manifest = service.runner.run_stage(
+                    job_key=service._source_job_key(submitted["id"], 0),
+                    stage_key="reviewed_signal_manifest",
+                    idempotency_key=f"progressive-manifest:{submitted['id']}",
+                    operation=lambda: service.artifacts.put_bytes(
+                        b"{}", "application/vnd.wayfinder.reviewed-signals+json"
+                    ),
+                )
+                with store.session() as session:
+                    source_row = session.get(Source, source.source_id)
+                    segment = Segment(source=source_row, start_ms=0, end_ms=60_000)
+                    series = Series(
+                        segment=segment,
+                        target_team="Fnatic",
+                        opponent="GIANTX",
+                    )
+                    session.add(
+                        MapGame(
+                            series=series,
+                            ordinal=1,
+                            official_map="Ascent",
+                            completed=True,
+                            metadata_json={
+                                "meta_window_id": "VCT 2026 Stage 1",
+                                "reviewed_signal_manifest_artifact_id": manifest.artifact.id,
+                            },
+                        )
+                    )
+
+                progress = service.batch(submitted["id"])
+                self.assertEqual(progress["sources"][0]["status"], "pending")
+                self.assertEqual(
+                    [row["official_map"] for row in progress["map_games"]], ["Ascent"]
+                )
             finally:
                 store.close()
 

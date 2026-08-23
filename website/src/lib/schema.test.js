@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { isDossier, isReviewQueue, isWorkflowBatch, safeEvidenceHref } from "./schema.js";
+import { evidenceArtifactHref, isDossier, isReviewQueue, isWorkflowBatch, safeEvidenceHref } from "./schema.js";
 
 test("workflow payload guards reject partial transport data", () => {
   assert.equal(isWorkflowBatch({ id: "batch-1" }), false);
@@ -45,4 +45,8 @@ test("workflow payload guards reject partial transport data", () => {
   assert.equal(safeEvidenceHref("https://example.com/round-1.mp4"), "https://example.com/round-1.mp4");
   assert.equal(safeEvidenceHref("javascript:alert(1)"), null);
   assert.equal(safeEvidenceHref("//example.com/round-1.mp4"), null);
+  const sha256 = "a".repeat(64);
+  assert.equal(evidenceArtifactHref(sha256), `/api/workflow/evidence/${sha256}`);
+  assert.equal(evidenceArtifactHref("https://example.com/evidence.mp4"), null);
+  assert.equal(evidenceArtifactHref("A".repeat(64)), null);
 });
