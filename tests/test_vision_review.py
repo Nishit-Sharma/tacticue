@@ -58,6 +58,10 @@ class VisionReviewTests(unittest.TestCase):
             (original,), [correction(1, "observations", 7, {"decision": "accept"})]
         )
         self.assertTrue(accepted[0].reviewed)
+        detector_accepted = _apply_vision_corrections(
+            (original,), [correction(2, "detections", 9, {"decision": "accept"})]
+        )
+        self.assertTrue(detector_accepted[0].reviewed)
         edited = _apply_vision_corrections(
             (original,),
             [
@@ -74,6 +78,22 @@ class VisionReviewTests(unittest.TestCase):
             ],
         )
         self.assertEqual((edited[0].kind, edited[0].value), ("utility", '{"ability": "Recon Bolt"}'))
+        detector_edited = _apply_vision_corrections(
+            (original,),
+            [
+                correction(
+                    3,
+                    "detections",
+                    9,
+                    {
+                        "decision": "edit",
+                        "label": "ability_use",
+                        "output_json": {"value": {"ability": "Recon Bolt"}},
+                    },
+                )
+            ],
+        )
+        self.assertEqual(detector_edited[0].kind, "utility")
         self.assertEqual(original.value, "Boaster->flyuh")
         rejected = _apply_vision_corrections(
             (original,), [correction(3, "detections", 9, {"decision": "reject"})]

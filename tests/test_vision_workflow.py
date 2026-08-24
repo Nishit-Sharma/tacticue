@@ -1,12 +1,15 @@
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
+import numpy as np
 from sqlalchemy import select
 
 from backend.workflow import LocalWorkflowService, VisionExtractionResult
 from tests.test_observations import _game_state
-from wayfinder.artifacts import ArtifactStore
+from wayfinder.artifacts import ArtifactStore, file_sha256
 from wayfinder.domain import (
     Detection,
     MapGame,
@@ -23,6 +26,7 @@ from wayfinder.extraction.clips import ClipSpec
 from wayfinder.extraction.contract import Frame
 from wayfinder.extraction.layouts import load_layout_registry
 from wayfinder.extraction.observations import (
+    AbilityUse,
     CombatEvent,
     DetectedFact,
     DetectorVersion,
@@ -32,6 +36,7 @@ from wayfinder.extraction.observations import (
     ObservationContext,
 )
 from wayfinder.extraction.vision import extract_visual_facts
+from wayfinder.review import ReviewService
 from wayfinder.store import WayfinderStore
 
 
@@ -162,7 +167,21 @@ class VisionWorkflowTests(unittest.TestCase):
             result = VisionExtractionResult(
                 (fact,),
                 (extracted,),
-                ({"timestamp_ms": 5_000, "end_ms": 5_501, "lane": "killfeed", "coverage": "visible"},),
+                (
+                    {
+                        "timestamp_ms": 5_000,
+                        "end_ms": 5_501,
+                        "lane": "killfeed",
+                        "coverage": "visible",
+                    },
+                    {
+                        "timestamp_ms": 6_000,
+                        "end_ms": 6_501,
+                        "lane": "side_rail",
+                        "coverage": "unreadable",
+                        "reason": "reviewed ability assets unavailable",
+                    },
+                ),
                 provenance,
             )
             service = LocalWorkflowService(store, artifacts)
@@ -170,13 +189,30 @@ class VisionWorkflowTests(unittest.TestCase):
             second = service.persist_vision_result(game_id, result)
 
             self.assertEqual(first, second)
+            next_provenance = {
+                **provenance,
+                "model_hashes": {"killfeed": "f" * 64},
+            }
+            service.persist_vision_result(
+                game_id, replace(result, provenance=next_provenance)
+            )
             with store.session() as session:
-                self.assertEqual(len(list(session.scalars(select(RawSample)))), 1)
-                detection = session.scalar(select(Detection))
-                observation = session.scalar(select(Observation))
+                self.assertEqual(len(list(session.scalars(select(RawSample)))), 4)
+                detections = list(session.scalars(select(Detection).order_by(Detection.id)))
+                observations = list(
+                    session.scalars(select(Observation).order_by(Observation.id))
+                )
+                detection = detections[-1]
+                observation = observations[-1]
+                self.assertEqual(len(detections), 2)
+                self.assertEqual(len(observations), 2)
                 self.assertEqual(detection.output_json["fact_id"], "fact-1")
                 self.assertEqual(
                     observation.value_json["extracted_observation_id"], "obs-1"
+                )
+                self.assertEqual(
+                    observation.value_json["vision_provenance"]["model_hashes"],
+                    {"killfeed": "f" * 64},
                 )
                 self.assertFalse(observation.reviewed)
                 runs = list(
@@ -188,7 +224,12 @@ class VisionWorkflowTests(unittest.TestCase):
                 )
             self.assertEqual(
                 [(row.stage_key, row.status) for row in runs],
-                [("vision_detections", "completed"), ("vision_observations", "completed")],
+                [
+                    ("vision_detections", "completed"),
+                    ("vision_observations", "completed"),
+                    ("vision_detections", "completed"),
+                    ("vision_observations", "completed"),
+                ],
             )
             for run in runs:
                 self.assertEqual(run.input_json["source_sha256"], "a" * 64)
@@ -198,6 +239,88 @@ class VisionWorkflowTests(unittest.TestCase):
                 self.assertIn("template_hashes", run.input_json)
                 self.assertIn("model_hashes", run.input_json)
                 self.assertIn("temporal_rule_versions", run.input_json)
+            active = ReviewService(store).review_items(map_game_id=game_id)
+            self.assertEqual(
+                [row.kind for row in active],
+                [
+                    "vision_coverage",
+                    "vision_coverage",
+                    "vision_detection",
+                    "vision_observation",
+                ],
+            )
+            store.close()
+
+    def test_review_crops_materialize_before_and_after_ability_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            source.write_bytes(b"review crop source")
+            source_sha256 = file_sha256(source)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+            fact = DetectedFact(
+                "ability-use-1",
+                source_sha256,
+                1_000,
+                ObservationKind.ABILITY_USE,
+                AbilityUse(
+                    TeamRole.TARGET,
+                    "Boaster",
+                    "Sova",
+                    "Recon Bolt",
+                    "available:1",
+                    "available:0",
+                ),
+                DetectorVersion("ability-transition", "1.0"),
+                0.99,
+                "side_rail_temporal",
+                end_ms=2_000,
+                layout_id="vct-emea-2025-stage2-mapfeed-1080p",
+                layout_version="1.0",
+                region="side_rail:0",
+            )
+            result = VisionExtractionResult(
+                (fact,),
+                (),
+                (),
+                {
+                    "source_sha256": source_sha256,
+                    "contract_version": "1.0",
+                    "contract_hash": "c" * 64,
+                    "layout_registry_hash": "d" * 64,
+                    "detector_hashes": {},
+                    "template_hashes": {},
+                    "model_hashes": {},
+                    "temporal_rule_versions": {},
+                },
+            )
+
+            def visit(_source, plan, visitor, **_kwargs):
+                for index, timestamp_ms in enumerate(plan.timestamps_ms):
+                    visitor(
+                        Frame(
+                            source_sha256,
+                            timestamp_ms,
+                            index,
+                            1920,
+                            1080,
+                            np.full((1080, 1920, 3), index, dtype=np.uint8),
+                        )
+                    )
+
+            with patch("backend.workflow.visit_selective", side_effect=visit):
+                materialized = service._materialize_vision_crops(result, source)
+
+            evidence = materialized.facts[0].evidence
+            self.assertEqual(
+                [row.split(":", 1)[0] for row in evidence],
+                ["before-crop-sha256", "after-crop-sha256"],
+            )
+            for row in evidence:
+                path, media_type = service.evidence_artifact(row.rsplit(":", 1)[-1])
+                self.assertTrue(path.is_file())
+                self.assertEqual(media_type, "image/png")
             store.close()
 
 

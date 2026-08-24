@@ -40,8 +40,9 @@ from wayfinder.extraction.broadcast_signals import (
 )
 from wayfinder.extraction.clips import ClipSpec, evidence_clip, regenerate_clip
 from wayfinder.extraction.contract import ContractError
-from wayfinder.extraction.decode import probe_duration_ms
-from wayfinder.extraction.observations import ExtractedObservation
+from wayfinder.extraction.decode import DecodePlan, probe_duration_ms, visit_selective
+from wayfinder.extraction.layouts import crop_region, load_layout_registry
+from wayfinder.extraction.observations import ExtractedObservation, ObservationKind
 from wayfinder.extraction.vision import (
     VisionExtractionResult,
     analysis_value,
@@ -566,7 +567,8 @@ class LocalWorkflowService:
         detection_input = {
             **provenance,
             "map_game_id": map_game_id,
-                "result_hash": stable_digest(
+            "coverage": list(result.coverage),
+            "result_hash": stable_digest(
                 {"facts": fact_payload, "coverage": list(result.coverage)}
             ),
         }
@@ -601,7 +603,9 @@ class LocalWorkflowService:
         }
 
         def persist_observations() -> ArtifactReference:
-            self._persist_vision_observations(map_game_id, result.observations)
+            self._persist_vision_observations(
+                map_game_id, result.observations, detection_input
+            )
             return self.artifacts.put_bytes(
                 json.dumps(
                     observation_payload, sort_keys=True, separators=(",", ":")
@@ -647,8 +651,12 @@ class LocalWorkflowService:
                     .order_by(StateInterval.start_ms)
                 )
             )
+            provenance_key = stable_digest(provenance)
             existing = {
-                row.output_json.get("fact_id"): row
+                (
+                    row.output_json.get("fact_id"),
+                    stable_digest(row.raw_sample.payload_json.get("provenance", {})),
+                ): row
                 for row in session.scalars(
                     select(Detection)
                     .join(RawSample, Detection.raw_sample_id == RawSample.id)
@@ -668,7 +676,7 @@ class LocalWorkflowService:
                 )
             }
             for fact in result.facts:
-                if fact.detection_id in existing:
+                if (fact.detection_id, provenance_key) in existing:
                     continue
                 interval = _fact_interval(intervals, fact.timestamp_ms, fact.end_ms)
                 if interval is None:
@@ -739,7 +747,10 @@ class LocalWorkflowService:
                 )
 
     def _persist_vision_observations(
-        self, map_game_id: int, observations: tuple[ExtractedObservation, ...]
+        self,
+        map_game_id: int,
+        observations: tuple[ExtractedObservation, ...],
+        provenance: Mapping[str, Any],
     ) -> None:
         with self.store.session() as session:
             detections = list(
@@ -755,14 +766,19 @@ class LocalWorkflowService:
                 row.output_json.get("fact_id"): row
                 for row in detections
                 if row.output_json.get("fact_id")
+                and row.raw_sample.payload_json.get("provenance") == provenance
             }
             existing_ids = {
-                row.value_json.get("extracted_observation_id")
+                (
+                    row.value_json.get("extracted_observation_id"),
+                    stable_digest(row.value_json.get("vision_provenance", {})),
+                )
                 for detection in detections
                 for row in detection.observations
             }
+            provenance_key = stable_digest(provenance)
             for extracted in observations:
-                if extracted.id in existing_ids:
+                if (extracted.id, provenance_key) in existing_ids:
                     continue
                 supports = [
                     by_fact_id[value]
@@ -774,6 +790,7 @@ class LocalWorkflowService:
                 value = extracted.to_dict()
                 value["extracted_observation_id"] = extracted.id
                 value["supporting_detection_row_ids"] = [row.id for row in supports]
+                value["vision_provenance"] = dict(provenance)
                 session.add(
                     Observation(
                         detection=supports[0],
@@ -1140,6 +1157,7 @@ class LocalWorkflowService:
             recorded_context=self.recorded_context,
             adapters=self.vision_adapters,
         )
+        result = self._materialize_vision_crops(result, source_path)
 
         clip_by_observation: dict[str, str] = {}
         clip_by_detection: dict[str, str] = {}
@@ -1168,6 +1186,83 @@ class LocalWorkflowService:
         self.persist_vision_result(game_id, result)
         return self._vision_analysis_observations(
             game_id, result.observations, contexts, clip_by_observation
+        )
+
+    def _materialize_vision_crops(
+        self, result: VisionExtractionResult, source_path: Path
+    ) -> VisionExtractionResult:
+        requests: dict[int, list[tuple[str, str, str, str]]] = {}
+        for fact in result.facts:
+            if not fact.region or not fact.layout_id or not fact.layout_version:
+                continue
+            requests.setdefault(fact.timestamp_ms, []).append(
+                (fact.detection_id, "crop-sha256:", fact.layout_id, fact.region)
+            )
+            if fact.kind == ObservationKind.ABILITY_USE and fact.end_ms is not None:
+                requests[fact.timestamp_ms][-1] = (
+                    fact.detection_id,
+                    "before-crop-sha256:",
+                    fact.layout_id,
+                    fact.region,
+                )
+                requests.setdefault(fact.end_ms, []).append(
+                    (
+                        fact.detection_id,
+                        "after-crop-sha256:",
+                        fact.layout_id,
+                        fact.region,
+                    )
+                )
+        if not requests:
+            return result
+        if file_sha256(source_path) != result.provenance["source_sha256"]:
+            raise ContractError("vision crop source content changed after extraction")
+        layouts = {
+            layout.layout_id: layout
+            for layout in load_layout_registry(
+                Path(__file__).resolve().parents[1] / "data/vision/layouts.json"
+            ).layouts
+        }
+        evidence: dict[str, list[str]] = {}
+
+        def store_crops(frame: Any) -> None:
+            try:
+                import cv2
+            except ImportError as error:
+                raise RuntimeError("OpenCV is required to materialize review crops") from error
+            for fact_id, prefix, layout_id, region in requests.get(
+                frame.timestamp_ms, ()
+            ):
+                layout = layouts.get(layout_id)
+                if layout is None:
+                    raise ContractError("vision fact references an unknown layout")
+                crop = crop_region(frame, layout, region).pixels
+                encoded, buffer = cv2.imencode(".png", crop)
+                if not encoded:
+                    raise RuntimeError("OpenCV could not encode a vision evidence crop")
+                reference = self.artifacts.put_bytes(buffer.tobytes(), "image/png")
+                self.store.register_artifact(reference)
+                evidence.setdefault(fact_id, []).append(f"{prefix}{reference.sha256}")
+
+        visit_selective(
+            source_path,
+            DecodePlan.requested(timestamps_ms=tuple(requests)),
+            store_crops,
+            source_id=result.provenance["source_sha256"],
+        )
+        if sum(map(len, evidence.values())) != sum(map(len, requests.values())):
+            raise ContractError("vision evidence crop decode was incomplete")
+        return replace(
+            result,
+            facts=tuple(
+                replace(
+                    fact,
+                    evidence=tuple(
+                        dict.fromkeys((*fact.evidence, *evidence.get(fact.detection_id, ())))
+                    ),
+                )
+                for fact in result.facts
+            ),
         )
 
     def _vision_analysis_observations(

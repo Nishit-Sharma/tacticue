@@ -356,6 +356,10 @@ def _apply_vision_corrections(
             continue
         changes: dict[str, Any] = {
             "reviewed": observation_edit.get("decision") in {"accept", "edit"}
+            or any(
+                value.get("decision") in {"accept", "edit"}
+                for value in detection_edits
+            )
             or observation.reviewed
         }
         for edit in (*detection_edits, observation_edit):
@@ -364,7 +368,10 @@ def _apply_vision_corrections(
                 continue
             raw_value = payload.get("value", payload)
             changes["value"] = json.dumps(raw_value, sort_keys=True)
-            kind = edit.get("kind", payload.get("kind"))
+            kind = edit.get(
+                "kind",
+                edit.get("label", payload.get("kind", payload.get("label"))),
+            )
             changes["kind"] = {
                 "kill": "combat",
                 "trade": "combat",

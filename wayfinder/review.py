@@ -349,6 +349,34 @@ def _mapping_rows(value: Any) -> tuple[dict[str, Any], ...]:
 def _vision_items(
     session: Any, map_game_id: int, resolved: Mapping[str | None, int]
 ) -> list[ReviewItem]:
+    latest_run = session.scalar(
+        select(StageRun)
+        .where(
+            StageRun.map_game_id == map_game_id,
+            StageRun.stage_key == "vision_detections",
+            StageRun.status == "completed",
+            StageRun.stale.is_(False),
+        )
+        .order_by(StageRun.id.desc())
+        .limit(1)
+    )
+    active_provenance = dict(latest_run.input_json) if latest_run else None
+    samples = list(
+        session.scalars(
+            select(RawSample)
+            .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
+            .join(Round, StateInterval.round_id == Round.id)
+            .where(Round.map_game_id == map_game_id)
+            .order_by(RawSample.id)
+        )
+    )
+    if active_provenance is not None:
+        samples = [
+            row
+            for row in samples
+            if row.payload_json.get("provenance") == active_provenance
+        ]
+    sample_ids = {row.id for row in samples}
     detections = list(
         session.scalars(
             select(Detection)
@@ -359,8 +387,37 @@ def _vision_items(
             .order_by(Detection.id)
         )
     )
+    detections = [row for row in detections if row.raw_sample_id in sample_ids]
     artifact_sha256 = set(session.scalars(select(Artifact.sha256)))
-    items = []
+    items = [
+        ReviewItem(
+            _item_key(
+                map_game_id,
+                None,
+                "vision_coverage",
+                index,
+                row.get("timestamp_ms"),
+                row.get("lane"),
+            ),
+            map_game_id,
+            None,
+            "vision_coverage",
+            str(row.get("lane", "unknown")),
+            (
+                str(row["reason"])
+                if isinstance(row.get("reason"), str) and row["reason"].strip()
+                else f"Vision coverage is {row.get('coverage', 'unknown')}"
+            ),
+            _optional_int(row.get("timestamp_ms")),
+            _optional_int(row.get("end_ms")),
+            False,
+            effect="Coverage remains explicit and does not create a gameplay fact.",
+        )
+        for index, row in enumerate(
+            active_provenance.get("coverage", ()) if active_provenance else ()
+        )
+        if isinstance(row, Mapping)
+    ]
     for detection in detections:
         items.append(
             _vision_item(
