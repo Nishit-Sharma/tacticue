@@ -136,3 +136,18 @@ hardware gate.
 - `tools/benchmark_m5.py` records truthful Apple Silicon timing, copy, and memory evidence.
 - `tools/export_coreml.py` and `tools/export_onnx.py` export reviewed portable model artifacts.
 - `tools/site_mask_builder.py` and `tools/convert_mask_coords.py` manage versioned map geometry inputs.
+
+Focused vision release evidence is generated separately:
+
+```bash
+python3 tools/vision.py real-vod /absolute/five-minute.mp4 \
+  --target-team Fnatic --output /tmp/wayfinder-real-vod.json
+python3 tools/benchmark_m5.py /absolute/five-minute.mp4 \
+  --timestamp-ms 30000 --timestamp-ms 60000 \
+  --output /tmp/wayfinder-m5.json
+```
+
+The M5 report records cold/warm decode throughput, latency, memory, host/runtime
+identity, provider, and artifact fields. CPU FP32 and Core ML FP16 remain gated
+until a reviewed promoted checkpoint and ML Program exist; INT8 is explicitly
+excluded.

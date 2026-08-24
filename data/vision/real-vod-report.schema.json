@@ -1,0 +1,28 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wayfinder.local/schemas/real-vod-report-1.0.json",
+  "type": "object",
+  "required": [
+    "schema_version", "status", "source_sha256", "steps", "coverage",
+    "quality", "critical_integrity", "held_out_promotion", "capability_flags"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "status": { "enum": ["passed", "failed", "gated"] },
+    "source_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "steps": {
+      "type": "object",
+      "required": ["ingest", "vision_stage", "pixel_extraction", "review", "correction", "selective_recomputation", "dossier"]
+    },
+    "coverage": { "type": "object" },
+    "quality": { "type": "object" },
+    "critical_integrity": { "type": "object" },
+    "held_out_promotion": { "type": "object" },
+    "capability_flags": {
+      "type": "object",
+      "required": ["full_core_vision"],
+      "properties": { "full_core_vision": { "type": "boolean" } }
+    }
+  },
+  "additionalProperties": true
+}

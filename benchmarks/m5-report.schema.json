@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wayfinder.local/schemas/m5-report-1.0.json",
+  "type": "object",
+  "required": [
+    "schema_version", "status", "source", "source_sha256", "host", "runtime",
+    "decode", "runs", "inference", "postprocess", "parity", "peak_memory_bytes"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "status": { "enum": ["passed", "failed", "gated"] },
+    "source_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "host": {
+      "type": "object",
+      "required": ["system", "release", "machine", "processor", "target_m5_pro", "memory_bytes"]
+    },
+    "decode": { "type": "object" },
+    "runs": {
+      "type": "array",
+      "prefixItems": [
+        { "type": "object", "properties": { "temperature": { "const": "cold" } } },
+        { "type": "object", "properties": { "temperature": { "const": "warm" } } }
+      ],
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "inference": {
+      "type": "object",
+      "required": ["cpu_fp32", "coreml_fp16", "int8"]
+    }
+  },
+  "additionalProperties": true
+}

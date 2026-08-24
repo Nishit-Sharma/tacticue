@@ -30,8 +30,26 @@
     "split_lineage": { "type": "object" },
     "cpu_oracle": { "const": "fp32" },
     "coreml_parity": { "enum": ["passed", "failed", "unavailable"] },
-    "rollback_model_id": { "$ref": "#/$defs/nonEmpty" }
+    "rollback_model_id": { "$ref": "#/$defs/nonEmpty" },
+    "supported_agents": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/nonEmpty" }
+    },
+    "supported_abilities": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/nonEmpty" }
+    }
   },
+  "allOf": [
+    {
+      "if": { "properties": { "capability": { "const": "full_core_vision" } } },
+      "then": { "required": ["supported_agents", "supported_abilities"] }
+    }
+  ],
   "$defs": {
     "nonEmpty": { "type": "string", "minLength": 1 },
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
