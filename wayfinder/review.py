@@ -7,7 +7,18 @@ from typing import Any, Mapping
 
 from sqlalchemy import select
 
-from .domain import GroundTruthCorrection, MapGame, Round, Series, StageRun, StateInterval
+from .domain import (
+    Artifact,
+    Detection,
+    GroundTruthCorrection,
+    MapGame,
+    Observation,
+    RawSample,
+    Round,
+    Series,
+    StageRun,
+    StateInterval,
+)
 from .pipeline import downstream_stages_for_correction, recompute_keys
 from .store import WayfinderStore
 from .corrections import (
@@ -113,6 +124,7 @@ class ReviewService:
                             resolved,
                         )
                     )
+                items.extend(_vision_items(session, game.id, resolved))
             return [item for item in items if include_resolved or not item.resolved]
 
     def apply_correction(
@@ -334,12 +346,154 @@ def _mapping_rows(value: Any) -> tuple[dict[str, Any], ...]:
     return tuple(dict(row) for row in value if isinstance(row, Mapping))
 
 
+def _vision_items(
+    session: Any, map_game_id: int, resolved: Mapping[str | None, int]
+) -> list[ReviewItem]:
+    detections = list(
+        session.scalars(
+            select(Detection)
+            .join(RawSample, Detection.raw_sample_id == RawSample.id)
+            .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
+            .join(Round, StateInterval.round_id == Round.id)
+            .where(Round.map_game_id == map_game_id)
+            .order_by(Detection.id)
+        )
+    )
+    artifact_sha256 = set(session.scalars(select(Artifact.sha256)))
+    items = []
+    for detection in detections:
+        items.append(
+            _vision_item(
+                detection,
+                map_game_id=map_game_id,
+                round_id=detection.raw_sample.state_interval.round_id,
+                kind="vision_detection",
+                correction_kind="detection",
+                code=detection.label,
+                original={
+                    "label": detection.label,
+                    "output_json": dict(detection.output_json),
+                },
+                confidence=detection.detector_confidence,
+                resolved=resolved,
+                critical=False,
+                artifact_sha256=artifact_sha256,
+            )
+        )
+        for observation in detection.observations:
+            items.append(
+                _vision_item(
+                    observation,
+                    map_game_id=map_game_id,
+                    round_id=detection.raw_sample.state_interval.round_id,
+                    kind="vision_observation",
+                    correction_kind="observation",
+                    code=observation.kind,
+                    original={
+                        "kind": observation.kind,
+                        "value_json": dict(observation.value_json),
+                    },
+                    confidence=detection.detector_confidence,
+                    resolved=resolved,
+                    critical=observation.kind in {"ability_use", "kill", "objective"},
+                    artifact_sha256=artifact_sha256,
+                )
+            )
+    return items
+
+
+def _vision_item(
+    target: Detection | Observation,
+    *,
+    map_game_id: int,
+    round_id: int | None,
+    kind: str,
+    correction_kind: str,
+    code: str,
+    original: dict[str, Any],
+    confidence: float,
+    resolved: Mapping[str | None, int],
+    critical: bool,
+    artifact_sha256: set[str],
+) -> ReviewItem:
+    sample = target.raw_sample if isinstance(target, Detection) else target.detection.raw_sample
+    key = _item_key(map_game_id, round_id, kind, target.id)
+    payload = sample.payload_json or {}
+    evidence = []
+    for field, role in (
+        ("clip_sha256", "clip"),
+        ("before_crop_sha256", "before"),
+        ("after_crop_sha256", "after"),
+        ("crop_sha256", "crop"),
+    ):
+        digest = payload.get(field)
+        if isinstance(digest, str) and digest in artifact_sha256 and _sha256(digest):
+            evidence.append(
+                {
+                    "id": f"{role}:{digest}",
+                    "label": role.replace("_", " ").title(),
+                    "role": role,
+                    "timestamp_ms": sample.timestamp_ms,
+                    "clip_url" if role == "clip" else "frame_url": (
+                        f"/api/workflow/evidence/{digest}"
+                    ),
+                }
+            )
+    if sample.artifact is not None and all(
+        row.get("frame_url") != f"/api/workflow/evidence/{sample.artifact.sha256}"
+        for row in evidence
+    ):
+        evidence.append(
+            {
+                "id": f"sample:{sample.artifact.sha256}",
+                "label": "Source crop",
+                "role": "crop",
+                "timestamp_ms": sample.timestamp_ms,
+                "frame_url": f"/api/workflow/evidence/{sample.artifact.sha256}",
+            }
+        )
+    coverage = payload.get("coverage")
+    message = f"Review {code.replace('_', ' ')} {kind.removeprefix('vision_')}"
+    return ReviewItem(
+        key,
+        map_game_id,
+        round_id,
+        kind,
+        code,
+        message,
+        sample.timestamp_ms,
+        int(payload.get("end_ms", sample.timestamp_ms + 1)),
+        critical,
+        resolved.get(key),
+        correction_kind,
+        target.id,
+        tuple(evidence),
+        (
+            {
+                "id": f"{correction_kind}:{target.id}",
+                "label": "Detected fact",
+                "replacement": {"decision": "accept"},
+                "original": original,
+                "confidence": confidence,
+                "coverage": coverage,
+            },
+        ),
+        "Recomputes this Map Game from append-only Ground Truth.",
+    )
+
+
+def _sha256(value: str) -> bool:
+    return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
+
+
 def _matches_review_fact(
     item: ReviewItem,
     correction_kind: str,
     target_id: int,
     replacement: Mapping[str, Any],
 ) -> bool:
+    if correction_kind in {"detection", "observation"}:
+        return item.correction_kind == correction_kind and item.target_id == target_id
     if not item.competing_facts:
         return (
             item.correction_kind == correction_kind
@@ -361,7 +515,13 @@ def _matches_review_fact(
 
 
 def _load_target(session: Any, target_type: str, target_id: int) -> Any:
-    models = {"state_intervals": StateInterval, "map_games": MapGame, "rounds": Round}
+    models = {
+        "state_intervals": StateInterval,
+        "map_games": MapGame,
+        "rounds": Round,
+        "detections": Detection,
+        "observations": Observation,
+    }
     model = models.get(target_type)
     target = session.get(model, target_id) if model is not None else None
     if target is None:
@@ -382,6 +542,11 @@ def _validate_scope(session: Any, game: MapGame, target_type: str, target: Any) 
         )
         if target.segment_id != segment_id:
             raise ValueError("correction target does not belong to the affected Map Game")
+    if target_type in {"detections", "observations"}:
+        detection = target if target_type == "detections" else target.detection
+        interval = detection.raw_sample.state_interval
+        if interval.round_id is None or interval.round.map_game_id != game.id:
+            raise ValueError("correction target does not belong to the affected Map Game")
 
 
 def _validate_replacement(correction_kind: str, replacement: Mapping[str, Any]) -> None:
@@ -398,7 +563,27 @@ def _validate_values(
     replacement: Mapping[str, Any],
     effective: Mapping[str, Any],
 ) -> None:
-    if correction_kind == "interval":
+    if correction_kind in {"detection", "observation"}:
+        decision = replacement.get("decision")
+        if decision not in {"accept", "edit", "reject"}:
+            raise ValueError("vision decision must be accept, edit, or reject")
+        edit_fields = set(replacement) - {"decision"}
+        if decision != "edit" and edit_fields:
+            raise ValueError("accept and reject decisions cannot edit detector output")
+        if decision == "edit" and not edit_fields:
+            raise ValueError("edit decisions require a replacement fact")
+        if "label" in replacement and (
+            not isinstance(replacement["label"], str) or not replacement["label"].strip()
+        ):
+            raise ValueError("detection label must be non-empty text")
+        if "kind" in replacement and (
+            not isinstance(replacement["kind"], str) or not replacement["kind"].strip()
+        ):
+            raise ValueError("observation kind must be non-empty text")
+        for field in ("output_json", "value_json"):
+            if field in replacement and not isinstance(replacement[field], Mapping):
+                raise ValueError(f"{field} must be an object")
+    elif correction_kind == "interval":
         start = replacement.get("start_ms", effective.get("start_ms", target.start_ms))
         end = replacement.get("end_ms", effective.get("end_ms", target.end_ms))
         if not _is_non_negative_int(start) or not _is_non_negative_int(end) or end <= start:
@@ -459,6 +644,20 @@ def _is_non_negative_int(value: Any) -> bool:
 
 
 def _original_value(target_type: str, target: Any) -> dict[str, Any]:
+    if target_type == "detections":
+        return {
+            "label": target.label,
+            "output_json": target.output_json,
+            "detector_key": target.detector_key,
+            "detector_confidence": target.detector_confidence,
+        }
+    if target_type == "observations":
+        return {
+            "kind": target.kind,
+            "value_json": target.value_json,
+            "source_timestamp_ms": target.source_timestamp_ms,
+            "reviewed": target.reviewed,
+        }
     if target_type == "state_intervals":
         return {
             "start_ms": target.start_ms,

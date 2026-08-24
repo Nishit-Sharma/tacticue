@@ -16,6 +16,20 @@ test("workflow payload guards reject partial transport data", () => {
   }), true);
   assert.equal(isReviewQueue({ critical_count: 1, items: [{ key: "review-1" }] }), true);
   assert.equal(isReviewQueue({ critical_count: 1, items: [{}] }), false);
+  assert.equal(isReviewQueue({
+    critical_count: 1,
+    items: [{
+      key: "vision-1",
+      map_game_id: 4,
+      kind: "vision_observation",
+      source_evidence: [{ role: "clip", clip_url: "/api/workflow/evidence/abc" }],
+      competing_facts: [{ confidence: 0.92, coverage: "visible", original: { kind: "kill" } }],
+    }],
+  }), true);
+  assert.equal(isReviewQueue({
+    critical_count: 1,
+    items: [{ key: "vision-1", source_evidence: [{ clip_url: "javascript:alert(1)" }] }],
+  }), false);
   assert.equal(isDossier({
     target_team: "Fnatic",
     meta_window_id: "stage-1",

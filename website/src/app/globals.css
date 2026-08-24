@@ -395,6 +395,81 @@ button:disabled {
   margin-block: 0.3rem;
 }
 
+.evidence-grid,
+.decision-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 0.65rem;
+}
+
+.evidence-grid {
+  padding: 0;
+  list-style: none;
+}
+
+.evidence-source {
+  display: grid;
+  min-width: 0;
+  gap: 0.55rem;
+  padding: 0.7rem;
+  background: #090c11;
+  border: 1px solid var(--v-line);
+  border-radius: 0.35rem;
+}
+
+.evidence-source img,
+.evidence-source video {
+  width: 100%;
+  max-height: 22rem;
+  object-fit: contain;
+  background: #050608;
+  border: 1px solid var(--v-line);
+  border-radius: 0.25rem;
+}
+
+.fact-evidence {
+  min-width: 0;
+  padding: 0.9rem;
+  background: #090c11;
+  border: 1px solid var(--v-line);
+  border-radius: 0.35rem;
+}
+
+.fact-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem 1rem;
+}
+
+.fact-meta h3 {
+  margin: 0;
+}
+
+.fact-meta span {
+  color: var(--muted);
+}
+
+.fact-evidence pre {
+  max-height: 20rem;
+  margin: 0.75rem 0 0;
+  padding: 0.75rem;
+  overflow: auto;
+  white-space: pre-wrap;
+  background: #050608;
+  border-radius: 0.25rem;
+}
+
+.decision-grid {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.decision-grid legend {
+  margin-bottom: 0.5rem;
+}
+
 .recommendation {
   padding: 0.9rem;
   border-left: 3px solid var(--focus);
@@ -458,6 +533,11 @@ button:disabled {
 
   .metric-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .evidence-grid,
+  .decision-grid {
+    grid-template-columns: 1fr;
   }
 }
 

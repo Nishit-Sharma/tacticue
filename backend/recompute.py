@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -54,6 +55,7 @@ def recompute_correction(
             row.id: [value for value in corrections if value.map_game_id == row.id]
             for row in games
         }
+        correction_watermark = max((row.id for row in corrections), default=0)
         round_models = {row.id: list(row.rounds) for row in games}
         intervals_by_game = {
             row.id: list(
@@ -120,6 +122,9 @@ def recompute_correction(
                     effective_intervals[game.id],
                 )
             )
+            observations = _apply_vision_corrections(
+                observations, corrections_by_game[game.id]
+            )
             live_start = values.get("live_start_ms")
             end_ms = values.get("resolution_ms") or stored.get("end_ms")
             if (
@@ -177,6 +182,7 @@ def recompute_correction(
             "state_intervals": effective_intervals[game_id],
         },
         "deep_observations": [row.to_dict() for row in affected_observations],
+        "vision_observations": [row.to_dict() for row in affected_observations],
         "tactical_claims": [
             row.to_dict() for row in all_tactical if row.context.map_game_id == str(game_id)
         ],
@@ -199,7 +205,9 @@ def recompute_correction(
             ),
             map_game_id=game_id,
             input_json={"correction_id": correction.id},
-            operation=lambda value=reference: value,
+            operation=lambda value=reference: _guarded_reference(
+                store, [row.id for row in games], correction_watermark, value
+            ),
         )
     dossier_reference = references["dossier"]
     runner.run_stage(
@@ -212,7 +220,10 @@ def recompute_correction(
             "map_game_ids": [row.id for row in games],
             "correction_id": correction.id,
         },
-        operation=lambda: dossier_reference,
+        map_game_id=game_id,
+        operation=lambda: _guarded_reference(
+            store, [row.id for row in games], correction_watermark, dossier_reference
+        ),
     )
 
 
@@ -317,6 +328,69 @@ def _observation(value: Mapping[str, Any], context: RoundContext) -> AnalysisObs
         attributes=dict(value.get("attributes", {})),
         reviewed=bool(value.get("reviewed")),
     )
+
+
+def _apply_vision_corrections(
+    observations: tuple[AnalysisObservation, ...], corrections: list[GroundTruthCorrection]
+) -> tuple[AnalysisObservation, ...]:
+    rows = []
+    for observation in observations:
+        attributes = dict(observation.attributes)
+        observation_id = attributes.get("stored_observation_id")
+        detection_ids = attributes.get("supporting_detection_row_ids", [])
+        observation_edit = (
+            effective_replacement(
+                corrections, target_type="observations", target_id=observation_id
+            )
+            if isinstance(observation_id, int)
+            else {}
+        )
+        detection_edits = [
+            effective_replacement(corrections, target_type="detections", target_id=value)
+            for value in detection_ids
+            if isinstance(value, int)
+        ]
+        if observation_edit.get("decision") == "reject" or any(
+            value.get("decision") == "reject" for value in detection_edits
+        ):
+            continue
+        changes: dict[str, Any] = {
+            "reviewed": observation_edit.get("decision") in {"accept", "edit"}
+            or observation.reviewed
+        }
+        for edit in (*detection_edits, observation_edit):
+            payload = edit.get("value_json", edit.get("output_json"))
+            if edit.get("decision") != "edit" or not isinstance(payload, Mapping):
+                continue
+            raw_value = payload.get("value", payload)
+            changes["value"] = json.dumps(raw_value, sort_keys=True)
+            kind = edit.get("kind", payload.get("kind"))
+            changes["kind"] = {
+                "kill": "combat",
+                "trade": "combat",
+                "ability_use": "utility",
+            }.get(kind, kind or observation.kind)
+            attributes["corrected_vision_fact"] = dict(edit)
+        rows.append(replace(observation, attributes=attributes, **changes))
+    return tuple(rows)
+
+
+def _guarded_reference(
+    store: WayfinderStore,
+    map_game_ids: list[int],
+    expected_correction_id: int,
+    reference: ArtifactReference,
+) -> ArtifactReference:
+    with store.session() as session:
+        current = session.scalar(
+            select(GroundTruthCorrection.id)
+            .where(GroundTruthCorrection.map_game_id.in_(map_game_ids))
+            .order_by(GroundTruthCorrection.id.desc())
+            .limit(1)
+        )
+    if (current or 0) != expected_correction_id:
+        raise RuntimeError("correction changed while recomputation was running")
+    return reference
 
 
 def _observation_is_live(

@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import uuid
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
@@ -20,8 +20,11 @@ from wayfinder.analysis import (
 from wayfinder.artifacts import ArtifactReference, ArtifactStore, file_sha256
 from wayfinder.domain import (
     Artifact,
+    Detection,
     GroundTruthCorrection,
     MapGame,
+    Observation,
+    RawSample,
     Round,
     Segment,
     Series,
@@ -38,6 +41,17 @@ from wayfinder.extraction.broadcast_signals import (
 from wayfinder.extraction.clips import ClipSpec, evidence_clip, regenerate_clip
 from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.decode import probe_duration_ms
+from wayfinder.extraction.observations import ExtractedObservation
+from wayfinder.extraction.vision import (
+    VisionExtractionResult,
+    analysis_value,
+    detected_fact_dict,
+    evidence_payload,
+    extract_candidate as extract_vision_candidate,
+    jsonable,
+    stable_digest,
+    validate_provenance,
+)
 from wayfinder.game_state import reconstruct_game_state
 from wayfinder.ingest import Ingestor
 from wayfinder.jobs import JobRunner
@@ -73,7 +87,6 @@ _EVIDENCE_MEDIA_TYPES = {
     "video/x-matroska",
 }
 
-
 class LocalWorkflowService:
     """Local workflow API over the existing durable Wayfinder services."""
 
@@ -82,6 +95,7 @@ class LocalWorkflowService:
         store: WayfinderStore,
         artifacts: ArtifactStore,
         recorded_context: RecordedContext | None = None,
+        vision_adapters: Mapping[str, Any] | None = None,
     ):
         self.store = store
         self.artifacts = artifacts
@@ -91,6 +105,7 @@ class LocalWorkflowService:
         self.recorded_context = recorded_context or default_recorded_context(
             Path(__file__).resolve().parents[1]
         )
+        self.vision_adapters = dict(vision_adapters or {})
 
     def meta_windows(self) -> list[dict[str, Any]]:
         return self.recorded_context.choices()
@@ -525,6 +540,250 @@ class LocalWorkflowService:
         )
         return review.correction_dict(correction)
 
+    def persist_vision_result(
+        self, map_game_id: int, result: VisionExtractionResult
+    ) -> dict[str, Any]:
+        """Persist one versioned visual result through the existing fact store."""
+
+        provenance = validate_provenance(result.provenance)
+        with self.store.session() as session:
+            game = session.get(MapGame, map_game_id)
+            if game is None:
+                raise ValueError(f"map game {map_game_id} does not exist")
+            source_sha256 = game.series.segment.source.content_sha256
+        if source_sha256 != provenance["source_sha256"]:
+            raise ContractError("vision provenance does not match the Map Game source")
+        if any(row.source_id != source_sha256 for row in result.facts):
+            raise ContractError("vision fact source does not match the Map Game source")
+        if any(
+            row.source_id != source_sha256 or row.map_game_id != str(map_game_id)
+            for row in result.observations
+        ):
+            raise ContractError("vision observation ownership does not match the Map Game")
+
+        fact_payload = [detected_fact_dict(row) for row in result.facts]
+        observation_payload = [row.to_dict() for row in result.observations]
+        detection_input = {
+            **provenance,
+            "map_game_id": map_game_id,
+                "result_hash": stable_digest(
+                {"facts": fact_payload, "coverage": list(result.coverage)}
+            ),
+        }
+
+        def persist_detections() -> ArtifactReference:
+            self._persist_vision_detections(map_game_id, result, detection_input)
+            return self.artifacts.put_bytes(
+                json.dumps(
+                    {"facts": fact_payload, "coverage": list(result.coverage)},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                ).encode(),
+                "application/vnd.wayfinder.vision-detections+json",
+            )
+
+        detection_stage = self.runner.run_stage(
+            job_key=f"map-game:{map_game_id}",
+            stage_key="vision_detections",
+            idempotency_key=(
+                f"vision-detections:{source_sha256}:{map_game_id}:"
+                f"{stable_digest(detection_input)}"
+            ),
+            map_game_id=map_game_id,
+            input_json=detection_input,
+            operation=persist_detections,
+        )
+        observation_input = {
+            **provenance,
+            "map_game_id": map_game_id,
+            "vision_detections_artifact_sha256": detection_stage.artifact.sha256,
+            "result_hash": stable_digest(observation_payload),
+        }
+
+        def persist_observations() -> ArtifactReference:
+            self._persist_vision_observations(map_game_id, result.observations)
+            return self.artifacts.put_bytes(
+                json.dumps(
+                    observation_payload, sort_keys=True, separators=(",", ":")
+                ).encode(),
+                "application/vnd.wayfinder.vision-observations+json",
+            )
+
+        observation_stage = self.runner.run_stage(
+            job_key=f"map-game:{map_game_id}",
+            stage_key="vision_observations",
+            idempotency_key=(
+                f"vision-observations:{source_sha256}:{map_game_id}:"
+                f"{stable_digest(observation_input)}"
+            ),
+            map_game_id=map_game_id,
+            input_json=observation_input,
+            operation=persist_observations,
+        )
+        return {
+            "vision_detections_artifact_id": detection_stage.artifact.id,
+            "vision_observations_artifact_id": observation_stage.artifact.id,
+            "fact_count": len(result.facts),
+            "observation_count": len(result.observations),
+            "coverage_count": len(result.coverage),
+        }
+
+    def _persist_vision_detections(
+        self,
+        map_game_id: int,
+        result: VisionExtractionResult,
+        provenance: Mapping[str, Any],
+    ) -> None:
+        coverage_by_sample = {
+            (row.get("timestamp_ms"), row.get("lane")): dict(row)
+            for row in result.coverage
+        }
+        with self.store.session() as session:
+            intervals = list(
+                session.scalars(
+                    select(StateInterval)
+                    .join(Round, StateInterval.round_id == Round.id)
+                    .where(Round.map_game_id == map_game_id)
+                    .order_by(StateInterval.start_ms)
+                )
+            )
+            existing = {
+                row.output_json.get("fact_id"): row
+                for row in session.scalars(
+                    select(Detection)
+                    .join(RawSample, Detection.raw_sample_id == RawSample.id)
+                    .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
+                    .join(Round, StateInterval.round_id == Round.id)
+                    .where(Round.map_game_id == map_game_id)
+                )
+            }
+            samples: dict[tuple[int, str], RawSample] = {}
+            existing_sample_keys = {
+                row.payload_json.get("sample_key")
+                for row in session.scalars(
+                    select(RawSample)
+                    .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
+                    .join(Round, StateInterval.round_id == Round.id)
+                    .where(Round.map_game_id == map_game_id)
+                )
+            }
+            for fact in result.facts:
+                if fact.detection_id in existing:
+                    continue
+                interval = _fact_interval(intervals, fact.timestamp_ms, fact.end_ms)
+                if interval is None:
+                    raise ContractError("vision fact has no canonical live Round owner")
+                sample_key = (fact.timestamp_ms, fact.channel)
+                sample = samples.get(sample_key)
+                if sample is None:
+                    coverage = coverage_by_sample.get(sample_key, {})
+                    sample = RawSample(
+                        state_interval=interval,
+                        timestamp_ms=fact.timestamp_ms,
+                        payload_json={
+                            "sample_key": stable_digest(
+                                [map_game_id, fact.timestamp_ms, fact.channel, provenance]
+                            ),
+                            "coverage": fact.coverage.value,
+                            "lane": fact.channel,
+                            "end_ms": fact.end_ms or fact.timestamp_ms + 1,
+                            "evidence": list(fact.evidence),
+                            **evidence_payload(fact.evidence),
+                            **coverage,
+                            "provenance": dict(provenance),
+                        },
+                    )
+                    session.add(sample)
+                    samples[sample_key] = sample
+                session.add(
+                    Detection(
+                        raw_sample=sample,
+                        detector_key=fact.detector.key,
+                        label=fact.kind.value,
+                        output_json=detected_fact_dict(fact),
+                        detector_confidence=fact.confidence,
+                    )
+                )
+            for row in result.coverage:
+                timestamp_ms = row.get("timestamp_ms")
+                lane = row.get("lane")
+                if (
+                    not isinstance(timestamp_ms, int)
+                    or isinstance(timestamp_ms, bool)
+                    or not isinstance(lane, str)
+                    or (timestamp_ms, lane) in samples
+                ):
+                    continue
+                end_ms = row.get("end_ms", timestamp_ms + 1)
+                interval = _fact_interval(
+                    intervals, timestamp_ms, end_ms if isinstance(end_ms, int) else None
+                )
+                if interval is None:
+                    continue
+                sample_digest = stable_digest(
+                    [map_game_id, timestamp_ms, lane, provenance]
+                )
+                if sample_digest in existing_sample_keys:
+                    continue
+                session.add(
+                    RawSample(
+                        state_interval=interval,
+                        timestamp_ms=timestamp_ms,
+                        payload_json={
+                            "sample_key": sample_digest,
+                            "type": "vision_coverage",
+                            **dict(row),
+                            "provenance": dict(provenance),
+                        },
+                    )
+                )
+
+    def _persist_vision_observations(
+        self, map_game_id: int, observations: tuple[ExtractedObservation, ...]
+    ) -> None:
+        with self.store.session() as session:
+            detections = list(
+                session.scalars(
+                    select(Detection)
+                    .join(RawSample, Detection.raw_sample_id == RawSample.id)
+                    .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
+                    .join(Round, StateInterval.round_id == Round.id)
+                    .where(Round.map_game_id == map_game_id)
+                )
+            )
+            by_fact_id = {
+                row.output_json.get("fact_id"): row
+                for row in detections
+                if row.output_json.get("fact_id")
+            }
+            existing_ids = {
+                row.value_json.get("extracted_observation_id")
+                for detection in detections
+                for row in detection.observations
+            }
+            for extracted in observations:
+                if extracted.id in existing_ids:
+                    continue
+                supports = [
+                    by_fact_id[value]
+                    for value in extracted.supporting_detection_ids
+                    if value in by_fact_id
+                ]
+                if not supports:
+                    raise ContractError("vision observation has no persisted detector support")
+                value = extracted.to_dict()
+                value["extracted_observation_id"] = extracted.id
+                value["supporting_detection_row_ids"] = [row.id for row in supports]
+                session.add(
+                    Observation(
+                        detection=supports[0],
+                        kind=extracted.kind.value,
+                        value_json=value,
+                        source_timestamp_ms=extracted.start_ms,
+                        reviewed=False,
+                    )
+                )
+
     def _analyze_source(
         self,
         *,
@@ -773,6 +1032,21 @@ class LocalWorkflowService:
             if reviewed_override is not None
             else None,
         )
+        vision_observations = []
+        for candidate in index_result.index.selected_map_games:
+            _, state, game_id = candidate_states[candidate.deep_queue_key]
+            vision_observations.extend(
+                self._extract_candidate_vision(
+                    candidate=candidate,
+                    game_state=state,
+                    game_id=game_id,
+                    contexts=contexts,
+                    source_path=source_path,
+                    source_sha256=source_sha256,
+                    target_team=target_team,
+                    meta_window_id=meta_window_id,
+                )
+            )
         game_state_artifact_ids = []
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
@@ -782,16 +1056,14 @@ class LocalWorkflowService:
                 if row.stage_key == "canonical_game_state" and not row.stale
             )
             game_state_artifact_ids.append(canonical.output_artifact_id)
-        observations = (
-            reviewed_observations(
+        observations = tuple(vision_observations)
+        if reviewed_override is not None:
+            observations += reviewed_observations(
                 prepared_observations,
                 contexts,
                 source_sha256=source_sha256,
                 evidence_by_id=observation_evidence,
             )
-            if reviewed_override is not None
-            else ()
-        )
         tactical_rounds = []
         for key, context in contexts.items():
             start_ms, end_ms = round_bounds[key]
@@ -844,6 +1116,122 @@ class LocalWorkflowService:
             "observations": [row.to_dict() for row in observations],
             "veto": manifest.get("veto"),
         }
+
+    def _extract_candidate_vision(
+        self,
+        *,
+        candidate: Any,
+        game_state: MapGameState,
+        game_id: int,
+        contexts: Mapping[tuple[str, int, int], RoundContext],
+        source_path: Path,
+        source_sha256: str,
+        target_team: str,
+        meta_window_id: str,
+    ) -> tuple[AnalysisObservation, ...]:
+        result = extract_vision_candidate(
+            source_path=source_path,
+            source_sha256=source_sha256,
+            candidate=candidate,
+            game_state=game_state,
+            game_id=game_id,
+            target_team=target_team,
+            meta_window_id=meta_window_id,
+            recorded_context=self.recorded_context,
+            adapters=self.vision_adapters,
+        )
+
+        clip_by_observation: dict[str, str] = {}
+        clip_by_detection: dict[str, str] = {}
+        for observation in result.observations:
+            clip = self._materialize_evidence_clip(observation.clip, source_path)
+            clip_by_observation[observation.id] = clip.sha256
+            for detection_id in observation.supporting_detection_ids:
+                clip_by_detection[detection_id] = clip.sha256
+        if clip_by_detection:
+            result = replace(
+                result,
+                facts=tuple(
+                    replace(
+                        fact,
+                        evidence=tuple(
+                            dict.fromkeys(
+                                (*fact.evidence, f"clip-sha256:{clip_by_detection[fact.detection_id]}")
+                            )
+                        ),
+                    )
+                    if fact.detection_id in clip_by_detection
+                    else fact
+                    for fact in result.facts
+                ),
+            )
+        self.persist_vision_result(game_id, result)
+        return self._vision_analysis_observations(
+            game_id, result.observations, contexts, clip_by_observation
+        )
+
+    def _vision_analysis_observations(
+        self,
+        game_id: int,
+        extracted: tuple[ExtractedObservation, ...],
+        contexts: Mapping[tuple[str, int, int], RoundContext],
+        clips: Mapping[str, str],
+    ) -> tuple[AnalysisObservation, ...]:
+        with self.store.session() as session:
+            stored = {
+                row.value_json.get("extracted_observation_id"): row
+                for row in session.scalars(
+                    select(Observation)
+                    .join(Detection, Observation.detection_id == Detection.id)
+                    .join(RawSample, Detection.raw_sample_id == RawSample.id)
+                    .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
+                    .join(Round, StateInterval.round_id == Round.id)
+                    .where(Round.map_game_id == game_id)
+                )
+            }
+        rows = []
+        for observation in extracted:
+            context = next(
+                (
+                    value
+                    for value in contexts.values()
+                    if value.map_game_id == str(game_id)
+                    and value.round_number == observation.round_number
+                ),
+                None,
+            )
+            stored_row = stored.get(observation.id)
+            values = analysis_value(observation)
+            clip = clips.get(observation.id)
+            if context is None or stored_row is None or values is None or clip is None:
+                continue
+            kind, value, team_role, player, location = values
+            rows.append(
+                AnalysisObservation(
+                    id=observation.id,
+                    context=context,
+                    timestamp_ms=observation.start_ms,
+                    kind=kind,
+                    value=value,
+                    evidence_ids=(clip,),
+                    location=location,
+                    player=player,
+                    team_role=team_role,
+                    attributes={
+                        "vision_kind": observation.kind.value,
+                        "vision_value": jsonable(asdict(observation.value)),
+                        "stored_observation_id": stored_row.id,
+                        "supporting_detection_row_ids": list(
+                            stored_row.value_json.get("supporting_detection_row_ids", [])
+                        ),
+                        "detector_versions": list(observation.detector_versions),
+                        "detector_confidence": observation.detector_confidence,
+                        "conflicts": list(observation.conflicts),
+                    },
+                    reviewed=False,
+                )
+            )
+        return tuple(rows)
 
     def _persist_game_state(
         self,
@@ -1567,6 +1955,22 @@ class LocalWorkflowService:
 
 def _digest(value: str) -> str:
     return hashlib.sha256(value.encode()).hexdigest()
+
+
+def _fact_interval(
+    intervals: Iterable[StateInterval], timestamp_ms: int, end_ms: int | None
+) -> StateInterval | None:
+    stop = end_ms or timestamp_ms + 1
+    return next(
+        (
+            interval
+            for interval in intervals
+            if interval.broadcast_state == BroadcastState.LIVE_OBSERVER_FEED.value
+            and interval.start_ms <= timestamp_ms
+            and stop <= interval.end_ms
+        ),
+        None,
+    )
 
 
 def _actionable_round_ambiguity(value: Mapping[str, Any], round_id: int) -> dict[str, Any]:
