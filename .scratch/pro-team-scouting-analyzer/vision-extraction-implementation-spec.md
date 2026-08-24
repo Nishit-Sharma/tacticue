@@ -22,6 +22,12 @@ unknown when the broadcast does not support a claim.
 - Economy, damage, commentary-derived facts, and inferred intent are excluded.
 - Raw VODs and large checkpoints stay outside Git. Contracts, manifests, hashes,
   annotations, compact approved crops, and generated fixtures may be committed.
+- Missing icon/template candidates may be acquired selectively from Riot's
+  patch-pinned Public Content Catalog; attributed wiki assets are a fallback.
+  Every downloaded asset records its source URL, retrieval date, SHA-256,
+  license/provenance, patch/catalog version, and broadcast-crop calibration
+  status. Game or wiki icons are never reviewed broadcast-state truth by
+  themselves.
 
 ## Public seams
 
@@ -200,8 +206,9 @@ itself.
      selectively recompute corrected Map Games, and provide clip/crop review.
 6. **VEX-006 - Real-VOD, quality, and M5 release gates** (depends on VEX-005)
    - Exercise the full five-minute path, run broader held-out gates when media is
-     available, record warm/cold M5 behavior, and surface explicit unavailable
-     gates without fabricating success.
+     available, selectively acquire and calibrate missing permitted template
+     assets, record warm/cold M5 behavior, and surface explicit unavailable gates
+     without fabricating success.
 
 ## Done
 
