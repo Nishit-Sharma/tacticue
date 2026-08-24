@@ -21,6 +21,7 @@ from .tactics import (
     derive_round_tactics,
     derive_tactical_claims,
     pressure_observations,
+    tactical_observations,
 )
 
 __all__ = [
@@ -42,6 +43,7 @@ __all__ = [
     "exact_meta_rows",
     "partition_observations",
     "pressure_observations",
+    "tactical_observations",
     "rank_counterplay",
     "useful_scopes",
 ]

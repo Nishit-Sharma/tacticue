@@ -71,6 +71,95 @@ class KillfeedVisionTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, {"pytesseract": adapter}):
             self.assertEqual(_tesseract_ocr(np.zeros((36, 230, 3)), "killer"), OCRRead("Alfajer", 0.44))
 
+    def test_default_ocr_preserves_uppercase_roster_names(self):
+        adapter = SimpleNamespace(
+            Output=SimpleNamespace(DICT="dict"),
+            image_to_data=lambda *_args, **_kwargs: {
+                "text": ("MKOI", "MONSTEERR"),
+                "conf": (91, 87),
+            },
+        )
+        with mock.patch.dict(sys.modules, {"pytesseract": adapter}):
+            self.assertEqual(
+                _tesseract_ocr(np.zeros((36, 230, 3)), "victim"),
+                OCRRead("MONSTEERR", 0.87),
+            )
+
+    def test_reader_localizes_complete_team_color_bands_before_ocr(self):
+        pixels = np.zeros((60, 120, 3), dtype=np.uint8)
+        killfeed = pixels[:, 60:]
+        for start, end in ((8, 26), (31, 51)):
+            killfeed[start:end, :30] = (80, 80, 210)
+            killfeed[start:end, 30:] = (160, 180, 100)
+        frame = Frame("source", 1_000, 10, 120, 60, pixels)
+        reads = iter(("Alpha", "Charlie", "Bravo", "Delta"))
+
+        def complete_band(row):
+            active_rows = np.any(row != 0, axis=(1, 2)).sum()
+            return 1.0 if active_rows >= 18 else 0.0
+
+        reader = KillfeedReader(
+            ocr=lambda _pixels, _field: OCRRead(next(reads), 0.99),
+            row_presence=complete_band,
+            row_count=3,
+        )
+
+        sample = reader.read(frame, _layout(), ROSTER, round_id="round-1")
+
+        self.assertEqual(
+            [(row.killer.player, row.victim.player) for row in sample.rows],
+            [("Alpha", "Charlie"), ("Bravo", "Delta")],
+        )
+
+    def test_reader_reuses_successful_rows_until_the_ocr_refresh(self):
+        pixels = np.zeros((60, 120, 3), dtype=np.uint8)
+        pixels[8:26, 60:90] = (80, 80, 210)
+        pixels[8:26, 90:] = (160, 180, 100)
+        calls = []
+
+        def ocr(_pixels, field):
+            calls.append(field)
+            return OCRRead("Alpha" if field == "killer" else "Charlie", 0.99)
+
+        reader = KillfeedReader(ocr=ocr, row_count=3, ocr_refresh_ms=500)
+        frame = Frame("source", 1_000, 10, 120, 60, pixels)
+
+        first = reader.read(frame, _layout(), ROSTER, round_id="round-1")
+        cached = reader.read(
+            replace(frame, timestamp_ms=1_100), _layout(), ROSTER, round_id="round-1"
+        )
+        refreshed = reader.read(
+            replace(frame, timestamp_ms=1_500), _layout(), ROSTER, round_id="round-1"
+        )
+
+        self.assertTrue(first.rows and cached.rows and refreshed.rows)
+        self.assertEqual(calls, ["killer", "victim", "killer", "victim"])
+
+    def test_reader_refreshes_ocr_when_row_content_changes_inside_the_same_bounds(self):
+        pixels = np.zeros((60, 120, 3), dtype=np.uint8)
+        pixels[8:26, 60:90] = (80, 80, 210)
+        pixels[8:26, 90:] = (160, 180, 100)
+        reads = iter(("Alpha", "Charlie", "Bravo", "Delta"))
+        reader = KillfeedReader(
+            ocr=lambda _pixels, _field: OCRRead(next(reads), 0.99),
+            row_count=3,
+            ocr_refresh_ms=500,
+        )
+        frame = Frame("source", 1_000, 10, 120, 60, pixels)
+        changed_pixels = pixels.copy()
+        changed_pixels[10:20, 66:78] = 255
+
+        first = reader.read(frame, _layout(), ROSTER, round_id="round-1")
+        changed = reader.read(
+            replace(frame, timestamp_ms=1_100, pixels=changed_pixels),
+            _layout(),
+            ROSTER,
+            round_id="round-1",
+        )
+
+        self.assertEqual(first.rows[0].key, ("alpha", "charlie"))
+        self.assertEqual(changed.rows[0].key, ("bravo", "delta"))
+
     def test_reader_binds_unique_roster_names_and_only_explicit_icons(self):
         def ocr(_pixels, field):
             return OCRRead("Alpha" if field == "killer" else "Charlie", 0.99)
@@ -128,6 +217,38 @@ class KillfeedVisionTests(unittest.TestCase):
         self.assertEqual(result.coverage, CoverageState.UNKNOWN_LAYOUT)
         self.assertFalse(result.rows)
 
+    def test_reader_retries_calibrated_name_crops_after_broad_ocr_abstains(self):
+        killer_reads = iter(
+            (OCRRead("noise", 0.90), OCRRead("Alpha", 0.90), OCRRead("Alpha", 0.85))
+        )
+        reader = KillfeedReader(
+            ocr=lambda _pixels, field: (
+                next(killer_reads) if field == "killer" else OCRRead("Charlie", 0.90)
+            ),
+            row_presence=lambda _pixels: 1.0,
+            row_count=1,
+        )
+
+        sample = reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1")
+
+        self.assertEqual([row.key for row in sample.rows], [("alpha", "charlie")])
+
+    def test_reader_abstains_when_calibrated_name_crops_disagree(self):
+        killer_reads = iter(
+            (OCRRead("noise", 0.90), OCRRead("Alpha", 0.90), OCRRead("Bravo", 0.90))
+        )
+        reader = KillfeedReader(
+            ocr=lambda _pixels, field: (
+                next(killer_reads) if field == "killer" else OCRRead("Charlie", 0.90)
+            ),
+            row_presence=lambda _pixels: 1.0,
+            row_count=1,
+        )
+
+        self.assertFalse(
+            reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1").rows
+        )
+
     def test_icon_jitter_does_not_duplicate_one_persistent_row(self):
         reads = iter(
             (
@@ -149,7 +270,7 @@ class KillfeedVisionTests(unittest.TestCase):
         tracker.observe(first)
         tracker.observe(second)
         self.assertEqual(tracker.observe(replace(second, timestamp_ms=1_200, rows=())), ())
-        facts = tracker.observe(replace(second, timestamp_ms=5_101, rows=()))
+        facts = tracker.observe(replace(second, timestamp_ms=6_101, rows=()))
         self.assertEqual(len(facts), 1)
         self.assertTrue(facts[0].value.headshot)
 
@@ -169,7 +290,7 @@ class KillfeedVisionTests(unittest.TestCase):
         self.assertEqual(tracker.observe(first), ())
         self.assertEqual(tracker.observe(second), ())
         self.assertEqual(tracker.observe(gone), ())
-        facts = tracker.observe(replace(gone, timestamp_ms=5_101))
+        facts = tracker.observe(replace(gone, timestamp_ms=6_101))
 
         self.assertEqual(len(facts), 1)
         fact = facts[0]
@@ -179,14 +300,81 @@ class KillfeedVisionTests(unittest.TestCase):
             (fact.value.first_seen_ms, fact.value.last_visible_ms), (1_000, 1_100)
         )
 
-        later = replace(first, timestamp_ms=6_000)
+        later = replace(first, timestamp_ms=7_000)
         tracker.observe(later)
-        replay = replace(later, timestamp_ms=6_150, coverage=CoverageState.REPLAY, rows=())
+        replay = replace(later, timestamp_ms=7_150, coverage=CoverageState.REPLAY, rows=())
         self.assertEqual(len(tracker.observe(replay)), 1)
-        resumed = replace(later, timestamp_ms=6_200)
+        resumed = replace(later, timestamp_ms=7_200)
         self.assertEqual(tracker.observe(resumed), ())
-        self.assertEqual(tracker.observe(replace(resumed, timestamp_ms=6_300, rows=())), ())
+        self.assertEqual(tracker.observe(replace(resumed, timestamp_ms=7_300, rows=())), ())
         self.assertEqual(tracker.flush(), ())
+
+    def test_tracker_keeps_one_row_across_a_short_ocr_outage(self):
+        reader = KillfeedReader(
+            ocr=lambda _pixels, field: OCRRead(
+                "Alpha" if field == "killer" else "Charlie", 0.99
+            ),
+            row_presence=lambda _pixels: 1.0,
+            row_count=1,
+        )
+        tracker = KillfeedTracker()
+        first = reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1")
+        missing = replace(first, timestamp_ms=5_101, rows=())
+        resumed = replace(first, timestamp_ms=5_200)
+
+        tracker.observe(first)
+        self.assertEqual(tracker.observe(missing), ())
+        self.assertEqual(tracker.observe(resumed), ())
+        facts = tracker.flush()
+
+        self.assertEqual(len(facts), 1)
+        self.assertEqual((facts[0].timestamp_ms, facts[0].end_ms), (1_000, 5_201))
+
+    def test_tracker_starts_a_new_fact_when_the_same_pair_returns_after_a_long_gap(self):
+        reader = KillfeedReader(
+            ocr=lambda _pixels, field: OCRRead(
+                "Alpha" if field == "killer" else "Charlie", 0.99
+            ),
+            row_presence=lambda _pixels: 1.0,
+            row_count=1,
+        )
+        tracker = KillfeedTracker()
+        first = reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1")
+        repeated = replace(first, timestamp_ms=6_001)
+
+        emitted = tracker.observe(first) + tracker.observe(repeated)
+        facts = emitted + tracker.flush()
+
+        self.assertEqual([row.timestamp_ms for row in facts], [1_000, 6_001])
+
+    def test_tracker_extends_active_rows_but_blocks_new_rows_after_outcome(self):
+        reader = KillfeedReader(
+            ocr=lambda _pixels, field: OCRRead(
+                "Alpha" if field == "killer" else "Charlie", 0.99
+            ),
+            row_presence=lambda _pixels: 1.0,
+            row_count=1,
+        )
+        later_reader = KillfeedReader(
+            ocr=lambda _pixels, field: OCRRead(
+                "Bravo" if field == "killer" else "Delta", 0.99
+            ),
+            row_presence=lambda _pixels: 1.0,
+            row_count=1,
+        )
+        tracker = KillfeedTracker()
+        first = reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1")
+        later = later_reader.read(
+            _frame(1_100), _layout(), ROSTER, round_id="round-1"
+        )
+
+        tracker.observe(first)
+        tracker.observe(
+            replace(later, rows=(*first.rows, *later.rows)), allow_new_rows=False
+        )
+        facts = tracker.flush()
+
+        self.assertEqual([(row.value.killer, row.value.victim) for row in facts], [("Alpha", "Charlie")])
 
     def test_round_scoped_trade_keeps_versioned_rule(self):
         tracker = KillfeedTracker(max_gap_ms=0)

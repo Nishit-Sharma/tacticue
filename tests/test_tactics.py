@@ -1,10 +1,32 @@
 import unittest
 
 from wayfinder.analysis.aggregate import AnalysisObservation, RoundContext
-from wayfinder.analysis.tactics import derive_round_tactics
+from wayfinder.analysis.tactics import derive_round_tactics, tactical_observations
 
 
 class TacticalInterpretationTests(unittest.TestCase):
+    def test_resolution_evidence_is_not_projected_into_tactical_time(self):
+        context = RoundContext(
+            "patch-a&stage-1",
+            "map-1",
+            1,
+            100,
+            "Ascent",
+            "Fnatic",
+            "GiantX",
+            "attack",
+        )
+        before = AnalysisObservation(
+            "before", context, 999, "combat", "a->b", ("evidence-before",)
+        )
+        resolution = AnalysisObservation(
+            "resolution", context, 1_000, "combat", "b->a", ("evidence-resolution",)
+        )
+
+        self.assertEqual(
+            tactical_observations((before, resolution), end_ms=1_000), (before,)
+        )
+
     def test_stages_reaction_and_pivot_are_derived_from_observed_sequence(self):
         context = RoundContext(
             "patch-a&stage-1",

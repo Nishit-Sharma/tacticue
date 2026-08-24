@@ -1153,7 +1153,7 @@ def _load_review_decision(
             "reason",
             "author",
         }
-        or value.get("schema_version") != "1.0"
+        or value.get("schema_version") != "1.1"
         or value.get("review_status") != "human_reviewed"
         or value.get("source_sha256") != source_sha256
         or companion is None
@@ -1162,24 +1162,37 @@ def _load_review_decision(
         or not isinstance(value.get("map_game_ordinal"), int)
         or value["map_game_ordinal"] < 1
         or not isinstance(value.get("review_item"), Mapping)
-        or set(value["review_item"]) != {"kind", "code", "start_ms"}
+        or set(value["review_item"]) != {"kind", "code", "round_number", "value"}
         or not isinstance(value.get("replacement"), Mapping)
         or not value["replacement"]
         or any(not isinstance(value.get(name), str) or not value[name].strip() for name in ("reason", "author"))
     ):
         raise ValueError("review decision is not human-reviewed and source/companion bound")
     selector = value["review_item"]
+    expected_value = selector.get("value")
     if (
         any(not isinstance(selector.get(name), str) or not selector[name].strip() for name in ("kind", "code"))
-        or isinstance(selector.get("start_ms"), bool)
-        or not isinstance(selector.get("start_ms"), int)
-        or selector["start_ms"] < 0
+        or isinstance(selector.get("round_number"), bool)
+        or not isinstance(selector.get("round_number"), int)
+        or selector["round_number"] < 1
+        or not isinstance(expected_value, Mapping)
+        or not expected_value
+        or any(
+            not isinstance(name, str)
+            or not name.strip()
+            or isinstance(item, str) and not item.strip()
+            or not isinstance(item, (str, int, float, bool))
+            for name, item in expected_value.items()
+        )
     ):
         raise ValueError("review decision item selector is invalid")
     return value
 
 
 def _apply_real_vod_review_decision(service, game_ids, decision):
+    from sqlalchemy import select
+
+    from wayfinder.domain import Round
     from wayfinder.review import ReviewService
 
     ordinal = decision["map_game_ordinal"]
@@ -1187,13 +1200,27 @@ def _apply_real_vod_review_decision(service, game_ids, decision):
         raise ValueError("review decision does not target an actual Map Game")
     game_id = game_ids[ordinal - 1]
     selector = decision["review_item"]
-    items = [
-        item
-        for item in ReviewService(service.store).review_items(map_game_id=game_id)
-        if item.kind == selector["kind"]
-        and item.code == selector["code"]
-        and item.start_ms == selector["start_ms"]
-    ]
+    with service.store.session() as session:
+        round_numbers = dict(
+            session.execute(
+                select(Round.id, Round.number).where(Round.map_game_id == game_id)
+            ).all()
+        )
+    items = []
+    for item in ReviewService(service.store).review_items(map_game_id=game_id):
+        if (
+            item.kind != selector["kind"]
+            or item.code != selector["code"]
+            or round_numbers.get(item.round_id) != selector["round_number"]
+        ):
+            continue
+        matching_facts = [
+            fact
+            for fact in item.competing_facts
+            if _matches_decision_value(fact, selector["value"])
+        ]
+        if len(matching_facts) == 1:
+            items.append(item)
     if len(items) != 1 or items[0].correction_kind is None or items[0].target_id is None:
         raise ValueError("review decision does not target one actual vision review item")
     item = items[0]
@@ -1212,6 +1239,20 @@ def _apply_real_vod_review_decision(service, game_ids, decision):
         "review_item_key": item.key,
         "correction_id": correction["id"],
     }
+
+
+def _matches_decision_value(fact, expected):
+    original = fact.get("original") if isinstance(fact, Mapping) else None
+    output = original.get("output_json") if isinstance(original, Mapping) else None
+    actual = output.get("value") if isinstance(output, Mapping) else None
+    if not isinstance(actual, Mapping):
+        return False
+    return all(
+        actual.get(name).casefold() == value.casefold()
+        if isinstance(actual.get(name), str) and isinstance(value, str)
+        else actual.get(name) == value
+        for name, value in expected.items()
+    )
 
 
 def _load_report(path: Path) -> VisionEvaluationReport:

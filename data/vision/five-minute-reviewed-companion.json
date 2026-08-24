@@ -2,7 +2,7 @@
   "contract_version": "1.0",
   "review_status": "reviewed",
   "reviewer": "Nishit-Sharma",
-  "reviewed_at": "2026-08-24T04:41:19-04:00",
+  "reviewed_at": "2026-08-24T16:36:44-04:00",
   "source_sha256": "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64",
   "end_ms": 312020,
   "observation_sampling_interval_ms": 100,
@@ -298,6 +298,20 @@
       "reviewed": true
     },
     {
+      "id": "kill-r1-alfajer-flyuh",
+      "series_key": "vct-emea-2025-stage2-koi-fnatic",
+      "ordinal": 1,
+      "round_number": 1,
+      "timestamp_ms": 41100,
+      "kind": "kill",
+      "value": "Alfajer>flyuh",
+      "player": "Alfajer",
+      "team_role": "target_team",
+      "attributes": {"killer": "Alfajer", "killer_role": "target_team", "victim": "flyuh", "victim_role": "opponent"},
+      "evidence_ids": ["human-certified:additional-candidate-review", "decoded-frame:first-full@41100"],
+      "reviewed": true
+    },
+    {
       "id": "kill-r1-alfajer-baddyg",
       "series_key": "vct-emea-2025-stage2-koi-fnatic",
       "ordinal": 1,
@@ -309,6 +323,34 @@
       "team_role": "target_team",
       "attributes": {"killer": "Alfajer", "killer_role": "target_team", "victim": "baddyG", "victim_role": "opponent"},
       "evidence_ids": ["human-certified:numbered-contact-sheet", "decoded-frame:first-full@45500"],
+      "reviewed": true
+    },
+    {
+      "id": "kill-r1-chronicle-monsteerr",
+      "series_key": "vct-emea-2025-stage2-koi-fnatic",
+      "ordinal": 1,
+      "round_number": 1,
+      "timestamp_ms": 63000,
+      "kind": "kill",
+      "value": "Chronicle>MONSTEERR",
+      "player": "Chronicle",
+      "team_role": "target_team",
+      "attributes": {"killer": "Chronicle", "killer_role": "target_team", "victim": "MONSTEERR", "victim_role": "opponent"},
+      "evidence_ids": ["human-certified:additional-candidate-review", "decoded-frame:first-full@63000"],
+      "reviewed": true
+    },
+    {
+      "id": "kill-r1-alfajer-natank",
+      "series_key": "vct-emea-2025-stage2-koi-fnatic",
+      "ordinal": 1,
+      "round_number": 1,
+      "timestamp_ms": 63100,
+      "kind": "kill",
+      "value": "Alfajer>nataNk",
+      "player": "Alfajer",
+      "team_role": "target_team",
+      "attributes": {"killer": "Alfajer", "killer_role": "target_team", "victim": "nataNk", "victim_role": "opponent"},
+      "evidence_ids": ["human-certified:additional-candidate-review", "decoded-frame:first-full@63100"],
       "reviewed": true
     },
     {
@@ -466,6 +508,20 @@
       "reviewed": true
     },
     {
+      "id": "kill-r3-boaster-baddyg",
+      "series_key": "vct-emea-2025-stage2-koi-fnatic",
+      "ordinal": 1,
+      "round_number": 3,
+      "timestamp_ms": 275700,
+      "kind": "kill",
+      "value": "Boaster>baddyG",
+      "player": "Boaster",
+      "team_role": "target_team",
+      "attributes": {"killer": "Boaster", "killer_role": "target_team", "victim": "baddyG", "victim_role": "opponent"},
+      "evidence_ids": ["human-certified:additional-candidate-review", "decoded-frame:first-full@275700"],
+      "reviewed": true
+    },
+    {
       "id": "kill-r3-natank-boaster",
       "series_key": "vct-emea-2025-stage2-koi-fnatic",
       "ordinal": 1,
@@ -478,13 +534,27 @@
       "attributes": {"killer": "nataNk", "killer_role": "opponent", "victim": "Boaster", "victim_role": "target_team"},
       "evidence_ids": ["human-certified:numbered-contact-sheet", "decoded-frame:first-full@286900"],
       "reviewed": true
+    },
+    {
+      "id": "kill-r3-kaajak-monsteerr",
+      "series_key": "vct-emea-2025-stage2-koi-fnatic",
+      "ordinal": 1,
+      "round_number": 3,
+      "timestamp_ms": 302100,
+      "kind": "kill",
+      "value": "kaajak>MONSTEERR",
+      "player": "kaajak",
+      "team_role": "target_team",
+      "attributes": {"killer": "kaajak", "killer_role": "target_team", "victim": "MONSTEERR", "victim_role": "opponent"},
+      "evidence_ids": ["human-certified:additional-candidate-review", "decoded-frame:first-full@302100"],
+      "reviewed": true
     }
   ],
   "unknowns": [
     "Human review defines Setup at the first visible live-observer millisecond when earlier Setup footage is unavailable or obscured by replay.",
     "The source ends after Round 3 and is intentionally a partial or truncated Map Game.",
     "Kill labels are user-certified; timestamps are the first fully readable decoded killfeed frame sampled at 100 ms.",
-    "Five additional live-feed kill candidates remain unreviewed: Round 1 Alfajer>flyuh, Chronicle>MONSTEERR, and Alfajer>nataNk; Round 3 Boaster>baddyG and kaajak>MONSTEERR.",
+    "The reviewed evaluation scope contains 19 user-certified live-feed kills after a complete live-interval rescan.",
     "Ability labels, objective templates, complete source kill truth, and held-out promotion evidence are not supplied by this companion."
   ]
 }

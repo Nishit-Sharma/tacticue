@@ -27,7 +27,14 @@ from .abilities import (
 from .broadcast_signals import BroadcastState
 from .contract import CONTRACT_VERSION, ContractError, CoverageState, Frame
 from .decode import DecodePlan, visit_selective
-from .killfeed import KILLFEED_RULE_VERSION, KillfeedReader, KillfeedSample, KillfeedTracker, RosterPlayer
+from .killfeed import (
+    KILLFEED_POST_OUTCOME_GRACE_MS,
+    KILLFEED_RULE_VERSION,
+    KillfeedReader,
+    KillfeedSample,
+    KillfeedTracker,
+    RosterPlayer,
+)
 from .layouts import LayoutRegistry, identify_layout, load_layout_registry
 from .objective import (
     OBJECTIVE_RULE_VERSION,
@@ -650,7 +657,16 @@ class VisionAccumulator:
             else KillfeedSample(frame.source_id, frame.timestamp_ms, round_id, CoverageState.UNREADABLE, layout.layout_id, layout.layout_version, ())
         )
         self._cover(frame, "killfeed", kill.coverage, "reviewed killfeed ROI sampled" if self.killfeed_reader else "roster OCR unavailable", layout)
-        self.facts.extend(self.killfeed.observe(kill))
+        self.facts.extend(
+            self.killfeed.observe(
+                kill,
+                allow_new_rows=(
+                    owner.resolution_ms is None
+                    or frame.timestamp_ms
+                    <= owner.resolution_ms + KILLFEED_POST_OUTCOME_GRACE_MS
+                ),
+            )
+        )
 
         objective = (
             self.objective_reader.read(frame, layout, self.roster, round_id=round_id)
@@ -758,7 +774,7 @@ def timestamps(game_state: MapGameState, maximum: int = 4_000) -> tuple[int, ...
         and max(interval.start_ms, broadcast.start_ms) < min(interval.end_ms, broadcast.end_ms)
     ]
     duration = sum(end - start for start, end in windows)
-    step = max(500, ((duration // maximum + 499) // 500) * 500) if duration else 500
+    step = max(100, ((duration // maximum + 99) // 100) * 100) if duration else 100
     return tuple(sorted({value for start, end in windows for value in range(start, end, step)})[:maximum])
 
 

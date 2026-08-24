@@ -16,6 +16,7 @@ from wayfinder.analysis import (
     derive_round_tactics,
     derive_tactical_claims,
     rank_counterplay,
+    tactical_observations,
 )
 from wayfinder.artifacts import ArtifactReference, ArtifactStore, file_sha256, is_sha256
 from wayfinder.domain import (
@@ -1130,7 +1131,10 @@ class LocalWorkflowService:
             tactical_rounds.append(
                 derive_round_tactics(
                     context,
-                    (row for row in observations if row.context == context),
+                    tactical_observations(
+                        (row for row in observations if row.context == context),
+                        end_ms=end_ms,
+                    ),
                     live_start_ms=start_ms,
                     end_ms=end_ms,
                 )
@@ -1709,7 +1713,7 @@ class LocalWorkflowService:
                 )
                 bounds[key] = (
                     round_.live_start_ms or round_.start_ms,
-                    round_.end_ms,
+                    round_.resolution_ms or round_.end_ms,
                 )
         return contexts, bounds, official_maps
 
@@ -1909,17 +1913,29 @@ class LocalWorkflowService:
                     )
                 )
         observations = list(collapse_repeated_observations(observations))
+        tactical_inputs = [
+            (
+                context,
+                tactical_observations(
+                    (row for row in observations if row.context == context),
+                    end_ms=bounds[(context.map_game_id, context.round_number)][1],
+                ),
+            )
+            for context in contexts
+        ]
         tactical_rounds = tuple(
             derive_round_tactics(
                 context,
-                (row for row in observations if row.context == context),
+                rows,
                 live_start_ms=bounds[(context.map_game_id, context.round_number)][0],
                 end_ms=bounds[(context.map_game_id, context.round_number)][1],
             )
-            for context in contexts
+            for context, rows in tactical_inputs
         )
         claims = derive_tactical_claims(
-            observations, contexts, meta_window_id=meta_window_id
+            (row for _context, rows in tactical_inputs for row in rows),
+            contexts,
+            meta_window_id=meta_window_id,
         )
         recommendations = rank_counterplay(claims)
         veto = reviewed_veto(
@@ -2151,16 +2167,30 @@ def _fact_interval(
     intervals: Iterable[StateInterval], timestamp_ms: int, end_ms: int | None
 ) -> StateInterval | None:
     stop = end_ms or timestamp_ms + 1
-    return next(
+    rows = tuple(sorted(intervals, key=lambda interval: interval.start_ms))
+    owner = next(
         (
             interval
-            for interval in intervals
+            for interval in rows
             if interval.broadcast_state == BroadcastState.LIVE_OBSERVER_FEED.value
-            and interval.start_ms <= timestamp_ms
-            and stop <= interval.end_ms
+            and interval.start_ms <= timestamp_ms < interval.end_ms
         ),
         None,
     )
+    if owner is None:
+        return None
+    covered_until = timestamp_ms
+    for interval in rows:
+        if (
+            interval.round_id == owner.round_id
+            and interval.broadcast_state == BroadcastState.LIVE_OBSERVER_FEED.value
+            and interval.end_ms > covered_until
+            and interval.start_ms <= covered_until
+        ):
+            covered_until = interval.end_ms
+            if stop <= covered_until:
+                return owner
+    return None
 
 
 def _actionable_round_ambiguity(value: Mapping[str, Any], round_id: int) -> dict[str, Any]:

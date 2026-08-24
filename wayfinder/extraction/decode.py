@@ -377,6 +377,28 @@ def _probe_video(source: str | Path) -> tuple[float, int, int]:
     return fps, width, height
 
 
+def _ffmpeg_select_expression(indices: Sequence[int]) -> str:
+    clauses = []
+    offset = 0
+    while offset < len(indices):
+        start = indices[offset]
+        if offset + 2 < len(indices):
+            step = indices[offset + 1] - start
+            end = offset + 2
+            while end < len(indices) and indices[end] - indices[end - 1] == step:
+                end += 1
+            if step > 0 and end - offset >= 3:
+                clauses.append(
+                    f"between(n\\,{start}\\,{indices[end - 1]})"
+                    f"*not(mod(n-{start}\\,{step}))"
+                )
+                offset = end
+                continue
+        clauses.append(f"eq(n\\,{start})")
+        offset += 1
+    return "+".join(clauses)
+
+
 def _visit_videotoolbox(
     source: str | Path,
     plan: DecodePlan,
@@ -407,7 +429,9 @@ def _visit_videotoolbox(
     if not ffmpeg:
         raise ContractError("ffmpeg is required for VideoToolbox decode")
     first_index = indices[0]
-    selector = "+".join(f"eq(n\\,{index - first_index})" for index in indices)
+    selector = _ffmpeg_select_expression(
+        tuple(index - first_index for index in indices)
+    )
     command = (
         ffmpeg,
         "-v",
@@ -421,7 +445,7 @@ def _visit_videotoolbox(
         "-i",
         str(source),
         "-vf",
-        f"hwdownload,format=nv12,select='{selector}',format=rgb24",
+        f"select='{selector}',hwdownload,format=nv12,format=rgb24",
         "-fps_mode",
         "passthrough",
         "-f",

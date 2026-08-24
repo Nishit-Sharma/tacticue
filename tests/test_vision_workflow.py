@@ -2,12 +2,13 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
 from sqlalchemy import select
 
-from backend.workflow import LocalWorkflowService, VisionExtractionResult
+from backend.workflow import LocalWorkflowService, VisionExtractionResult, _fact_interval
 from tests.test_observations import _game_state
 from wayfinder.artifacts import ArtifactStore, file_sha256
 from wayfinder.domain import (
@@ -41,6 +42,7 @@ from wayfinder.extraction.vision import (
     extract_visual_facts,
     review_coverage,
     review_timestamps,
+    timestamps,
 )
 from wayfinder.review import ReviewService
 from wayfinder.game_state import reconstruct_game_state
@@ -54,6 +56,39 @@ from wayfinder.store import WayfinderStore
 
 
 class VisionWorkflowTests(unittest.TestCase):
+    def test_fact_interval_spans_only_contiguous_live_segments_of_one_round(self):
+        first = SimpleNamespace(
+            round_id=1,
+            start_ms=100,
+            end_ms=200,
+            broadcast_state="live_observer_feed",
+        )
+        rows = (
+            first,
+            SimpleNamespace(
+                round_id=1,
+                start_ms=200,
+                end_ms=300,
+                broadcast_state="live_observer_feed",
+            ),
+            SimpleNamespace(
+                round_id=1,
+                start_ms=300,
+                end_ms=400,
+                broadcast_state="replay",
+            ),
+            SimpleNamespace(
+                round_id=2,
+                start_ms=400,
+                end_ms=500,
+                broadcast_state="live_observer_feed",
+            ),
+        )
+
+        self.assertIs(_fact_interval(rows, 150, 250), first)
+        self.assertIsNone(_fact_interval(rows, 250, 350))
+        self.assertIsNone(_fact_interval(rows, 250, 450))
+
     def test_checked_in_partial_vod_companion_owns_three_reviewed_rounds(self):
         source_sha256 = "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64"
         payload = load_companion_file(
@@ -76,7 +111,39 @@ class VisionWorkflowTests(unittest.TestCase):
         self.assertEqual(state.completion.value, "truncated")
         observations = prepare_observations(payload)
         self.assertEqual(payload["observation_sampling_interval_ms"], 100)
-        self.assertEqual(len(observations), 14)
+        self.assertEqual(len(observations), 19)
+        self.assertEqual(
+            {
+                round_number: sum(
+                    row.round_key[2] == round_number for row in observations
+                )
+                for round_number in (1, 2, 3)
+            },
+            {1: 5, 2: 6, 3: 8},
+        )
+        self.assertEqual(
+            [
+                row.value
+                for row in observations
+                if row.round_key[2] == 1
+                and row.value
+                in {
+                    "Alfajer>flyuh",
+                    "Chronicle>MONSTEERR",
+                    "Alfajer>nataNk",
+                }
+            ],
+            ["Alfajer>flyuh", "Chronicle>MONSTEERR", "Alfajer>nataNk"],
+        )
+        self.assertEqual(
+            [
+                row.value
+                for row in observations
+                if row.round_key[2] == 3
+                and row.value in {"Boaster>baddyG", "kaajak>MONSTEERR"}
+            ],
+            ["Boaster>baddyG", "kaajak>MONSTEERR"],
+        )
         self.assertEqual(
             [
                 row.value
@@ -108,6 +175,11 @@ class VisionWorkflowTests(unittest.TestCase):
         self.assertTrue(first["review_candidate"])
         self.assertEqual(first["coverage"], "visible")
         self.assertEqual(len(compress_coverage((first, second))), 2)
+
+    def test_live_vision_sampling_matches_reviewed_killfeed_resolution(self):
+        values = timestamps(_game_state())
+
+        self.assertEqual(values[:3], (2_000, 2_100, 2_200))
 
     def test_missing_reviewed_lane_assets_emit_coverage_without_fabricating_facts(self):
         source_sha256 = "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64"
@@ -169,16 +241,24 @@ class VisionWorkflowTests(unittest.TestCase):
                     live_start_ms=1_000,
                     resolution_ms=20_000,
                 )
-                session.add(
+                session.add_all((
                     StateInterval(
                         segment=segment,
                         round=round_,
                         start_ms=1_000,
+                        end_ms=6_000,
+                        broadcast_state="live_observer_feed",
+                        game_state="official_round",
+                    ),
+                    StateInterval(
+                        segment=segment,
+                        round=round_,
+                        start_ms=6_000,
                         end_ms=20_000,
                         broadcast_state="live_observer_feed",
                         game_state="official_round",
-                    )
-                )
+                    ),
+                ))
                 session.flush()
                 game_id = game.id
 
@@ -198,7 +278,7 @@ class VisionWorkflowTests(unittest.TestCase):
                 0.98,
                 "killfeed",
                 evidence=("crop-sha256:" + "b" * 64,),
-                end_ms=5_501,
+                end_ms=6_501,
                 layout_id="layout-a",
                 layout_version="1.0",
                 rule_version="killfeed-row@1.0",
@@ -214,7 +294,7 @@ class VisionWorkflowTests(unittest.TestCase):
                 ObservationKind.KILL,
                 fact.value,
                 5_000,
-                5_501,
+                6_501,
                 ClipSpec("1", "a" * 64, 2_000, 9_000),
                 ("fact-1",),
                 ("killfeed-roi@1.0",),
@@ -238,7 +318,7 @@ class VisionWorkflowTests(unittest.TestCase):
                 (
                     {
                         "timestamp_ms": 5_000,
-                        "end_ms": 5_501,
+                        "end_ms": 6_501,
                         "lane": "killfeed",
                         "coverage": "visible",
                     },

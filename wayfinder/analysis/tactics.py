@@ -202,6 +202,16 @@ def derive_round_tactics(
     )
 
 
+def tactical_observations(
+    observations: Iterable[AnalysisObservation], *, end_ms: int
+) -> tuple[AnalysisObservation, ...]:
+    """Keep resolution evidence reviewable without treating it as tactical time."""
+
+    if end_ms < 1:
+        raise ValueError("round tactical end must be positive")
+    return tuple(row for row in observations if row.timestamp_ms < end_ms)
+
+
 def pressure_observations(
     context: RoundContext, signals: Iterable[PressureSignal]
 ) -> tuple[AnalysisObservation, ...]:

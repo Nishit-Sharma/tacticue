@@ -14,6 +14,7 @@ from wayfinder.analysis import (
     derive_round_tactics,
     derive_tactical_claims,
     rank_counterplay,
+    tactical_observations,
 )
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.corrections import effective_replacement
@@ -133,14 +134,15 @@ def recompute_correction(
                 or end_ms <= live_start
             ):
                 raise ValueError("accepted correction still lacks valid live Round boundaries")
+            tactical_rows = tactical_observations(observations, end_ms=end_ms)
             tactical = derive_round_tactics(
                 context,
-                observations,
+                tactical_rows,
                 live_start_ms=live_start,
                 end_ms=end_ms,
             )
             all_contexts.append(context)
-            all_observations.extend(observations)
+            all_observations.extend(tactical_rows)
             all_tactical.append(tactical)
             if game.id == game_id:
                 affected_observations.extend(observations)

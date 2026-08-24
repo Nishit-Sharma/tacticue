@@ -18,7 +18,8 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.2"
+KILLFEED_RULE_VERSION = "killfeed-row@1.5"
+KILLFEED_POST_OUTCOME_GRACE_MS = 100
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
 _NAME_OCR = "--psm 7 --oem 3"
@@ -103,9 +104,12 @@ class KillfeedReader:
         min_ocr_confidence: float = 0.40,
         match_threshold: float = 0.82,
         match_margin: float = 0.08,
+        ocr_refresh_ms: int = 500,
     ):
         if row_count < 1:
             raise ContractError("killfeed row_count must be positive")
+        if ocr_refresh_ms < 1:
+            raise ContractError("killfeed OCR refresh must be positive")
         for name, value in (
             ("min_presence", min_presence),
             ("min_ocr_confidence", min_ocr_confidence),
@@ -121,6 +125,10 @@ class KillfeedReader:
         self.min_ocr_confidence = min_ocr_confidence
         self.match_threshold = match_threshold
         self.match_margin = match_margin
+        self.ocr_refresh_ms = ocr_refresh_ms
+        self._cache_key: tuple[object, ...] | None = None
+        self._cache_timestamp_ms: int | None = None
+        self._cache_rows: tuple[KillfeedRow, ...] = ()
 
     def read(
         self,
@@ -138,6 +146,7 @@ class KillfeedReader:
         if not round_id.strip():
             raise ContractError("killfeed round is required")
         if coverage != CoverageState.VISIBLE or layout is None:
+            self._cache_key, self._cache_timestamp_ms, self._cache_rows = None, None, ()
             return KillfeedSample(
                 frame.source_id,
                 frame.timestamp_ms,
@@ -151,6 +160,7 @@ class KillfeedReader:
         try:
             pixels = crop_region(frame, layout, "killfeed").pixels
         except ContractError:
+            self._cache_key, self._cache_timestamp_ms, self._cache_rows = None, None, ()
             return KillfeedSample(
                 frame.source_id,
                 frame.timestamp_ms,
@@ -160,14 +170,40 @@ class KillfeedReader:
                 None,
                 (),
             )
+        crops, bounds = _localized_row_crops(pixels, self.row_count)
+        cache_key = (
+            frame.source_id,
+            round_id,
+            layout.layout_id,
+            layout.layout_version,
+            bounds,
+            tuple(_row_fingerprint(row) for row in crops) if bounds else (),
+        )
+        if (
+            bounds
+            and cache_key == self._cache_key
+            and self._cache_rows
+            and self._cache_timestamp_ms is not None
+            and frame.timestamp_ms - self._cache_timestamp_ms < self.ocr_refresh_ms
+        ):
+            return KillfeedSample(
+                frame.source_id,
+                frame.timestamp_ms,
+                round_id,
+                coverage,
+                layout.layout_id,
+                layout.layout_version,
+                self._cache_rows,
+            )
         rows = []
-        for index in range(self.row_count):
-            start = round(index * pixels.shape[0] / self.row_count)
-            end = round((index + 1) * pixels.shape[0] / self.row_count)
-            row = self._read_row(pixels[start:end], players)
+        for row_pixels in crops:
+            row = self._read_row(row_pixels, players)
             if row is not None:
                 rows.append(row)
         unique = {row.key: row for row in rows}
+        self._cache_key = cache_key if bounds else None
+        self._cache_timestamp_ms = frame.timestamp_ms if bounds else None
+        self._cache_rows = tuple(unique.values()) if bounds else ()
         return KillfeedSample(
             frame.source_id,
             frame.timestamp_ms,
@@ -189,40 +225,41 @@ class KillfeedReader:
             if presence < self.min_presence:
                 return None
             width = pixels.shape[1]
-            killer_read = self._ocr(
-                pixels[:, int(width * 0.18) : max(1, int(width * 0.58))], "killer"
+            killer = self._read_player(
+                pixels,
+                "killer",
+                roster,
+                ((0.18, 0.58), (0.32, 0.56), (0.12, 0.52)),
             )
-            victim_read = self._ocr(
-                pixels[:, min(width - 1, int(width * 0.67)) : int(width * 0.98)],
+            victim = self._read_player(
+                pixels,
                 "victim",
+                roster,
+                ((0.67, 0.98), (0.70, 0.86)),
             )
-            if not _valid_ocr(killer_read) or not _valid_ocr(victim_read):
+            if killer is None or victim is None:
                 return None
             icon = self._icons(pixels[:, int(width * 0.35) : max(1, int(width * 0.65))])
         except _ADAPTER_ERRORS:
             return None
-        if min(killer_read.confidence, victim_read.confidence) < self.min_ocr_confidence:
-            return None
-        killer = resolve_roster_player(
-            killer_read.text, roster, threshold=self.match_threshold, margin=self.match_margin
-        )
-        victim = resolve_roster_player(
-            victim_read.text, roster, threshold=self.match_threshold, margin=self.match_margin
-        )
-        if killer is None or victim is None or killer == victim:
+        killer_read, killer_player, killer_crop = killer
+        victim_read, victim_player, victim_crop = victim
+        if killer_player == victim_player:
             return None
         if icon is not None and not _valid_icon(icon):
             return None
-        assists = self._assists(icon, roster, killer, victim)
+        assists = self._assists(icon, roster, killer_player, victim_player)
         evidence = (
             f"crop-sha256:{_pixel_hash(pixels)}",
             f"ocr-raw:killer:{killer_read.text}",
             f"ocr-raw:victim:{victim_read.text}",
+            f"ocr-crop:killer:{killer_crop}",
+            f"ocr-crop:victim:{victim_crop}",
             *(icon.evidence if icon else ()),
         )
         return KillfeedRow(
-            killer,
-            victim,
+            killer_player,
+            victim_player,
             icon,
             assists,
             min(
@@ -233,6 +270,34 @@ class KillfeedReader:
             ),
             tuple(dict.fromkeys(evidence)),
         )
+
+    def _read_player(
+        self,
+        pixels: Any,
+        field: str,
+        roster: tuple[RosterPlayer, ...],
+        crops: tuple[tuple[float, float], ...],
+    ) -> tuple[OCRRead, RosterPlayer, str] | None:
+        width = pixels.shape[1]
+        candidates = []
+        for index, (start, end) in enumerate(crops):
+            read = self._ocr(pixels[:, int(width * start) : int(width * end)], field)
+            if not _valid_ocr(read) or read.confidence < self.min_ocr_confidence:
+                continue
+            player = resolve_roster_player(
+                read.text,
+                roster,
+                threshold=self.match_threshold,
+                margin=self.match_margin,
+            )
+            if player is None:
+                continue
+            value = (read, player, f"{start:.2f}-{end:.2f}")
+            if index == 0:
+                return value
+            candidates.append(value)
+        players = {row[1].player.casefold() for row in candidates}
+        return max(candidates, key=lambda row: row[0].confidence) if len(players) == 1 else None
 
     def _assists(
         self,
@@ -274,7 +339,7 @@ class _ActiveRow:
 class KillfeedTracker:
     """Turn persistent live rows into one first-seen/last-visible kill fact."""
 
-    def __init__(self, *, max_gap_ms: int = 4_000) -> None:
+    def __init__(self, *, max_gap_ms: int = 5_000) -> None:
         if max_gap_ms < 0:
             raise ContractError("killfeed gap tolerance must be non-negative")
         self.max_gap_ms = max_gap_ms
@@ -284,7 +349,9 @@ class KillfeedTracker:
         self._prime = False
         self._last_ms: int | None = None
 
-    def observe(self, sample: KillfeedSample) -> tuple[DetectedFact, ...]:
+    def observe(
+        self, sample: KillfeedSample, *, allow_new_rows: bool = True
+    ) -> tuple[DetectedFact, ...]:
         if self._last_ms is not None and sample.timestamp_ms < self._last_ms:
             raise ContractError("killfeed samples must be ordered")
         self._last_ms = sample.timestamp_ms
@@ -315,13 +382,16 @@ class KillfeedTracker:
         emitted.extend(
             self._finalize(key)
             for key, active in tuple(self._active.items())
-            if key not in keys and sample.timestamp_ms - active.last_ms > self.max_gap_ms
+            if sample.timestamp_ms - active.last_ms > self.max_gap_ms
         )
+
         for row in sample.rows:
             if row.key in self._blocked:
                 continue
             active = self._active.get(row.key)
             if active is None:
+                if not allow_new_rows:
+                    continue
                 self._active[row.key] = _ActiveRow(
                     row, sample.timestamp_ms, sample.timestamp_ms, list(row.evidence), row.confidence
                 )
@@ -366,7 +436,7 @@ class KillfeedTracker:
             active.first_ms,
             ObservationKind.KILL,
             value,
-            DetectorVersion("killfeed-roi", "1.1"),
+            DetectorVersion("killfeed-roi", "1.2"),
             active.confidence,
             "killfeed",
             evidence=tuple(dict.fromkeys(active.evidence)),
@@ -524,17 +594,79 @@ def _pixel_hash(pixels: Any) -> str:
     return hashlib.sha256(pixels.tobytes()).hexdigest()
 
 
+def _row_fingerprint(pixels: Any) -> bytes:
+    import cv2
+    import numpy as np
+
+    gray = np.asarray(pixels, dtype=np.uint16).sum(axis=2) // 3
+    reduced = cv2.resize(gray.astype(np.uint8), (64, 8), interpolation=cv2.INTER_AREA)
+    return hashlib.sha256((reduced // 16).tobytes()).digest()[:8]
+
+
+def _team_color_masks(pixels: Any):
+    import cv2
+
+    for conversion in (cv2.COLOR_BGR2HSV, cv2.COLOR_RGB2HSV):
+        hue, saturation, value = cv2.split(cv2.cvtColor(pixels, conversion))
+        red = ((hue < 15) | (hue > 165)) & (saturation > 50) & (value > 75)
+        teal = (hue > 65) & (hue < 110) & (saturation > 25) & (value > 75)
+        yield red, teal
+
+
+def _localized_row_crops(
+    pixels: Any, row_count: int
+) -> tuple[tuple[Any, ...], tuple[tuple[int, int], ...]]:
+    height = pixels.shape[0]
+    expected_height = height / row_count
+    candidates = []
+    try:
+        for red, teal in _team_color_masks(pixels):
+            strength = red.mean(axis=1).clip(max=teal.mean(axis=1))
+            active = strength > 0.03
+            bounds = []
+            start = None
+            for index, present in enumerate((*active, False)):
+                if present and start is None:
+                    start = index
+                elif not present and start is not None:
+                    if expected_height * 0.4 <= index - start <= expected_height * 1.5:
+                        bounds.append((start, index))
+                    start = None
+            candidates.append((sum(float(strength[start:end].sum()) for start, end in bounds), bounds))
+    except (AttributeError, ImportError, TypeError, ValueError):
+        candidates = []
+    bounds = tuple(max(candidates, default=(0.0, []), key=lambda row: row[0])[1][:row_count])
+    if bounds:
+        padding = max(1, round(expected_height * 0.05))
+        return (
+            tuple(
+                pixels[max(0, start - padding) : min(height, end + padding)]
+                for start, end in bounds
+            ),
+            bounds,
+        )
+    return (
+        tuple(
+            pixels[
+                round(index * height / row_count) : round((index + 1) * height / row_count)
+            ]
+            for index in range(row_count)
+        ),
+        (),
+    )
+
+
+def _row_crops(pixels: Any, row_count: int) -> tuple[Any, ...]:
+    return _localized_row_crops(pixels, row_count)[0]
+
+
 def _structural_presence(pixels: Any) -> float:
     # VCT kill rows contain both team-color panels; checking both channel orders keeps
     # OpenCV BGR and VideoToolbox RGB frames on the same cheap gate.
     try:
-        import cv2
-
         scores = []
-        for conversion in (cv2.COLOR_BGR2HSV, cv2.COLOR_RGB2HSV):
-            hue, saturation, value = cv2.split(cv2.cvtColor(pixels, conversion))
-            red = (((hue < 15) | (hue > 165)) & (saturation > 50) & (value > 75)).mean()
-            teal = ((hue > 65) & (hue < 110) & (saturation > 25) & (value > 75)).mean()
+        for red, teal in _team_color_masks(pixels):
+            red, teal = red.mean(), teal.mean()
             scores.append(min(float(red), float(teal)))
         return min(1.0, max(scores) * 5.0)
     except (AttributeError, ImportError, TypeError, ValueError):
@@ -553,7 +685,7 @@ def _tesseract_ocr(pixels: Any, _field: str) -> OCRRead:
         values = []
         for text, confidence in zip(result.get("text", ()), result.get("conf", ())):
             text, confidence = str(text).strip(), float(confidence)
-            token = _TOKEN.sub("", text)
+            token = _identity(text)
             if token and confidence >= 0:
                 values.append((text, confidence / 100, len(token)))
         text, confidence, _ = max(values, key=lambda row: (row[2], row[1]), default=("", 0.0, 0))

@@ -362,7 +362,7 @@ class RealVODReviewDecisionTests(unittest.TestCase):
             decision.write_text(
                 json.dumps(
                     {
-                        "schema_version": "1.0",
+                        "schema_version": "1.1",
                         "review_status": "human_reviewed",
                         "source_sha256": source_digest,
                         "companion_sha256": sha256(companion.read_bytes()).hexdigest(),
@@ -370,7 +370,13 @@ class RealVODReviewDecisionTests(unittest.TestCase):
                         "review_item": {
                             "kind": "vision_detection",
                             "code": "ability_state",
-                            "start_ms": 2_300,
+                            "round_number": 1,
+                            "value": {
+                                "player": "Boaster",
+                                "agent": "Omen",
+                                "ability": "Dark Cover",
+                                "available": True,
+                            },
                         },
                         "replacement": {"decision": "accept"},
                         "reason": "analyst verified the displayed state",
@@ -449,7 +455,7 @@ class RealVODReviewDecisionTests(unittest.TestCase):
             self.assertTrue(report["steps"]["dossier"]["partial"])
 
             payload = json.loads(decision.read_text())
-            payload["review_item"]["start_ms"] = 9_999
+            payload["review_item"]["value"]["player"] = "nobody"
             decision.write_text(json.dumps(payload), encoding="utf-8")
             with self.assertRaisesRegex(ValueError, "actual vision review item"):
                 run_real_vod(

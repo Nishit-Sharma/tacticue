@@ -64,7 +64,8 @@ template/OCR/transition evidence; runtime availability alone is not a result.
 isolated temporary store and emits the `real-vod-report.schema.json` contract.
 It applies a correction only when an explicit SHA-256 validates a human-reviewed,
 source- and companion-bound decision selecting one actual persisted vision item.
-The checked-in five-minute companion contains 14 user-certified killfeed events,
+The checked-in five-minute companion contains 19 user-certified killfeed events
+from its three reviewed Rounds,
 and its source-bound decision accepts one actual detection to exercise selective
 recomputation. The report measures this incomplete source scope without treating
 it as independent held-out truth. Missing review decisions, reviewed quality, or

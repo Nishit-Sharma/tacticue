@@ -24,7 +24,11 @@ from wayfinder.extraction import (
     decode_selective,
 )
 from wayfinder.extraction.automatic_broadcast import AutomaticCandidateStream
-from wayfinder.extraction.decode import probe_readable_end_ms, visit_selective
+from wayfinder.extraction.decode import (
+    _ffmpeg_select_expression,
+    probe_readable_end_ms,
+    visit_selective,
+)
 from wayfinder.indexer import MetadataCatalog, SeriesMetadata
 
 
@@ -111,6 +115,17 @@ def manifest_payload(checkpoint_hash, *, labels=("target_player", "opponent_util
 
 
 class ExtractionContractTests(unittest.TestCase):
+    def test_ffmpeg_selector_compresses_an_exact_arithmetic_frame_run(self):
+        indices = tuple(range(0, 606, 6))
+
+        expression = _ffmpeg_select_expression(indices)
+
+        self.assertEqual(
+            expression,
+            "between(n\\,0\\,600)*not(mod(n-0\\,6))",
+        )
+        self.assertLess(len(expression), len("+".join(f"eq(n\\,{value})" for value in indices)))
+
     @mock.patch("wayfinder.extraction.decode.shutil.which", return_value="/usr/bin/ffprobe")
     @mock.patch("wayfinder.extraction.decode.subprocess.run", return_value=ProbeResult())
     def test_readable_tail_uses_decoded_frame_not_container_duration(self, run, _which):
