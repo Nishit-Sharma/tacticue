@@ -21,7 +21,8 @@ from wayfinder.extraction.observations import (
 )
 from wayfinder.extraction.vision import load_production_vision_adapters
 from wayfinder.extraction.vision import VisionExtractionResult
-from wayfinder.extraction.layouts import Crop
+from wayfinder.extraction.layouts import Crop, load_layout_registry
+from wayfinder.extraction.contract import CoverageState, Frame
 from wayfinder.domain import MapGame
 from sqlalchemy import select
 from wayfinder.store import WayfinderStore
@@ -58,6 +59,51 @@ class ProductionVisionConstructionTests(unittest.TestCase):
             template_bytes = encoded.tobytes()
             template_digest = sha256(template_bytes).hexdigest()
             (cache / f"{template_digest}.png").write_bytes(template_bytes)
+            source_bytes = b"reviewed objective-template Broadcast VOD"
+            source_digest = sha256(source_bytes).hexdigest()
+            (cache / f"{source_digest}.mp4").write_bytes(source_bytes)
+            layout = {
+                "schema_version": "1.0",
+                "layouts": [
+                    {
+                        "layout_id": "reviewed-objective-layout",
+                        "layout_version": "1",
+                        "package_id": "vct-emea-2025-stage2",
+                        "width": 2,
+                        "height": 2,
+                        "source_sha256": [source_digest],
+                        "regions": {"objective": [0, 0, 1, 1]},
+                    }
+                ],
+            }
+            layout_bytes = json.dumps(layout, sort_keys=True).encode()
+            layout_digest = sha256(layout_bytes).hexdigest()
+            (cache / f"{layout_digest}.json").write_bytes(layout_bytes)
+            review = {
+                "schema_version": "1.0",
+                "review_status": "reviewed",
+                "reviewer": "test-analyst",
+                "reviewed_at": "2026-08-23T12:00:00+00:00",
+                "source_vod_path": f"{source_digest}.mp4",
+                "source_vod_sha256": source_digest,
+                "crop_path": f"{template_digest}.png",
+                "crop_sha256": template_digest,
+                "layout_registry_path": f"{layout_digest}.json",
+                "layout_registry_sha256": layout_digest,
+                "layout_id": "reviewed-objective-layout",
+                "layout_version": "1",
+                "package_id": "vct-emea-2025-stage2",
+                "patch_window_id": "vct-2025-stage2",
+                "template_sha256": template_digest,
+                "calibration": {
+                    "state": "planted",
+                    "threshold": 0.99,
+                    "terminal": False,
+                },
+            }
+            review_bytes = json.dumps(review, sort_keys=True).encode()
+            review_digest = sha256(review_bytes).hexdigest()
+            (cache / f"{review_digest}.json").write_bytes(review_bytes)
             manifest = {
                 "schema_version": "1.0",
                 "review_status": "reviewed",
@@ -74,11 +120,12 @@ class ProductionVisionConstructionTests(unittest.TestCase):
                         "name": "planted",
                         "relative_path": f"{template_digest}.png",
                         "sha256": template_digest,
-                        "review_status": "reviewed",
                         "package_id": "vct-emea-2025-stage2",
                         "state": "planted",
                         "threshold": 0.99,
                         "terminal": False,
+                        "review_record_path": f"{review_digest}.json",
+                        "review_record_sha256": review_digest,
                     },
                 ],
             }
@@ -102,6 +149,22 @@ class ProductionVisionConstructionTests(unittest.TestCase):
             self.assertIn("objective_reader", adapters)
             self.assertIn("objective_reader", adapters["template_hashes"])
             self.assertNotIn("ability_classifier", adapters)
+            layout_profile = load_layout_registry(
+                cache / f"{layout_digest}.json"
+            ).layouts[0]
+            frame = Frame(
+                source_digest,
+                0,
+                0,
+                2,
+                2,
+                np.zeros((2, 2, 3), dtype=np.uint8),
+            )
+            mismatched = adapters["objective_reader"].for_patch("another-window")
+            self.assertEqual(
+                mismatched.read(frame, layout_profile, (), round_id="1").coverage,
+                CoverageState.UNREADABLE,
+            )
 
             store = WayfinderStore(root / "wayfinder.sqlite3")
             try:

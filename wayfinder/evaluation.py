@@ -163,6 +163,9 @@ class VisionEvaluationReport:
     review_burden: Mapping[str, object]
     parity: Mapping[str, object]
     schema_version: str = "1.0"
+    checkpoint_sha256: str | None = None
+    corpus_sha256: str | None = None
+    prediction_sha256: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -503,6 +506,9 @@ def evaluate_vision(
     parity: Mapping[str, object] | None = None,
     review_summary: Mapping[str, object] | None = None,
     baseline: Mapping[str, object] | None = None,
+    checkpoint_sha256: str | None = None,
+    corpus_sha256: str | None = None,
+    prediction_sha256: str | None = None,
 ) -> VisionEvaluationReport:
     """Score reviewed visual facts without treating coverage as correctness."""
 
@@ -514,6 +520,13 @@ def evaluate_vision(
     )
     if sampling_interval_ms < 1:
         raise VisionEvaluationError("sampling_interval_ms must be positive")
+    artifact_hashes = (checkpoint_sha256, corpus_sha256, prediction_sha256)
+    if any(value is not None for value in artifact_hashes) and not all(
+        is_sha256(value) for value in artifact_hashes
+    ):
+        raise VisionEvaluationError(
+            "evaluation artifact lineage must bind checkpoint, corpus, and prediction hashes"
+        )
     if not truth or any(
         row.review_status != AnnotationReviewStatus.REVIEWED for row in truth
     ):
@@ -747,6 +760,9 @@ def evaluate_vision(
         timing=timing,
         review_burden=review_burden,
         parity=parity_report,
+        checkpoint_sha256=checkpoint_sha256,
+        corpus_sha256=corpus_sha256,
+        prediction_sha256=prediction_sha256,
     )
 
 

@@ -18,7 +18,10 @@
     "critical_errors",
     "timing",
     "review_burden",
-    "parity"
+    "parity",
+    "checkpoint_sha256",
+    "corpus_sha256",
+    "prediction_sha256"
   ],
   "properties": {
     "schema_version": { "const": "1.0" },
@@ -34,6 +37,17 @@
     "critical_errors": { "type": "object" },
     "timing": { "type": "object" },
     "review_burden": { "type": "object" },
-    "parity": { "type": "object" }
+    "parity": { "type": "object" },
+    "checkpoint_sha256": { "$ref": "#/$defs/hashOrNull" },
+    "corpus_sha256": { "$ref": "#/$defs/hashOrNull" },
+    "prediction_sha256": { "$ref": "#/$defs/hashOrNull" }
+  },
+  "$defs": {
+    "hashOrNull": {
+      "anyOf": [
+        { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        { "type": "null" }
+      ]
+    }
   }
 }

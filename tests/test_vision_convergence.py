@@ -161,6 +161,9 @@ def _promoted_bundle(root):
         encoding="utf-8",
     )
     corpus_sha = file_sha256(corpus)
+    prediction = cache / "predictions.jsonl"
+    prediction.write_text(corpus.read_text(encoding="utf-8"), encoding="utf-8")
+    prediction_sha = file_sha256(prediction)
     split_lineage = {
         "train": {"broadcast_ids": [], "series_ids": [], "package_ids": []},
         "validation": {"broadcast_ids": [], "series_ids": [], "package_ids": []},
@@ -187,6 +190,9 @@ def _promoted_bundle(root):
         "timing": {"status": "passed"},
         "review_burden": {"status": "passed"},
         "parity": parity_value,
+        "checkpoint_sha256": checkpoint_sha,
+        "corpus_sha256": corpus_sha,
+        "prediction_sha256": prediction_sha,
     }
     gate_sha = _write_json(gate, gate_value)
     card = cache / "model-card.json"
@@ -198,6 +204,7 @@ def _promoted_bundle(root):
         "capability": "ability_state",
         "checkpoint_sha256": checkpoint_sha,
         "corpus_sha256": corpus_sha,
+        "prediction_sha256": prediction_sha,
         "gate_report_sha256": gate_sha,
         "parity_report_sha256": parity_sha,
         "coreml_artifact_sha256": coreml_sha,
@@ -221,6 +228,7 @@ def _promoted_bundle(root):
         "capability": "ability_state",
         "checkpoint_sha256": checkpoint_sha,
         "corpus_sha256": corpus_sha,
+        "prediction_sha256": prediction_sha,
         "gate_report_sha256": gate_sha,
         "parity_report_sha256": parity_sha,
         "coreml_artifact_sha256": coreml_sha,
@@ -246,6 +254,8 @@ def _promoted_bundle(root):
         "parity_report_sha256": parity_sha,
         "corpus_path": corpus.name,
         "corpus_sha256": corpus_sha,
+        "prediction_path": prediction.name,
+        "prediction_sha256": prediction_sha,
         "rollback_path": rollback.name,
         "rollback_sha256": rollback_sha,
     }

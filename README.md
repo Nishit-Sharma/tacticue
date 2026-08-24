@@ -151,11 +151,14 @@ To exercise correction and selective recomputation, add a persisted reviewed
 companion plus a human-reviewed decision file and its explicit SHA-256. Production
 vision assets are local-only: set `WAYFINDER_VISION_RUNTIME_MANIFEST`,
 `WAYFINDER_VISION_RUNTIME_MANIFEST_SHA256`, and `WAYFINDER_VISION_CACHE` together,
-or pass the equivalent `real-vod` flags. Ability rules and objective templates
-remain hash-bound reviewed assets. A fixed-ROI ability classifier additionally
-requires a single promotion record that cross-binds its checkpoint, model card,
-held-out gate report, exact Core ML artifact/parity report, reviewed corpus
-lineage, and rollback checkpoint; missing or partial configuration fails closed.
+or pass the equivalent `real-vod` flags. Ability rules remain hash-bound reviewed
+assets. Objective templates additionally require a separate hash-bound review
+record for the source Broadcast VOD, crop, layout, Patch Window, reviewer/time,
+and calibration; downloaded candidate icons cannot load. A fixed-ROI ability
+classifier additionally requires a single promotion record that cross-binds its
+checkpoint, model card, held-out gate report, exact Core ML artifact/parity
+report, reviewed corpus and prediction lineage, and rollback checkpoint; missing
+or partial configuration fails closed.
 Seeded crop bytes and unreviewed training
 candidates must be written to external directories:
 
