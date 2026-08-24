@@ -21,7 +21,8 @@ from wayfinder.extraction.observations import (
 )
 from wayfinder.extraction.vision import load_production_vision_adapters
 from wayfinder.extraction.vision import VisionExtractionResult
-from wayfinder.extraction.layouts import Crop
+from wayfinder.extraction.layouts import Crop, load_layout_registry
+from wayfinder.extraction.contract import CoverageState, Frame
 from wayfinder.domain import MapGame
 from sqlalchemy import select
 from wayfinder.store import WayfinderStore
@@ -148,6 +149,22 @@ class ProductionVisionConstructionTests(unittest.TestCase):
             self.assertIn("objective_reader", adapters)
             self.assertIn("objective_reader", adapters["template_hashes"])
             self.assertNotIn("ability_classifier", adapters)
+            layout_profile = load_layout_registry(
+                cache / f"{layout_digest}.json"
+            ).layouts[0]
+            frame = Frame(
+                source_digest,
+                0,
+                0,
+                2,
+                2,
+                np.zeros((2, 2, 3), dtype=np.uint8),
+            )
+            mismatched = adapters["objective_reader"].for_patch("another-window")
+            self.assertEqual(
+                mismatched.read(frame, layout_profile, (), round_id="1").coverage,
+                CoverageState.UNREADABLE,
+            )
 
             store = WayfinderStore(root / "wayfinder.sqlite3")
             try:

@@ -106,7 +106,9 @@ def load_production_vision_adapters(
     ):
         raise ValueError("vision runtime manifest must be explicitly reviewed")
     adapters["template_hashes"]["runtime_manifest"] = manifest_sha256
-    objective_templates: dict[str, list[tuple[Any, SpikeState, float, bool | None]]] = {}
+    objective_templates: dict[
+        tuple[str, str], list[tuple[Any, SpikeState, float, bool | None]]
+    ] = {}
     for raw in manifest["assets"]:
         if (
             not isinstance(raw, Mapping)
@@ -167,13 +169,15 @@ def load_production_vision_adapters(
                 or raw.get("terminal") not in {True, False, None}
             ):
                 raise ValueError("reviewed objective template is invalid")
-            _validate_objective_template_review(
+            patch_window_id = _validate_objective_template_review(
                 cache,
                 raw,
                 state=state,
                 threshold=threshold,
             )
-            objective_templates.setdefault(raw["package_id"], []).append(
+            objective_templates.setdefault(
+                (raw["package_id"], patch_window_id), []
+            ).append(
                 (pixels, state, threshold, raw["terminal"])
             )
         else:
@@ -199,7 +203,7 @@ def _bound_runtime_path(
     return path
 
 
-def _validate_objective_template_review(cache, asset, *, state, threshold) -> None:
+def _validate_objective_template_review(cache, asset, *, state, threshold) -> str:
     review_path = _bound_runtime_path(
         cache,
         asset.get("review_record_path"),
@@ -284,6 +288,7 @@ def _validate_objective_template_review(cache, asset, *, state, threshold) -> No
     if len(layouts) != 1:
         raise ValueError("objective-template review layout/source binding is invalid")
     layouts[0].region("objective")
+    return review["patch_window_id"]
 
 
 def _load_ability_rules(path: Path) -> AbilityRuleSet:
@@ -312,11 +317,16 @@ def _load_ability_rules(path: Path) -> AbilityRuleSet:
 
 
 class _PackageObjectiveReader:
-    def __init__(self, templates):
+    def __init__(self, templates, patch_window_id=None):
+        self.templates = templates
         self.readers = {
             package: ObjectiveReader(indicator=_ObjectiveTemplateIndicator(rows))
-            for package, rows in templates.items()
+            for (package, patch), rows in templates.items()
+            if patch == patch_window_id
         }
+
+    def for_patch(self, patch_window_id):
+        return _PackageObjectiveReader(self.templates, patch_window_id)
 
     def read(self, frame, layout, roster, *, round_id, coverage=CoverageState.VISIBLE):
         reader = self.readers.get(layout.package_id) if layout else None
@@ -575,7 +585,11 @@ class VisionAccumulator:
         self.registry = layout_registry
         self.provenance = validate_provenance(provenance)
         self.killfeed_reader = killfeed_reader
-        self.objective_reader = objective_reader
+        self.objective_reader = (
+            objective_reader.for_patch(patch_window_id)
+            if isinstance(objective_reader, _PackageObjectiveReader)
+            else objective_reader
+        )
         self.ability_classifier = ability_classifier
         self.ability_rules = ability_rules
         self.rail_bindings = rail_bindings

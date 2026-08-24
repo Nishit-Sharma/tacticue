@@ -96,6 +96,11 @@ class VisionTrustBoundaryTests(unittest.TestCase):
         self.assertFalse(decision["eligible"])
         self.assertIn("unique text", " ".join(decision["reasons"]))
 
+        with self.assertRaisesRegex(ValueError, "runtime contract"):
+            validate_ability_runtime_contract(
+                _runtime_contract(package_ids=["package-a", " package-b"])
+            )
+
     def test_shared_roi_crop_reshapes_strided_raw_rgb_frame(self):
         raw = memoryview(
             bytearray(

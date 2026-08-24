@@ -75,7 +75,10 @@ def is_unique_text_list(value: object) -> bool:
 
     return (
         isinstance(value, list)
-        and all(isinstance(item, str) and item.strip() for item in value)
+        and all(
+            isinstance(item, str) and item and item == item.strip()
+            for item in value
+        )
         and len({item.casefold() for item in value}) == len(value)
     )
 

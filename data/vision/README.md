@@ -66,4 +66,5 @@ Production objective templates are reviewed Broadcast VOD crops, not downloaded
 game/wiki icons. Each runtime entry binds a separate reviewed record containing
 the source VOD, crop, layout registry, Patch Window, reviewer/time, and calibrated
 state/threshold hashes. Every referenced file must exist in the local cache and
-match its digest; there is no production network fallback.
+match its digest, and runtime must match the reviewed Patch Window; there is no
+production network fallback.
