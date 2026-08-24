@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
@@ -10,6 +9,10 @@ from typing import Any, Callable, Iterable, Mapping
 
 from ..artifacts import file_sha256, is_sha256
 from ..rounds import MapGameState
+from ..vision_release import (
+    load_promoted_ability_release,
+    validate_ability_runtime_contract,
+)
 from .abilities import (
     AbilityReading,
     AbilityRuleSet,
@@ -104,18 +107,29 @@ def load_production_vision_adapters(
     adapters["template_hashes"]["runtime_manifest"] = manifest_sha256
     objective_templates: dict[str, list[tuple[Any, SpikeState, float, bool | None]]] = {}
     for raw in manifest["assets"]:
-        if not isinstance(raw, Mapping) or not {
-            "kind",
-            "name",
+        if (
+            not isinstance(raw, Mapping)
+            or not isinstance(raw.get("kind"), str)
+            or not isinstance(raw.get("name"), str)
+            or not raw["name"].strip()
+        ):
+            raise ValueError("vision runtime asset fields are invalid")
+        kind = raw.get("kind")
+        if kind == "ability_classifier":
+            if "ability_classifier" in adapters:
+                raise ValueError("vision runtime manifest contains duplicate ability classifier")
+            path, runtime = load_promoted_ability_release(cache, raw)
+            adapters["ability_classifier"] = _ReviewedTorchAbilityClassifier(
+                path, runtime
+            )
+            adapters["ability_package_ids"] = set(runtime["package_ids"])
+            adapters["model_hashes"]["ability_classifier"] = raw["sha256"]
+            continue
+        if not {
             "relative_path",
             "sha256",
             "review_status",
-        }.issubset(raw):
-            raise ValueError("vision runtime asset fields are invalid")
-        if raw.get("review_status") != "reviewed" or not all(
-            isinstance(raw.get(name), str) and raw[name].strip()
-            for name in ("name", "relative_path", "sha256")
-        ):
+        }.issubset(raw) or raw.get("review_status") != "reviewed":
             raise ValueError("vision runtime assets must be explicitly reviewed")
         digest = raw["sha256"]
         if not is_sha256(digest):
@@ -123,7 +137,6 @@ def load_production_vision_adapters(
         path = (cache / raw["relative_path"]).resolve()
         if cache not in path.parents or not path.is_file() or file_sha256(path) != digest:
             raise ValueError(f"vision runtime asset hash does not match: {raw['name']}")
-        kind = raw.get("kind")
         if kind == "ability_rules":
             if set(raw) != {"kind", "name", "relative_path", "sha256", "review_status"}:
                 raise ValueError("ability-rule runtime asset fields are invalid")
@@ -157,18 +170,6 @@ def load_production_vision_adapters(
             objective_templates.setdefault(raw["package_id"], []).append(
                 (pixels, state, threshold, raw["terminal"])
             )
-        elif kind == "ability_classifier":
-            if set(raw) != {
-                "kind", "name", "relative_path", "sha256", "review_status",
-                "package_id", "input_shape", "input_mean", "input_std", "classes",
-                "min_confidence",
-            }:
-                raise ValueError("ability-classifier runtime asset fields are invalid")
-            if "ability_classifier" in adapters:
-                raise ValueError("vision runtime manifest contains duplicate ability classifier")
-            adapters["ability_classifier"] = _ReviewedTorchAbilityClassifier(path, raw)
-            adapters["ability_package_id"] = raw["package_id"]
-            adapters["model_hashes"]["ability_classifier"] = digest
         else:
             raise ValueError(f"unsupported vision runtime asset: {kind}")
     if objective_templates:
@@ -249,115 +250,24 @@ class _ObjectiveTemplateIndicator:
 
 
 class _ReviewedTorchAbilityClassifier:
-    def __init__(self, checkpoint: Path, asset: Mapping[str, Any]):
+    def __init__(self, checkpoint: Path, runtime_contract: Mapping[str, Any]):
         try:
             import torch
 
-            shape = asset["input_shape"]
-            mean = asset["input_mean"]
-            std = asset["input_std"]
-            classes = asset["classes"]
-            min_confidence = asset["min_confidence"]
-            if (
-                not isinstance(asset.get("package_id"), str)
-                or not asset["package_id"].strip()
-                or not isinstance(shape, list)
-                or len(shape) != 4
-                or shape[0] != 1
-                or shape[1] != 3
-                or any(isinstance(item, bool) or not isinstance(item, int) or item < 1 for item in shape)
-                or any(
-                    not isinstance(values, list)
-                    or len(values) != 3
-                    or any(
-                        isinstance(item, bool)
-                        or not isinstance(item, (int, float))
-                        or not math.isfinite(item)
-                        or (values is std and item <= 0)
-                        for item in values
-                    )
-                    for values in (mean, std)
-                )
-                or not isinstance(classes, list)
-                or len(classes) < 2
-                or isinstance(min_confidence, bool)
-                or not isinstance(min_confidence, (int, float))
-                or not 0 <= min_confidence <= 1
-            ):
-                raise TypeError("invalid classifier metadata")
-            checked = []
-            for row in classes:
-                if not isinstance(row, Mapping) or set(row) != {
-                    "agent", "life_state", "abilities"
-                }:
-                    raise TypeError("invalid class metadata")
-                life = LifeState(row["life_state"])
-                abilities = row["abilities"]
-                if (
-                    not isinstance(row["agent"], str)
-                    or not row["agent"].strip()
-                    or not isinstance(abilities, list)
-                    or (life == LifeState.ALIVE) != bool(abilities)
-                ):
-                    raise TypeError("invalid class semantics")
-                checked_abilities = []
-                for ability in abilities:
-                    if not isinstance(ability, Mapping) or set(ability) != {
-                        "ability", "state", "available", "charges"
-                    }:
-                        raise TypeError("invalid ability class semantics")
-                    if (
-                        not isinstance(ability["ability"], str)
-                        or not ability["ability"].strip()
-                        or (
-                            ability["state"] is not None
-                            and (
-                                not isinstance(ability["state"], str)
-                                or not ability["state"].strip()
-                            )
-                        )
-                        or (
-                            ability["available"] is not None
-                            and not isinstance(ability["available"], bool)
-                        )
-                        or (
-                            ability["charges"] is not None
-                            and (
-                                isinstance(ability["charges"], bool)
-                                or not isinstance(ability["charges"], int)
-                                or ability["charges"] < 0
-                            )
-                        )
-                        or all(
-                            ability[name] is None
-                            for name in ("state", "available", "charges")
-                        )
-                    ):
-                        raise TypeError("invalid ability class semantics")
-                    checked_abilities.append(dict(ability))
-                names = [ability["ability"].casefold() for ability in checked_abilities]
-                if len(names) != len(set(names)):
-                    raise TypeError("ability class names must be unique")
-                checked.append({**dict(row), "abilities": checked_abilities})
+            runtime = validate_ability_runtime_contract(runtime_contract)
             self.model = torch.jit.load(str(checkpoint), map_location="cpu")
             self.model.eval()
-            self.shape = tuple(shape)
-            self.classes = tuple(checked)
-            self.min_confidence = float(min_confidence)
-            self.mean = torch.tensor(mean, dtype=torch.float32).reshape(1, 3, 1, 1)
-            self.std = torch.tensor(std, dtype=torch.float32).reshape(1, 3, 1, 1)
+            self.runtime = runtime
+            self.classes = tuple(runtime["classes"])
+            self.min_confidence = float(runtime["min_confidence"])
             self.torch = torch
         except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
             raise ValueError("reviewed ability classifier is unavailable or invalid") from error
 
     def __call__(self, crop, binding):
-        import cv2
-        import numpy as np
-
-        height, width = self.shape[2:]
-        pixels = cv2.cvtColor(cv2.resize(crop.pixels, (width, height)), cv2.COLOR_BGR2RGB)
-        tensor = self.torch.from_numpy(np.asarray(pixels).transpose(2, 0, 1).copy()).float().div(255).unsqueeze(0)
-        tensor = (tensor - self.mean) / self.std
+        tensor = self.torch.from_numpy(
+            preprocess_ability_slot(crop.pixels, self.runtime)
+        )
         with self.torch.no_grad():
             output = self.model(tensor)
             if len(output.shape) != 2 or tuple(output.shape) != (1, len(self.classes)):
@@ -386,6 +296,28 @@ class _ReviewedTorchAbilityClassifier:
             for ability in row["abilities"]
         )
         return AbilitySlotReading(binding.player, binding.agent, life, abilities)
+
+
+def preprocess_ability_slot(pixels, runtime_contract: Mapping[str, Any]):
+    """Apply the reviewed whole-slot classifier input contract."""
+
+    import cv2
+    import numpy as np
+
+    runtime = validate_ability_runtime_contract(runtime_contract)
+    shape = runtime["input"]["shape"]
+    height, width = shape[2:]
+    value = np.asarray(pixels)
+    if value.ndim != 3 or value.shape[2] != 3:
+        raise ValueError("ability slot pixels must be three-channel BGR")
+    rgb = cv2.cvtColor(
+        cv2.resize(value, (width, height), interpolation=cv2.INTER_LINEAR),
+        cv2.COLOR_BGR2RGB,
+    )
+    sample = rgb.transpose(2, 0, 1)[None].astype(np.float32) / 255
+    mean = np.asarray(runtime["input"]["mean"], dtype=np.float32).reshape(1, 3, 1, 1)
+    std = np.asarray(runtime["input"]["std"], dtype=np.float32).reshape(1, 3, 1, 1)
+    return (sample - mean) / std
 
 
 @dataclass(frozen=True)
@@ -483,7 +415,7 @@ def extract_candidate(
         ability_classifier is not None
         and (
             len(source_packages) != 1
-            or adapters.get("ability_package_id") not in source_packages
+            or not source_packages.issubset(adapters.get("ability_package_ids", set()))
         )
     ):
         ability_classifier = None

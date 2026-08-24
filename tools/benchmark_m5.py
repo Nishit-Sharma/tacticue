@@ -5,7 +5,6 @@ import argparse
 import importlib.metadata
 import importlib.util
 import json
-import math
 import platform
 import subprocess
 import sys
@@ -22,6 +21,9 @@ from wayfinder.accel import peak_rss_bytes
 from wayfinder.accel.coreml import coreml_artifact_sha256
 from wayfinder.artifacts import file_sha256, is_sha256
 from wayfinder.extraction.decode import DecodePlan, decode_selective
+from wayfinder.extraction.layouts import crop_region, load_layout_registry
+from wayfinder.extraction.vision import preprocess_ability_slot
+from wayfinder.vision_release import validate_ability_runtime_contract
 
 
 def main() -> int:
@@ -36,8 +38,14 @@ def main() -> int:
     parser.add_argument("--output", type=Path)
     parser.add_argument("--cpu-artifact", type=Path)
     parser.add_argument("--cpu-metadata", type=Path)
+    parser.add_argument("--cpu-metadata-sha256")
     parser.add_argument("--coreml-artifact", type=Path)
     parser.add_argument("--coreml-metadata", type=Path)
+    parser.add_argument("--coreml-metadata-sha256")
+    parser.add_argument("--layout-registry", type=Path)
+    parser.add_argument("--layout-registry-sha256")
+    parser.add_argument("--layout-id")
+    parser.add_argument("--rail-slot", type=int)
     args = parser.parse_args()
 
     report = benchmark_source(
@@ -46,8 +54,14 @@ def main() -> int:
         backend=args.decoder,
         cpu_artifact=args.cpu_artifact,
         cpu_metadata=args.cpu_metadata,
+        cpu_metadata_sha256=args.cpu_metadata_sha256,
         coreml_artifact=args.coreml_artifact,
         coreml_metadata=args.coreml_metadata,
+        coreml_metadata_sha256=args.coreml_metadata_sha256,
+        layout_registry=args.layout_registry,
+        layout_registry_sha256=args.layout_registry_sha256,
+        layout_id=args.layout_id,
+        rail_slot=args.rail_slot,
     )
     payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.output:
@@ -65,8 +79,14 @@ def benchmark_source(
     host: Mapping[str, object] | None = None,
     cpu_artifact: Path | None = None,
     cpu_metadata: Path | None = None,
+    cpu_metadata_sha256: str | None = None,
     coreml_artifact: Path | None = None,
     coreml_metadata: Path | None = None,
+    coreml_metadata_sha256: str | None = None,
+    layout_registry: Path | None = None,
+    layout_registry_sha256: str | None = None,
+    layout_id: str | None = None,
+    rail_slot: int | None = None,
     cpu_runner: Callable[[object], object] | None = None,
     coreml_runner: Callable[[object], object] | None = None,
 ) -> dict[str, object]:
@@ -115,23 +135,59 @@ def benchmark_source(
     stats = last.stats
     decoded_frames = tuple(getattr(last, "frames", ()))
     inference_frame = decoded_frames[0] if decoded_frames else None
+    inference_configured = any(
+        value is not None
+        for value in (
+            cpu_artifact,
+            cpu_metadata,
+            coreml_artifact,
+            coreml_metadata,
+            cpu_runner,
+            coreml_runner,
+        )
+    )
+    inference_crop = None
+    inference_package = None
+    inference_roi = {
+        "status": "gated",
+        "region": None,
+        "source_xywh": None,
+        "layout_id": None,
+        "layout_registry_sha256": None,
+        "reason": "no reviewed promoted artifacts were supplied",
+    }
+    if inference_configured:
+        inference_crop, inference_package, inference_roi = _reviewed_side_rail_crop(
+            inference_frame,
+            source_sha256=file_sha256(source),
+            registry_path=layout_registry,
+            registry_sha256=layout_registry_sha256,
+            layout_id=layout_id,
+            rail_slot=rail_slot,
+        )
     cpu = _inference_lane(
         artifact=cpu_artifact,
         metadata=cpu_metadata,
+        metadata_sha256=cpu_metadata_sha256,
         provider="pytorch-cpu-fp32",
         precision="fp32",
         semantic_role="oracle",
         runner=cpu_runner,
-        frame=inference_frame,
+        pixels=getattr(inference_crop, "pixels", None),
+        pixel_format=getattr(inference_frame, "pixel_format", None),
+        package_id=inference_package,
     )
     coreml = _inference_lane(
         artifact=coreml_artifact,
         metadata=coreml_metadata,
+        metadata_sha256=coreml_metadata_sha256,
         provider="coreml-mlprogram",
         precision="fp16",
         semantic_role="acceleration_target",
         runner=coreml_runner,
-        frame=inference_frame,
+        pixels=getattr(inference_crop, "pixels", None),
+        pixel_format=getattr(inference_frame, "pixel_format", None),
+        package_id=inference_package,
     )
     parity = _parity(cpu, coreml)
     host_identity = dict(host or _host_identity())
@@ -140,6 +196,7 @@ def benchmark_source(
     fully_measured = (
         host_identity.get("target_m5_pro") is True
         and all(row["status"] == "measured" for row in (cpu, coreml))
+        and all(row.get("review_status") == "reviewed" for row in (cpu, coreml))
         and parity["status"] == "passed"
     )
     return {
@@ -150,8 +207,8 @@ def benchmark_source(
             else "passed" if fully_measured else "gated"
         ),
         "measurement_scope": (
-            "selective requested samples; inference uses the first decoded source frame, "
-            "not sequential source-frame decode"
+            "selective requested samples; inference uses the first reviewed side-rail "
+            "crop, not sequential source-frame decode"
         ),
         "source": str(source.resolve()),
         "source_sha256": file_sha256(source),
@@ -184,6 +241,7 @@ def benchmark_source(
             "copy_count_scope": "Core Video host download into Python RGB frames",
         },
         "runs": runs,
+        "inference_roi": inference_roi,
         "inference": {
             "cpu_fp32": {key: value for key, value in cpu.items() if not key.startswith("_")},
             "coreml_fp16": {key: value for key, value in coreml.items() if not key.startswith("_")},
@@ -206,11 +264,14 @@ def _inference_lane(
     *,
     artifact: Path | None,
     metadata: Path | None,
+    metadata_sha256: str | None,
     provider: str,
     precision: str,
     semantic_role: str,
     runner: Callable[[object], object] | None,
-    frame: object | None,
+    pixels: object | None,
+    pixel_format: str | None,
+    package_id: str | None,
 ) -> dict[str, object]:
     unavailable = {
         "status": "gated",
@@ -222,6 +283,7 @@ def _inference_lane(
         "model_version": None,
         "artifact_sha256": None,
         "checkpoint_sha256": None,
+        "review_status": None,
         "first_latency_ms": None,
         "warm_latency_ms": None,
         "latency_ms": None,
@@ -233,9 +295,14 @@ def _inference_lane(
         return unavailable
     if artifact is None or metadata is None:
         raise ValueError(f"{provider} artifact metadata is required")
-    manifest = _load_inference_metadata(artifact, metadata, provider, precision)
+    manifest = _load_inference_metadata(
+        artifact, metadata, metadata_sha256, provider, precision
+    )
     try:
-        sample = _frame_input(frame, manifest)
+        runtime = manifest["runtime_contract"]
+        if package_id not in runtime["package_ids"]:
+            raise ValueError("reviewed ROI package is outside the model runtime contract")
+        sample = _frame_input(pixels, pixel_format, runtime)
         active_runner = runner or (
             _torchscript_runner(artifact)
             if provider == "pytorch-cpu-fp32"
@@ -263,6 +330,7 @@ def _inference_lane(
             "model_version": manifest["model_version"],
             "artifact_sha256": manifest["artifact_sha256"],
             "checkpoint_sha256": manifest["checkpoint_sha256"],
+            "review_status": manifest["review_status"],
             "first_latency_ms": round(first_ms, 3),
             "warm_latency_ms": round(warm_total_ms / warm_runs, 3),
             "latency_ms": round(warm_total_ms / warm_runs, 3),
@@ -276,10 +344,7 @@ def _inference_lane(
                     "model_id",
                     "model_version",
                     "checkpoint_sha256",
-                    "input_shape",
-                    "input_mean",
-                    "input_std",
-                    "class_labels",
+                    "runtime_contract",
                 )
             },
         }
@@ -292,52 +357,99 @@ def _inference_lane(
             "model_version": manifest["model_version"],
             "artifact_sha256": manifest["artifact_sha256"],
             "checkpoint_sha256": manifest["checkpoint_sha256"],
+            "review_status": manifest["review_status"],
             "reason": str(error),
         }
 
 
-def _load_inference_metadata(artifact, metadata, provider, precision):
+def _reviewed_side_rail_crop(
+    frame,
+    *,
+    source_sha256,
+    registry_path,
+    registry_sha256,
+    layout_id,
+    rail_slot,
+):
+    if (
+        frame is None
+        or registry_path is None
+        or not is_sha256(registry_sha256)
+        or not isinstance(layout_id, str)
+        or not layout_id.strip()
+        or isinstance(rail_slot, bool)
+        or not isinstance(rail_slot, int)
+        or not 0 <= rail_slot < 10
+    ):
+        raise ValueError(
+            "model inference requires a reviewed layout registry hash, layout id, and rail slot"
+        )
+    registry_path = Path(registry_path).expanduser().resolve()
+    if not registry_path.is_file() or file_sha256(registry_path) != registry_sha256:
+        raise ValueError("reviewed layout registry hash does not match")
+    registry = load_layout_registry(registry_path)
+    matches = [
+        row
+        for row in registry.layouts
+        if row.layout_id == layout_id
+        and source_sha256 in row.source_sha256
+        and (row.width, row.height) == (frame.width, frame.height)
+    ]
+    if len(matches) != 1:
+        raise ValueError("benchmark source does not match one reviewed layout")
+    crop = crop_region(frame, matches[0], "side_rail", rail_slot)
+    return (
+        crop,
+        matches[0].package_id,
+        {
+            "status": "reviewed",
+            "region": crop.region,
+            "source_xywh": list(crop.source_xywh),
+            "layout_id": matches[0].layout_id,
+            "layout_registry_sha256": registry_sha256,
+            "reason": None,
+        },
+    )
+
+
+def _load_inference_metadata(
+    artifact, metadata, metadata_sha256, provider, precision
+):
     artifact, metadata = Path(artifact).resolve(), Path(metadata).resolve()
     if not artifact.exists() or not metadata.is_file():
         raise ValueError(f"{provider} artifact or metadata is unavailable")
+    if not is_sha256(metadata_sha256) or file_sha256(metadata) != metadata_sha256:
+        raise ValueError(f"{provider} metadata hash does not match")
     try:
         value = json.loads(metadata.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ValueError(f"{provider} metadata is unreadable") from error
     required = {
-        "schema_version", "review_status", "artifact_format", "artifact_sha256",
-        "checkpoint_sha256", "model_id", "model_version", "provider", "precision",
-        "input_shape", "input_mean", "input_std", "class_labels", "provenance",
+        "schema_version",
+        "review_status",
+        "artifact_format",
+        "artifact_sha256",
+        "checkpoint_sha256",
+        "model_id",
+        "model_version",
+        "provider",
+        "precision",
+        "runtime_contract",
+        "provenance",
     }
     if (
         not isinstance(value, dict)
         or set(value) != required
         or value.get("schema_version") != "1.0"
-        or value.get("review_status") != "reviewed"
+        or value.get("review_status") not in {"unreviewed", "reviewed"}
         or value.get("provider") != provider
         or value.get("precision") != precision
         or not is_sha256(value.get("artifact_sha256"))
         or not is_sha256(value.get("checkpoint_sha256"))
-        or not isinstance(value.get("input_shape"), list)
-        or value["input_shape"][:2] != [1, 3]
-        or len(value["input_shape"]) != 4
-        or any(isinstance(item, bool) or not isinstance(item, int) or item < 1 for item in value["input_shape"])
         or any(
-            not isinstance(value.get(name), list)
-            or len(value[name]) != 3
-            or any(
-                isinstance(item, bool)
-                or not isinstance(item, (int, float))
-                or not math.isfinite(item)
-                or (name == "input_std" and item <= 0)
-                for item in value[name]
-            )
-            for name in ("input_mean", "input_std")
+            not isinstance(value.get(name), str) or not value[name].strip()
+            for name in ("model_id", "model_version", "provenance")
         )
-        or not isinstance(value.get("class_labels"), list)
-        or not value["class_labels"]
-        or any(not isinstance(item, str) or not item.strip() for item in value["class_labels"])
-        or any(not isinstance(value.get(name), str) or not value[name].strip() for name in ("model_id", "model_version", "provenance"))
     ):
         raise ValueError(f"{provider} metadata is not reviewed and complete")
     actual = coreml_artifact_sha256(artifact) if artifact.is_dir() else file_sha256(artifact)
@@ -346,32 +458,29 @@ def _load_inference_metadata(artifact, metadata, provider, precision):
     expected_format = "torchscript" if provider == "pytorch-cpu-fp32" else "mlprogram"
     if value["artifact_format"] != expected_format:
         raise ValueError(f"{provider} artifact format is invalid")
+    value["runtime_contract"] = validate_ability_runtime_contract(
+        value["runtime_contract"]
+    )
     return value
 
 
-def _frame_input(frame, metadata):
-    if frame is None or getattr(frame, "pixels", None) is None:
-        raise ValueError("decoded source pixels are unavailable for inference")
+def _frame_input(pixels, pixel_format, runtime_contract):
+    if pixels is None:
+        raise ValueError("reviewed side-rail pixels are unavailable for inference")
     import cv2
     import numpy as np
 
-    pixels = frame.pixels
     if isinstance(pixels, memoryview):
-        pixels = np.frombuffer(pixels, dtype=np.uint8).reshape(frame.height, frame.width, 3)
+        raise ValueError("reviewed side-rail pixels require an explicit array shape")
     else:
         pixels = np.asarray(pixels)
     if pixels.ndim != 3 or pixels.shape[2] != 3:
         raise ValueError("decoded source pixels are not three-channel video")
-    if frame.pixel_format == "bgr24":
-        pixels = cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB)
-    elif frame.pixel_format != "rgb24":
-        raise ValueError(f"unsupported decoded pixel format: {frame.pixel_format}")
-    _, _, height, width = metadata["input_shape"]
-    resized = cv2.resize(pixels, (width, height), interpolation=cv2.INTER_AREA)
-    sample = resized.transpose(2, 0, 1)[None].astype(np.float32) / 255
-    mean = np.asarray(metadata["input_mean"], dtype=np.float32).reshape(1, 3, 1, 1)
-    std = np.asarray(metadata["input_std"], dtype=np.float32).reshape(1, 3, 1, 1)
-    return (sample - mean) / std
+    if pixel_format == "rgb24":
+        pixels = cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
+    elif pixel_format != "bgr24":
+        raise ValueError(f"unsupported decoded pixel format: {pixel_format}")
+    return preprocess_ability_slot(pixels, runtime_contract)
 
 
 def _torchscript_runner(artifact):

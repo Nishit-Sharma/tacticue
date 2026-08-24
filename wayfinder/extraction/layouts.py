@@ -7,6 +7,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Mapping, Tuple
 
+from ..artifacts import is_sha256
 from .contract import ContractError, CoverageState, Frame
 
 
@@ -94,7 +95,7 @@ class LayoutProfile:
         ):
             raise ContractError("layout regions must be non-empty and unique")
         for digest in self.source_sha256:
-            if not _is_sha256(digest):
+            if not is_sha256(digest):
                 raise ContractError("layout source_sha256 values must be SHA-256 digests")
 
     def region(self, name: str, slot: int | None = None) -> LayoutRegion:
@@ -186,7 +187,7 @@ def identify_layout(
         if layout.width == frame.width
         and layout.height == frame.height
         and (
-            frame.source_id.casefold() in layout.source_sha256
+            frame.source_id in layout.source_sha256
             or (package_id is not None and package_id == layout.package_id)
         )
     )
@@ -262,14 +263,8 @@ def _load_profile(value: object) -> LayoutProfile:
         _required_text(value, "package_id"),
         width,
         height,
-        tuple(item.casefold() for item in raw_sources),
+        tuple(raw_sources),
         tuple(regions),
-    )
-
-
-def _is_sha256(value: str) -> bool:
-    return len(value) == 64 and all(
-        character in "0123456789abcdef" for character in value
     )
 
 

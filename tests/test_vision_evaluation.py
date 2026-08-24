@@ -8,6 +8,7 @@ import numpy as np
 
 from wayfinder.artifacts import file_sha256
 from wayfinder.evaluation import (
+    VISION_CAPABILITY_POLICY,
     VisionEvaluationError,
     evaluate_vision,
 )
@@ -252,6 +253,37 @@ class VisionEvaluationTests(unittest.TestCase):
         )
         self.assertEqual(broken.critical_errors["cross_round_duplicates"], 1)
         self.assertEqual(broken.status, "failed")
+
+    def test_round_ownership_and_duplicate_integrity_follow_capability_policy(self):
+        self.assertTrue(VISION_CAPABILITY_POLICY["ability_state"]["requires_round_id"])
+        self.assertFalse(VISION_CAPABILITY_POLICY["ability_state"]["round_scoped"])
+        self.assertTrue(VISION_CAPABILITY_POLICY["kill"]["round_scoped"])
+
+        with self.assertRaisesRegex(VisionEvaluationError, "round_id"):
+            evaluate_vision(
+                (_row(1_000, "ability_state:available", round_id=None),), ()
+            )
+
+        ability_state = _row(2_000, "ability_state:available")
+        kill = _row(3_000, "kill:boaster>natanK", region="killfeed")
+        predictions = (
+            replace(ability_state, review_status="unreviewed", reviewer=None),
+            replace(
+                ability_state,
+                round_id="round-2",
+                review_status="unreviewed",
+                reviewer=None,
+            ),
+            replace(kill, review_status="unreviewed", reviewer=None),
+            replace(
+                kill,
+                round_id="round-2",
+                review_status="unreviewed",
+                reviewer=None,
+            ),
+        )
+        report = evaluate_vision((ability_state, kill), predictions)
+        self.assertEqual(report.critical_errors["cross_round_duplicates"], 1)
 
     def test_same_time_rows_prefer_exact_semantic_match(self):
         truth = (

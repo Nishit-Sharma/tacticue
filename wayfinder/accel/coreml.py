@@ -12,6 +12,7 @@ from typing import Callable, Mapping, Sequence, Tuple
 from ..artifacts import file_sha256, is_sha256, update_file_sha256
 from ..extraction.contract import ContractError, Detection, Frame, RawDetection, RawModelOutput, Tensor, TensorSpec
 from ..extraction.models import ModelManifest, UntrustedCheckpointError, postprocess_model_output
+from ..vision_release import validate_ability_runtime_contract
 from .report import peak_rss_bytes
 
 
@@ -61,9 +62,9 @@ class CoreMLArtifactManifest:
             result = cls(
                 schema_version=str(value["schema_version"]),
                 artifact_format=str(value["artifact_format"]),
-                artifact_sha256=str(value["artifact_sha256"]).lower(),
+                artifact_sha256=str(value["artifact_sha256"]),
                 contract_version=str(value["contract_version"]),
-                checkpoint_sha256=str(value["checkpoint_sha256"]).lower(),
+                checkpoint_sha256=str(value["checkpoint_sha256"]),
                 model_id=str(value["model_id"]),
                 model_version=str(value["model_version"]),
                 class_labels=tuple(str(label) for label in labels),
@@ -341,6 +342,55 @@ def write_coreml_artifact_manifest(
         "class_ids_name": payload.pop("class_ids_name"),
     }
     destination.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return destination
+
+
+def write_coreml_classifier_artifact_manifest(
+    artifact: Path,
+    *,
+    checkpoint_sha256: str,
+    model_id: str,
+    model_version: str,
+    runtime_contract: Mapping[str, object],
+    provenance: str,
+    review_status: str,
+    compute_precision: str = "float16",
+    metadata: Path | None = None,
+) -> Path:
+    """Write the fixed-ROI logits metadata consumed by the M5 benchmark."""
+
+    runtime = validate_ability_runtime_contract(runtime_contract)
+    if (
+        not is_sha256(checkpoint_sha256)
+        or not model_id.strip()
+        or not model_version.strip()
+        or not provenance.strip()
+        or review_status not in {"unreviewed", "reviewed"}
+        or compute_precision not in {"float16", "float32"}
+    ):
+        raise UntrustedCheckpointError("invalid fixed-ROI Core ML artifact metadata")
+    destination = metadata or Path(f"{artifact}.json")
+    destination.write_text(
+        json.dumps(
+            {
+                "schema_version": "1.0",
+                "review_status": review_status,
+                "artifact_format": "mlprogram",
+                "artifact_sha256": coreml_artifact_sha256(artifact),
+                "checkpoint_sha256": checkpoint_sha256,
+                "model_id": model_id,
+                "model_version": model_version,
+                "provider": "coreml-mlprogram",
+                "precision": "fp16" if compute_precision == "float16" else "fp32",
+                "runtime_contract": runtime,
+                "provenance": provenance,
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
     return destination
 
 

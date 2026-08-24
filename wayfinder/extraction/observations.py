@@ -7,6 +7,7 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import Iterable, Mapping, Tuple, Union
 
+from ..artifacts import is_sha256
 from ..rounds import MapGameState, OfficialRound, RoundIntervalKind, RoundSide, SpikeState
 from .broadcast_signals import BroadcastState
 from .clips import ClipSpec, evidence_clip
@@ -455,9 +456,7 @@ class ObservationContext:
             )
         ):
             raise ContractError("observation context fields are required")
-        if len(self.source_sha256) != 64 or any(
-            char not in "0123456789abcdef" for char in self.source_sha256.lower()
-        ):
+        if not is_sha256(self.source_sha256):
             raise ContractError("source_sha256 must be a SHA-256 hex digest")
 
 

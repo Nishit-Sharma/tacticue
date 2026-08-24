@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from pathlib import Path
 from typing import Any, Iterable
 
+from .artifacts import is_sha256
 from .competitive import CompetitiveContext, normalize_snapshot, reconcile_snapshots
 from .indexer import MetadataCatalog, SourceBinding
 from .maps import OfficialMapRegistry
@@ -55,7 +55,7 @@ class RecordedContext:
         ]
 
     def source_binding(self, source_sha256: str) -> SourceBinding | None:
-        return self._source_bindings.get(source_sha256.casefold())
+        return self._source_bindings.get(source_sha256)
 
     def map_game_context(
         self, series_key: str | None, map_ordinal: int | None
@@ -139,8 +139,8 @@ def _source_bindings(
         for row in rows:
             if not isinstance(row, dict):
                 raise ValueError("recorded source binding must be an object")
-            source_sha256 = str(row.get("source_sha256", "")).casefold()
-            if re.fullmatch(r"[0-9a-f]{64}", source_sha256) is None:
+            source_sha256 = str(row.get("source_sha256", ""))
+            if not is_sha256(source_sha256):
                 raise ValueError("recorded source binding requires a SHA-256")
             binding = SourceBinding(
                 series_key=str(row.get("series_key", "")),
