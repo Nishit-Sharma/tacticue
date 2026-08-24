@@ -61,32 +61,36 @@ def benchmark_source(
     plan = DecodePlan.requested(timestamps_ms=timestamps_ms)
     runs = []
     last = None
-    for temperature in ("cold", "warm"):
+    for run_scope in ("first", "warm"):
         started = time.perf_counter()
         decoded = decode(source, plan, backend=backend)
         wall_ms = (time.perf_counter() - started) * 1_000
         stats = decoded.stats
         planned = int(stats.planned_frames)
+        frames_read = int(stats.frames_read)
         decode_ms = float(stats.decode_ms)
+        complete = planned > 0 and frames_read == planned and decode_ms > 0
         runs.append(
             {
-                "temperature": temperature,
+                "status": "measured" if complete else "failed",
+                "run_scope": run_scope,
+                "cache_state": "uncontrolled",
                 "wall_ms": round(wall_ms, 3),
                 "decode_ms": round(decode_ms, 3),
                 "planned_frames": planned,
-                "frames_read": int(stats.frames_read),
-                "planned_sample_throughput_fps": round(planned * 1_000 / decode_ms, 3)
+                "frames_read": frames_read,
+                "requested_sample_throughput_fps": round(planned * 1_000 / decode_ms, 3)
                 if decode_ms > 0
                 else None,
-                "latency_ms_per_planned_sample": round(decode_ms / planned, 3)
+                "latency_ms_per_requested_sample": round(decode_ms / planned, 3)
                 if planned
                 else None,
-                "cache_scope": (
-                    "first process run; OS cache was not cleared"
-                    if temperature == "cold"
-                    else "second process run against the same source and timestamps"
-                ),
-                "peak_rss_bytes": peak_rss_bytes(),
+                "backend": str(stats.backend),
+                "optimized": bool(stats.optimized),
+                "hardware_decode": bool(stats.hardware_decode),
+                "copies": int(stats.copies),
+                "seeks": int(stats.seeks),
+                "process_peak_rss_bytes_after_run": peak_rss_bytes(),
             }
         )
         last = decoded
@@ -95,16 +99,34 @@ def benchmark_source(
     inference_reason = (
         "no reviewed promoted checkpoint and exported Core ML ML Program are available"
     )
+    host_identity = dict(host or _host_identity())
     return {
         "schema_version": "1.0",
-        "status": "gated",
+        "status": "failed" if any(row["status"] == "failed" for row in runs) else "gated",
         "measurement_scope": "selective requested samples, not sequential source-frame decode",
         "source": str(source.resolve()),
         "source_sha256": file_sha256(source),
-        "host": dict(host or _host_identity()),
+        "host": host_identity,
+        "hardware_gate": {
+            "status": "passed" if host_identity.get("target_m5_pro") is True else "gated",
+            "reason": None
+            if host_identity.get("target_m5_pro") is True
+            else "the benchmark did not run on an Apple M5 Pro",
+        },
         "runtime": _runtime_identity(),
         "decode": {
-            "status": "measured",
+            "status": "failed"
+            if any(row["status"] == "failed" for row in runs)
+            else "measured",
+            "cold_cache_status": "gated",
+            "cold_cache_reason": (
+                "the OS cache was not cleared; the first call is not cold-cache evidence"
+            ),
+            "warm_cache_status": "gated",
+            "warm_cache_reason": (
+                "the second call reused the source and timestamps, but OS cache "
+                "residency was not controlled"
+            ),
             "backend": stats.backend,
             "optimized": bool(stats.optimized),
             "hardware_decode": bool(stats.hardware_decode),
@@ -120,6 +142,8 @@ def benchmark_source(
                 "status": "gated",
                 "provider": "pytorch-cpu-fp32",
                 "precision": "fp32",
+                "semantic_role": "oracle",
+                "artifact_status": "unavailable",
                 "model_id": None,
                 "checkpoint_sha256": None,
                 "latency_ms": None,
@@ -130,6 +154,8 @@ def benchmark_source(
                 "status": "gated",
                 "provider": "coreml-mlprogram",
                 "precision": "fp16",
+                "semantic_role": "acceleration_target",
+                "artifact_status": "unavailable",
                 "model_id": None,
                 "checkpoint_sha256": None,
                 "latency_ms": None,

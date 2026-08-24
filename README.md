@@ -147,7 +147,9 @@ python3 tools/benchmark_m5.py /absolute/five-minute.mp4 \
   --output /tmp/wayfinder-m5.json
 ```
 
-The M5 report records cold/warm decode throughput, latency, memory, host/runtime
-identity, provider, and artifact fields. CPU FP32 and Core ML FP16 remain gated
-until a reviewed promoted checkpoint and ML Program exist; INT8 is explicitly
-excluded.
+The M5 report records first-call/repeat selective-sample decode throughput,
+latency, memory, host/runtime identity, provider, and artifact fields. A true
+cold/warm-cache comparison stays gated because the command does not control the
+OS cache.
+CPU FP32 and Core ML FP16 remain gated until a reviewed promoted checkpoint and
+ML Program exist; INT8 is explicitly excluded.

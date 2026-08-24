@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import unittest
+from base64 import b64decode
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -10,7 +11,12 @@ from types import SimpleNamespace
 
 from tools.benchmark import _report_status
 from tools.benchmark_m5 import benchmark_source
-from tools.vision import acquire_assets, promotion_corpus_coverage, real_vod_report
+from tools.vision import (
+    acquire_assets,
+    promotion_corpus_coverage,
+    promotion_eligibility,
+    real_vod_report,
+)
 from wayfinder.extraction import (
     AnnotationRow,
     LayoutProfile,
@@ -25,10 +31,31 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class ReleaseToolTests(unittest.TestCase):
     def test_selective_asset_acquisition_is_hash_bound_and_unreviewed(self):
-        content = b"candidate icon bytes"
+        content = b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z4h8AAAAASUVORK5CYII="
+        )
         digest = sha256(content).hexdigest()
         manifest = {
+            "$schema": "https://wayfinder.local/schemas/vision-assets-1.0.json",
             "schema_version": "1.0",
+            "primary_catalog": {
+                "manifest_id": "test-catalog",
+                "provider": "Riot Games Public Content Catalog",
+                "reason": "selective test fixture",
+                "size_bytes": 1,
+                "source_url": "https://example.test/catalog.zip",
+                "version": "13.04",
+                "status": "not_downloaded",
+            },
+            "fallback_metadata": {
+                "branch": "release-13.04",
+                "provider": "test mirror",
+                "scope": "unit test",
+                "source_url": "https://example.test/catalog",
+                "version": "13.04",
+                "version_source_url": "https://example.test/version",
+                "retrieved_at": "2026-08-23T12:00:00Z",
+            },
             "assets": [
                 {
                     "asset_id": "agent:sova",
@@ -67,8 +94,37 @@ class ReleaseToolTests(unittest.TestCase):
                     fetch=lambda _url: content,
                 )
 
+            incomplete = dict(manifest)
+            incomplete.pop("fallback_metadata")
+            with self.assertRaisesRegex(ValueError, "manifest provenance"):
+                acquire_assets(incomplete, Path(directory) / "incomplete")
+
+            non_png = dict(manifest)
+            non_png["assets"] = [
+                {
+                    **manifest["assets"][0],
+                    "sha256": sha256(b"not png").hexdigest(),
+                    "size_bytes": 7,
+                }
+            ]
+            with self.assertRaisesRegex(ValueError, "PNG"):
+                acquire_assets(
+                    non_png,
+                    Path(directory) / "not-png",
+                    fetch=lambda _url: b"not png",
+                )
+
+        self.assertEqual(receipt["primary_catalog"]["version"], "13.04")
+        self.assertEqual(receipt["fallback_metadata"]["version"], "13.04")
+        with self.assertRaisesRegex(ValueError, "outside the repository"):
+            acquire_assets(
+                manifest,
+                ROOT / "data" / "vision" / "downloaded-assets",
+                fetch=lambda _url: content,
+            )
+
     def test_promotion_corpus_requires_two_resolutions_and_declared_agent_ability_coverage(self):
-        def row(index, series, package, layout, agent, ability):
+        def row(index, series, package, layout, agent, ability, capability="ability_state"):
             return AnnotationRow(
                 source_sha256=f"{index:064x}",
                 broadcast_id=f"broadcast-{index}",
@@ -80,7 +136,7 @@ class ReleaseToolTests(unittest.TestCase):
                 region="side_rail",
                 crop_sha256=f"{index + 100:064x}",
                 timestamp_ms=index * 1_000,
-                raw_label="ability_state:available",
+                raw_label=f"{capability}:available",
                 coverage="visible",
                 player=f"player-{index}",
                 team_role="target_team",
@@ -95,8 +151,8 @@ class ReleaseToolTests(unittest.TestCase):
         region = (LayoutRegion("side_rail", NormalizedROI(0, 0, 1, 1)),)
         registry = LayoutRegistry(
             (
-                LayoutProfile("layout-a", "1.0", "package-a", 1920, 1080, (), region),
-                LayoutProfile("layout-b", "1.0", "package-b", 1280, 720, (), region),
+                LayoutProfile("layout-a", "1.0", "package-a", 1920, 1080, (f"{1:064x}",), region),
+                LayoutProfile("layout-b", "1.0", "package-b", 1280, 720, (f"{2:064x}",), region),
             )
         )
         report = promotion_corpus_coverage(
@@ -105,6 +161,7 @@ class ReleaseToolTests(unittest.TestCase):
                 row(2, "series-b", "package-b", "layout-b", "Omen", "Dark Cover"),
             ),
             registry=registry,
+            capability="ability_state",
             supported_agents=("Sova", "Omen"),
             supported_abilities=("Recon Bolt", "Dark Cover", "Paranoia"),
         )
@@ -115,6 +172,56 @@ class ReleaseToolTests(unittest.TestCase):
         self.assertEqual(report["resolution_count"], 2)
         self.assertEqual(report["missing_agents"], [])
         self.assertEqual(report["missing_abilities"], ["Paranoia"])
+
+        wrong_lane = promotion_corpus_coverage(
+            (
+                row(1, "series-a", "package-a", "layout-a", "Sova", "Recon Bolt", "kill"),
+                row(2, "series-b", "package-b", "layout-b", "Omen", "Dark Cover", "kill"),
+            ),
+            registry=registry,
+            capability="ability_state",
+            supported_agents=("Sova",),
+            supported_abilities=("Recon Bolt",),
+        )
+        self.assertEqual(wrong_lane["status"], "failed")
+        self.assertEqual(wrong_lane["series_count"], 0)
+
+    def test_model_card_cannot_promote_the_aggregate_full_core_flag(self):
+        report = SimpleNamespace(
+            status="passed",
+            capabilities={},
+            critical_errors={},
+            timing={"status": "passed"},
+            review_burden={"status": "passed"},
+            baseline={
+                "kind": "template_ocr_transition",
+                "status": "measured",
+                "learned_fallback": False,
+                "components": {"tesseract": "measured"},
+            },
+            parity={"cpu_fp32": "passed", "coreml_fp16": "passed"},
+        )
+        card = {
+            "schema_version": "1.0",
+            "model_id": "monolith",
+            "model_version": "1",
+            "architecture": "mobilenet_v3_small",
+            "capability": "full_core_vision",
+            "checkpoint_sha256": "a" * 64,
+            "corpus_sha256": "b" * 64,
+            "gate_report_sha256": "c" * 64,
+            "split_lineage": {},
+            "cpu_oracle": "fp32",
+            "coreml_parity": "passed",
+            "rollback_model_id": "previous",
+        }
+        decision = promotion_eligibility(
+            report,
+            model_card=card,
+            parity={"cpu_fp32": "passed", "coreml_fp16": "passed"},
+        )
+        self.assertFalse(decision["eligible"])
+        self.assertIn("specialized lane", " ".join(decision["reasons"]))
 
     def test_m5_benchmark_reports_cold_warm_decode_and_gated_model_paths(self):
         stats = SimpleNamespace(
@@ -147,15 +254,42 @@ class ReleaseToolTests(unittest.TestCase):
                 },
             )
 
-        self.assertEqual([row["temperature"] for row in report["runs"]], ["cold", "warm"])
-        self.assertEqual(report["runs"][0]["planned_sample_throughput_fps"], 100.0)
-        self.assertIn("OS cache", report["runs"][0]["cache_scope"])
+        self.assertEqual([row["run_scope"] for row in report["runs"]], ["first", "warm"])
+        self.assertEqual(report["runs"][0]["requested_sample_throughput_fps"], 100.0)
+        self.assertEqual(
+            [row["cache_state"] for row in report["runs"]],
+            ["uncontrolled", "uncontrolled"],
+        )
+        self.assertEqual(report["decode"]["warm_cache_status"], "gated")
         self.assertEqual(report["host"]["processor"], "Apple M5 Pro")
+        self.assertEqual(report["hardware_gate"]["status"], "passed")
         self.assertEqual(report["inference"]["cpu_fp32"]["provider"], "pytorch-cpu-fp32")
+        self.assertEqual(report["inference"]["cpu_fp32"]["semantic_role"], "oracle")
         self.assertEqual(report["inference"]["cpu_fp32"]["status"], "gated")
         self.assertEqual(report["inference"]["coreml_fp16"]["status"], "gated")
         self.assertEqual(report["inference"]["int8"]["status"], "excluded")
         self.assertEqual(report["status"], "gated")
+
+        stats.frames_read = 1
+        with TemporaryDirectory() as directory:
+            failed_source = Path(directory) / "sample.mp4"
+            failed_source.write_bytes(b"video")
+            failed = benchmark_source(
+                failed_source,
+                timestamps_ms=(0, 1_000),
+                backend="opencv",
+                decode=lambda *_args, **_kwargs: decoded,
+                host={
+                    "system": "Darwin",
+                    "release": "25.0",
+                    "machine": "arm64",
+                    "processor": "Apple M5 Pro",
+                    "target_m5_pro": True,
+                    "memory_bytes": 24 * 1024**3,
+                },
+            )
+        self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["runs"][0]["status"], "failed")
 
     def test_real_vod_report_does_not_turn_review_coverage_into_correction_evidence(self):
         report = real_vod_report(
@@ -176,10 +310,11 @@ class ReleaseToolTests(unittest.TestCase):
             ),
             fact_count=0,
             observation_count=0,
-            review_item_count=0,
+            reviewable_item_count=0,
+            reviewed_item_count=0,
             coverage_item_count=1,
-            correction_count=0,
-            recomputation_count=0,
+            vision_correction_count=0,
+            recomputation_stage_count=0,
             dossier={"partial": True, "unknowns": ["Round ownership unavailable"]},
         )
 
@@ -187,7 +322,13 @@ class ReleaseToolTests(unittest.TestCase):
         self.assertEqual(report["steps"]["vision_stage"]["status"], "passed")
         self.assertEqual(report["steps"]["pixel_extraction"]["status"], "gated")
         self.assertEqual(report["steps"]["pixel_extraction"]["coverage_rows"], 1)
-        self.assertEqual(report["steps"]["pixel_extraction"]["decoded_sample_count"], 0)
+        self.assertEqual(
+            report["steps"]["pixel_extraction"][
+                "layout_bound_coverage_interval_count"
+            ],
+            0,
+        )
+        self.assertIsNone(report["steps"]["pixel_extraction"]["decoded_frame_count"])
         self.assertEqual(report["steps"]["review"]["status"], "gated")
         self.assertEqual(report["steps"]["review"]["coverage_item_count"], 1)
         self.assertEqual(report["steps"]["correction"]["status"], "gated")
@@ -195,6 +336,22 @@ class ReleaseToolTests(unittest.TestCase):
         self.assertEqual(report["critical_integrity"]["status"], "gated")
         self.assertFalse(report["capability_flags"]["full_core_vision"])
         self.assertEqual(report["status"], "gated")
+
+        failed = real_vod_report(
+            source_sha256="a" * 64,
+            batch_status="failed",
+            stage_statuses={},
+            coverage=(),
+            fact_count=0,
+            observation_count=0,
+            reviewable_item_count=0,
+            reviewed_item_count=0,
+            coverage_item_count=0,
+            vision_correction_count=0,
+            recomputation_stage_count=0,
+            dossier={},
+        )
+        self.assertEqual(failed["status"], "failed")
 
     def test_failed_measurements_are_not_downgraded_to_external_gates(self):
         gated = {"coreml_primary": {"status": "gated"}}

@@ -5,12 +5,39 @@
   "additionalProperties": false,
   "required": ["$schema", "schema_version", "primary_catalog", "fallback_metadata", "assets"],
   "properties": {
-    "$schema": { "type": "string" },
+    "$schema": { "const": "https://wayfinder.local/schemas/vision-assets-1.0.json" },
     "schema_version": { "const": "1.0" },
-    "primary_catalog": { "type": "object" },
-    "fallback_metadata": { "type": "object" },
+    "primary_catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["manifest_id", "provider", "reason", "size_bytes", "source_url", "status", "version"],
+      "properties": {
+        "manifest_id": { "type": "string", "minLength": 1 },
+        "provider": { "type": "string", "minLength": 1 },
+        "reason": { "type": "string", "minLength": 1 },
+        "size_bytes": { "type": "integer", "minimum": 1 },
+        "source_url": { "type": "string", "pattern": "^https://" },
+        "status": { "const": "not_downloaded" },
+        "version": { "type": "string", "minLength": 1 }
+      }
+    },
+    "fallback_metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["branch", "provider", "retrieved_at", "scope", "source_url", "version", "version_source_url"],
+      "properties": {
+        "branch": { "type": "string", "minLength": 1 },
+        "provider": { "type": "string", "minLength": 1 },
+        "retrieved_at": { "type": "string", "format": "date-time" },
+        "scope": { "type": "string", "minLength": 1 },
+        "source_url": { "type": "string", "pattern": "^https://" },
+        "version": { "type": "string", "minLength": 1 },
+        "version_source_url": { "type": "string", "pattern": "^https://" }
+      }
+    },
     "assets": {
       "type": "array",
+      "minItems": 1,
       "items": {
         "type": "object",
         "additionalProperties": false,
@@ -38,7 +65,14 @@
             "items": { "type": "string", "minLength": 1 }
           },
           "calibration_status": { "const": "uncalibrated" }
-        }
+        },
+        "allOf": [
+          {
+            "if": { "properties": { "kind": { "const": "ability_icon" } } },
+            "then": { "required": ["ability"] },
+            "else": { "not": { "required": ["ability"] } }
+          }
+        ]
       }
     }
   }

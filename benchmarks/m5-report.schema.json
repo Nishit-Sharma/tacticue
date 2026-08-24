@@ -2,32 +2,215 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://wayfinder.local/schemas/m5-report-1.0.json",
   "type": "object",
+  "additionalProperties": false,
   "required": [
-    "schema_version", "status", "source", "source_sha256", "host", "runtime",
-    "decode", "runs", "inference", "postprocess", "parity", "peak_memory_bytes"
+    "schema_version", "status", "measurement_scope", "source", "source_sha256",
+    "host", "hardware_gate", "runtime", "decode", "runs", "inference", "postprocess", "parity",
+    "peak_memory_bytes"
   ],
   "properties": {
     "schema_version": { "const": "1.0" },
     "status": { "enum": ["passed", "failed", "gated"] },
-    "source_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "measurement_scope": { "$ref": "#/$defs/text" },
+    "source": { "$ref": "#/$defs/text" },
+    "source_sha256": { "$ref": "#/$defs/sha256" },
     "host": {
       "type": "object",
-      "required": ["system", "release", "machine", "processor", "target_m5_pro", "memory_bytes"]
+      "additionalProperties": false,
+      "required": ["system", "release", "machine", "processor", "target_m5_pro", "memory_bytes"],
+      "properties": {
+        "system": { "type": "string" },
+        "release": { "type": "string" },
+        "machine": { "type": "string" },
+        "processor": { "type": ["string", "null"] },
+        "target_m5_pro": { "type": "boolean" },
+        "memory_bytes": { "$ref": "#/$defs/nullableCount" }
+      }
     },
-    "decode": { "type": "object" },
+    "hardware_gate": { "$ref": "#/$defs/gate" },
+    "runtime": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["python", "packages"],
+      "properties": {
+        "python": { "$ref": "#/$defs/text" },
+        "packages": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["numpy", "opencv-python", "opencv-python-headless", "torch", "coremltools"],
+          "properties": {
+            "numpy": { "type": ["string", "null"] },
+            "opencv-python": { "type": ["string", "null"] },
+            "opencv-python-headless": { "type": ["string", "null"] },
+            "torch": { "type": ["string", "null"] },
+            "coremltools": { "type": ["string", "null"] }
+          }
+        }
+      }
+    },
+    "decode": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status", "cold_cache_status", "cold_cache_reason", "warm_cache_status", "warm_cache_reason", "backend", "optimized",
+        "hardware_decode", "copies", "seeks", "source_fps", "fallback_reason",
+        "copy_count_scope"
+      ],
+      "properties": {
+        "status": { "enum": ["measured", "failed"] },
+        "cold_cache_status": { "const": "gated" },
+        "cold_cache_reason": { "$ref": "#/$defs/text" },
+        "warm_cache_status": { "const": "gated" },
+        "warm_cache_reason": { "$ref": "#/$defs/text" },
+        "backend": { "$ref": "#/$defs/text" },
+        "optimized": { "type": "boolean" },
+        "hardware_decode": { "type": "boolean" },
+        "copies": { "$ref": "#/$defs/count" },
+        "seeks": { "$ref": "#/$defs/count" },
+        "source_fps": { "type": "number", "exclusiveMinimum": 0 },
+        "fallback_reason": { "type": ["string", "null"] },
+        "copy_count_scope": { "$ref": "#/$defs/text" }
+      }
+    },
     "runs": {
       "type": "array",
       "prefixItems": [
-        { "type": "object", "properties": { "temperature": { "const": "cold" } } },
-        { "type": "object", "properties": { "temperature": { "const": "warm" } } }
+        { "$ref": "#/$defs/firstRun" },
+        { "$ref": "#/$defs/warmRun" }
       ],
       "minItems": 2,
       "maxItems": 2
     },
     "inference": {
       "type": "object",
-      "required": ["cpu_fp32", "coreml_fp16", "int8"]
-    }
+      "additionalProperties": false,
+      "required": ["cpu_fp32", "coreml_fp16", "int8"],
+      "properties": {
+        "cpu_fp32": {
+          "allOf": [
+            { "$ref": "#/$defs/inferenceLane" },
+            { "properties": { "provider": { "const": "pytorch-cpu-fp32" }, "precision": { "const": "fp32" }, "semantic_role": { "const": "oracle" } } }
+          ]
+        },
+        "coreml_fp16": {
+          "allOf": [
+            { "$ref": "#/$defs/inferenceLane" },
+            { "properties": { "provider": { "const": "coreml-mlprogram" }, "precision": { "const": "fp16" }, "semantic_role": { "const": "acceleration_target" } } }
+          ]
+        },
+        "int8": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["status", "reason"],
+          "properties": {
+            "status": { "const": "excluded" },
+            "reason": { "$ref": "#/$defs/text" }
+          }
+        }
+      }
+    },
+    "postprocess": { "$ref": "#/$defs/stage" },
+    "parity": { "$ref": "#/$defs/stage" },
+    "peak_memory_bytes": { "$ref": "#/$defs/nullableCount" }
   },
-  "additionalProperties": true
+  "$defs": {
+    "text": { "type": "string", "minLength": 1 },
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "count": { "type": "integer", "minimum": 0 },
+    "nullableCount": { "type": ["integer", "null"], "minimum": 0 },
+    "nullableMetric": { "type": ["number", "null"], "minimum": 0 },
+    "run": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status", "run_scope", "cache_state", "wall_ms", "decode_ms", "planned_frames",
+        "frames_read", "requested_sample_throughput_fps", "latency_ms_per_requested_sample",
+        "backend", "optimized", "hardware_decode", "copies", "seeks",
+        "process_peak_rss_bytes_after_run"
+      ],
+      "properties": {
+        "status": { "enum": ["measured", "failed"] },
+        "run_scope": { "enum": ["first", "warm"] },
+        "cache_state": { "const": "uncontrolled" },
+        "wall_ms": { "type": "number", "minimum": 0 },
+        "decode_ms": { "type": "number", "minimum": 0 },
+        "planned_frames": { "$ref": "#/$defs/count" },
+        "frames_read": { "$ref": "#/$defs/count" },
+        "requested_sample_throughput_fps": { "$ref": "#/$defs/nullableMetric" },
+        "latency_ms_per_requested_sample": { "$ref": "#/$defs/nullableMetric" },
+        "backend": { "$ref": "#/$defs/text" },
+        "optimized": { "type": "boolean" },
+        "hardware_decode": { "type": "boolean" },
+        "copies": { "$ref": "#/$defs/count" },
+        "seeks": { "$ref": "#/$defs/count" },
+        "process_peak_rss_bytes_after_run": { "$ref": "#/$defs/nullableCount" }
+      }
+    },
+    "firstRun": {
+      "allOf": [
+        { "$ref": "#/$defs/run" },
+        { "properties": { "run_scope": { "const": "first" }, "cache_state": { "const": "uncontrolled" } } }
+      ]
+    },
+    "warmRun": {
+      "allOf": [
+        { "$ref": "#/$defs/run" },
+        { "properties": { "run_scope": { "const": "warm" }, "cache_state": { "const": "uncontrolled" } } }
+      ]
+    },
+    "inferenceLane": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "status", "provider", "precision", "semantic_role", "artifact_status", "model_id", "checkpoint_sha256",
+        "latency_ms", "throughput_fps", "reason"
+      ],
+      "properties": {
+        "status": { "enum": ["measured", "failed", "gated"] },
+        "provider": { "$ref": "#/$defs/text" },
+        "precision": { "enum": ["fp32", "fp16"] },
+        "semantic_role": { "enum": ["oracle", "acceleration_target"] },
+        "artifact_status": { "enum": ["available", "unavailable"] },
+        "model_id": { "type": ["string", "null"], "minLength": 1 },
+        "checkpoint_sha256": { "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] },
+        "latency_ms": { "$ref": "#/$defs/nullableMetric" },
+        "throughput_fps": { "$ref": "#/$defs/nullableMetric" },
+        "reason": { "type": ["string", "null"] }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "gated" } } },
+          "then": {
+            "properties": {
+              "model_id": { "type": "null" },
+              "artifact_status": { "const": "unavailable" },
+              "checkpoint_sha256": { "type": "null" },
+              "latency_ms": { "type": "null" },
+              "throughput_fps": { "type": "null" },
+              "reason": { "$ref": "#/$defs/text" }
+            }
+          }
+        }
+      ]
+    },
+    "gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason"],
+      "properties": {
+        "status": { "enum": ["passed", "gated"] },
+        "reason": { "type": ["string", "null"] }
+      }
+    },
+    "stage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason"],
+      "properties": {
+        "status": { "enum": ["passed", "failed", "gated", "not_run"] },
+        "provider": { "type": "string" },
+        "reason": { "type": ["string", "null"] }
+      }
+    }
+  }
 }

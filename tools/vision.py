@@ -174,29 +174,28 @@ def main() -> int:
             decision["reasons"].append(
                 "promotion needs independent Series/packages and a held-out test split"
             )
-        if card.get("capability") == "full_core_vision":
-            supported_agents = card.get("supported_agents")
-            supported_abilities = card.get("supported_abilities")
-            if not _nonempty_text_list(supported_agents) or not _nonempty_text_list(
-                supported_abilities
-            ):
+        capability = card.get("capability")
+        supported_agents = card.get("supported_agents")
+        supported_abilities = card.get("supported_abilities")
+        if (
+            capability in VISION_GATES
+            and _text_list(supported_agents)
+            and _text_list(supported_abilities)
+        ):
+            coverage = promotion_corpus_coverage(
+                corpus,
+                registry=load_layout_registry(args.layout_registry),
+                capability=capability,
+                supported_agents=tuple(supported_agents),
+                supported_abilities=tuple(supported_abilities),
+            )
+            decision["corpus_coverage"] = coverage
+            if coverage["status"] != "passed":
                 decision["eligible"] = False
                 decision["reasons"].append(
-                    "full core vision must declare every supported agent and ability"
+                    "the lane's held-out test corpus does not cover two layouts/"
+                    "resolutions and every declared agent/ability"
                 )
-            else:
-                coverage = promotion_corpus_coverage(
-                    corpus,
-                    registry=load_layout_registry(args.layout_registry),
-                    supported_agents=tuple(supported_agents),
-                    supported_abilities=tuple(supported_abilities),
-                )
-                decision["corpus_coverage"] = coverage
-                if coverage["status"] != "passed":
-                    decision["eligible"] = False
-                    decision["reasons"].append(
-                        "held-out corpus does not cover two layouts/resolutions and every supported agent/ability"
-                    )
         if report.split != "test":
             decision["eligible"] = False
             decision["reasons"].append(
@@ -234,7 +233,10 @@ def main() -> int:
             "gate_report_sha256": card["gate_report_sha256"],
             "model_card_sha256": file_sha256(args.model_card),
             "rollback_model_id": card["rollback_model_id"],
-            "capability_flags": report.capability_flags,
+            "capability_flags": {
+                **report.capability_flags,
+                "full_core_vision": False,
+            },
             "parity": parity,
         }
         _emit(promotion, args.output)
@@ -258,12 +260,91 @@ def acquire_assets(
 ) -> dict[str, object]:
     """Cache permitted candidate icons; they never become reviewed broadcast truth."""
 
-    if manifest.get("schema_version") != "1.0" or not isinstance(
-        manifest.get("assets"), list
+    catalog = manifest.get("primary_catalog")
+    fallback = manifest.get("fallback_metadata")
+    if (
+        set(manifest)
+        != {
+            "$schema",
+            "schema_version",
+            "primary_catalog",
+            "fallback_metadata",
+            "assets",
+        }
+        or manifest.get("$schema")
+        != "https://wayfinder.local/schemas/vision-assets-1.0.json"
+        or manifest.get("schema_version") != "1.0"
+        or not isinstance(catalog, Mapping)
+        or not isinstance(fallback, Mapping)
+        or not isinstance(manifest.get("assets"), list)
+        or not manifest["assets"]
     ):
-        raise ValueError("invalid vision asset manifest")
+        raise ValueError("invalid vision asset manifest provenance")
+    for name, value, required in (
+        (
+            "primary catalog",
+            catalog,
+            ("manifest_id", "provider", "reason", "source_url", "version", "status"),
+        ),
+        (
+            "fallback metadata",
+            fallback,
+            (
+                "branch",
+                "provider",
+                "scope",
+                "source_url",
+                "version",
+                "version_source_url",
+                "retrieved_at",
+            ),
+        ),
+    ):
+        if any(
+            not isinstance(value.get(field), str) or not value[field].strip()
+            for field in required
+        ) or not value["source_url"].startswith("https://"):
+            raise ValueError(f"vision asset manifest provenance is incomplete: {name}")
+    if (
+        set(catalog)
+        != {
+            "manifest_id",
+            "provider",
+            "reason",
+            "size_bytes",
+            "source_url",
+            "status",
+            "version",
+        }
+        or catalog["status"] != "not_downloaded"
+        or isinstance(catalog["size_bytes"], bool)
+        or not isinstance(catalog["size_bytes"], int)
+        or catalog["size_bytes"] < 1
+        or set(fallback)
+        != {
+            "branch",
+            "provider",
+            "retrieved_at",
+            "scope",
+            "source_url",
+            "version",
+            "version_source_url",
+        }
+        or not fallback["version_source_url"].startswith("https://")
+    ):
+        raise ValueError("vision asset manifest provenance is invalid")
+    try:
+        fallback_time = datetime.fromisoformat(
+            fallback["retrieved_at"].replace("Z", "+00:00")
+        )
+    except ValueError as error:
+        raise ValueError("vision asset manifest provenance is invalid") from error
+    if fallback_time.utcoffset() is None:
+        raise ValueError("vision asset manifest provenance needs a timezone")
     fetch = fetch or _download
     cache = Path(cache).expanduser().resolve()
+    if cache == ROOT or ROOT in cache.parents:
+        raise ValueError("vision asset cache must stay outside the repository")
     cache.mkdir(parents=True, exist_ok=True)
     receipts = []
     asset_ids = set()
@@ -287,6 +368,8 @@ def acquire_assets(
         )
         if any(name not in raw for name in required):
             raise ValueError("vision asset provenance fields are incomplete")
+        if set(raw) - {*required, "ability"}:
+            raise ValueError("vision asset contains unknown provenance fields")
         asset_id = raw["asset_id"]
         kind = raw["kind"]
         digest = raw["sha256"]
@@ -306,15 +389,26 @@ def acquire_assets(
         ):
             raise ValueError("vision asset provenance values are invalid")
         try:
-            datetime.fromisoformat(raw["retrieved_at"].replace("Z", "+00:00"))
+            retrieved_at = datetime.fromisoformat(
+                raw["retrieved_at"].replace("Z", "+00:00")
+            )
         except ValueError as error:
             raise ValueError("vision asset retrieval time is invalid") from error
+        if retrieved_at.utcoffset() is None:
+            raise ValueError("vision asset retrieval time needs a timezone")
         if asset_id in asset_ids:
             raise ValueError(f"duplicate vision asset id: {asset_id}")
         asset_ids.add(asset_id)
-        if kind not in {"agent_icon", "ability_icon"} or (
-            kind == "ability_icon"
-            and (not isinstance(raw.get("ability"), str) or not raw["ability"].strip())
+        if (
+            kind not in {"agent_icon", "ability_icon"}
+            or (
+                kind == "ability_icon"
+                and (
+                    not isinstance(raw.get("ability"), str)
+                    or not raw["ability"].strip()
+                )
+            )
+            or (kind == "agent_icon" and "ability" in raw)
         ):
             raise ValueError("vision asset kind is invalid")
         if (
@@ -348,6 +442,8 @@ def acquire_assets(
             raise ValueError(f"vision asset size mismatch: {raw['asset_id']}")
         if hashlib.sha256(content).hexdigest() != digest:
             raise ValueError(f"vision asset hash mismatch: {raw['asset_id']}")
+        if not content.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError(f"vision asset is not a PNG: {raw['asset_id']}")
         if not destination.is_file():
             temporary = destination.with_suffix(".tmp")
             temporary.write_bytes(content)
@@ -358,6 +454,11 @@ def acquire_assets(
         "status": "acquired",
         "acquired_at": datetime.now(timezone.utc).isoformat(),
         "broadcast_ground_truth": False,
+        "manifest_sha256": hashlib.sha256(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
+        "primary_catalog": dict(catalog),
+        "fallback_metadata": dict(fallback),
         "assets": receipts,
     }
 
@@ -375,6 +476,7 @@ def promotion_corpus_coverage(
     rows,
     *,
     registry,
+    capability,
     supported_agents,
     supported_abilities,
 ):
@@ -384,10 +486,27 @@ def promotion_corpus_coverage(
         if row.review_status == AnnotationReviewStatus.REVIEWED
         and row.coverage == CoverageState.VISIBLE
         and row.split == DatasetSplit.TEST
+        and row.raw_label
+        and row.raw_label.split(":", 1)[0] == capability
     )
     layouts = {layout.layout_id: layout for layout in registry.layouts}
     observed_layouts = {row.layout_id for row in reviewed}
-    known_layouts = observed_layouts & layouts.keys()
+    valid_layout_rows = tuple(
+        row
+        for row in reviewed
+        if row.layout_id in layouts
+        and row.layout_version == layouts[row.layout_id].layout_version
+        and row.package_id == layouts[row.layout_id].package_id
+        and row.source_sha256 in layouts[row.layout_id].source_sha256
+    )
+    invalid_layout_bindings = sorted(
+        {
+            f"{row.source_sha256}:{row.layout_id}:{row.layout_version}:{row.package_id}"
+            for row in reviewed
+            if row not in valid_layout_rows
+        }
+    )
+    known_layouts = {row.layout_id for row in valid_layout_rows}
     resolutions = {(layouts[name].width, layouts[name].height) for name in known_layouts}
     observed_agents = {row.agent.casefold() for row in reviewed if row.agent}
     observed_abilities = {row.ability.casefold() for row in reviewed if row.ability}
@@ -404,7 +523,7 @@ def promotion_corpus_coverage(
         and len({row.package_id for row in reviewed}) >= 2
         and len(known_layouts) >= 2
         and len(resolutions) >= 2
-        and not (observed_layouts - layouts.keys())
+        and not invalid_layout_bindings
         and not missing_agents
         and not missing_abilities
     )
@@ -415,6 +534,7 @@ def promotion_corpus_coverage(
         "layout_count": len(known_layouts),
         "resolution_count": len(resolutions),
         "unknown_layout_ids": sorted(observed_layouts - layouts.keys()),
+        "invalid_layout_bindings": invalid_layout_bindings,
         "missing_agents": missing_agents,
         "missing_abilities": missing_abilities,
     }
@@ -532,10 +652,17 @@ def run_real_vod(
             review_items = [
                 item
                 for game_id in game_ids
-                for item in ReviewService(store).review_items(map_game_id=game_id)
+                for item in ReviewService(store).review_items(
+                    map_game_id=game_id, include_resolved=True
+                )
             ]
-            review_count = sum(
+            reviewable_count = sum(
                 item.kind in {"vision_detection", "vision_observation"}
+                for item in review_items
+            )
+            reviewed_count = sum(
+                item.kind in {"vision_detection", "vision_observation"}
+                and item.resolved
                 for item in review_items
             )
             coverage_item_count = sum(
@@ -544,9 +671,17 @@ def run_real_vod(
             stage_statuses = {
                 row.stage_key: row.status for row in stages if not row.stale
             }
-            recomputation_count = sum(
-                isinstance(row.input_json.get("correction_id"), int)
+            vision_corrections = [
+                row
+                for row in corrections
+                if row.target_type in {"detections", "observations"}
+            ]
+            vision_correction_ids = {row.id for row in vision_corrections}
+            recomputation_stage_count = sum(
+                row.map_game_id in game_ids
+                and row.input_json.get("correction_id") in vision_correction_ids
                 and row.status == "completed"
+                and not row.stale
                 for row in stages
             )
             report = real_vod_report(
@@ -556,10 +691,11 @@ def run_real_vod(
                 coverage=coverage,
                 fact_count=detection_count,
                 observation_count=observation_count,
-                review_item_count=review_count,
+                reviewable_item_count=reviewable_count,
+                reviewed_item_count=reviewed_count,
                 coverage_item_count=coverage_item_count,
-                correction_count=len(corrections),
-                recomputation_count=recomputation_count,
+                vision_correction_count=len(vision_corrections),
+                recomputation_stage_count=recomputation_stage_count,
                 dossier=dossier,
             )
             report["source"] = str(source)
@@ -579,10 +715,11 @@ def real_vod_report(
     coverage,
     fact_count: int,
     observation_count: int,
-    review_item_count: int,
+    reviewable_item_count: int,
+    reviewed_item_count: int,
     coverage_item_count: int,
-    correction_count: int,
-    recomputation_count: int,
+    vision_correction_count: int,
+    recomputation_stage_count: int,
     dossier: Mapping[str, object],
 ) -> dict[str, object]:
     coverage = tuple(dict(row) for row in coverage)
@@ -601,10 +738,10 @@ def real_vod_report(
         stage_statuses.get("vision_detections") == "completed"
         and stage_statuses.get("vision_observations") == "completed"
     )
-    decoded_sample_count = sum(bool(row.get("layout_id")) for row in coverage)
-    extracted = decoded_sample_count > 0 or fact_count > 0
-    corrected = correction_count > 0
-    recomputed = corrected and recomputation_count > 0
+    layout_bound_intervals = sum(bool(row.get("layout_id")) for row in coverage)
+    extracted = layout_bound_intervals > 0 or fact_count > 0
+    corrected = vision_correction_count > 0
+    recomputed = corrected and recomputation_stage_count > 0
     steps = {
         "ingest": {
             "status": "passed" if batch_status == "completed" else "failed",
@@ -618,7 +755,11 @@ def real_vod_report(
         "pixel_extraction": {
             "status": "passed" if extracted else "gated",
             "coverage_rows": len(coverage),
-            "decoded_sample_count": decoded_sample_count,
+            "layout_bound_coverage_interval_count": layout_bound_intervals,
+            "decoded_frame_count": None,
+            "decoded_frame_count_reason": (
+                "compressed coverage does not retain the decoded frame count"
+            ),
             "fact_count": fact_count,
             "observation_count": observation_count,
             "reason": None
@@ -626,34 +767,43 @@ def real_vod_report(
             else "the vision stage returned unavailable before decoding a reviewed Round sample",
         },
         "review": {
-            "status": "passed" if review_item_count else "gated",
-            "review_item_count": review_item_count,
+            "status": "passed" if reviewed_item_count else "gated",
+            "reviewable_item_count": reviewable_item_count,
+            "reviewed_item_count": reviewed_item_count,
             "coverage_item_count": coverage_item_count,
             "reason": None
-            if review_item_count
-            else "coverage notices are not reviewable gameplay facts",
+            if reviewed_item_count
+            else "no reviewable gameplay fact has a recorded review decision",
         },
         "correction": {
             "status": "passed" if corrected else "gated",
-            "correction_count": correction_count,
+            "vision_correction_count": vision_correction_count,
             "reason": None
             if corrected
             else "no reviewable gameplay fact exists without canonical reviewed Round ownership",
         },
         "selective_recomputation": {
             "status": "passed" if recomputed else "gated",
-            "completed_stage_count": recomputation_count,
+            "completed_stage_count": recomputation_stage_count,
             "reason": None if recomputed else "no accepted correction exists to recompute",
         },
         "dossier": {
-            "status": "passed" if isinstance(dossier.get("partial"), bool) else "failed",
+            "status": "passed"
+            if stage_statuses.get("dossier") == "completed"
+            and isinstance(dossier.get("partial"), bool)
+            else "failed",
             "partial": dossier.get("partial"),
             "unknowns": list(dossier.get("unknowns", ())),
         },
     }
+    status = (
+        "failed"
+        if any(row["status"] == "failed" for row in steps.values())
+        else "gated"
+    )
     return {
         "schema_version": "1.0",
-        "status": "gated",
+        "status": status,
         "source_sha256": source_sha256,
         "steps": steps,
         "coverage": {
@@ -674,14 +824,17 @@ def real_vod_report(
         },
         "held_out_promotion": {
             "status": "gated",
-            "reason": "independent Series, two layouts/resolutions, and complete supported agent/ability review are unavailable",
+            "reason": (
+                "independent Series, two layouts/resolutions, and complete "
+                "supported agent/ability review are unavailable"
+            ),
         },
         "capability_flags": {"full_core_vision": False},
     }
 
 
-def _nonempty_text_list(value: object) -> bool:
-    return isinstance(value, list) and bool(value) and all(
+def _text_list(value: object) -> bool:
+    return isinstance(value, list) and all(
         isinstance(item, str) and item.strip() for item in value
     ) and len({item.casefold() for item in value}) == len(value)
 
@@ -799,10 +952,23 @@ def promotion_eligibility(report, *, model_card, parity):
     if model_card.get("cpu_oracle") != "fp32" or model_card.get("coreml_parity") != "passed":
         reasons.append("model card must record FP32 oracle and passed Core ML parity")
     capability = model_card.get("capability")
-    if capability == "full_core_vision":
-        passed = report.status == "passed"
-    else:
-        passed = capability in report.capabilities and report.capabilities[capability]["status"] == "passed"
+    if capability not in VISION_GATES:
+        reasons.append("model cards must target one specialized lane")
+    supported_agents = model_card.get("supported_agents")
+    supported_abilities = model_card.get("supported_abilities")
+    if not _text_list(supported_agents) or not _text_list(supported_abilities):
+        reasons.append("model card supported agent and ability lists must be unique text")
+    elif (
+        capability in {"identity", "ability_state", "ability_use", "kill"}
+        and not supported_agents
+    ):
+        reasons.append("this lane must declare its supported agents")
+    elif capability in {"ability_state", "ability_use"} and not supported_abilities:
+        reasons.append("this lane must declare its supported abilities")
+    passed = (
+        capability in report.capabilities
+        and report.capabilities[capability]["status"] == "passed"
+    )
     if not passed:
         reasons.append("the selected capability did not pass its quality gate")
     if any(report.critical_errors.values()) or report.timing.get("status") != "passed":
@@ -815,7 +981,7 @@ def promotion_eligibility(report, *, model_card, parity):
         or report.baseline.get("learned_fallback") is not False
         or (
             capability
-            in {"identity", "kill", "objective_terminal", "full_core_vision"}
+            in {"identity", "kill", "objective_terminal"}
             and report.baseline.get("components", {}).get("tesseract")
             != "measured"
         )

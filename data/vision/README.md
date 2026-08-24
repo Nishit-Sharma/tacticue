@@ -44,7 +44,8 @@ template/OCR/transition evidence; runtime availability alone is not a result.
 
 `tools/vision.py real-vod` runs the existing ingest-to-dossier workflow in an
 isolated temporary store and emits the `real-vod-report.schema.json` contract.
-Missing correction, recomputation, reviewed quality, critical-integrity, and
-held-out evidence are explicit `gated` results. Full-core promotion additionally
-requires two reviewed layouts and resolutions plus every agent and ability named
-by the model card.
+Missing review decisions, vision corrections, recomputation, reviewed quality,
+critical-integrity, and held-out evidence are explicit `gated` results. Each
+specialized lane model requires two reviewed test layouts and resolutions plus
+every agent and ability declared by that lane's model card. `full_core_vision`
+remains an aggregate release flag and cannot be promoted by one model card.
