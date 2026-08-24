@@ -1,0 +1,15 @@
+{
+  "schema_version": "1.0",
+  "review_status": "human_reviewed",
+  "source_sha256": "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64",
+  "companion_sha256": "2bcc8c9256e72436089f7a8677e5e649605cef484ddf756bca11c02688df9bd6",
+  "map_game_ordinal": 1,
+  "review_item": {
+    "kind": "vision_detection",
+    "code": "kill",
+    "start_ms": 14015
+  },
+  "replacement": {"decision": "accept"},
+  "reason": "Reviewer confirmed Alfajer killed Filu in Round 1.",
+  "author": "Nishit-Sharma"
+}

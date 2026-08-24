@@ -421,6 +421,10 @@ class WayfinderEndToEndTests(unittest.TestCase):
             ),
             ("end beyond media", lambda row: row.update(end_ms=13_000)),
             (
+                "invalid observation sampling interval",
+                lambda row: row.update(observation_sampling_interval_ms=0),
+            ),
+            (
                 "index sample beyond reviewed end",
                 lambda row: row["index_samples"][-1].update(timestamp_ms=10_500),
             ),

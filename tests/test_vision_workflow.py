@@ -44,7 +44,12 @@ from wayfinder.extraction.vision import (
 )
 from wayfinder.review import ReviewService
 from wayfinder.game_state import reconstruct_game_state
-from wayfinder.reviewed_manifest import index_samples, load_companion_file, round_signals
+from wayfinder.reviewed_manifest import (
+    index_samples,
+    load_companion_file,
+    prepare_observations,
+    round_signals,
+)
 from wayfinder.store import WayfinderStore
 
 
@@ -69,6 +74,17 @@ class VisionWorkflowTests(unittest.TestCase):
             [(1, 0), (2, 98_000), (3, 170_500)],
         )
         self.assertEqual(state.completion.value, "truncated")
+        observations = prepare_observations(payload)
+        self.assertEqual(payload["observation_sampling_interval_ms"], 100)
+        self.assertEqual(len(observations), 14)
+        self.assertEqual(
+            [
+                row.value
+                for row in observations
+                if row.round_key[2] == 3 and row.player == "Filu"
+            ],
+            ["Filu>crashies", "Filu>Alfajer"],
+        )
 
     def test_round_review_sampling_is_bounded_and_never_compressed_away(self):
         source_sha256 = "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64"

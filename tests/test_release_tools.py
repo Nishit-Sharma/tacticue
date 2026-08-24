@@ -12,6 +12,7 @@ from types import SimpleNamespace
 from tools.benchmark import _report_status
 from tools.benchmark_m5 import benchmark_source
 from tools.vision import (
+    _reviewed_kill_evaluation,
     acquire_assets,
     promotion_corpus_coverage,
     promotion_eligibility,
@@ -31,6 +32,42 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleaseToolTests(unittest.TestCase):
+    def test_reviewed_kill_evaluation_measures_misses_and_timing(self):
+        observations = [
+            {
+                "kind": "kill",
+                "round_number": 3,
+                "timestamp_ms": 1_000,
+                "attributes": {"killer": "Filu", "victim": "crashies"},
+            },
+            {
+                "kind": "kill",
+                "round_number": 3,
+                "timestamp_ms": 2_000,
+                "attributes": {"killer": "Filu", "victim": "Alfajer"},
+            },
+        ]
+        predictions = [
+            {
+                "code": "kill",
+                "round_number": 3,
+                "start_ms": 1_500,
+                "output": {"value": {"killer": "filu", "victim": "Crashies"}},
+            }
+        ]
+
+        quality, critical = _reviewed_kill_evaluation(
+            predictions, observations, sampling_interval_ms=100
+        )
+
+        self.assertEqual(quality["status"], "failed")
+        self.assertEqual(quality["true_positive"], 1)
+        self.assertEqual(quality["false_positive"], 0)
+        self.assertEqual(quality["false_negative"], 1)
+        self.assertEqual(quality["recall"], 0.5)
+        self.assertEqual(quality["timing"]["max_error_ms"], 500)
+        self.assertEqual(critical["status"], "passed")
+
     def test_selective_asset_acquisition_is_hash_bound_and_unreviewed(self):
         content = b64decode(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z4h8AAAAASUVORK5CYII="

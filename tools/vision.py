@@ -645,8 +645,11 @@ def run_real_vod(
         if reviewed_companion is not None
         else None
     )
-    if companion_path is not None:
+    companion_payload = (
         load_companion_file(companion_path, source_digest)
+        if companion_path is not None
+        else None
+    )
     decision = _load_review_decision(
         review_decision,
         expected_sha256=review_decision_sha256,
@@ -849,9 +852,134 @@ def run_real_vod(
                     ),
                 })
             report["predictions"] = predictions
+            if companion_payload is not None:
+                quality, critical_integrity = _reviewed_kill_evaluation(
+                    predictions,
+                    companion_payload.get("observations", ()),
+                    sampling_interval_ms=companion_payload.get(
+                        "observation_sampling_interval_ms", 1_000
+                    ),
+                )
+                report["quality"] = quality
+                report["critical_integrity"] = critical_integrity
+                if quality["status"] == "failed":
+                    report["status"] = "failed"
             return report
         finally:
             store.close()
+
+
+def _reviewed_kill_evaluation(
+    predictions, observations, *, sampling_interval_ms=1_000
+):
+    truth_by_key = {}
+    for row in observations:
+        if row.get("kind") != "kill":
+            continue
+        attributes = row.get("attributes", {})
+        key = (
+            row.get("round_number"),
+            str(attributes.get("killer", "")).casefold(),
+            str(attributes.get("victim", "")).casefold(),
+        )
+        truth_by_key.setdefault(key, []).append(row["timestamp_ms"])
+
+    if not truth_by_key:
+        return (
+            {
+                "status": "gated",
+                "reason": "the reviewed companion contains no kill truth",
+            },
+            {
+                "status": "gated",
+                "replay_leakage": None,
+                "cross_round_duplicates": None,
+                "wrong_player_critical_events": None,
+                "requirement": "all counts must be zero on reviewed truth",
+            },
+        )
+
+    prediction_by_key = {}
+    invalid_round_count = 0
+    for row in predictions:
+        if row.get("code") != "kill":
+            continue
+        value = row.get("output", {}).get("value", {})
+        round_number = row.get("round_number")
+        if not isinstance(round_number, int):
+            invalid_round_count += 1
+            continue
+        key = (
+            round_number,
+            str(value.get("killer", "")).casefold(),
+            str(value.get("victim", "")).casefold(),
+        )
+        prediction_by_key.setdefault(key, []).append(row["start_ms"])
+
+    timing_errors = []
+    true_positive = 0
+    for key in truth_by_key.keys() | prediction_by_key.keys():
+        truth_times = sorted(truth_by_key.get(key, ()))
+        prediction_times = sorted(prediction_by_key.get(key, ()))
+        matched = min(len(truth_times), len(prediction_times))
+        true_positive += matched
+        timing_errors.extend(
+            abs(expected - actual)
+            for expected, actual in zip(truth_times[:matched], prediction_times[:matched])
+        )
+
+    truth_count = sum(map(len, truth_by_key.values()))
+    prediction_count = sum(map(len, prediction_by_key.values())) + invalid_round_count
+    false_positive = prediction_count - true_positive
+    false_negative = truth_count - true_positive
+    precision = true_positive / prediction_count if prediction_count else 0.0
+    recall = true_positive / truth_count
+    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    gates = VISION_GATES["kill"]
+    max_timing_error = max(timing_errors, default=0)
+    timing_gate_ms = sampling_interval_ms
+    passed = (
+        precision >= gates["precision"]
+        and recall >= gates["recall"]
+        and max_timing_error <= timing_gate_ms
+    )
+    quality = {
+        "status": "gated" if passed else "failed",
+        "reason": (
+            "reviewed source metrics pass, but complete independent held-out truth is unavailable"
+            if passed
+            else "reviewed source kill metrics do not meet the release gate"
+        ),
+        "scope": "reviewed companion killfeed events from this exact source; completeness is not asserted",
+        "capability": "kill",
+        "complete_source_truth": False,
+        "truth_count": truth_count,
+        "prediction_count": prediction_count,
+        "true_positive": true_positive,
+        "false_positive": false_positive,
+        "false_negative": false_negative,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+        "gates": dict(gates),
+        "timing": {
+            "status": "passed" if max_timing_error <= timing_gate_ms else "failed",
+            "max_error_ms": max_timing_error,
+            "mean_error_ms": sum(timing_errors) / len(timing_errors) if timing_errors else 0.0,
+            "gate_ms": timing_gate_ms,
+        },
+    }
+    critical_integrity = {
+        "status": "passed" if not false_positive and not invalid_round_count else "gated",
+        "scope": "round-owned predictions compared with reviewed companion killfeed events",
+        "replay_leakage": 0 if not invalid_round_count else None,
+        "cross_round_duplicates": (
+            0 if not false_positive and not invalid_round_count else None
+        ),
+        "wrong_player_critical_events": 0 if not false_positive else None,
+        "requirement": "all counts must be zero on reviewed truth",
+    }
+    return quality, critical_integrity
 
 
 def real_vod_report(

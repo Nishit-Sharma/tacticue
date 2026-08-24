@@ -64,8 +64,11 @@ template/OCR/transition evidence; runtime availability alone is not a result.
 isolated temporary store and emits the `real-vod-report.schema.json` contract.
 It applies a correction only when an explicit SHA-256 validates a human-reviewed,
 source- and companion-bound decision selecting one actual persisted vision item.
-Missing review decisions, vision corrections, recomputation, reviewed quality,
-critical-integrity, and held-out evidence are explicit `gated` results. Each
+The checked-in five-minute companion contains 14 user-certified killfeed events,
+and its source-bound decision accepts one actual detection to exercise selective
+recomputation. The report measures this incomplete source scope without treating
+it as independent held-out truth. Missing review decisions, reviewed quality, or
+held-out evidence remain explicit `gated` results. Each
 specialized lane model requires two reviewed test layouts and resolutions plus
 every agent and ability declared by that lane's model card. `full_core_vision`
 remains an aggregate release flag and cannot be promoted by one model card.

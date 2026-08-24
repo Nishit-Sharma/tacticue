@@ -120,12 +120,59 @@
         "reasons": { "type": "array", "items": { "type": "string" } }
       }
     },
-    "quality": { "$ref": "#/$defs/gate" },
+    "quality": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "reason"],
+      "allOf": [{
+        "if": { "required": ["capability"] },
+        "then": {
+          "required": [
+            "scope", "complete_source_truth", "truth_count", "prediction_count",
+            "true_positive", "false_positive", "false_negative", "precision",
+            "recall", "f1", "gates", "timing"
+          ]
+        }
+      }],
+      "properties": {
+        "status": { "enum": ["passed", "failed", "gated"] },
+        "reason": { "type": "string", "minLength": 1 },
+        "scope": { "type": "string", "minLength": 1 },
+        "capability": { "const": "kill" },
+        "complete_source_truth": { "type": "boolean" },
+        "truth_count": { "$ref": "#/$defs/count" },
+        "prediction_count": { "$ref": "#/$defs/count" },
+        "true_positive": { "$ref": "#/$defs/count" },
+        "false_positive": { "$ref": "#/$defs/count" },
+        "false_negative": { "$ref": "#/$defs/count" },
+        "precision": { "$ref": "#/$defs/ratio" },
+        "recall": { "$ref": "#/$defs/ratio" },
+        "f1": { "$ref": "#/$defs/ratio" },
+        "gates": {
+          "type": "object", "additionalProperties": false,
+          "required": ["precision", "recall"],
+          "properties": {
+            "precision": { "$ref": "#/$defs/ratio" },
+            "recall": { "$ref": "#/$defs/ratio" }
+          }
+        },
+        "timing": {
+          "type": "object", "additionalProperties": false,
+          "required": ["status", "max_error_ms", "mean_error_ms", "gate_ms"],
+          "properties": {
+            "status": { "enum": ["passed", "failed"] },
+            "max_error_ms": { "type": "integer", "minimum": 0 },
+            "mean_error_ms": { "type": "number", "minimum": 0 },
+            "gate_ms": { "type": "integer", "minimum": 1 }
+          }
+        }
+      }
+    },
     "critical_integrity": {
       "type": "object", "additionalProperties": false,
       "required": ["status", "replay_leakage", "cross_round_duplicates", "wrong_player_critical_events", "requirement"],
       "properties": {
         "status": { "enum": ["passed", "failed", "gated"] },
+        "scope": { "type": "string", "minLength": 1 },
         "replay_leakage": { "$ref": "#/$defs/nullableCount" },
         "cross_round_duplicates": { "$ref": "#/$defs/nullableCount" },
         "wrong_player_critical_events": { "$ref": "#/$defs/nullableCount" },
@@ -156,6 +203,7 @@
   "$defs": {
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
     "count": { "type": "integer", "minimum": 0 },
+    "ratio": { "type": "number", "minimum": 0, "maximum": 1 },
     "nullableCount": { "type": ["integer", "null"], "minimum": 0 },
     "stepStatus": { "enum": ["passed", "failed", "gated"] },
     "reason": { "type": ["string", "null"] },

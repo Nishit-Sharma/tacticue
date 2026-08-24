@@ -66,6 +66,13 @@ def load_companion_file(path: str | Path, source_sha256: str) -> dict[str, Any]:
     end_ms = payload.get("end_ms")
     if isinstance(end_ms, bool) or not isinstance(end_ms, int) or end_ms < 1:
         raise ContractError("companion end_ms must be a positive integer")
+    sampling_interval_ms = payload.get("observation_sampling_interval_ms", 1_000)
+    if (
+        isinstance(sampling_interval_ms, bool)
+        or not isinstance(sampling_interval_ms, int)
+        or sampling_interval_ms < 1
+    ):
+        raise ContractError("companion observation sampling interval must be positive")
     samples = payload.get("index_samples", [])
     signals = payload.get("round_signals", [])
     observations = payload.get("observations", [])
