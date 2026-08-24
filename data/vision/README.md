@@ -31,9 +31,11 @@ another reviewed broadcast supplies them.
 
 `tools/vision.py evaluate` scores only reviewed annotation rows. Its report keeps
 HUD coverage separate from fact correctness and records capability, critical
-error, timing, review-burden, and CPU/Core ML parity gates. `train` and `promote`
-refuse unless the deterministic baseline, corpus lineage, hashes, rollback
-metadata, and measured parity evidence justify the action. `train` consumes only
+error, timing, review-burden, and CPU/Core ML parity gates. Supplying
+`--checkpoint` binds the report to the exact checkpoint, reviewed corpus, and
+prediction artifact; promotion rejects an unbound or mismatched report. `train`
+and `promote` refuse unless the deterministic baseline, corpus lineage, hashes,
+rollback metadata, and measured parity evidence justify the action. `train` consumes only
 reviewed train/validation annotations and hash-matching external crop bytes;
 held-out test rows remain evaluation-only. Ability rows that
 share one source crop and rail slot are grouped into one whole-slot class with
@@ -59,3 +61,9 @@ critical-integrity, and held-out evidence are explicit `gated` results. Each
 specialized lane model requires two reviewed test layouts and resolutions plus
 every agent and ability declared by that lane's model card. `full_core_vision`
 remains an aggregate release flag and cannot be promoted by one model card.
+
+Production objective templates are reviewed Broadcast VOD crops, not downloaded
+game/wiki icons. Each runtime entry binds a separate reviewed record containing
+the source VOD, crop, layout registry, Patch Window, reviewer/time, and calibrated
+state/threshold hashes. Every referenced file must exist in the local cache and
+match its digest; there is no production network fallback.

@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from wayfinder.accel.coreml import coreml_artifact_sha256
-from wayfinder.artifacts import file_sha256, is_sha256
+from wayfinder.artifacts import file_sha256, is_sha256, is_unique_text_list
 from wayfinder.evaluation import (
     VISION_CAPABILITY_POLICY,
     VISION_GATES,
@@ -71,6 +71,7 @@ def main() -> int:
     evaluate.add_argument("--baseline", type=Path)
     evaluate.add_argument("--parity", type=Path)
     evaluate.add_argument("--review-summary", type=Path)
+    evaluate.add_argument("--checkpoint", type=Path)
     evaluate.add_argument("--output", type=Path)
 
     train = commands.add_parser("train", help="gate a small fixed-ROI fallback")
@@ -92,6 +93,7 @@ def main() -> int:
     promote.add_argument("parity", type=Path)
     promote.add_argument("rollback_checkpoint", type=Path)
     promote.add_argument("output", type=Path)
+    promote.add_argument("--prediction", type=Path, required=True)
     promote.add_argument("--coreml-artifact", type=Path, required=True)
     promote.add_argument(
         "--layout-registry", type=Path, default=ROOT / "data/vision/layouts.json"
@@ -134,6 +136,15 @@ def main() -> int:
             return 0
         if args.command == "evaluate":
             parity = _read_object(args.parity) if args.parity else None
+            lineage = (
+                {
+                    "checkpoint_sha256": file_sha256(args.checkpoint),
+                    "corpus_sha256": file_sha256(args.truth),
+                    "prediction_sha256": file_sha256(args.prediction),
+                }
+                if args.checkpoint
+                else {}
+            )
             report = evaluate_vision(
                 load_annotations(args.truth),
                 load_annotations(args.prediction),
@@ -143,6 +154,7 @@ def main() -> int:
                 review_summary=(
                     _read_object(args.review_summary) if args.review_summary else None
                 ),
+                **lineage,
             )
             _emit(report.to_dict(), args.output)
             return 0 if report.status == "passed" else 1
@@ -203,8 +215,8 @@ def main() -> int:
         supported_abilities = card.get("supported_abilities")
         if (
             capability in VISION_GATES
-            and _text_list(supported_agents)
-            and _text_list(supported_abilities)
+            and is_unique_text_list(supported_agents)
+            and is_unique_text_list(supported_abilities)
         ):
             coverage = promotion_corpus_coverage(
                 corpus,
@@ -233,6 +245,9 @@ def main() -> int:
         if file_sha256(args.corpus) != card.get("corpus_sha256"):
             decision["eligible"] = False
             decision["reasons"].append("corpus hash does not match the model card")
+        if file_sha256(args.prediction) != card.get("prediction_sha256"):
+            decision["eligible"] = False
+            decision["reasons"].append("prediction hash does not match the model card")
         if not args.checkpoint.is_file():
             decision["eligible"] = False
             decision["reasons"].append("checkpoint is unavailable")
@@ -275,6 +290,7 @@ def main() -> int:
             "capability": card["capability"],
             "checkpoint_sha256": card["checkpoint_sha256"],
             "corpus_sha256": card["corpus_sha256"],
+            "prediction_sha256": card["prediction_sha256"],
             "gate_report_sha256": card["gate_report_sha256"],
             "parity_report_sha256": card["parity_report_sha256"],
             "coreml_artifact_sha256": card["coreml_artifact_sha256"],
@@ -1013,12 +1029,6 @@ def _apply_real_vod_review_decision(service, game_ids, decision):
     }
 
 
-def _text_list(value: object) -> bool:
-    return isinstance(value, list) and all(
-        isinstance(item, str) and item.strip() for item in value
-    ) and len({item.casefold() for item in value}) == len(value)
-
-
 def _load_report(path: Path) -> VisionEvaluationReport:
     try:
         report = VisionEvaluationReport(**_read_object(path))
@@ -1059,6 +1069,8 @@ def _emit(value: object, output: Path | None = None) -> None:
 def training_eligibility(rows, baseline, *, capability):
     rows = tuple(rows)
     reasons = []
+    if baseline.split != DatasetSplit.VALIDATION.value:
+        reasons.append("training baseline must use the validation split")
     if capability not in VISION_GATES:
         reasons.append(f"unknown capability: {capability}")
         capability_rows = ()
@@ -1479,7 +1491,8 @@ def promotion_eligibility(report, *, model_card, parity):
     reasons = []
     required = (
         "schema_version", "model_id", "model_version", "architecture", "capability",
-        "checkpoint_sha256", "corpus_sha256", "gate_report_sha256", "cpu_oracle",
+        "checkpoint_sha256", "corpus_sha256", "prediction_sha256",
+        "gate_report_sha256", "cpu_oracle",
         "parity_report_sha256", "coreml_parity", "rollback_model_id",
         "rollback_checkpoint_sha256", "coreml_artifact_sha256",
     )
@@ -1489,6 +1502,7 @@ def promotion_eligibility(report, *, model_card, parity):
     for field in (
         "checkpoint_sha256",
         "corpus_sha256",
+        "prediction_sha256",
         "gate_report_sha256",
         "parity_report_sha256",
         "rollback_checkpoint_sha256",
@@ -1510,7 +1524,9 @@ def promotion_eligibility(report, *, model_card, parity):
         reasons.append("model cards must target one specialized lane")
     supported_agents = model_card.get("supported_agents")
     supported_abilities = model_card.get("supported_abilities")
-    if not _text_list(supported_agents) or not _text_list(supported_abilities):
+    if not is_unique_text_list(supported_agents) or not is_unique_text_list(
+        supported_abilities
+    ):
         reasons.append("model card supported agent and ability lists must be unique text")
     elif VISION_CAPABILITY_POLICY.get(capability, {}).get(
         "requires_supported_agents"
@@ -1562,6 +1578,13 @@ def promotion_eligibility(report, *, model_card, parity):
         reasons.append("CPU FP32 and Core ML FP16 parity evidence must pass")
     if dict(report.parity) != dict(parity):
         reasons.append("parity evidence does not match the hashed gate report")
+    if any(
+        getattr(report, field, None) != model_card.get(field)
+        for field in ("checkpoint_sha256", "corpus_sha256", "prediction_sha256")
+    ):
+        reasons.append(
+            "evaluation artifact lineage does not match the checkpoint, corpus, and prediction"
+        )
     return {"eligible": not reasons, "reasons": reasons}
 
 
@@ -1704,7 +1727,13 @@ def _crop_png(crop):
     try:
         import cv2
 
-        ok, encoded = cv2.imencode(".png", crop.pixels)
+        if crop.pixel_format == "rgb24":
+            pixels = cv2.cvtColor(crop.pixels, cv2.COLOR_RGB2BGR)
+        elif crop.pixel_format == "bgr24":
+            pixels = crop.pixels
+        else:
+            raise ValueError(f"unsupported crop pixel format: {crop.pixel_format}")
+        ok, encoded = cv2.imencode(".png", pixels)
     except (ImportError, TypeError, ValueError) as error:
         raise VisionEvaluationError("seed crop cannot be encoded as PNG") from error
     if not ok:

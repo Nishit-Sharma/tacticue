@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import asdict, dataclass
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
@@ -125,18 +126,17 @@ def load_production_vision_adapters(
             adapters["ability_package_ids"] = set(runtime["package_ids"])
             adapters["model_hashes"]["ability_classifier"] = raw["sha256"]
             continue
-        if not {
-            "relative_path",
-            "sha256",
-            "review_status",
-        }.issubset(raw) or raw.get("review_status") != "reviewed":
+        if kind != "objective_template" and (
+            not {"relative_path", "sha256", "review_status"}.issubset(raw)
+            or raw.get("review_status") != "reviewed"
+        ):
             raise ValueError("vision runtime assets must be explicitly reviewed")
         digest = raw["sha256"]
         if not is_sha256(digest):
             raise ValueError("vision runtime asset hash is invalid")
-        path = (cache / raw["relative_path"]).resolve()
-        if cache not in path.parents or not path.is_file() or file_sha256(path) != digest:
-            raise ValueError(f"vision runtime asset hash does not match: {raw['name']}")
+        path = _bound_runtime_path(
+            cache, raw.get("relative_path"), digest, f"asset {raw['name']}"
+        )
         if kind == "ability_rules":
             if set(raw) != {"kind", "name", "relative_path", "sha256", "review_status"}:
                 raise ValueError("ability-rule runtime asset fields are invalid")
@@ -146,10 +146,10 @@ def load_production_vision_adapters(
             adapters["template_hashes"]["ability_rules"] = digest
         elif kind == "objective_template":
             if set(raw) != {
-                "kind", "name", "relative_path", "sha256", "review_status",
-                "package_id", "state", "threshold", "terminal",
+                "kind", "name", "relative_path", "sha256", "package_id", "state",
+                "threshold", "terminal", "review_record_path", "review_record_sha256",
             }:
-                raise ValueError("objective-template runtime asset fields are invalid")
+                raise ValueError("objective-template review record fields are invalid")
             try:
                 import cv2
 
@@ -167,6 +167,12 @@ def load_production_vision_adapters(
                 or raw.get("terminal") not in {True, False, None}
             ):
                 raise ValueError("reviewed objective template is invalid")
+            _validate_objective_template_review(
+                cache,
+                raw,
+                state=state,
+                threshold=threshold,
+            )
             objective_templates.setdefault(raw["package_id"], []).append(
                 (pixels, state, threshold, raw["terminal"])
             )
@@ -178,6 +184,106 @@ def load_production_vision_adapters(
             sorted(raw["sha256"] for raw in manifest["assets"] if raw.get("kind") == "objective_template")
         )
     return adapters
+
+
+def _bound_runtime_path(
+    cache: Path, relative: object, digest: object, label: str
+) -> Path:
+    if not isinstance(relative, str) or not relative.strip() or not is_sha256(digest):
+        raise ValueError(f"vision runtime {label} path/hash is invalid")
+    path = (cache / relative).resolve()
+    if cache not in path.parents or not path.is_file():
+        raise ValueError(f"vision runtime {label} is unavailable")
+    if file_sha256(path) != digest:
+        raise ValueError(f"vision runtime {label} hash does not match")
+    return path
+
+
+def _validate_objective_template_review(cache, asset, *, state, threshold) -> None:
+    review_path = _bound_runtime_path(
+        cache,
+        asset.get("review_record_path"),
+        asset.get("review_record_sha256"),
+        "objective-template review record",
+    )
+    try:
+        review = json.loads(review_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError("objective-template review record is unreadable") from error
+    required = {
+        "schema_version",
+        "review_status",
+        "reviewer",
+        "reviewed_at",
+        "source_vod_path",
+        "source_vod_sha256",
+        "crop_path",
+        "crop_sha256",
+        "layout_registry_path",
+        "layout_registry_sha256",
+        "layout_id",
+        "layout_version",
+        "package_id",
+        "patch_window_id",
+        "template_sha256",
+        "calibration",
+    }
+    if not isinstance(review, Mapping) or set(review) != required:
+        raise ValueError("objective-template review record fields are invalid")
+    try:
+        reviewed_at = datetime.fromisoformat(
+            str(review["reviewed_at"]).replace("Z", "+00:00")
+        )
+    except ValueError as error:
+        raise ValueError("objective-template review time is invalid") from error
+    calibration = review["calibration"]
+    if (
+        review["schema_version"] != "1.0"
+        or review["review_status"] != "reviewed"
+        or not isinstance(review["reviewer"], str)
+        or not review["reviewer"].strip()
+        or reviewed_at.tzinfo is None
+        or not isinstance(review["patch_window_id"], str)
+        or not review["patch_window_id"].strip()
+        or review["template_sha256"] != asset["sha256"]
+        or review["crop_path"] != asset["relative_path"]
+        or review["crop_sha256"] != asset["sha256"]
+        or review["package_id"] != asset["package_id"]
+        or not isinstance(calibration, Mapping)
+        or set(calibration) != {"state", "threshold", "terminal"}
+        or calibration.get("state") != state.value
+        or isinstance(calibration.get("threshold"), bool)
+        or calibration.get("threshold") != threshold
+        or calibration.get("terminal") != asset["terminal"]
+    ):
+        raise ValueError("objective-template review provenance is invalid")
+    source_path = _bound_runtime_path(
+        cache,
+        review["source_vod_path"],
+        review["source_vod_sha256"],
+        "objective-template source Broadcast VOD",
+    )
+    _bound_runtime_path(
+        cache, review["crop_path"], review["crop_sha256"], "objective-template crop"
+    )
+    layout_path = _bound_runtime_path(
+        cache,
+        review["layout_registry_path"],
+        review["layout_registry_sha256"],
+        "objective-template layout registry",
+    )
+    registry = load_layout_registry(layout_path)
+    layouts = tuple(
+        layout
+        for layout in registry.layouts
+        if layout.layout_id == review["layout_id"]
+        and layout.layout_version == review["layout_version"]
+        and layout.package_id == review["package_id"]
+        and file_sha256(source_path) in layout.source_sha256
+    )
+    if len(layouts) != 1:
+        raise ValueError("objective-template review layout/source binding is invalid")
+    layouts[0].region("objective")
 
 
 def _load_ability_rules(path: Path) -> AbilityRuleSet:

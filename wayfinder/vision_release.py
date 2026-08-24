@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from .artifacts import file_sha256, is_sha256
+from .artifacts import file_sha256, is_sha256, is_unique_text_list
 from .extraction.annotations import AnnotationReviewStatus, DatasetSplit, load_annotations
 
 
@@ -47,7 +47,8 @@ def validate_ability_runtime_contract(value: object) -> dict[str, object]:
     if (
         value["task"] != FIXED_ROI_ABILITY_TASK
         or value["region"] != "side_rail"
-        or not _text_list(package_ids)
+        or not package_ids
+        or not is_unique_text_list(package_ids)
         or not isinstance(input_value, Mapping)
         or set(input_value)
         != {
@@ -185,6 +186,8 @@ def load_promoted_ability_release(
         "parity_report_sha256",
         "corpus_path",
         "corpus_sha256",
+        "prediction_path",
+        "prediction_sha256",
         "rollback_path",
         "rollback_sha256",
     }
@@ -219,6 +222,9 @@ def load_promoted_ability_release(
     corpus_path = _bound_path(
         cache, asset, "corpus_path", "corpus_sha256", "corpus"
     )
+    _bound_path(
+        cache, asset, "prediction_path", "prediction_sha256", "prediction"
+    )
     _bound_path(cache, asset, "rollback_path", "rollback_sha256", "rollback checkpoint")
 
     promotion = _json_object(promotion_path, "promotion record")
@@ -240,6 +246,7 @@ def load_promoted_ability_release(
         "capability": "ability_state",
         "checkpoint_sha256": asset["sha256"],
         "corpus_sha256": asset["corpus_sha256"],
+        "prediction_sha256": asset["prediction_sha256"],
         "gate_report_sha256": asset["gate_report_sha256"],
         "parity_report_sha256": asset["parity_report_sha256"],
         "coreml_artifact_sha256": card.get("coreml_artifact_sha256"),
@@ -261,6 +268,7 @@ def load_promoted_ability_release(
         "capability": "ability_state",
         "checkpoint_sha256": asset["sha256"],
         "corpus_sha256": asset["corpus_sha256"],
+        "prediction_sha256": asset["prediction_sha256"],
         "gate_report_sha256": asset["gate_report_sha256"],
         "parity_report_sha256": asset["parity_report_sha256"],
         "coreml_artifact_sha256": card.get("coreml_artifact_sha256"),
@@ -283,6 +291,13 @@ def load_promoted_ability_release(
         row.review_status != AnnotationReviewStatus.REVIEWED for row in rows
     ):
         raise ValueError("ability classifier corpus must contain reviewed truth")
+    gate_lineage = {
+        "checkpoint_sha256": asset["sha256"],
+        "corpus_sha256": asset["corpus_sha256"],
+        "prediction_sha256": asset["prediction_sha256"],
+    }
+    if any(gate.get(name) != digest for name, digest in gate_lineage.items()):
+        raise ValueError("ability classifier evaluation artifact lineage does not match")
     capabilities = gate.get("capabilities")
     timing = gate.get("timing")
     burden = gate.get("review_burden")
@@ -319,8 +334,8 @@ def load_promoted_ability_release(
     supported_agents = card.get("supported_agents")
     supported_abilities = card.get("supported_abilities")
     if (
-        not _text_list(supported_agents)
-        or not _text_list(supported_abilities)
+        not is_unique_text_list(supported_agents)
+        or not is_unique_text_list(supported_abilities)
         or set(supported_agents) != runtime_agents
         or set(supported_abilities) != runtime_abilities
     ):
@@ -374,14 +389,6 @@ def _normalization(value, *, positive):
             and (not positive or item > 0)
             for item in value
         )
-    )
-
-
-def _text_list(value):
-    return (
-        isinstance(value, list)
-        and all(isinstance(item, str) and item.strip() for item in value)
-        and len(value) == len(set(value))
     )
 
 

@@ -70,6 +70,16 @@ def is_sha256(value: object) -> bool:
     )
 
 
+def is_unique_text_list(value: object) -> bool:
+    """Validate a JSON text list with nonblank, case-insensitively unique items."""
+
+    return (
+        isinstance(value, list)
+        and all(isinstance(item, str) and item.strip() for item in value)
+        and len({item.casefold() for item in value}) == len(value)
+    )
+
+
 def update_file_sha256(digest, path: Path | str) -> None:
     with Path(path).open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):

@@ -204,13 +204,14 @@ def crop_region(
 ) -> Crop:
     if (frame.width, frame.height) != (layout.width, layout.height):
         raise ContractError("frame dimensions do not match the reviewed layout")
-    frame_shape = getattr(frame.pixels, "shape", ())
+    frame_pixels = _frame_pixel_array(frame)
+    frame_shape = getattr(frame_pixels, "shape", ())
     if len(frame_shape) < 2 or tuple(frame_shape[:2]) != (frame.height, frame.width):
         raise ContractError("frame pixel dimensions do not match frame metadata")
     reviewed = layout.region(region, slot)
     x, y, width, height = reviewed.roi.to_pixels(frame.width, frame.height)
     try:
-        pixels = frame.pixels[y : y + height, x : x + width]
+        pixels = frame_pixels[y : y + height, x : x + width]
     except (IndexError, TypeError) as error:
         raise ContractError(
             "frame pixels do not support two-dimensional cropping"
@@ -219,6 +220,36 @@ def crop_region(
     if tuple(shape[:2]) != (height, width):
         raise ContractError("cropped pixel dimensions do not match the reviewed ROI")
     return Crop(reviewed.name, (x, y, width, height), pixels, frame.pixel_format)
+
+
+def _frame_pixel_array(frame: Frame) -> Any:
+    pixels = frame.pixels
+    if not isinstance(pixels, memoryview):
+        return pixels
+    try:
+        import numpy as np
+
+        if pixels.itemsize != 1:
+            raise ValueError("raw frame samples must be bytes")
+        if pixels.ndim == 3:
+            array = np.asarray(pixels)
+            if array.shape != (frame.height, frame.width, 3):
+                raise ValueError("raw frame shape does not match metadata")
+            return array
+        if pixels.ndim == 2:
+            rows = np.asarray(pixels)
+            if rows.shape[0] != frame.height or rows.shape[1] < frame.width * 3:
+                raise ValueError("raw frame stride does not match metadata")
+        elif pixels.ndim == 1 and pixels.nbytes % frame.height == 0:
+            row_stride = pixels.nbytes // frame.height
+            if row_stride < frame.width * 3:
+                raise ValueError("raw frame stride does not match metadata")
+            rows = np.frombuffer(pixels, dtype=np.uint8).reshape(frame.height, row_stride)
+        else:
+            raise ValueError("raw frame buffer does not have one row stride per frame row")
+        return rows[:, : frame.width * 3].reshape(frame.height, frame.width, 3)
+    except (BufferError, ImportError, TypeError, ValueError) as error:
+        raise ContractError("raw frame pixels do not match frame metadata") from error
 
 
 def _load_profile(value: object) -> LayoutProfile:
