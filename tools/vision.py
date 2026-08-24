@@ -6,9 +6,13 @@ import hashlib
 import importlib.util
 import json
 import sys
+import tempfile
+import urllib.request
+from collections import Counter
 from dataclasses import asdict
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Mapping
+from typing import Callable, Mapping
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
@@ -71,6 +75,26 @@ def main() -> int:
     promote.add_argument("gate_report", type=Path)
     promote.add_argument("parity", type=Path)
     promote.add_argument("output", type=Path)
+    promote.add_argument(
+        "--layout-registry", type=Path, default=ROOT / "data/vision/layouts.json"
+    )
+
+    assets = commands.add_parser(
+        "assets", help="selectively cache hash-bound candidate icons"
+    )
+    assets.add_argument(
+        "--manifest", type=Path, default=ROOT / "data/vision/assets.json"
+    )
+    assets.add_argument("cache", type=Path)
+    assets.add_argument("--output", type=Path)
+
+    real_vod = commands.add_parser(
+        "real-vod", help="exercise the fail-closed local workflow on real media"
+    )
+    real_vod.add_argument("source", type=Path)
+    real_vod.add_argument("--target-team", default="Fnatic")
+    real_vod.add_argument("--meta-window-id")
+    real_vod.add_argument("--output", type=Path)
 
     args = parser.parse_args()
     try:
@@ -119,6 +143,20 @@ def main() -> int:
             _emit(decision)
             return 1
 
+        if args.command == "assets":
+            receipt = acquire_assets(_read_object(args.manifest), args.cache)
+            _emit(receipt, args.output)
+            return 0
+
+        if args.command == "real-vod":
+            report = run_real_vod(
+                args.source,
+                target_team=args.target_team,
+                meta_window_id=args.meta_window_id,
+            )
+            _emit(report, args.output)
+            return 0 if report["status"] == "passed" else 1
+
         card = _read_object(args.model_card)
         parity = _read_object(args.parity)
         report = _load_report(args.gate_report)
@@ -136,6 +174,28 @@ def main() -> int:
             decision["reasons"].append(
                 "promotion needs independent Series/packages and a held-out test split"
             )
+        capability = card.get("capability")
+        supported_agents = card.get("supported_agents")
+        supported_abilities = card.get("supported_abilities")
+        if (
+            capability in VISION_GATES
+            and _text_list(supported_agents)
+            and _text_list(supported_abilities)
+        ):
+            coverage = promotion_corpus_coverage(
+                corpus,
+                registry=load_layout_registry(args.layout_registry),
+                capability=capability,
+                supported_agents=tuple(supported_agents),
+                supported_abilities=tuple(supported_abilities),
+            )
+            decision["corpus_coverage"] = coverage
+            if coverage["status"] != "passed":
+                decision["eligible"] = False
+                decision["reasons"].append(
+                    "the lane's held-out test corpus does not cover two layouts/"
+                    "resolutions and every declared agent/ability"
+                )
         if report.split != "test":
             decision["eligible"] = False
             decision["reasons"].append(
@@ -173,7 +233,10 @@ def main() -> int:
             "gate_report_sha256": card["gate_report_sha256"],
             "model_card_sha256": file_sha256(args.model_card),
             "rollback_model_id": card["rollback_model_id"],
-            "capability_flags": report.capability_flags,
+            "capability_flags": {
+                **report.capability_flags,
+                "full_core_vision": False,
+            },
             "parity": parity,
         }
         _emit(promotion, args.output)
@@ -187,6 +250,593 @@ def _read_object(path: Path) -> dict[str, object]:
     if not isinstance(value, dict):
         raise VisionEvaluationError(f"expected a JSON object: {path}")
     return value
+
+
+def acquire_assets(
+    manifest: Mapping[str, object],
+    cache: Path,
+    *,
+    fetch: Callable[[str], bytes] | None = None,
+) -> dict[str, object]:
+    """Cache permitted candidate icons; they never become reviewed broadcast truth."""
+
+    catalog = manifest.get("primary_catalog")
+    fallback = manifest.get("fallback_metadata")
+    if (
+        set(manifest)
+        != {
+            "$schema",
+            "schema_version",
+            "primary_catalog",
+            "fallback_metadata",
+            "assets",
+        }
+        or manifest.get("$schema")
+        != "https://wayfinder.local/schemas/vision-assets-1.0.json"
+        or manifest.get("schema_version") != "1.0"
+        or not isinstance(catalog, Mapping)
+        or not isinstance(fallback, Mapping)
+        or not isinstance(manifest.get("assets"), list)
+        or not manifest["assets"]
+    ):
+        raise ValueError("invalid vision asset manifest provenance")
+    for name, value, required in (
+        (
+            "primary catalog",
+            catalog,
+            ("manifest_id", "provider", "reason", "source_url", "version", "status"),
+        ),
+        (
+            "fallback metadata",
+            fallback,
+            (
+                "branch",
+                "provider",
+                "scope",
+                "source_url",
+                "version",
+                "version_source_url",
+                "retrieved_at",
+            ),
+        ),
+    ):
+        if any(
+            not isinstance(value.get(field), str) or not value[field].strip()
+            for field in required
+        ) or not value["source_url"].startswith("https://"):
+            raise ValueError(f"vision asset manifest provenance is incomplete: {name}")
+    if (
+        set(catalog)
+        != {
+            "manifest_id",
+            "provider",
+            "reason",
+            "size_bytes",
+            "source_url",
+            "status",
+            "version",
+        }
+        or catalog["status"] != "not_downloaded"
+        or isinstance(catalog["size_bytes"], bool)
+        or not isinstance(catalog["size_bytes"], int)
+        or catalog["size_bytes"] < 1
+        or set(fallback)
+        != {
+            "branch",
+            "provider",
+            "retrieved_at",
+            "scope",
+            "source_url",
+            "version",
+            "version_source_url",
+        }
+        or not fallback["version_source_url"].startswith("https://")
+    ):
+        raise ValueError("vision asset manifest provenance is invalid")
+    try:
+        fallback_time = datetime.fromisoformat(
+            fallback["retrieved_at"].replace("Z", "+00:00")
+        )
+    except ValueError as error:
+        raise ValueError("vision asset manifest provenance is invalid") from error
+    if fallback_time.utcoffset() is None:
+        raise ValueError("vision asset manifest provenance needs a timezone")
+    fetch = fetch or _download
+    cache = Path(cache).expanduser().resolve()
+    if cache == ROOT or ROOT in cache.parents:
+        raise ValueError("vision asset cache must stay outside the repository")
+    cache.mkdir(parents=True, exist_ok=True)
+    receipts = []
+    asset_ids = set()
+    for raw in manifest["assets"]:
+        if not isinstance(raw, Mapping):
+            raise ValueError("vision asset entries must be objects")
+        required = (
+            "asset_id",
+            "kind",
+            "agent",
+            "source_url",
+            "metadata_source_url",
+            "retrieved_at",
+            "sha256",
+            "size_bytes",
+            "media_type",
+            "license",
+            "provenance",
+            "package_applicability",
+            "calibration_status",
+        )
+        if any(name not in raw for name in required):
+            raise ValueError("vision asset provenance fields are incomplete")
+        if set(raw) - {*required, "ability"}:
+            raise ValueError("vision asset contains unknown provenance fields")
+        asset_id = raw["asset_id"]
+        kind = raw["kind"]
+        digest = raw["sha256"]
+        source_url = raw["source_url"]
+        text_fields = (
+            "asset_id",
+            "agent",
+            "metadata_source_url",
+            "retrieved_at",
+            "media_type",
+            "license",
+            "provenance",
+        )
+        if any(
+            not isinstance(raw[name], str) or not raw[name].strip()
+            for name in text_fields
+        ):
+            raise ValueError("vision asset provenance values are invalid")
+        try:
+            retrieved_at = datetime.fromisoformat(
+                raw["retrieved_at"].replace("Z", "+00:00")
+            )
+        except ValueError as error:
+            raise ValueError("vision asset retrieval time is invalid") from error
+        if retrieved_at.utcoffset() is None:
+            raise ValueError("vision asset retrieval time needs a timezone")
+        if asset_id in asset_ids:
+            raise ValueError(f"duplicate vision asset id: {asset_id}")
+        asset_ids.add(asset_id)
+        if (
+            kind not in {"agent_icon", "ability_icon"}
+            or (
+                kind == "ability_icon"
+                and (
+                    not isinstance(raw.get("ability"), str)
+                    or not raw["ability"].strip()
+                )
+            )
+            or (kind == "agent_icon" and "ability" in raw)
+        ):
+            raise ValueError("vision asset kind is invalid")
+        if (
+            not _sha256(digest)
+            or not isinstance(source_url, str)
+            or not source_url.startswith("https://")
+            or not raw["metadata_source_url"].startswith("https://")
+            or raw["media_type"] != "image/png"
+            or not isinstance(raw["package_applicability"], list)
+            or not raw["package_applicability"]
+            or any(
+                not isinstance(value, str) or not value.strip()
+                for value in raw["package_applicability"]
+            )
+        ):
+            raise ValueError("vision asset URL or hash is invalid")
+        if raw["calibration_status"] not in {"uncalibrated", "calibrated"}:
+            raise ValueError("vision asset calibration status is invalid")
+        if raw["calibration_status"] == "calibrated":
+            raise ValueError("static catalog icons cannot self-certify broadcast calibration")
+        expected_size = raw["size_bytes"]
+        if (
+            isinstance(expected_size, bool)
+            or not isinstance(expected_size, int)
+            or not 0 < expected_size <= 10 * 1024 * 1024
+        ):
+            raise ValueError("vision asset size is invalid")
+        destination = cache / f"{digest}.png"
+        content = destination.read_bytes() if destination.is_file() else fetch(source_url)
+        if not isinstance(content, bytes) or len(content) != expected_size:
+            raise ValueError(f"vision asset size mismatch: {raw['asset_id']}")
+        if hashlib.sha256(content).hexdigest() != digest:
+            raise ValueError(f"vision asset hash mismatch: {raw['asset_id']}")
+        if not content.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError(f"vision asset is not a PNG: {raw['asset_id']}")
+        if not destination.is_file():
+            temporary = destination.with_suffix(".tmp")
+            temporary.write_bytes(content)
+            temporary.replace(destination)
+        receipts.append({**dict(raw), "cache_path": str(destination)})
+    return {
+        "schema_version": "1.0",
+        "status": "acquired",
+        "acquired_at": datetime.now(timezone.utc).isoformat(),
+        "broadcast_ground_truth": False,
+        "manifest_sha256": hashlib.sha256(
+            json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest(),
+        "primary_catalog": dict(catalog),
+        "fallback_metadata": dict(fallback),
+        "assets": receipts,
+    }
+
+
+def _download(url: str) -> bytes:
+    request = urllib.request.Request(url, headers={"User-Agent": "Wayfinder/1.0"})
+    with urllib.request.urlopen(request, timeout=30) as response:
+        content = response.read(10 * 1024 * 1024 + 1)
+    if len(content) > 10 * 1024 * 1024:
+        raise ValueError("vision asset exceeds the 10 MiB limit")
+    return content
+
+
+def promotion_corpus_coverage(
+    rows,
+    *,
+    registry,
+    capability,
+    supported_agents,
+    supported_abilities,
+):
+    reviewed = tuple(
+        row
+        for row in rows
+        if row.review_status == AnnotationReviewStatus.REVIEWED
+        and row.coverage == CoverageState.VISIBLE
+        and row.split == DatasetSplit.TEST
+        and row.raw_label
+        and row.raw_label.split(":", 1)[0] == capability
+    )
+    layouts = {layout.layout_id: layout for layout in registry.layouts}
+    observed_layouts = {row.layout_id for row in reviewed}
+    valid_layout_rows = tuple(
+        row
+        for row in reviewed
+        if row.layout_id in layouts
+        and row.layout_version == layouts[row.layout_id].layout_version
+        and row.package_id == layouts[row.layout_id].package_id
+        and row.source_sha256 in layouts[row.layout_id].source_sha256
+    )
+    invalid_layout_bindings = sorted(
+        {
+            f"{row.source_sha256}:{row.layout_id}:{row.layout_version}:{row.package_id}"
+            for row in reviewed
+            if row not in valid_layout_rows
+        }
+    )
+    known_layouts = {row.layout_id for row in valid_layout_rows}
+    resolutions = {(layouts[name].width, layouts[name].height) for name in known_layouts}
+    observed_agents = {row.agent.casefold() for row in reviewed if row.agent}
+    observed_abilities = {row.ability.casefold() for row in reviewed if row.ability}
+    missing_agents = sorted(
+        (name for name in supported_agents if name.casefold() not in observed_agents),
+        key=str.casefold,
+    )
+    missing_abilities = sorted(
+        (name for name in supported_abilities if name.casefold() not in observed_abilities),
+        key=str.casefold,
+    )
+    passed = (
+        len({row.series_id for row in reviewed}) >= 2
+        and len({row.package_id for row in reviewed}) >= 2
+        and len(known_layouts) >= 2
+        and len(resolutions) >= 2
+        and not invalid_layout_bindings
+        and not missing_agents
+        and not missing_abilities
+    )
+    return {
+        "status": "passed" if passed else "failed",
+        "series_count": len({row.series_id for row in reviewed}),
+        "package_count": len({row.package_id for row in reviewed}),
+        "layout_count": len(known_layouts),
+        "resolution_count": len(resolutions),
+        "unknown_layout_ids": sorted(observed_layouts - layouts.keys()),
+        "invalid_layout_bindings": invalid_layout_bindings,
+        "missing_agents": missing_agents,
+        "missing_abilities": missing_abilities,
+    }
+
+
+def run_real_vod(
+    source: Path, *, target_team: str, meta_window_id: str | None = None
+) -> dict[str, object]:
+    """Run the existing ingest-to-dossier path in an isolated local store."""
+
+    from sqlalchemy import select
+
+    from backend.workflow import LocalWorkflowService
+    from wayfinder.artifacts import ArtifactStore, file_sha256
+    from wayfinder.domain import (
+        Detection,
+        GroundTruthCorrection,
+        Observation,
+        RawSample,
+        Round,
+        StageRun,
+        StateInterval,
+    )
+    from wayfinder.review import ReviewService
+    from wayfinder.store import WayfinderStore
+
+    source = Path(source).expanduser().resolve()
+    if not source.is_file():
+        raise ValueError(f"real VOD source is unavailable: {source}")
+    with tempfile.TemporaryDirectory(prefix="wayfinder-real-vod-") as directory:
+        root = Path(directory)
+        store = WayfinderStore(root / "wayfinder.sqlite3")
+        service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+        try:
+            windows = service.meta_windows()
+            if not windows:
+                raise ValueError("no exact recorded Meta Window is available")
+            if meta_window_id is None:
+                if len(windows) != 1:
+                    raise ValueError("select one exact recorded Meta Window")
+                meta_window_id = str(windows[0]["id"])
+            submitted = service.submit_batch(
+                sources=[str(source)],
+                target_team=target_team,
+                meta_window_id=meta_window_id,
+            )
+            service.run_batch(submitted["id"])
+            batch = service.batch(submitted["id"])
+            dossier = service.dossier(
+                target_team=target_team, meta_window_id=meta_window_id
+            )
+            game_ids = [int(row["id"]) for row in batch.get("map_games", ())]
+            with store.session() as session:
+                stages = list(session.scalars(select(StageRun).order_by(StageRun.id)))
+                samples = list(
+                    session.scalars(
+                        select(RawSample)
+                        .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
+                        .join(Round, StateInterval.round_id == Round.id)
+                        .where(Round.map_game_id.in_(game_ids))
+                        .order_by(RawSample.id)
+                    )
+                ) if game_ids else []
+                detection_count = len(
+                    list(
+                        session.scalars(
+                            select(Detection)
+                            .join(RawSample, Detection.raw_sample_id == RawSample.id)
+                            .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
+                            .join(Round, StateInterval.round_id == Round.id)
+                            .where(Round.map_game_id.in_(game_ids))
+                        )
+                    )
+                ) if game_ids else 0
+                observation_count = len(
+                    list(
+                        session.scalars(
+                            select(Observation)
+                            .join(Detection, Observation.detection_id == Detection.id)
+                            .join(RawSample, Detection.raw_sample_id == RawSample.id)
+                            .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
+                            .join(Round, StateInterval.round_id == Round.id)
+                            .where(Round.map_game_id.in_(game_ids))
+                        )
+                    )
+                ) if game_ids else 0
+                corrections = list(
+                    session.scalars(
+                        select(GroundTruthCorrection).where(
+                            GroundTruthCorrection.map_game_id.in_(game_ids)
+                        )
+                    )
+                ) if game_ids else []
+            persisted_coverage = tuple(
+                row.payload_json
+                for row in samples
+                if row.payload_json.get("type") == "vision_coverage"
+            )
+            vision_stage = next(
+                (
+                    row
+                    for row in reversed(stages)
+                    if row.stage_key == "vision_detections"
+                    and row.status == "completed"
+                    and not row.stale
+                ),
+                None,
+            )
+            stage_coverage = (
+                vision_stage.input_json.get("coverage", ()) if vision_stage else ()
+            )
+            coverage = tuple(
+                dict(row) for row in stage_coverage if isinstance(row, Mapping)
+            ) or persisted_coverage
+            review_items = [
+                item
+                for game_id in game_ids
+                for item in ReviewService(store).review_items(
+                    map_game_id=game_id, include_resolved=True
+                )
+            ]
+            reviewable_count = sum(
+                item.kind in {"vision_detection", "vision_observation"}
+                for item in review_items
+            )
+            reviewed_count = sum(
+                item.kind in {"vision_detection", "vision_observation"}
+                and item.resolved
+                for item in review_items
+            )
+            coverage_item_count = sum(
+                item.kind == "vision_coverage" for item in review_items
+            )
+            stage_statuses = {
+                row.stage_key: row.status for row in stages if not row.stale
+            }
+            vision_corrections = [
+                row
+                for row in corrections
+                if row.target_type in {"detections", "observations"}
+            ]
+            vision_correction_ids = {row.id for row in vision_corrections}
+            recomputation_stage_count = sum(
+                row.map_game_id in game_ids
+                and row.input_json.get("correction_id") in vision_correction_ids
+                and row.status == "completed"
+                and not row.stale
+                for row in stages
+            )
+            report = real_vod_report(
+                source_sha256=file_sha256(source),
+                batch_status=str(batch["status"]),
+                stage_statuses=stage_statuses,
+                coverage=coverage,
+                fact_count=detection_count,
+                observation_count=observation_count,
+                reviewable_item_count=reviewable_count,
+                reviewed_item_count=reviewed_count,
+                coverage_item_count=coverage_item_count,
+                vision_correction_count=len(vision_corrections),
+                recomputation_stage_count=recomputation_stage_count,
+                dossier=dossier,
+            )
+            report["source"] = str(source)
+            report["target_team"] = target_team
+            report["meta_window_id"] = meta_window_id
+            report["map_game_count"] = len(game_ids)
+            return report
+        finally:
+            store.close()
+
+
+def real_vod_report(
+    *,
+    source_sha256: str,
+    batch_status: str,
+    stage_statuses: Mapping[str, str],
+    coverage,
+    fact_count: int,
+    observation_count: int,
+    reviewable_item_count: int,
+    reviewed_item_count: int,
+    coverage_item_count: int,
+    vision_correction_count: int,
+    recomputation_stage_count: int,
+    dossier: Mapping[str, object],
+) -> dict[str, object]:
+    coverage = tuple(dict(row) for row in coverage)
+    counts = Counter(
+        f"{row.get('lane', 'unknown')}:{row.get('coverage', 'unknown')}"
+        for row in coverage
+    )
+    reasons = sorted(
+        {
+            str(row["reason"])
+            for row in coverage
+            if isinstance(row.get("reason"), str) and row["reason"].strip()
+        }
+    )
+    vision_stage_completed = (
+        stage_statuses.get("vision_detections") == "completed"
+        and stage_statuses.get("vision_observations") == "completed"
+    )
+    layout_bound_intervals = sum(bool(row.get("layout_id")) for row in coverage)
+    extracted = layout_bound_intervals > 0 or fact_count > 0
+    corrected = vision_correction_count > 0
+    recomputed = corrected and recomputation_stage_count > 0
+    steps = {
+        "ingest": {
+            "status": "passed" if batch_status == "completed" else "failed",
+            "batch_status": batch_status,
+        },
+        "vision_stage": {
+            "status": "passed" if vision_stage_completed else "failed",
+            "detection_stage": stage_statuses.get("vision_detections", "missing"),
+            "observation_stage": stage_statuses.get("vision_observations", "missing"),
+        },
+        "pixel_extraction": {
+            "status": "passed" if extracted else "gated",
+            "coverage_rows": len(coverage),
+            "layout_bound_coverage_interval_count": layout_bound_intervals,
+            "decoded_frame_count": None,
+            "decoded_frame_count_reason": (
+                "compressed coverage does not retain the decoded frame count"
+            ),
+            "fact_count": fact_count,
+            "observation_count": observation_count,
+            "reason": None
+            if extracted
+            else "the vision stage returned unavailable before decoding a reviewed Round sample",
+        },
+        "review": {
+            "status": "passed" if reviewed_item_count else "gated",
+            "reviewable_item_count": reviewable_item_count,
+            "reviewed_item_count": reviewed_item_count,
+            "coverage_item_count": coverage_item_count,
+            "reason": None
+            if reviewed_item_count
+            else "no reviewable gameplay fact has a recorded review decision",
+        },
+        "correction": {
+            "status": "passed" if corrected else "gated",
+            "vision_correction_count": vision_correction_count,
+            "reason": None
+            if corrected
+            else "no reviewable gameplay fact exists without canonical reviewed Round ownership",
+        },
+        "selective_recomputation": {
+            "status": "passed" if recomputed else "gated",
+            "completed_stage_count": recomputation_stage_count,
+            "reason": None if recomputed else "no accepted correction exists to recompute",
+        },
+        "dossier": {
+            "status": "passed"
+            if stage_statuses.get("dossier") == "completed"
+            and isinstance(dossier.get("partial"), bool)
+            else "failed",
+            "partial": dossier.get("partial"),
+            "unknowns": list(dossier.get("unknowns", ())),
+        },
+    }
+    status = (
+        "failed"
+        if any(row["status"] == "failed" for row in steps.values())
+        else "gated"
+    )
+    return {
+        "schema_version": "1.0",
+        "status": status,
+        "source_sha256": source_sha256,
+        "steps": steps,
+        "coverage": {
+            "status": "measured" if coverage else "gated",
+            "counts": dict(sorted(counts.items())),
+            "reasons": reasons,
+        },
+        "quality": {
+            "status": "gated",
+            "reason": "the VOD has no reviewed fact corpus or measured predictions",
+        },
+        "critical_integrity": {
+            "status": "gated",
+            "replay_leakage": None,
+            "cross_round_duplicates": None,
+            "wrong_player_critical_events": None,
+            "requirement": "all counts must be zero on reviewed truth",
+        },
+        "held_out_promotion": {
+            "status": "gated",
+            "reason": (
+                "independent Series, two layouts/resolutions, and complete "
+                "supported agent/ability review are unavailable"
+            ),
+        },
+        "capability_flags": {"full_core_vision": False},
+    }
+
+
+def _text_list(value: object) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(item, str) and item.strip() for item in value
+    ) and len({item.casefold() for item in value}) == len(value)
 
 
 def _load_report(path: Path) -> VisionEvaluationReport:
@@ -302,10 +952,23 @@ def promotion_eligibility(report, *, model_card, parity):
     if model_card.get("cpu_oracle") != "fp32" or model_card.get("coreml_parity") != "passed":
         reasons.append("model card must record FP32 oracle and passed Core ML parity")
     capability = model_card.get("capability")
-    if capability == "full_core_vision":
-        passed = report.status == "passed"
-    else:
-        passed = capability in report.capabilities and report.capabilities[capability]["status"] == "passed"
+    if capability not in VISION_GATES:
+        reasons.append("model cards must target one specialized lane")
+    supported_agents = model_card.get("supported_agents")
+    supported_abilities = model_card.get("supported_abilities")
+    if not _text_list(supported_agents) or not _text_list(supported_abilities):
+        reasons.append("model card supported agent and ability lists must be unique text")
+    elif (
+        capability in {"identity", "ability_state", "ability_use", "kill"}
+        and not supported_agents
+    ):
+        reasons.append("this lane must declare its supported agents")
+    elif capability in {"ability_state", "ability_use"} and not supported_abilities:
+        reasons.append("this lane must declare its supported abilities")
+    passed = (
+        capability in report.capabilities
+        and report.capabilities[capability]["status"] == "passed"
+    )
     if not passed:
         reasons.append("the selected capability did not pass its quality gate")
     if any(report.critical_errors.values()) or report.timing.get("status") != "passed":
@@ -318,7 +981,7 @@ def promotion_eligibility(report, *, model_card, parity):
         or report.baseline.get("learned_fallback") is not False
         or (
             capability
-            in {"identity", "kill", "objective_terminal", "full_core_vision"}
+            in {"identity", "kill", "objective_terminal"}
             and report.baseline.get("components", {}).get("tesseract")
             != "measured"
         )
@@ -465,7 +1128,9 @@ def _crop_hash(crop):
 
 
 def _sha256(value):
-    return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
+    return isinstance(value, str) and len(value) == 64 and all(
+        character in "0123456789abcdef" for character in value
+    )
 
 
 if __name__ == "__main__":

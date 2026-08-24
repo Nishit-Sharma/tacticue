@@ -1,0 +1,776 @@
+{
+  "$schema": "https://wayfinder.local/schemas/vision-assets-1.0.json",
+  "assets": [
+    {
+      "ability": "Headhunter",
+      "agent": "Chamber",
+      "asset_id": "ability:chamber:headhunter",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "2c2e2609acc3391559892c148049f11e12c97760ab9405ad5cfb44c711600d28",
+      "size_bytes": 2943,
+      "source_url": "https://media.valorant-api.com/agents/22697a3d-45bf-8dd7-4fec-84a9e28c69d7/abilities/ability1/displayicon.png"
+    },
+    {
+      "ability": "Rendezvous",
+      "agent": "Chamber",
+      "asset_id": "ability:chamber:rendezvous",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "ae3e08d6ee31d00f31b26d694a66d85e6b51f28ecd6e0e32bea9481e62f7108e",
+      "size_bytes": 6031,
+      "source_url": "https://media.valorant-api.com/agents/22697a3d-45bf-8dd7-4fec-84a9e28c69d7/abilities/ability2/displayicon.png"
+    },
+    {
+      "ability": "Tour De Force",
+      "agent": "Chamber",
+      "asset_id": "ability:chamber:tour-de-force",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "536b217537f91b591e196fdcccbc27d05033f17570ada836ece3686e48e45903",
+      "size_bytes": 5903,
+      "source_url": "https://media.valorant-api.com/agents/22697a3d-45bf-8dd7-4fec-84a9e28c69d7/abilities/ultimate/displayicon.png"
+    },
+    {
+      "ability": "Trademark",
+      "agent": "Chamber",
+      "asset_id": "ability:chamber:trademark",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "ad9e1e01bc73836dd136587adcf06ea66ba086e5e7dc9dde62f0dac9a276d5db",
+      "size_bytes": 6924,
+      "source_url": "https://media.valorant-api.com/agents/22697a3d-45bf-8dd7-4fec-84a9e28c69d7/abilities/grenade/displayicon.png"
+    },
+    {
+      "ability": "FLASH/drive",
+      "agent": "KAY/O",
+      "asset_id": "ability:kay-o:flash-drive",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "8e143deecf3a6f56593f9378b26ea662a238c40081c29d3b0c4b013c88d3d810",
+      "size_bytes": 5935,
+      "source_url": "https://media.valorant-api.com/agents/601dbbe7-43ce-be57-2a40-4abd24953621/abilities/ability1/displayicon.png"
+    },
+    {
+      "ability": "FRAG/ment",
+      "agent": "KAY/O",
+      "asset_id": "ability:kay-o:frag-ment",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "588de7cbe162388cf4f0b09304e6b2f202e436195eb134214f7dfa55bb64c502",
+      "size_bytes": 11091,
+      "source_url": "https://media.valorant-api.com/agents/601dbbe7-43ce-be57-2a40-4abd24953621/abilities/grenade/displayicon.png"
+    },
+    {
+      "ability": "NULL/cmd",
+      "agent": "KAY/O",
+      "asset_id": "ability:kay-o:null-cmd",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "2cd83367a0e4d08ec9d553e790ea3fab206fe2f889ce837204bf9a4cb84ad8df",
+      "size_bytes": 5307,
+      "source_url": "https://media.valorant-api.com/agents/601dbbe7-43ce-be57-2a40-4abd24953621/abilities/ultimate/displayicon.png"
+    },
+    {
+      "ability": "ZERO/point",
+      "agent": "KAY/O",
+      "asset_id": "ability:kay-o:zero-point",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "abc626405203a2eceb4259d63d6fcf442a3607a80b358f72ac845b4872ea58ce",
+      "size_bytes": 5484,
+      "source_url": "https://media.valorant-api.com/agents/601dbbe7-43ce-be57-2a40-4abd24953621/abilities/ability2/displayicon.png"
+    },
+    {
+      "ability": "ALARMBOT",
+      "agent": "Killjoy",
+      "asset_id": "ability:killjoy:alarmbot",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "b947f2b07da0754b3fdd64bb411d6c50bb454d3da6961c0f953a81de6bee2f2b",
+      "size_bytes": 7256,
+      "source_url": "https://media.valorant-api.com/agents/1e58de9c-4950-5125-93e9-a0aee9f98746/abilities/ability1/displayicon.png"
+    },
+    {
+      "ability": "Lockdown",
+      "agent": "Killjoy",
+      "asset_id": "ability:killjoy:lockdown",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "27f2e6ec50e39ecc8966a1f55d893dbc9242f81f3ebb268854fe68b4ce4010ac",
+      "size_bytes": 10115,
+      "source_url": "https://media.valorant-api.com/agents/1e58de9c-4950-5125-93e9-a0aee9f98746/abilities/ultimate/displayicon.png"
+    },
+    {
+      "ability": "Nanoswarm",
+      "agent": "Killjoy",
+      "asset_id": "ability:killjoy:nanoswarm",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "abc2e70a4a23efc9b92733864b3faaccb8a54dfac67419a690ddc8c111f5b767",
+      "size_bytes": 7909,
+      "source_url": "https://media.valorant-api.com/agents/1e58de9c-4950-5125-93e9-a0aee9f98746/abilities/grenade/displayicon.png"
+    },
+    {
+      "ability": "TURRET",
+      "agent": "Killjoy",
+      "asset_id": "ability:killjoy:turret",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "0a362331c7aa07e05a2edf4471b1b036645b748e0abb947e4c832489d2ae37ba",
+      "size_bytes": 4162,
+      "source_url": "https://media.valorant-api.com/agents/1e58de9c-4950-5125-93e9-a0aee9f98746/abilities/ability2/displayicon.png"
+    },
+    {
+      "ability": "Dark Cover",
+      "agent": "Omen",
+      "asset_id": "ability:omen:dark-cover",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "f59e12da8b1abf3a3716b621ee0bf13f716ded649a48b1afae7ab0eded06704f",
+      "size_bytes": 3770,
+      "source_url": "https://media.valorant-api.com/agents/8e253930-4c05-31dd-1b6c-968525494517/abilities/ability2/displayicon.png"
+    },
+    {
+      "ability": "From the Shadows",
+      "agent": "Omen",
+      "asset_id": "ability:omen:from-the-shadows",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "a1af45b7b9d852f324669d32ca664e0f5bbefd2229e3b514f6dd7e8d21a3d551",
+      "size_bytes": 4822,
+      "source_url": "https://media.valorant-api.com/agents/8e253930-4c05-31dd-1b6c-968525494517/abilities/ultimate/displayicon.png"
+    },
+    {
+      "ability": "Paranoia",
+      "agent": "Omen",
+      "asset_id": "ability:omen:paranoia",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "03cdb9d2978665c2b50de63bc3d29008493885edaf64dd455f212d6c9701ebaa",
+      "size_bytes": 4495,
+      "source_url": "https://media.valorant-api.com/agents/8e253930-4c05-31dd-1b6c-968525494517/abilities/ability1/displayicon.png"
+    },
+    {
+      "ability": "Shrouded Step",
+      "agent": "Omen",
+      "asset_id": "ability:omen:shrouded-step",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "6431f11ccfed9e2582836eed8fbbcd7dc94d11c2a463108904554a15b03033d9",
+      "size_bytes": 4600,
+      "source_url": "https://media.valorant-api.com/agents/8e253930-4c05-31dd-1b6c-968525494517/abilities/grenade/displayicon.png"
+    },
+    {
+      "ability": "Hunter's Fury",
+      "agent": "Sova",
+      "asset_id": "ability:sova:hunter-s-fury",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "3da47fc173e42f16c1da9c84c25570b9db9a91caf128242f279f0e88a497b069",
+      "size_bytes": 5482,
+      "source_url": "https://media.valorant-api.com/agents/320b2a48-4d9b-a075-30f1-1f93a9b638fa/abilities/ultimate/displayicon.png"
+    },
+    {
+      "ability": "Owl Drone",
+      "agent": "Sova",
+      "asset_id": "ability:sova:owl-drone",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "cd2d3d87b56a9cc0cd3579e471d0c25ff9a423b9653719f9933d66c5541fad65",
+      "size_bytes": 3154,
+      "source_url": "https://media.valorant-api.com/agents/320b2a48-4d9b-a075-30f1-1f93a9b638fa/abilities/grenade/displayicon.png"
+    },
+    {
+      "ability": "Recon Bolt",
+      "agent": "Sova",
+      "asset_id": "ability:sova:recon-bolt",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "bca09af68c3c2dec234bc8b1ea2c6da89b41e7ee791325b00f6f88aee9b88727",
+      "size_bytes": 6711,
+      "source_url": "https://media.valorant-api.com/agents/320b2a48-4d9b-a075-30f1-1f93a9b638fa/abilities/ability2/displayicon.png"
+    },
+    {
+      "ability": "Shock Bolt",
+      "agent": "Sova",
+      "asset_id": "ability:sova:shock-bolt",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "7d7a7dfc5261197d543ee6f0a52c04702be12064f9ed9ae8de3881782c481039",
+      "size_bytes": 4004,
+      "source_url": "https://media.valorant-api.com/agents/320b2a48-4d9b-a075-30f1-1f93a9b638fa/abilities/ability1/displayicon.png"
+    },
+    {
+      "ability": "Arc Rose",
+      "agent": "Vyse",
+      "asset_id": "ability:vyse:arc-rose",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "2a9344af04150224748c5a8a68e6d3171fbbdc147a0aba2ed13d726d62094455",
+      "size_bytes": 5292,
+      "source_url": "https://media.valorant-api.com/agents/efba5359-4016-a1e5-7626-b1ae76895940/abilities/ability2/displayicon.png"
+    },
+    {
+      "ability": "Razorvine",
+      "agent": "Vyse",
+      "asset_id": "ability:vyse:razorvine",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "2b7770100a32fe874749362d095385b5143150b02a2a1629a6f5beb544a0cbbe",
+      "size_bytes": 6156,
+      "source_url": "https://media.valorant-api.com/agents/efba5359-4016-a1e5-7626-b1ae76895940/abilities/grenade/displayicon.png"
+    },
+    {
+      "ability": "Shear",
+      "agent": "Vyse",
+      "asset_id": "ability:vyse:shear",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "965764144c01208ffe97557951187a542fc6efdd60c5b9df8bd47dab23a256c2",
+      "size_bytes": 5455,
+      "source_url": "https://media.valorant-api.com/agents/efba5359-4016-a1e5-7626-b1ae76895940/abilities/ability1/displayicon.png"
+    },
+    {
+      "ability": "Steel Garden",
+      "agent": "Vyse",
+      "asset_id": "ability:vyse:steel-garden",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "9f3781e1eb800b14b475e9bbb3962f94fde5dad808d48235c0de0e6a545e102d",
+      "size_bytes": 5128,
+      "source_url": "https://media.valorant-api.com/agents/efba5359-4016-a1e5-7626-b1ae76895940/abilities/ultimate/displayicon.png"
+    },
+    {
+      "ability": "Convergent Paths",
+      "agent": "Waylay",
+      "asset_id": "ability:waylay:convergent-paths",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "51b5f443ce378b1a4fa94507f064636ba5b6e332a561914799ad232490286caa",
+      "size_bytes": 6712,
+      "source_url": "https://media.valorant-api.com/agents/df1cb487-4902-002e-5c17-d28e83e78588/abilities/ultimate/displayicon.png"
+    },
+    {
+      "ability": "Lightspeed",
+      "agent": "Waylay",
+      "asset_id": "ability:waylay:lightspeed",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "104497b5a72c0202b07e5c567ea323fe4cc469d863c5b5120e03601ff918745b",
+      "size_bytes": 4820,
+      "source_url": "https://media.valorant-api.com/agents/df1cb487-4902-002e-5c17-d28e83e78588/abilities/ability1/displayicon.png"
+    },
+    {
+      "ability": "Refract",
+      "agent": "Waylay",
+      "asset_id": "ability:waylay:refract",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "48e8b0d6746e14a354156ff39f57131cb8e9c5a8a80abd5fb505aa049d46c1bf",
+      "size_bytes": 5768,
+      "source_url": "https://media.valorant-api.com/agents/df1cb487-4902-002e-5c17-d28e83e78588/abilities/ability2/displayicon.png"
+    },
+    {
+      "ability": "Saturate",
+      "agent": "Waylay",
+      "asset_id": "ability:waylay:saturate",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "ea2bd66d8e19c557a2a41a418441fc09ab59514ced9f252983640fba5b74980e",
+      "size_bytes": 8346,
+      "source_url": "https://media.valorant-api.com/agents/df1cb487-4902-002e-5c17-d28e83e78588/abilities/grenade/displayicon.png"
+    },
+    {
+      "ability": "BLINDSIDE",
+      "agent": "Yoru",
+      "asset_id": "ability:yoru:blindside",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "795a6f55c11260ac893bb5f0be60833ee9a0cb366f415e298199b31e3c6b406c",
+      "size_bytes": 6530,
+      "source_url": "https://media.valorant-api.com/agents/7f94d92c-4234-0a36-9646-3a87eb8b5c89/abilities/ability1/displayicon.png"
+    },
+    {
+      "ability": "DIMENSIONAL DRIFT",
+      "agent": "Yoru",
+      "asset_id": "ability:yoru:dimensional-drift",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "df9851c8762fcf28cb2d40f15e0d1de364e5f11fe5724cece6ebd5356b69886e",
+      "size_bytes": 8437,
+      "source_url": "https://media.valorant-api.com/agents/7f94d92c-4234-0a36-9646-3a87eb8b5c89/abilities/ultimate/displayicon.png"
+    },
+    {
+      "ability": "FAKEOUT",
+      "agent": "Yoru",
+      "asset_id": "ability:yoru:fakeout",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "d15b65b33f85b13063ec80673139f765672c3fa2c2bcba794125c84d2a66923e",
+      "size_bytes": 4901,
+      "source_url": "https://media.valorant-api.com/agents/7f94d92c-4234-0a36-9646-3a87eb8b5c89/abilities/grenade/displayicon.png"
+    },
+    {
+      "ability": "GATECRASH",
+      "agent": "Yoru",
+      "asset_id": "ability:yoru:gatecrash",
+      "calibration_status": "uncalibrated",
+      "kind": "ability_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "bcb6541ab299e23b089bffba79d3063bf19035add4567f4186e635d1d555ecbe",
+      "size_bytes": 6089,
+      "source_url": "https://media.valorant-api.com/agents/7f94d92c-4234-0a36-9646-3a87eb8b5c89/abilities/ability2/displayicon.png"
+    },
+    {
+      "agent": "Chamber",
+      "asset_id": "agent:chamber",
+      "calibration_status": "uncalibrated",
+      "kind": "agent_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "7703fa1ae4289af11e3ce7cac4f0293fa93e1719bd39f0e44eaeee6e9f4c7e15",
+      "size_bytes": 435701,
+      "source_url": "https://media.valorant-api.com/agents/22697a3d-45bf-8dd7-4fec-84a9e28c69d7/displayicon.png"
+    },
+    {
+      "agent": "KAY/O",
+      "asset_id": "agent:kay-o",
+      "calibration_status": "uncalibrated",
+      "kind": "agent_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "e0f200b03983bc1ee4cbc17476d2940b241e3841943ca6795406bdeeb9f50b98",
+      "size_bytes": 628427,
+      "source_url": "https://media.valorant-api.com/agents/601dbbe7-43ce-be57-2a40-4abd24953621/displayicon.png"
+    },
+    {
+      "agent": "Killjoy",
+      "asset_id": "agent:killjoy",
+      "calibration_status": "uncalibrated",
+      "kind": "agent_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "f69b0c15f564925d0972b9aa0e60ee180839f5c111847d7e0b18a179f750e640",
+      "size_bytes": 396252,
+      "source_url": "https://media.valorant-api.com/agents/1e58de9c-4950-5125-93e9-a0aee9f98746/displayicon.png"
+    },
+    {
+      "agent": "Omen",
+      "asset_id": "agent:omen",
+      "calibration_status": "uncalibrated",
+      "kind": "agent_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "5961fac1d5f2f2cd9e35d6d8acb09df7016e0ec51cc53eac49ff8664c419b313",
+      "size_bytes": 431965,
+      "source_url": "https://media.valorant-api.com/agents/8e253930-4c05-31dd-1b6c-968525494517/displayicon.png"
+    },
+    {
+      "agent": "Sova",
+      "asset_id": "agent:sova",
+      "calibration_status": "uncalibrated",
+      "kind": "agent_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "24d84a2b82806899441511b3f2a4c152e7792f756231f231b4e54af1c6e99be2",
+      "size_bytes": 464918,
+      "source_url": "https://media.valorant-api.com/agents/320b2a48-4d9b-a075-30f1-1f93a9b638fa/displayicon.png"
+    },
+    {
+      "agent": "Vyse",
+      "asset_id": "agent:vyse",
+      "calibration_status": "uncalibrated",
+      "kind": "agent_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "afa8d35bdfe05f4b4a4405b699a3416ce8100fee8da86df0df3e6956165fff11",
+      "size_bytes": 287425,
+      "source_url": "https://media.valorant-api.com/agents/efba5359-4016-a1e5-7626-b1ae76895940/displayicon.png"
+    },
+    {
+      "agent": "Waylay",
+      "asset_id": "agent:waylay",
+      "calibration_status": "uncalibrated",
+      "kind": "agent_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "f4118f1567f4285fa6bfa7d3b36fcebe95b34a8bb7c21bdefe99bb75ceffec8a",
+      "size_bytes": 386496,
+      "source_url": "https://media.valorant-api.com/agents/df1cb487-4902-002e-5c17-d28e83e78588/displayicon.png"
+    },
+    {
+      "agent": "Yoru",
+      "asset_id": "agent:yoru",
+      "calibration_status": "uncalibrated",
+      "kind": "agent_icon",
+      "license": "Riot Games content; use subject to Riot Developer Portal and Legal Jibber Jabber",
+      "media_type": "image/png",
+      "metadata_source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+      "package_applicability": [
+        "release-13.04",
+        "vct-emea-2025-stage2-candidate-after-broadcast-calibration"
+      ],
+      "provenance": "Valorant-API community mirror of Riot game content; fallback because the official catalog has no selective-file endpoint",
+      "retrieved_at": "2026-08-24T00:31:59Z",
+      "sha256": "1ca02a8e6fb437fba4864f293973e79e46382b2a57b55cafeb4df3d95d3a8216",
+      "size_bytes": 497037,
+      "source_url": "https://media.valorant-api.com/agents/7f94d92c-4234-0a36-9646-3a87eb8b5c89/displayicon.png"
+    }
+  ],
+  "fallback_metadata": {
+    "branch": "release-13.04",
+    "provider": "Valorant-API",
+    "retrieved_at": "2026-08-24T00:31:59Z",
+    "scope": "Only the eight agents in the checked-in MKOI/FNATIC VOD and their icon-bearing abilities.",
+    "source_url": "https://valorant-api.com/v1/agents?isPlayableCharacter=true",
+    "version": "13.04.00.5304478",
+    "version_source_url": "https://valorant-api.com/v1/version"
+  },
+  "primary_catalog": {
+    "manifest_id": "DC06A1C774F5BCFD",
+    "provider": "Riot Games Public Content Catalog",
+    "reason": "The catalog is 1.23 GB and exposes no selective-file endpoint; raw bundles stay outside Git.",
+    "size_bytes": 1234116173,
+    "source_url": "https://valorant.dyn.riotcdn.net/x/content-catalog/PublicContentCatalog-release-13.04.zip",
+    "status": "not_downloaded",
+    "version": "13.04.00.5304478"
+  },
+  "schema_version": "1.0"
+}

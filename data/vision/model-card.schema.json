@@ -16,22 +16,52 @@
     "split_lineage",
     "cpu_oracle",
     "coreml_parity",
-    "rollback_model_id"
+    "rollback_model_id",
+    "supported_agents",
+    "supported_abilities"
   ],
   "properties": {
     "schema_version": { "const": "1.0" },
     "model_id": { "$ref": "#/$defs/nonEmpty" },
     "model_version": { "$ref": "#/$defs/nonEmpty" },
     "architecture": { "enum": ["mobilenet_v3_small", "yolo11n"] },
-    "capability": { "$ref": "#/$defs/nonEmpty" },
+    "capability": {
+      "enum": ["identity", "ability_state", "ability_use", "kill", "objective_terminal"]
+    },
     "checkpoint_sha256": { "$ref": "#/$defs/sha256" },
     "corpus_sha256": { "$ref": "#/$defs/sha256" },
     "gate_report_sha256": { "$ref": "#/$defs/sha256" },
     "split_lineage": { "type": "object" },
     "cpu_oracle": { "const": "fp32" },
     "coreml_parity": { "enum": ["passed", "failed", "unavailable"] },
-    "rollback_model_id": { "$ref": "#/$defs/nonEmpty" }
+    "rollback_model_id": { "$ref": "#/$defs/nonEmpty" },
+    "supported_agents": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/nonEmpty" }
+    },
+    "supported_abilities": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/nonEmpty" }
+    }
   },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "capability": { "enum": ["identity", "ability_state", "ability_use", "kill"] }
+        }
+      },
+      "then": { "properties": { "supported_agents": { "minItems": 1 } } }
+    },
+    {
+      "if": {
+        "properties": { "capability": { "enum": ["ability_state", "ability_use"] } }
+      },
+      "then": { "properties": { "supported_abilities": { "minItems": 1 } } }
+    }
+  ],
   "$defs": {
     "nonEmpty": { "type": "string", "minLength": 1 },
     "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }

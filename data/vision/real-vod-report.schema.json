@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://wayfinder.local/schemas/real-vod-report-1.0.json",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version", "status", "source_sha256", "steps", "coverage",
+    "quality", "critical_integrity", "held_out_promotion", "capability_flags"
+  ],
+  "properties": {
+    "schema_version": { "const": "1.0" },
+    "status": { "enum": ["passed", "failed", "gated"] },
+    "source": { "type": "string", "minLength": 1 },
+    "source_sha256": { "$ref": "#/$defs/sha256" },
+    "target_team": { "type": "string", "minLength": 1 },
+    "meta_window_id": { "type": "string", "minLength": 1 },
+    "map_game_count": { "$ref": "#/$defs/count" },
+    "steps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ingest", "vision_stage", "pixel_extraction", "review", "correction", "selective_recomputation", "dossier"],
+      "properties": {
+        "ingest": {
+          "type": "object", "additionalProperties": false,
+          "required": ["status", "batch_status"],
+          "properties": { "status": { "$ref": "#/$defs/stepStatus" }, "batch_status": { "type": "string" } }
+        },
+        "vision_stage": {
+          "type": "object", "additionalProperties": false,
+          "required": ["status", "detection_stage", "observation_stage"],
+          "properties": {
+            "status": { "$ref": "#/$defs/stepStatus" },
+            "detection_stage": { "type": "string" },
+            "observation_stage": { "type": "string" }
+          }
+        },
+        "pixel_extraction": {
+          "type": "object", "additionalProperties": false,
+          "required": ["status", "coverage_rows", "layout_bound_coverage_interval_count", "decoded_frame_count", "decoded_frame_count_reason", "fact_count", "observation_count", "reason"],
+          "properties": {
+            "status": { "$ref": "#/$defs/stepStatus" },
+            "coverage_rows": { "$ref": "#/$defs/count" },
+            "layout_bound_coverage_interval_count": { "$ref": "#/$defs/count" },
+            "decoded_frame_count": { "type": ["integer", "null"], "minimum": 0 },
+            "decoded_frame_count_reason": { "type": "string", "minLength": 1 },
+            "fact_count": { "$ref": "#/$defs/count" },
+            "observation_count": { "$ref": "#/$defs/count" },
+            "reason": { "$ref": "#/$defs/reason" }
+          }
+        },
+        "review": {
+          "type": "object", "additionalProperties": false,
+          "required": ["status", "reviewable_item_count", "reviewed_item_count", "coverage_item_count", "reason"],
+          "properties": {
+            "status": { "$ref": "#/$defs/stepStatus" },
+            "reviewable_item_count": { "$ref": "#/$defs/count" },
+            "reviewed_item_count": { "$ref": "#/$defs/count" },
+            "coverage_item_count": { "$ref": "#/$defs/count" },
+            "reason": { "$ref": "#/$defs/reason" }
+          }
+        },
+        "correction": {
+          "type": "object", "additionalProperties": false,
+          "required": ["status", "vision_correction_count", "reason"],
+          "properties": {
+            "status": { "$ref": "#/$defs/stepStatus" },
+            "vision_correction_count": { "$ref": "#/$defs/count" },
+            "reason": { "$ref": "#/$defs/reason" }
+          }
+        },
+        "selective_recomputation": {
+          "type": "object", "additionalProperties": false,
+          "required": ["status", "completed_stage_count", "reason"],
+          "properties": {
+            "status": { "$ref": "#/$defs/stepStatus" },
+            "completed_stage_count": { "$ref": "#/$defs/count" },
+            "reason": { "$ref": "#/$defs/reason" }
+          }
+        },
+        "dossier": {
+          "type": "object", "additionalProperties": false,
+          "required": ["status", "partial", "unknowns"],
+          "properties": {
+            "status": { "$ref": "#/$defs/stepStatus" },
+            "partial": { "type": ["boolean", "null"] },
+            "unknowns": { "type": "array" }
+          }
+        }
+      }
+    },
+    "coverage": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "counts", "reasons"],
+      "properties": {
+        "status": { "enum": ["measured", "gated"] },
+        "counts": { "type": "object", "additionalProperties": { "$ref": "#/$defs/count" } },
+        "reasons": { "type": "array", "items": { "type": "string" } }
+      }
+    },
+    "quality": { "$ref": "#/$defs/gate" },
+    "critical_integrity": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "replay_leakage", "cross_round_duplicates", "wrong_player_critical_events", "requirement"],
+      "properties": {
+        "status": { "enum": ["passed", "failed", "gated"] },
+        "replay_leakage": { "$ref": "#/$defs/nullableCount" },
+        "cross_round_duplicates": { "$ref": "#/$defs/nullableCount" },
+        "wrong_player_critical_events": { "$ref": "#/$defs/nullableCount" },
+        "requirement": { "type": "string", "minLength": 1 }
+      }
+    },
+    "held_out_promotion": { "$ref": "#/$defs/gate" },
+    "capability_flags": {
+      "type": "object",
+      "required": ["full_core_vision"],
+      "additionalProperties": false,
+      "properties": { "full_core_vision": { "type": "boolean" } }
+    }
+  },
+  "$defs": {
+    "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "count": { "type": "integer", "minimum": 0 },
+    "nullableCount": { "type": ["integer", "null"], "minimum": 0 },
+    "stepStatus": { "enum": ["passed", "failed", "gated"] },
+    "reason": { "type": ["string", "null"] },
+    "gate": {
+      "type": "object", "additionalProperties": false,
+      "required": ["status", "reason"],
+      "properties": {
+        "status": { "enum": ["passed", "failed", "gated"] },
+        "reason": { "type": "string", "minLength": 1 }
+      }
+    }
+  }
+}

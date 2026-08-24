@@ -13,6 +13,14 @@ train/validation/test split. `unreviewed` candidates are not Ground Truth.
 Raw VODs, generated crop bytes, and model checkpoints stay ignored. Commit only
 reviewed annotations, compact approved crops, hashes, schemas, and model cards.
 
+`assets.json` pins the eight agents in the checked-in MKOI/FNATIC VOD and their
+32 icon-bearing abilities to exact candidate bytes. Riot's 1.23 GB Public
+Content Catalog remains the preferred source but has no selective-file endpoint,
+so these small candidates use the recorded Valorant-API community mirror. Fetch
+them into an external cache with `python3 tools/vision.py assets
+/absolute/cache --manifest data/vision/assets.json`. They remain `uncalibrated` and never
+become reviewed broadcast truth by being downloaded.
+
 `five-minute-seed-plan.json` is a visually inspected candidate plan for the
 registered five-minute source. `tools/vision.py seed` selectively decodes only
 those timestamps and writes unreviewed JSONL plus crop-hash evidence; it does not
@@ -33,3 +41,11 @@ Reviewed Ability Use, kill, and objective-terminal facts also carry `round_id`;
 missing or mismatched ownership fails the critical-integrity gate. A baseline is
 reported as measured only when `evaluate --baseline` receives explicit
 template/OCR/transition evidence; runtime availability alone is not a result.
+
+`tools/vision.py real-vod` runs the existing ingest-to-dossier workflow in an
+isolated temporary store and emits the `real-vod-report.schema.json` contract.
+Missing review decisions, vision corrections, recomputation, reviewed quality,
+critical-integrity, and held-out evidence are explicit `gated` results. Each
+specialized lane model requires two reviewed test layouts and resolutions plus
+every agent and ability declared by that lane's model card. `full_core_vision`
+remains an aggregate release flag and cannot be promoted by one model card.
