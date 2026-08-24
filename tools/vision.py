@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import importlib.util
+import io
 import json
 import sys
 import tempfile
@@ -18,8 +19,9 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from wayfinder.artifacts import file_sha256
+from wayfinder.artifacts import file_sha256, is_sha256
 from wayfinder.evaluation import (
+    VISION_CAPABILITY_POLICY,
     VISION_GATES,
     VisionEvaluationError,
     VisionEvaluationReport,
@@ -52,6 +54,7 @@ def main() -> int:
     seed.add_argument("output", type=Path)
     seed.add_argument("--plan", type=Path, required=True)
     seed.add_argument("--report", type=Path)
+    seed.add_argument("--crop-cache", type=Path)
     seed.add_argument("--backend", choices=("auto", "opencv", "videotoolbox"), default="opencv")
 
     evaluate = commands.add_parser("evaluate", help="score predictions against reviewed facts")
@@ -67,6 +70,12 @@ def main() -> int:
     train.add_argument("annotations", type=Path)
     train.add_argument("baseline_report", type=Path)
     train.add_argument("--capability", required=True)
+    train.add_argument("--crop-cache", type=Path, required=True)
+    train.add_argument("--output", type=Path, required=True)
+    train.add_argument("--seed", type=int, default=17)
+    train.add_argument("--epochs", type=int, default=5)
+    train.add_argument("--batch-size", type=int, default=16)
+    train.add_argument("--learning-rate", type=float, default=0.001)
 
     promote = commands.add_parser("promote", help="write a promotion record after all gates pass")
     promote.add_argument("checkpoint", type=Path)
@@ -95,6 +104,12 @@ def main() -> int:
     real_vod.add_argument("--target-team", default="Fnatic")
     real_vod.add_argument("--meta-window-id")
     real_vod.add_argument("--output", type=Path)
+    real_vod.add_argument("--reviewed-companion", type=Path)
+    real_vod.add_argument("--review-decision", type=Path)
+    real_vod.add_argument("--review-decision-sha256")
+    real_vod.add_argument("--runtime-manifest", type=Path)
+    real_vod.add_argument("--runtime-manifest-sha256")
+    real_vod.add_argument("--runtime-cache", type=Path)
 
     args = parser.parse_args()
     try:
@@ -104,6 +119,7 @@ def main() -> int:
                 seed_plan=args.plan,
                 output=args.output,
                 backend=args.backend,
+                crop_cache=args.crop_cache,
             )
             _emit(report, args.report)
             return 0
@@ -124,24 +140,21 @@ def main() -> int:
         if args.command == "train":
             rows = load_annotations(args.annotations)
             report = _load_report(args.baseline_report)
-            decision = training_eligibility(rows, report, capability=args.capability)
-            missing = [
-                name
-                for name in ("torch", "torchvision")
-                if importlib.util.find_spec(name) is None
-            ]
-            if missing:
-                decision["eligible"] = False
-                decision["reasons"].append(
-                    f"training runtime unavailable: {', '.join(missing)}"
-                )
-            if decision["eligible"]:
-                decision["eligible"] = False
-                decision["reasons"].append(
-                    "reviewed crop bytes are not present; annotations contain hashes only"
-                )
-            _emit(decision)
-            return 1
+            trained = train_fixed_roi(
+                rows,
+                report,
+                capability=args.capability,
+                annotations_path=args.annotations,
+                baseline_path=args.baseline_report,
+                crop_cache=args.crop_cache,
+                output=args.output,
+                seed=args.seed,
+                epochs=args.epochs,
+                batch_size=args.batch_size,
+                learning_rate=args.learning_rate,
+            )
+            _emit(trained)
+            return 0
 
         if args.command == "assets":
             receipt = acquire_assets(_read_object(args.manifest), args.cache)
@@ -153,6 +166,12 @@ def main() -> int:
                 args.source,
                 target_team=args.target_team,
                 meta_window_id=args.meta_window_id,
+                reviewed_companion=args.reviewed_companion,
+                review_decision=args.review_decision,
+                review_decision_sha256=args.review_decision_sha256,
+                runtime_manifest=args.runtime_manifest,
+                runtime_manifest_sha256=args.runtime_manifest_sha256,
+                runtime_cache=args.runtime_cache,
             )
             _emit(report, args.output)
             return 0 if report["status"] == "passed" else 1
@@ -412,7 +431,7 @@ def acquire_assets(
         ):
             raise ValueError("vision asset kind is invalid")
         if (
-            not _sha256(digest)
+            not is_sha256(digest)
             or not isinstance(source_url, str)
             or not source_url.startswith("https://")
             or not raw["metadata_source_url"].startswith("https://")
@@ -541,7 +560,17 @@ def promotion_corpus_coverage(
 
 
 def run_real_vod(
-    source: Path, *, target_team: str, meta_window_id: str | None = None
+    source: Path,
+    *,
+    target_team: str,
+    meta_window_id: str | None = None,
+    reviewed_companion: Path | None = None,
+    review_decision: Path | None = None,
+    review_decision_sha256: str | None = None,
+    runtime_manifest: Path | None = None,
+    runtime_manifest_sha256: str | None = None,
+    runtime_cache: Path | None = None,
+    _reviewed_scenario: Callable | None = None,
 ) -> dict[str, object]:
     """Run the existing ingest-to-dossier path in an isolated local store."""
 
@@ -559,15 +588,38 @@ def run_real_vod(
         StateInterval,
     )
     from wayfinder.review import ReviewService
+    from wayfinder.reviewed_manifest import load_companion_file
     from wayfinder.store import WayfinderStore
 
     source = Path(source).expanduser().resolve()
     if not source.is_file():
         raise ValueError(f"real VOD source is unavailable: {source}")
+    source_digest = file_sha256(source)
+    companion_path = (
+        Path(reviewed_companion).expanduser().resolve()
+        if reviewed_companion is not None
+        else None
+    )
+    if companion_path is not None:
+        load_companion_file(companion_path, source_digest)
+    decision = _load_review_decision(
+        review_decision,
+        expected_sha256=review_decision_sha256,
+        source_sha256=source_digest,
+        companion=companion_path,
+    )
     with tempfile.TemporaryDirectory(prefix="wayfinder-real-vod-") as directory:
         root = Path(directory)
         store = WayfinderStore(root / "wayfinder.sqlite3")
-        service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+        service = LocalWorkflowService.production(
+            store,
+            ArtifactStore(root / "artifacts"),
+            root=ROOT,
+            manifest_path=runtime_manifest,
+            manifest_sha256=runtime_manifest_sha256,
+            cache_root=runtime_cache,
+            reviewed_companions={str(source): companion_path} if companion_path else None,
+        )
         try:
             windows = service.meta_windows()
             if not windows:
@@ -587,6 +639,14 @@ def run_real_vod(
                 target_team=target_team, meta_window_id=meta_window_id
             )
             game_ids = [int(row["id"]) for row in batch.get("map_games", ())]
+            if _reviewed_scenario is not None:
+                _reviewed_scenario(service, game_ids)
+            applied_decision = _apply_real_vod_review_decision(
+                service, game_ids, decision
+            ) if decision is not None else {"status": "not_supplied"}
+            dossier = service.dossier(
+                target_team=target_team, meta_window_id=meta_window_id
+            )
             with store.session() as session:
                 stages = list(session.scalars(select(StageRun).order_by(StageRun.id)))
                 samples = list(
@@ -685,7 +745,7 @@ def run_real_vod(
                 for row in stages
             )
             report = real_vod_report(
-                source_sha256=file_sha256(source),
+                source_sha256=source_digest,
                 batch_status=str(batch["status"]),
                 stage_statuses=stage_statuses,
                 coverage=coverage,
@@ -697,6 +757,7 @@ def run_real_vod(
                 vision_correction_count=len(vision_corrections),
                 recomputation_stage_count=recomputation_stage_count,
                 dossier=dossier,
+                review_decision=applied_decision,
             )
             report["source"] = str(source)
             report["target_team"] = target_team
@@ -721,6 +782,7 @@ def real_vod_report(
     vision_correction_count: int,
     recomputation_stage_count: int,
     dossier: Mapping[str, object],
+    review_decision: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     coverage = tuple(dict(row) for row in coverage)
     counts = Counter(
@@ -830,6 +892,95 @@ def real_vod_report(
             ),
         },
         "capability_flags": {"full_core_vision": False},
+        "review_decision": dict(review_decision or {"status": "not_supplied"}),
+    }
+
+
+def _load_review_decision(
+    path: Path | None,
+    *,
+    expected_sha256: str | None,
+    source_sha256: str,
+    companion: Path | None,
+) -> dict[str, object] | None:
+    if path is None:
+        if expected_sha256 is not None:
+            raise ValueError("review decision hash was supplied without a decision file")
+        return None
+    path = Path(path).expanduser().resolve()
+    if not is_sha256(expected_sha256) or not path.is_file() or file_sha256(path) != expected_sha256:
+        raise ValueError("review decision file hash does not match")
+    value = _read_object(path)
+    if (
+        set(value) != {
+            "schema_version",
+            "review_status",
+            "source_sha256",
+            "companion_sha256",
+            "map_game_ordinal",
+            "review_item",
+            "replacement",
+            "reason",
+            "author",
+        }
+        or value.get("schema_version") != "1.0"
+        or value.get("review_status") != "human_reviewed"
+        or value.get("source_sha256") != source_sha256
+        or companion is None
+        or value.get("companion_sha256") != file_sha256(companion)
+        or isinstance(value.get("map_game_ordinal"), bool)
+        or not isinstance(value.get("map_game_ordinal"), int)
+        or value["map_game_ordinal"] < 1
+        or not isinstance(value.get("review_item"), Mapping)
+        or set(value["review_item"]) != {"kind", "code", "start_ms"}
+        or not isinstance(value.get("replacement"), Mapping)
+        or not value["replacement"]
+        or any(not isinstance(value.get(name), str) or not value[name].strip() for name in ("reason", "author"))
+    ):
+        raise ValueError("review decision is not human-reviewed and source/companion bound")
+    selector = value["review_item"]
+    if (
+        any(not isinstance(selector.get(name), str) or not selector[name].strip() for name in ("kind", "code"))
+        or isinstance(selector.get("start_ms"), bool)
+        or not isinstance(selector.get("start_ms"), int)
+        or selector["start_ms"] < 0
+    ):
+        raise ValueError("review decision item selector is invalid")
+    return value
+
+
+def _apply_real_vod_review_decision(service, game_ids, decision):
+    from wayfinder.review import ReviewService
+
+    ordinal = decision["map_game_ordinal"]
+    if ordinal > len(game_ids):
+        raise ValueError("review decision does not target an actual Map Game")
+    game_id = game_ids[ordinal - 1]
+    selector = decision["review_item"]
+    items = [
+        item
+        for item in ReviewService(service.store).review_items(map_game_id=game_id)
+        if item.kind == selector["kind"]
+        and item.code == selector["code"]
+        and item.start_ms == selector["start_ms"]
+    ]
+    if len(items) != 1 or items[0].correction_kind is None or items[0].target_id is None:
+        raise ValueError("review decision does not target one actual vision review item")
+    item = items[0]
+    correction = service.apply_correction(
+        correction_kind=item.correction_kind,
+        map_game_id=game_id,
+        target_id=item.target_id,
+        replacement=dict(decision["replacement"]),
+        reason=decision["reason"],
+        author=decision["author"],
+        review_item_key=item.key,
+    )
+    return {
+        "status": "applied",
+        "map_game_id": game_id,
+        "review_item_key": item.key,
+        "correction_id": correction["id"],
     }
 
 
@@ -891,14 +1042,19 @@ def training_eligibility(rows, baseline, *, capability):
         result = baseline.capabilities.get(capability)
         if not isinstance(result, Mapping) or result.get("status") != "failed":
             reasons.append("the measured deterministic baseline did not miss its gate")
+    policy = VISION_CAPABILITY_POLICY.get(capability, {})
+    required_components = policy.get("baseline_components", ())
     if (
         baseline.baseline.get("kind") != "template_ocr_transition"
         or baseline.baseline.get("status") != "measured"
         or baseline.baseline.get("learned_fallback") is not False
+        or any(
+            baseline.baseline.get("components", {}).get(name) != "measured"
+            for name in required_components
+        )
         or (
-            capability in {"identity", "kill", "objective_terminal"}
-            and baseline.baseline.get("components", {}).get("tesseract")
-            != "measured"
+            policy.get("requires_ocr")
+            and baseline.baseline.get("components", {}).get("tesseract") != "measured"
         )
     ):
         reasons.append("measured template/OCR/transition baseline evidence is missing")
@@ -929,6 +1085,177 @@ def training_eligibility(rows, baseline, *, capability):
     }
 
 
+def train_fixed_roi(
+    rows,
+    baseline,
+    *,
+    capability: str,
+    annotations_path: Path,
+    baseline_path: Path,
+    crop_cache: Path,
+    output: Path,
+    seed: int = 17,
+    epochs: int = 5,
+    batch_size: int = 16,
+    learning_rate: float = 0.001,
+    trainer: Callable | None = None,
+) -> dict[str, object]:
+    """Train one unreviewed fixed-ROI candidate from reviewed content-addressed crops."""
+
+    crop_cache = Path(crop_cache).expanduser().resolve()
+    output = Path(output).expanduser().resolve()
+    if not crop_cache.is_dir():
+        raise ValueError("reviewed crop cache is unavailable")
+    if output == ROOT or ROOT in output.parents:
+        raise ValueError("training output must stay outside the repository")
+    if (
+        isinstance(seed, bool)
+        or not isinstance(seed, int)
+        or seed < 0
+        or isinstance(epochs, bool)
+        or not isinstance(epochs, int)
+        or epochs < 1
+        or isinstance(batch_size, bool)
+        or not isinstance(batch_size, int)
+        or batch_size < 1
+        or isinstance(learning_rate, bool)
+        or not isinstance(learning_rate, (int, float))
+        or learning_rate <= 0
+    ):
+        raise ValueError("training seed and schedule are invalid")
+    decision = training_eligibility(rows, baseline, capability=capability)
+    if not decision["eligible"]:
+        raise VisionEvaluationError("; ".join(decision["reasons"]))
+    selected = tuple(
+        row
+        for row in rows
+        if row.raw_label
+        and row.raw_label.startswith(f"{capability}:")
+        and row.coverage == CoverageState.VISIBLE
+    )
+    labels = tuple(sorted({row.raw_label for row in selected}))
+    if len(labels) < 2:
+        raise VisionEvaluationError("fixed-ROI training requires at least two reviewed labels")
+    samples = []
+    for row in selected:
+        path = crop_cache / f"{row.crop_sha256}.png"
+        if not path.is_file():
+            raise ValueError(f"reviewed crop cache is missing {row.crop_sha256}")
+        content = path.read_bytes()
+        if file_sha256(path) != row.crop_sha256 or not content.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError(f"reviewed crop cache hash does not match {row.crop_sha256}")
+        samples.append((content, row.raw_label, row.split.value))
+    schedule = {
+        "seed": seed,
+        "epochs": epochs,
+        "batch_size": batch_size,
+        "learning_rate": float(learning_rate),
+        "device": "cpu",
+        "deterministic_algorithms": True,
+    }
+    checkpoint_bytes, metrics = (trainer or _train_mobilenet_v3_small)(
+        tuple(samples), labels, schedule
+    )
+    if not isinstance(checkpoint_bytes, bytes) or not checkpoint_bytes:
+        raise ValueError("trainer did not return a TorchScript artifact")
+    if not isinstance(metrics, Mapping):
+        raise ValueError("trainer did not return measured metrics")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if output.exists():
+        raise ValueError("training output already exists")
+    checkpoint_sha256 = hashlib.sha256(checkpoint_bytes).hexdigest()
+    card = {
+        "schema_version": "candidate-1.0",
+        "review_status": "unreviewed",
+        "model_id": f"{capability}-mobilenet-v3-small",
+        "model_version": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+        "architecture": "mobilenet_v3_small",
+        "capability": capability,
+        "checkpoint_sha256": checkpoint_sha256,
+        "corpus_sha256": file_sha256(annotations_path),
+        "baseline_report_sha256": file_sha256(baseline_path),
+        "class_labels": list(labels),
+        "input": {"shape": [1, 3, 224, 224], "dtype": "float32", "range": [0, 1]},
+        "split_lineage": _split_lineage(rows),
+        "supported_agents": sorted({row.agent for row in selected if row.agent}, key=str.casefold),
+        "supported_abilities": sorted({row.ability for row in selected if row.ability}, key=str.casefold),
+        "seed": seed,
+        "schedule": schedule,
+        "metrics": dict(metrics),
+        "cpu_oracle": "fp32",
+        "coreml_parity": "unavailable",
+        "promotion_status": "blocked_pending_held_out_gates_and_review",
+    }
+    with tempfile.TemporaryDirectory(prefix=".wayfinder-train-", dir=output.parent) as directory:
+        temporary = Path(directory) / "candidate"
+        temporary.mkdir()
+        (temporary / "model.torchscript").write_bytes(checkpoint_bytes)
+        (temporary / "candidate-model-card.json").write_text(
+            json.dumps(card, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        temporary.replace(output)
+    checkpoint = output / "model.torchscript"
+    model_card = output / "candidate-model-card.json"
+    return {
+        "status": "trained_unreviewed",
+        "checkpoint": str(checkpoint),
+        "model_card": str(model_card),
+        "checkpoint_sha256": checkpoint_sha256,
+        "metrics": dict(metrics),
+    }
+
+
+def _train_mobilenet_v3_small(samples, labels, schedule):
+    missing = [name for name in ("torch", "torchvision") if importlib.util.find_spec(name) is None]
+    if missing:
+        raise VisionEvaluationError(f"training runtime unavailable: {', '.join(missing)}")
+    import cv2
+    import numpy as np
+    import torch
+    from torchvision.models import mobilenet_v3_small
+
+    torch.manual_seed(schedule["seed"])
+    torch.use_deterministic_algorithms(True)
+    label_ids = {label: index for index, label in enumerate(labels)}
+
+    def tensor(content):
+        pixels = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
+        if pixels is None:
+            raise ValueError("reviewed crop cannot be decoded")
+        pixels = cv2.cvtColor(cv2.resize(pixels, (224, 224)), cv2.COLOR_BGR2RGB)
+        return torch.from_numpy(pixels.transpose(2, 0, 1).copy()).float().div(255)
+
+    prepared = tuple((tensor(content), label_ids[label], split) for content, label, split in samples)
+    training = tuple(row for row in prepared if row[2] == DatasetSplit.TRAIN.value)
+    validation = tuple(row for row in prepared if row[2] != DatasetSplit.TRAIN.value)
+    model = mobilenet_v3_small(weights=None, num_classes=len(labels)).cpu()
+    optimizer = torch.optim.Adam(model.parameters(), lr=schedule["learning_rate"])
+    loss_fn = torch.nn.CrossEntropyLoss()
+    generator = torch.Generator().manual_seed(schedule["seed"])
+    model.train()
+    for _epoch in range(schedule["epochs"]):
+        order = torch.randperm(len(training), generator=generator).tolist()
+        for start in range(0, len(order), schedule["batch_size"]):
+            batch = [training[index] for index in order[start : start + schedule["batch_size"]]]
+            inputs = torch.stack([row[0] for row in batch])
+            targets = torch.tensor([row[1] for row in batch], dtype=torch.long)
+            optimizer.zero_grad(set_to_none=True)
+            loss = loss_fn(model(inputs), targets)
+            loss.backward()
+            optimizer.step()
+    model.eval()
+    correct = 0
+    with torch.no_grad():
+        for inputs, target, _split in validation:
+            correct += int(model(inputs.unsqueeze(0)).argmax(1).item() == target)
+    buffer = io.BytesIO()
+    torch.jit.save(torch.jit.script(model), buffer)
+    return buffer.getvalue(), {
+        "validation_accuracy": correct / len(validation) if validation else None,
+        "validation_count": len(validation),
+    }
+
+
 def promotion_eligibility(report, *, model_card, parity):
     reasons = []
     required = (
@@ -941,7 +1268,7 @@ def promotion_eligibility(report, *, model_card, parity):
             reasons.append(f"model card is missing {field}")
     for field in ("checkpoint_sha256", "corpus_sha256", "gate_report_sha256"):
         value = model_card.get(field, "")
-        if isinstance(value, str) and not _sha256(value):
+        if isinstance(value, str) and not is_sha256(value):
             reasons.append(f"model card {field} must be a SHA-256 digest")
     if model_card.get("schema_version") != "1.0":
         reasons.append("model card schema_version must be 1.0")
@@ -958,12 +1285,13 @@ def promotion_eligibility(report, *, model_card, parity):
     supported_abilities = model_card.get("supported_abilities")
     if not _text_list(supported_agents) or not _text_list(supported_abilities):
         reasons.append("model card supported agent and ability lists must be unique text")
-    elif (
-        capability in {"identity", "ability_state", "ability_use", "kill"}
-        and not supported_agents
-    ):
+    elif VISION_CAPABILITY_POLICY.get(capability, {}).get(
+        "requires_supported_agents"
+    ) and not supported_agents:
         reasons.append("this lane must declare its supported agents")
-    elif capability in {"ability_state", "ability_use"} and not supported_abilities:
+    elif VISION_CAPABILITY_POLICY.get(capability, {}).get(
+        "requires_supported_abilities"
+    ) and not supported_abilities:
         reasons.append("this lane must declare its supported abilities")
     passed = (
         capability in report.capabilities
@@ -975,15 +1303,18 @@ def promotion_eligibility(report, *, model_card, parity):
         reasons.append("critical-integrity or timing gates did not pass")
     if report.review_burden.get("status") != "passed":
         reasons.append("measured review-burden evidence did not pass")
+    policy = VISION_CAPABILITY_POLICY.get(capability, {})
     if (
         report.baseline.get("kind") != "template_ocr_transition"
         or report.baseline.get("status") != "measured"
         or report.baseline.get("learned_fallback") is not False
+        or any(
+            report.baseline.get("components", {}).get(name) != "measured"
+            for name in policy.get("baseline_components", ())
+        )
         or (
-            capability
-            in {"identity", "kill", "objective_terminal"}
-            and report.baseline.get("components", {}).get("tesseract")
-            != "measured"
+            policy.get("requires_ocr")
+            and report.baseline.get("components", {}).get("tesseract") != "measured"
         )
     ):
         reasons.append("measured deterministic baseline evidence is required")
@@ -995,7 +1326,14 @@ def promotion_eligibility(report, *, model_card, parity):
 
 
 def seed_vision_candidates(
-    *, source, seed_plan, output, registry=None, capture_factory=None, backend="opencv"
+    *,
+    source,
+    seed_plan,
+    output,
+    registry=None,
+    capture_factory=None,
+    backend="opencv",
+    crop_cache=None,
 ):
     source, plan = Path(source), _seed_plan(seed_plan)
     if not source.is_file():
@@ -1009,6 +1347,11 @@ def seed_vision_candidates(
     if plan["package_id"] != layout.package_id:
         raise VisionEvaluationError("seed package does not match the reviewed layout")
     rows, evidence, visited = [], {}, set()
+    crop_cache = Path(crop_cache).expanduser().resolve() if crop_cache else None
+    if crop_cache is not None:
+        if crop_cache == ROOT or ROOT in crop_cache.parents:
+            raise VisionEvaluationError("seed crop cache must stay outside the repository")
+        crop_cache.mkdir(parents=True, exist_ok=True)
 
     def visit(frame):
         sample = min(plan["samples"], key=lambda row: abs(row["timestamp_ms"] - frame.timestamp_ms))
@@ -1024,7 +1367,16 @@ def seed_vision_candidates(
         ]
         for name, slot in regions:
             crop = crop_region(frame, layout, name, slot)
-            digest = _crop_hash(crop)
+            content = _crop_png(crop)
+            digest = hashlib.sha256(content).hexdigest()
+            if crop_cache is not None:
+                destination = crop_cache / f"{digest}.png"
+                if destination.is_file() and destination.read_bytes() != content:
+                    raise VisionEvaluationError("content-addressed crop cache collision")
+                if not destination.is_file():
+                    temporary = destination.with_suffix(".tmp")
+                    temporary.write_bytes(content)
+                    temporary.replace(destination)
             rows.append(AnnotationRow(
                 source_sha256, plan["broadcast_id"], plan["series_id"], plan["package_id"],
                 plan["split"], layout.layout_id, layout.layout_version, name, digest,
@@ -1035,6 +1387,7 @@ def seed_vision_candidates(
                 "timestamp_ms": frame.timestamp_ms, "frame_index": frame.frame_index,
                 "region": crop.region, "source_xywh": list(crop.source_xywh),
                 "pixel_format": frame.pixel_format, "reason": sample["reason"],
+                "size_bytes": len(content),
             }
 
     stats, fps = visit_selective(
@@ -1122,15 +1475,16 @@ def _split_lineage(rows):
     }
 
 
-def _crop_hash(crop):
-    header = json.dumps([crop.region, crop.source_xywh, crop.pixels.shape, str(crop.pixels.dtype)]).encode()
-    return hashlib.sha256(header + b"\0" + crop.pixels.tobytes(order="C")).hexdigest()
+def _crop_png(crop):
+    try:
+        import cv2
 
-
-def _sha256(value):
-    return isinstance(value, str) and len(value) == 64 and all(
-        character in "0123456789abcdef" for character in value
-    )
+        ok, encoded = cv2.imencode(".png", crop.pixels)
+    except (ImportError, TypeError, ValueError) as error:
+        raise VisionEvaluationError("seed crop cannot be encoded as PNG") from error
+    if not ok:
+        raise VisionEvaluationError("seed crop cannot be encoded as PNG")
+    return encoded.tobytes()
 
 
 if __name__ == "__main__":

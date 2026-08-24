@@ -17,7 +17,7 @@ from wayfinder.analysis import (
     derive_tactical_claims,
     rank_counterplay,
 )
-from wayfinder.artifacts import ArtifactReference, ArtifactStore, file_sha256
+from wayfinder.artifacts import ArtifactReference, ArtifactStore, file_sha256, is_sha256
 from wayfinder.domain import (
     Artifact,
     Detection,
@@ -50,6 +50,7 @@ from wayfinder.extraction.vision import (
     evidence_payload,
     extract_candidate as extract_vision_candidate,
     jsonable,
+    load_production_vision_adapters,
     stable_digest,
     validate_provenance,
 )
@@ -62,6 +63,7 @@ from wayfinder.reviewed_manifest import (
     collapse_repeated_observations,
     index_samples,
     load_companion,
+    load_companion_file,
     manifest_digest,
     metadata_catalog,
     prepare_observations,
@@ -97,6 +99,7 @@ class LocalWorkflowService:
         artifacts: ArtifactStore,
         recorded_context: RecordedContext | None = None,
         vision_adapters: Mapping[str, Any] | None = None,
+        reviewed_companions: Mapping[str, Path] | None = None,
     ):
         self.store = store
         self.artifacts = artifacts
@@ -107,6 +110,34 @@ class LocalWorkflowService:
             Path(__file__).resolve().parents[1]
         )
         self.vision_adapters = dict(vision_adapters or {})
+        self.reviewed_companions = {
+            str(Path(source).expanduser().resolve()): Path(path).expanduser().resolve()
+            for source, path in dict(reviewed_companions or {}).items()
+        }
+
+    @classmethod
+    def production(
+        cls,
+        store: WayfinderStore,
+        artifacts: ArtifactStore,
+        *,
+        root: Path,
+        manifest_path: Path | None = None,
+        manifest_sha256: str | None = None,
+        cache_root: Path | None = None,
+        reviewed_companions: Mapping[str, Path] | None = None,
+    ) -> "LocalWorkflowService":
+        return cls(
+            store,
+            artifacts,
+            vision_adapters=load_production_vision_adapters(
+                root,
+                manifest_path=manifest_path,
+                manifest_sha256=manifest_sha256,
+                cache_root=cache_root,
+            ),
+            reviewed_companions=reviewed_companions,
+        )
 
     def meta_windows(self) -> list[dict[str, Any]]:
         return self.recorded_context.choices()
@@ -501,7 +532,7 @@ class LocalWorkflowService:
         return True
 
     def evidence_artifact(self, sha256: str) -> tuple[Path, str]:
-        if len(sha256) != 64 or any(character not in "0123456789abcdef" for character in sha256):
+        if not is_sha256(sha256):
             raise ValueError("Evidence artifact not found")
         with self.store.session() as session:
             artifact = session.scalar(select(Artifact).where(Artifact.sha256 == sha256))
@@ -814,7 +845,12 @@ class LocalWorkflowService:
     ) -> dict[str, Any]:
         reviewed_override = None
         if not raw_source.startswith(("http://", "https://")):
-            reviewed_override = load_companion(raw_source, source_sha256)
+            source_key = str(Path(raw_source).expanduser().resolve())
+            reviewed_override = (
+                load_companion_file(self.reviewed_companions[source_key], source_sha256)
+                if source_key in self.reviewed_companions
+                else load_companion(raw_source, source_sha256)
+            )
         manifest = reviewed_override
         if manifest is None:
             manifest = unavailable_manifest(

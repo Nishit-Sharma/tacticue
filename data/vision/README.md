@@ -23,16 +23,19 @@ become reviewed broadcast truth by being downloaded.
 
 `five-minute-seed-plan.json` is a visually inspected candidate plan for the
 registered five-minute source. `tools/vision.py seed` selectively decodes only
-those timestamps and writes unreviewed JSONL plus crop-hash evidence; it does not
-turn the plan or its outputs into Ground Truth. Missing timeout and compression
-hard negatives remain explicit gates until another reviewed broadcast supplies
-them.
+those timestamps and writes unreviewed JSONL plus crop-hash evidence; with
+`--crop-cache` it also writes the matching content-addressed PNG bytes to an
+external directory. It does not turn the plan or its outputs into Ground Truth.
+Missing timeout and compression hard negatives remain explicit gates until
+another reviewed broadcast supplies them.
 
 `tools/vision.py evaluate` scores only reviewed annotation rows. Its report keeps
 HUD coverage separate from fact correctness and records capability, critical
 error, timing, review-burden, and CPU/Core ML parity gates. `train` and `promote`
 refuse unless the deterministic baseline, corpus lineage, hashes, rollback
-metadata, and measured parity evidence justify the action.
+metadata, and measured parity evidence justify the action. `train` consumes only
+reviewed annotations and hash-matching external crop bytes, then writes an
+unreviewed TorchScript candidate and model card outside the repository.
 
 Fact labels use `<capability>:<lane-specific-value>` for `identity`,
 `ability_state`, `ability_use`, `kill`, and `objective_terminal`. The evaluator
@@ -44,6 +47,8 @@ template/OCR/transition evidence; runtime availability alone is not a result.
 
 `tools/vision.py real-vod` runs the existing ingest-to-dossier workflow in an
 isolated temporary store and emits the `real-vod-report.schema.json` contract.
+It applies a correction only when an explicit SHA-256 validates a human-reviewed,
+source- and companion-bound decision selecting one actual persisted vision item.
 Missing review decisions, vision corrections, recomputation, reviewed quality,
 critical-integrity, and held-out evidence are explicit `gated` results. Each
 specialized lane model requires two reviewed test layouts and resolutions plus

@@ -177,6 +177,13 @@ class NVIDIAParityTests(unittest.TestCase):
         with self.assertRaisesRegex(NvidiaError, r"detections\[0\]\.confidence"):
             assert_detection_parity(reference, altered)
 
+        wrong_source = list(candidate)
+        wrong_source[0] = type(wrong_source[0])(
+            **{**wrong_source[0].__dict__, "source_id": "another-source"}
+        )
+        with self.assertRaisesRegex(NvidiaError, r"detections\[0\]\.source_id"):
+            assert_detection_parity(reference, wrong_source)
+
     def test_artifact_and_nvdec_probe_fail_closed_without_false_claims(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

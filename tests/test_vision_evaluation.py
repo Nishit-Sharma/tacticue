@@ -323,6 +323,8 @@ class VisionSeedTests(unittest.TestCase):
             )
             first = root / "first.jsonl"
             second = root / "second.jsonl"
+            first_cache = root / "first-crops"
+            second_cache = root / "second-crops"
             kwargs = {
                 "source": source,
                 "seed_plan": plan,
@@ -330,8 +332,12 @@ class VisionSeedTests(unittest.TestCase):
                 "capture_factory": lambda _source: _Capture(frames),
             }
 
-            first_report = seed_vision_candidates(output=first, **kwargs)
-            second_report = seed_vision_candidates(output=second, **kwargs)
+            first_report = seed_vision_candidates(
+                output=first, crop_cache=first_cache, **kwargs
+            )
+            second_report = seed_vision_candidates(
+                output=second, crop_cache=second_cache, **kwargs
+            )
 
             self.assertEqual(first.read_bytes(), second.read_bytes())
             rows = [json.loads(line) for line in first.read_text().splitlines()]
@@ -342,6 +348,10 @@ class VisionSeedTests(unittest.TestCase):
             self.assertEqual(first_report["hard_negatives"]["timeout"]["status"], "gated")
             self.assertEqual(len(first_report["evidence"]), 2)
             self.assertTrue(all(row["crop_sha256"] in first_report["evidence"] for row in rows))
+            for row in rows:
+                content = (first_cache / f"{row['crop_sha256']}.png").read_bytes()
+                self.assertEqual(file_sha256(first_cache / f"{row['crop_sha256']}.png"), row["crop_sha256"])
+                self.assertTrue(content.startswith(b"\x89PNG\r\n\x1a\n"))
 
 
 if __name__ == "__main__":

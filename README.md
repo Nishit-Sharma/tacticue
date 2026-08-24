@@ -1,6 +1,6 @@
 # Wayfinder
 
-Wayfinder is a local-first Valorant VOD analyzer for fast professional opponent preparation. It ingests individual map VODs or long broadcasts, keeps broadcast state separate from game state, stops replay and transition footage from becoming round evidence, and exposes reviewed scouting dossiers with explicit confidence and unknowns.
+Wayfinder is a local-first Valorant VOD analyzer for fast professional opponent preparation. It ingests Broadcast VODs containing one or more Map Games, keeps broadcast state separate from game state, stops replay and transition footage from becoming Round evidence, and exposes reviewed scouting dossiers with explicit confidence and unknowns.
 
 ## Architecture
 
@@ -121,7 +121,7 @@ python tools/benchmark.py --output data/benchmark-report.json
 ```
 
 Both sources need hash-matched reviewed companions. The report checks the 30-minute
-first-map, 90-minute full-dossier, and 5x cached-rerun budgets. It records peak memory
+first Map Game, 90-minute full-dossier, and 5x cached-rerun budgets. It records peak memory
 and temporary disk use. Without both representative sources, their reviewed inputs,
 an exact recorded Meta Window, real M5 Pro evidence, and a reviewed Core ML primary
 extraction run, the gate is `gated`, not passed. NVIDIA remains a separate explicit
@@ -147,9 +147,28 @@ python3 tools/benchmark_m5.py /absolute/five-minute.mp4 \
   --output /tmp/wayfinder-m5.json
 ```
 
+To exercise correction and selective recomputation, add a persisted reviewed
+companion plus a human-reviewed decision file and its explicit SHA-256. Production
+vision assets are local-only: set `WAYFINDER_VISION_RUNTIME_MANIFEST`,
+`WAYFINDER_VISION_RUNTIME_MANIFEST_SHA256`, and `WAYFINDER_VISION_CACHE` together,
+or pass the equivalent `real-vod` flags. A reviewed runtime manifest may bind
+fixed-ROI ability TorchScript, ability rules, and objective templates; missing or
+partial configuration fails closed. Seeded crop bytes and unreviewed training
+candidates must be written to external directories:
+
+```bash
+python3 tools/vision.py seed /absolute/five-minute.mp4 /tmp/seed.jsonl \
+  --plan data/vision/five-minute-seed-plan.json --crop-cache /tmp/vision-crops
+python3 tools/vision.py train /absolute/reviewed.jsonl /absolute/baseline.json \
+  --capability ability_state --crop-cache /absolute/reviewed-crops \
+  --output /absolute/candidate-output
+```
+
 The M5 report records first-call/repeat selective-sample decode throughput,
 latency, memory, host/runtime identity, provider, and artifact fields. A true
 cold/warm-cache comparison stays gated because the command does not control the
 OS cache.
-CPU FP32 and Core ML FP16 remain gated until a reviewed promoted checkpoint and
-ML Program exist; INT8 is explicitly excluded.
+CPU FP32 and Core ML FP16 remain gated until reviewed TorchScript and ML Program
+artifacts plus their metadata are supplied with `--cpu-artifact`,
+`--cpu-metadata`, `--coreml-artifact`, and `--coreml-metadata`; INT8 is
+explicitly excluded.

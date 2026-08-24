@@ -7,6 +7,8 @@ from typing import Any, Mapping
 
 from sqlalchemy import select
 
+from .artifacts import is_sha256
+
 from .domain import (
     Artifact,
     Detection,
@@ -484,7 +486,7 @@ def _vision_item(
         ("crop_sha256", "crop"),
     ):
         digest = payload.get(field)
-        if isinstance(digest, str) and digest in artifact_sha256 and _sha256(digest):
+        if isinstance(digest, str) and digest in artifact_sha256 and is_sha256(digest):
             evidence.append(
                 {
                     "id": f"{role}:{digest}",
@@ -537,10 +539,6 @@ def _vision_item(
         ),
         "Recomputes this Map Game from append-only Ground Truth.",
     )
-
-
-def _sha256(value: str) -> bool:
-    return len(value) == 64 and all(character in "0123456789abcdef" for character in value)
 
 
 def _matches_review_fact(

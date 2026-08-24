@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Any, List, Optional
 
@@ -28,7 +29,19 @@ from wayfinder.domain import MapGame
 # Initialize DB
 Base.metadata.create_all(bind=engine)
 
-workflow = LocalWorkflowService(store, artifact_store)
+_root = Path(__file__).resolve().parents[1]
+workflow = LocalWorkflowService.production(
+    store,
+    artifact_store,
+    root=_root,
+    manifest_path=(
+        Path(value) if (value := os.getenv("WAYFINDER_VISION_RUNTIME_MANIFEST")) else None
+    ),
+    manifest_sha256=os.getenv("WAYFINDER_VISION_RUNTIME_MANIFEST_SHA256"),
+    cache_root=(
+        Path(value) if (value := os.getenv("WAYFINDER_VISION_CACHE")) else None
+    ),
+)
 logger = logging.getLogger(__name__)
 _startup_tasks: set[asyncio.Task[None]] = set()
 

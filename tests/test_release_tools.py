@@ -291,6 +291,95 @@ class ReleaseToolTests(unittest.TestCase):
         self.assertEqual(failed["status"], "failed")
         self.assertEqual(failed["runs"][0]["status"], "failed")
 
+    def test_m5_benchmark_measures_reviewed_cpu_and_coreml_artifacts_and_parity(self):
+        stats = SimpleNamespace(
+            planned_frames=2,
+            backend="videotoolbox",
+            optimized=True,
+            decode_ms=10.0,
+            copies=1,
+            fallback_reason=None,
+            hardware_decode=True,
+            frames_read=2,
+            seeks=1,
+        )
+        decoded = SimpleNamespace(stats=stats, fps=30.0)
+        host = {
+            "system": "Darwin",
+            "release": "25.0",
+            "machine": "arm64",
+            "processor": "Apple M5 Pro",
+            "target_m5_pro": True,
+            "memory_bytes": 24 * 1024**3,
+        }
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "sample.mp4"
+            source.write_bytes(b"video")
+            checkpoint = root / "model.torchscript"
+            checkpoint.write_bytes(b"reviewed torchscript")
+            coreml = root / "model.mlpackage"
+            coreml.write_bytes(b"reviewed coreml mlprogram")
+            checkpoint_hash = sha256(checkpoint.read_bytes()).hexdigest()
+
+            def metadata(path, artifact, provider, precision):
+                payload = {
+                    "schema_version": "1.0",
+                    "review_status": "reviewed",
+                    "artifact_format": "torchscript" if provider == "pytorch-cpu-fp32" else "mlprogram",
+                    "artifact_sha256": sha256(artifact.read_bytes()).hexdigest(),
+                    "checkpoint_sha256": checkpoint_hash,
+                    "model_id": "ability-state",
+                    "model_version": "1",
+                    "provider": provider,
+                    "precision": precision,
+                    "input_shape": [1, 3, 2, 2],
+                    "class_labels": ["available", "spent"],
+                    "provenance": "reviewed test artifact",
+                }
+                path.write_text(json.dumps(payload), encoding="utf-8")
+
+            cpu_meta = root / "cpu.json"
+            coreml_meta = root / "coreml.json"
+            metadata(cpu_meta, checkpoint, "pytorch-cpu-fp32", "fp32")
+            metadata(coreml_meta, coreml, "coreml-mlprogram", "fp16")
+            report = benchmark_source(
+                source,
+                timestamps_ms=(0, 1_000),
+                backend="videotoolbox",
+                decode=lambda *_args, **_kwargs: decoded,
+                host=host,
+                cpu_artifact=checkpoint,
+                cpu_metadata=cpu_meta,
+                coreml_artifact=coreml,
+                coreml_metadata=coreml_meta,
+                cpu_runner=lambda: [0.9, 0.1],
+                coreml_runner=lambda: [0.8999, 0.1001],
+            )
+
+            self.assertEqual(report["inference"]["cpu_fp32"]["status"], "measured")
+            self.assertEqual(report["inference"]["coreml_fp16"]["status"], "measured")
+            self.assertEqual(report["parity"]["status"], "passed")
+            self.assertEqual(
+                report["inference"]["coreml_fp16"]["checkpoint_sha256"],
+                checkpoint_hash,
+            )
+            self.assertIsNotNone(report["inference"]["cpu_fp32"]["first_latency_ms"])
+            self.assertIsNotNone(report["inference"]["cpu_fp32"]["warm_latency_ms"])
+            self.assertGreater(report["inference"]["cpu_fp32"]["throughput_fps"], 0)
+            self.assertEqual(report["status"], "passed")
+
+            cpu_meta.unlink()
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                benchmark_source(
+                    source,
+                    timestamps_ms=(0,),
+                    decode=lambda *_args, **_kwargs: decoded,
+                    host=host,
+                    cpu_artifact=checkpoint,
+                    cpu_runner=lambda: [1.0],
+                )
+
     def test_real_vod_report_does_not_turn_review_coverage_into_correction_evidence(self):
         report = real_vod_report(
             source_sha256="a" * 64,
