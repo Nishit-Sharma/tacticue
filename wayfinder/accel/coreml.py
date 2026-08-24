@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence, Tuple
 
-from ..artifacts import file_sha256, update_file_sha256
+from ..artifacts import file_sha256, is_sha256, update_file_sha256
 from ..extraction.contract import ContractError, Detection, Frame, RawDetection, RawModelOutput, Tensor, TensorSpec
 from ..extraction.models import ModelManifest, UntrustedCheckpointError, postprocess_model_output
 from .report import peak_rss_bytes
@@ -89,7 +89,7 @@ class CoreMLArtifactManifest:
         if self.artifact_format != "mlprogram":
             raise UntrustedCheckpointError("Core ML artifact must be an ML Program")
         for digest in (self.artifact_sha256, self.checkpoint_sha256):
-            if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            if not is_sha256(digest):
                 raise UntrustedCheckpointError("Core ML artifact hashes must be SHA-256 hex digests")
         if self.compute_precision not in {"float16", "float32"}:
             raise UntrustedCheckpointError("unsupported Core ML compute precision")

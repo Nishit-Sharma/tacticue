@@ -132,7 +132,7 @@ class PressureSignalTests(unittest.TestCase):
                 2_000,
                 TeamIdentity.OPPONENT,
                 (5, 5),
-                "enemy",
+                "opponent",
                 gunfire=True,
             ),
         )

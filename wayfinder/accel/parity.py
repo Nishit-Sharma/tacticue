@@ -50,7 +50,16 @@ def compare_detections(
         )
     for index, (expected, actual) in enumerate(zip(reference, candidate)):
         prefix = f"detections[{index}]"
-        for field in ("class_id", "class_label", "model_id", "model_version"):
+        for field in (
+            "source_id",
+            "timestamp_ms",
+            "class_id",
+            "class_label",
+            "model_id",
+            "model_version",
+            "checkpoint_sha256",
+            "schema_version",
+        ):
             left, right = getattr(expected, field), getattr(actual, field)
             if left != right:
                 issues.append(ParityIssue(f"{prefix}.{field}", left, right, "exact mismatch"))

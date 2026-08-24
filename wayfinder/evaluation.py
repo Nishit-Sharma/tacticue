@@ -87,6 +87,46 @@ VISION_GATES = {
     "kill": {"precision": 0.995, "recall": 0.99},
     "objective_terminal": {"precision": 1.0, "recall": 0.99},
 }
+VISION_CAPABILITY_POLICY = {
+    "identity": {
+        "critical": True,
+        "requires_supported_agents": True,
+        "requires_supported_abilities": False,
+        "requires_ocr": True,
+        "baseline_components": ("template",),
+    },
+    "ability_state": {
+        "critical": True,
+        "requires_supported_agents": True,
+        "requires_supported_abilities": True,
+        "requires_ocr": False,
+        "baseline_components": ("template", "transition"),
+    },
+    "ability_use": {
+        "critical": True,
+        "requires_supported_agents": True,
+        "requires_supported_abilities": True,
+        "requires_ocr": False,
+        "baseline_components": ("template", "transition"),
+    },
+    "kill": {
+        "critical": True,
+        "requires_supported_agents": True,
+        "requires_supported_abilities": False,
+        "requires_ocr": True,
+        "baseline_components": ("template", "transition"),
+    },
+    "objective_terminal": {
+        "critical": True,
+        "requires_supported_agents": False,
+        "requires_supported_abilities": False,
+        "requires_ocr": False,
+        "baseline_components": ("template", "transition"),
+    },
+}
+CRITICAL_VISION_CAPABILITIES = frozenset(
+    name for name, policy in VISION_CAPABILITY_POLICY.items() if policy["critical"]
+)
 CORE_VISION_CAPABILITIES = (
     "identity",
     "ability_state",
@@ -472,7 +512,7 @@ def evaluate_vision(
     if any(
         row.coverage == CoverageState.VISIBLE
         and _annotation_capability(row)
-        in {"ability_use", "kill", "objective_terminal"}
+        in CRITICAL_VISION_CAPABILITIES
         and row.round_id is None
         for row in truth
     ):
@@ -592,7 +632,7 @@ def evaluate_vision(
     wrong_player = sum(
         prediction is not None
         and _annotation_capability(expected)
-        in {"ability_use", "kill", "objective_terminal"}
+        in CRITICAL_VISION_CAPABILITIES
         and _annotation_capability(prediction) == _annotation_capability(expected)
         and expected.player != prediction.player
         for expected, prediction, _error in matches
@@ -601,7 +641,7 @@ def evaluate_vision(
     wrong_round = sum(
         prediction is not None
         and _annotation_capability(expected)
-        in {"ability_use", "kill", "objective_terminal"}
+        in CRITICAL_VISION_CAPABILITIES
         and _annotation_capability(prediction) == _annotation_capability(expected)
         and expected.round_id != prediction.round_id
         for expected, prediction, _error in matches
@@ -617,8 +657,7 @@ def evaluate_vision(
         for expected, prediction, error in matches
         if prediction is not None
         and expected.coverage == CoverageState.VISIBLE
-        and _annotation_capability(expected)
-        in {"ability_use", "kill", "objective_terminal"}
+        and _annotation_capability(expected) in CRITICAL_VISION_CAPABILITIES
     ]
     max_timing_error = max(timing_errors, default=0)
     timing = {
@@ -834,14 +873,28 @@ def _validated_baseline(
         }
     report = dict(value)
     components = report.get("components")
+    capabilities = {
+        capability
+        for row in predictions
+        if (capability := _annotation_capability(row)) is not None
+    }
+    required_components = {
+        component
+        for capability in capabilities
+        for component in VISION_CAPABILITY_POLICY[capability]["baseline_components"]
+    }
+    requires_ocr = any(
+        VISION_CAPABILITY_POLICY[capability]["requires_ocr"]
+        for capability in capabilities
+    )
     if (
         report.get("kind") != "template_ocr_transition"
         or report.get("status") != "measured"
         or report.get("learned_fallback") is not False
         or not isinstance(components, Mapping)
-        or components.get("template") != "measured"
-        or components.get("transition") != "measured"
-        or components.get("tesseract") not in {"measured", "unavailable"}
+        or any(components.get(name) != "measured" for name in required_components)
+        or components.get("tesseract")
+        not in ({"measured"} if requires_ocr else {"measured", "unavailable"})
     ):
         raise VisionEvaluationError("invalid deterministic baseline evidence")
     report["derivation_versions"] = versions

@@ -148,7 +148,7 @@ export default function UploadPage() {
         <div>
           <div className="eyebrow">Ingest</div>
           <h1>Build an opponent batch</h1>
-          <p>Add individual map VODs or a full broadcast. Wayfinder acquires every source locally and exposes each Map Game as soon as it becomes available.</p>
+          <p>Add a Broadcast VOD containing one or more Map Games. Wayfinder acquires every source locally and exposes each Map Game as soon as it becomes available.</p>
         </div>
         {batch ? <button type="button" className="secondary-button" onClick={reset}>Start another batch</button> : null}
       </header>

@@ -5,7 +5,8 @@
   "additionalProperties": false,
   "required": [
     "schema_version", "status", "source_sha256", "steps", "coverage",
-    "quality", "critical_integrity", "held_out_promotion", "capability_flags"
+    "quality", "critical_integrity", "held_out_promotion", "capability_flags",
+    "review_decision"
   ],
   "properties": {
     "schema_version": { "const": "1.0" },
@@ -115,6 +116,19 @@
       "required": ["full_core_vision"],
       "additionalProperties": false,
       "properties": { "full_core_vision": { "type": "boolean" } }
+    },
+    "review_decision": {
+      "type": "object",
+      "required": ["status"],
+      "properties": {
+        "status": { "enum": ["not_supplied", "applied"] },
+        "map_game_id": { "type": "integer", "minimum": 1 },
+        "review_item_key": { "type": "string", "minLength": 1 },
+        "correction_id": { "type": "integer", "minimum": 1 }
+      },
+      "additionalProperties": false,
+      "if": { "properties": { "status": { "const": "applied" } } },
+      "then": { "required": ["map_game_id", "review_item_key", "correction_id"] }
     }
   },
   "$defs": {

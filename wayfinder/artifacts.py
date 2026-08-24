@@ -62,6 +62,14 @@ def file_sha256(path: Path | str) -> str:
     return digest.hexdigest()
 
 
+def is_sha256(value: object) -> bool:
+    """Return whether value is one exact lowercase SHA-256 hex digest."""
+
+    return isinstance(value, str) and len(value) == 64 and all(
+        character in "0123456789abcdef" for character in value
+    )
+
+
 def update_file_sha256(digest, path: Path | str) -> None:
     with Path(path).open("rb") as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):

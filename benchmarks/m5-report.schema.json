@@ -89,13 +89,13 @@
         "cpu_fp32": {
           "allOf": [
             { "$ref": "#/$defs/inferenceLane" },
-            { "properties": { "provider": { "const": "pytorch-cpu-fp32" }, "precision": { "const": "fp32" }, "semantic_role": { "const": "oracle" } } }
+            { "type": "object", "properties": { "provider": { "const": "pytorch-cpu-fp32" }, "precision": { "const": "fp32" }, "semantic_role": { "const": "oracle" } } }
           ]
         },
         "coreml_fp16": {
           "allOf": [
             { "$ref": "#/$defs/inferenceLane" },
-            { "properties": { "provider": { "const": "coreml-mlprogram" }, "precision": { "const": "fp16" }, "semantic_role": { "const": "acceleration_target" } } }
+            { "type": "object", "properties": { "provider": { "const": "coreml-mlprogram" }, "precision": { "const": "fp16" }, "semantic_role": { "const": "acceleration_target" } } }
           ]
         },
         "int8": {
@@ -110,7 +110,7 @@
       }
     },
     "postprocess": { "$ref": "#/$defs/stage" },
-    "parity": { "$ref": "#/$defs/stage" },
+    "parity": { "$ref": "#/$defs/parityStage" },
     "peak_memory_bytes": { "$ref": "#/$defs/nullableCount" }
   },
   "$defs": {
@@ -149,21 +149,22 @@
     "firstRun": {
       "allOf": [
         { "$ref": "#/$defs/run" },
-        { "properties": { "run_scope": { "const": "first" }, "cache_state": { "const": "uncontrolled" } } }
+        { "type": "object", "properties": { "run_scope": { "const": "first" }, "cache_state": { "const": "uncontrolled" } } }
       ]
     },
     "warmRun": {
       "allOf": [
         { "$ref": "#/$defs/run" },
-        { "properties": { "run_scope": { "const": "warm" }, "cache_state": { "const": "uncontrolled" } } }
+        { "type": "object", "properties": { "run_scope": { "const": "warm" }, "cache_state": { "const": "uncontrolled" } } }
       ]
     },
     "inferenceLane": {
       "type": "object",
       "additionalProperties": false,
       "required": [
-        "status", "provider", "precision", "semantic_role", "artifact_status", "model_id", "checkpoint_sha256",
-        "latency_ms", "throughput_fps", "reason"
+        "status", "provider", "precision", "semantic_role", "artifact_status", "model_id", "model_version",
+        "artifact_sha256", "checkpoint_sha256", "first_latency_ms", "warm_latency_ms",
+        "latency_ms", "throughput_fps", "peak_memory_bytes", "reason"
       ],
       "properties": {
         "status": { "enum": ["measured", "failed", "gated"] },
@@ -172,9 +173,14 @@
         "semantic_role": { "enum": ["oracle", "acceleration_target"] },
         "artifact_status": { "enum": ["available", "unavailable"] },
         "model_id": { "type": ["string", "null"], "minLength": 1 },
+        "model_version": { "type": ["string", "null"], "minLength": 1 },
+        "artifact_sha256": { "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] },
         "checkpoint_sha256": { "anyOf": [{ "$ref": "#/$defs/sha256" }, { "type": "null" }] },
+        "first_latency_ms": { "$ref": "#/$defs/nullableMetric" },
+        "warm_latency_ms": { "$ref": "#/$defs/nullableMetric" },
         "latency_ms": { "$ref": "#/$defs/nullableMetric" },
         "throughput_fps": { "$ref": "#/$defs/nullableMetric" },
+        "peak_memory_bytes": { "$ref": "#/$defs/nullableCount" },
         "reason": { "type": ["string", "null"] }
       },
       "allOf": [
@@ -183,10 +189,15 @@
           "then": {
             "properties": {
               "model_id": { "type": "null" },
+              "model_version": { "type": "null" },
               "artifact_status": { "const": "unavailable" },
+              "artifact_sha256": { "type": "null" },
               "checkpoint_sha256": { "type": "null" },
+              "first_latency_ms": { "type": "null" },
+              "warm_latency_ms": { "type": "null" },
               "latency_ms": { "type": "null" },
               "throughput_fps": { "type": "null" },
+              "peak_memory_bytes": { "type": "null" },
               "reason": { "$ref": "#/$defs/text" }
             }
           }
@@ -211,6 +222,20 @@
         "provider": { "type": "string" },
         "reason": { "type": ["string", "null"] }
       }
+    },
+    "parityStage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["status", "reason"],
+      "properties": {
+        "status": { "enum": ["passed", "failed", "not_run"] },
+        "reason": { "type": ["string", "null"] },
+        "max_abs_drift": { "type": "number", "minimum": 0 },
+        "tolerance": { "type": "number", "minimum": 0 },
+        "same_class": { "type": "boolean" }
+      },
+      "if": { "properties": { "status": { "const": "passed" } } },
+      "then": { "required": ["max_abs_drift", "tolerance", "same_class"] }
     }
   }
 }

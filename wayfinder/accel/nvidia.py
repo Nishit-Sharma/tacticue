@@ -9,7 +9,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence, Tuple
 
-from ..artifacts import file_sha256
+from ..artifacts import file_sha256, is_sha256
+from .parity import ParityTolerance, compare_detections
 from ..extraction.contract import ContractError, Detection, Frame, RawDetection, RawModelOutput, Tensor
 from ..extraction.models import ModelManifest, postprocess_detections
 
@@ -68,7 +69,7 @@ class NvidiaArtifact:
             ("checkpoint_sha256", artifact.checkpoint_sha256),
             ("onnx_sha256", artifact.onnx_sha256),
         ):
-            if len(digest) != 64 or any(char not in "0123456789abcdef" for char in digest):
+            if not is_sha256(digest):
                 raise NvidiaError(f"{name} must be a SHA-256 digest")
         if not artifact.input_name or any(not name for name in artifact.output_names):
             raise NvidiaError("artifact input and output names are required")
@@ -438,30 +439,18 @@ def assert_detection_parity(
     confidence_atol: float = 1e-4,
     box_atol: float = 0.25,
 ) -> None:
-    if len(reference) != len(candidate):
-        raise NvidiaError(f"detections.length differs: {len(reference)} != {len(candidate)}")
-    for index, (expected, actual) in enumerate(zip(reference, candidate)):
-        for field in (
-            "source_id",
-            "timestamp_ms",
-            "class_id",
-            "class_label",
-            "model_id",
-            "model_version",
-            "checkpoint_sha256",
-            "schema_version",
-        ):
-            if getattr(expected, field) != getattr(actual, field):
-                raise NvidiaError(f"detections[{index}].{field} differs")
-        if abs(expected.confidence - actual.confidence) > confidence_atol:
-            raise NvidiaError(f"detections[{index}].confidence exceeds tolerance")
-        for coordinate, (left, right) in enumerate(
-            zip(expected.box_xyxy_source, actual.box_xyxy_source)
-        ):
-            if abs(left - right) > box_atol:
-                raise NvidiaError(
-                    f"detections[{index}].box_xyxy_source[{coordinate}] exceeds tolerance"
-                )
+    report = compare_detections(
+        reference,
+        candidate,
+        ParityTolerance(
+            confidence_abs=confidence_atol,
+            box_abs=box_atol,
+            min_iou=0.0,
+        ),
+    )
+    if not report.passed:
+        issue = report.issues[0]
+        raise NvidiaError(f"{issue.field}: {issue.reason}")
 
 
 def _module(name: str):

@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import argparse
 import importlib.metadata
+import importlib.util
 import json
+import math
 import platform
 import subprocess
 import sys
@@ -17,7 +19,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from wayfinder.accel import peak_rss_bytes
-from wayfinder.artifacts import file_sha256
+from wayfinder.accel.coreml import coreml_artifact_sha256
+from wayfinder.artifacts import file_sha256, is_sha256
 from wayfinder.extraction.decode import DecodePlan, decode_selective
 
 
@@ -31,12 +34,20 @@ def main() -> int:
         "--decoder", choices=("auto", "videotoolbox", "opencv"), default="auto"
     )
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--cpu-artifact", type=Path)
+    parser.add_argument("--cpu-metadata", type=Path)
+    parser.add_argument("--coreml-artifact", type=Path)
+    parser.add_argument("--coreml-metadata", type=Path)
     args = parser.parse_args()
 
     report = benchmark_source(
         args.source,
         timestamps_ms=tuple(args.timestamp_ms or [0]),
         backend=args.decoder,
+        cpu_artifact=args.cpu_artifact,
+        cpu_metadata=args.cpu_metadata,
+        coreml_artifact=args.coreml_artifact,
+        coreml_metadata=args.coreml_metadata,
     )
     payload = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.output:
@@ -52,6 +63,12 @@ def benchmark_source(
     backend: str = "auto",
     decode: Callable[..., object] = decode_selective,
     host: Mapping[str, object] | None = None,
+    cpu_artifact: Path | None = None,
+    cpu_metadata: Path | None = None,
+    coreml_artifact: Path | None = None,
+    coreml_metadata: Path | None = None,
+    cpu_runner: Callable[[object], object] | None = None,
+    coreml_runner: Callable[[object], object] | None = None,
 ) -> dict[str, object]:
     """Measure one real decode twice; unavailable model paths stay gated."""
 
@@ -96,14 +113,46 @@ def benchmark_source(
         last = decoded
     assert last is not None
     stats = last.stats
-    inference_reason = (
-        "no reviewed promoted checkpoint and exported Core ML ML Program are available"
+    decoded_frames = tuple(getattr(last, "frames", ()))
+    inference_frame = decoded_frames[0] if decoded_frames else None
+    cpu = _inference_lane(
+        artifact=cpu_artifact,
+        metadata=cpu_metadata,
+        provider="pytorch-cpu-fp32",
+        precision="fp32",
+        semantic_role="oracle",
+        runner=cpu_runner,
+        frame=inference_frame,
     )
+    coreml = _inference_lane(
+        artifact=coreml_artifact,
+        metadata=coreml_metadata,
+        provider="coreml-mlprogram",
+        precision="fp16",
+        semantic_role="acceleration_target",
+        runner=coreml_runner,
+        frame=inference_frame,
+    )
+    parity = _parity(cpu, coreml)
     host_identity = dict(host or _host_identity())
+    decode_failed = any(row["status"] == "failed" for row in runs)
+    inference_failed = any(row["status"] == "failed" for row in (cpu, coreml))
+    fully_measured = (
+        host_identity.get("target_m5_pro") is True
+        and all(row["status"] == "measured" for row in (cpu, coreml))
+        and parity["status"] == "passed"
+    )
     return {
         "schema_version": "1.0",
-        "status": "failed" if any(row["status"] == "failed" for row in runs) else "gated",
-        "measurement_scope": "selective requested samples, not sequential source-frame decode",
+        "status": (
+            "failed"
+            if decode_failed or inference_failed or parity["status"] == "failed"
+            else "passed" if fully_measured else "gated"
+        ),
+        "measurement_scope": (
+            "selective requested samples; inference uses the first decoded source frame, "
+            "not sequential source-frame decode"
+        ),
         "source": str(source.resolve()),
         "source_sha256": file_sha256(source),
         "host": host_identity,
@@ -115,9 +164,7 @@ def benchmark_source(
         },
         "runtime": _runtime_identity(),
         "decode": {
-            "status": "failed"
-            if any(row["status"] == "failed" for row in runs)
-            else "measured",
+            "status": "failed" if decode_failed else "measured",
             "cold_cache_status": "gated",
             "cold_cache_reason": (
                 "the OS cache was not cleared; the first call is not cold-cache evidence"
@@ -138,42 +185,250 @@ def benchmark_source(
         },
         "runs": runs,
         "inference": {
-            "cpu_fp32": {
-                "status": "gated",
-                "provider": "pytorch-cpu-fp32",
-                "precision": "fp32",
-                "semantic_role": "oracle",
-                "artifact_status": "unavailable",
-                "model_id": None,
-                "checkpoint_sha256": None,
-                "latency_ms": None,
-                "throughput_fps": None,
-                "reason": inference_reason,
-            },
-            "coreml_fp16": {
-                "status": "gated",
-                "provider": "coreml-mlprogram",
-                "precision": "fp16",
-                "semantic_role": "acceleration_target",
-                "artifact_status": "unavailable",
-                "model_id": None,
-                "checkpoint_sha256": None,
-                "latency_ms": None,
-                "throughput_fps": None,
-                "reason": inference_reason,
-            },
+            "cpu_fp32": {key: value for key, value in cpu.items() if not key.startswith("_")},
+            "coreml_fp16": {key: value for key, value in coreml.items() if not key.startswith("_")},
             "int8": {
                 "status": "excluded",
                 "reason": "INT8 is outside the accepted release scope",
             },
         },
         "postprocess": {
-            "status": "not_run",
+            "status": "passed" if parity["status"] == "passed" else "not_run",
             "provider": "shared-deterministic-postprocessing",
-            "reason": "inference is gated",
+            "reason": None if parity["status"] == "passed" else "inference is gated",
         },
-        "parity": {"status": "not_run", "reason": "inference is gated"},
+        "parity": parity,
         "peak_memory_bytes": peak_rss_bytes(),
+    }
+
+
+def _inference_lane(
+    *,
+    artifact: Path | None,
+    metadata: Path | None,
+    provider: str,
+    precision: str,
+    semantic_role: str,
+    runner: Callable[[object], object] | None,
+    frame: object | None,
+) -> dict[str, object]:
+    unavailable = {
+        "status": "gated",
+        "provider": provider,
+        "precision": precision,
+        "semantic_role": semantic_role,
+        "artifact_status": "unavailable",
+        "model_id": None,
+        "model_version": None,
+        "artifact_sha256": None,
+        "checkpoint_sha256": None,
+        "first_latency_ms": None,
+        "warm_latency_ms": None,
+        "latency_ms": None,
+        "throughput_fps": None,
+        "peak_memory_bytes": None,
+        "reason": "no reviewed promoted artifact and metadata were supplied",
+    }
+    if artifact is None and metadata is None and runner is None:
+        return unavailable
+    if artifact is None or metadata is None:
+        raise ValueError(f"{provider} artifact metadata is required")
+    manifest = _load_inference_metadata(artifact, metadata, provider, precision)
+    try:
+        sample = _frame_input(frame, manifest)
+        active_runner = runner or (
+            _torchscript_runner(artifact)
+            if provider == "pytorch-cpu-fp32"
+            else _coreml_runner(artifact)
+        )
+        started = time.perf_counter_ns()
+        first_output = active_runner(sample)
+        first_ms = (time.perf_counter_ns() - started) / 1_000_000
+        warm_started = time.perf_counter_ns()
+        warm_output = None
+        warm_runs = 5
+        for _ in range(warm_runs):
+            warm_output = active_runner(sample)
+        warm_total_ms = (time.perf_counter_ns() - warm_started) / 1_000_000
+        output = _numeric_output(warm_output)
+        if not output or len(output) != len(_numeric_output(first_output)):
+            raise ValueError("inference output is empty or unstable")
+        return {
+            "status": "measured",
+            "provider": provider,
+            "precision": precision,
+            "semantic_role": semantic_role,
+            "artifact_status": "available",
+            "model_id": manifest["model_id"],
+            "model_version": manifest["model_version"],
+            "artifact_sha256": manifest["artifact_sha256"],
+            "checkpoint_sha256": manifest["checkpoint_sha256"],
+            "first_latency_ms": round(first_ms, 3),
+            "warm_latency_ms": round(warm_total_ms / warm_runs, 3),
+            "latency_ms": round(warm_total_ms / warm_runs, 3),
+            "throughput_fps": round(warm_runs * 1_000 / warm_total_ms, 3),
+            "peak_memory_bytes": peak_rss_bytes(),
+            "reason": None,
+            "_output": output,
+            "_identity": {
+                name: manifest[name]
+                for name in (
+                    "model_id",
+                    "model_version",
+                    "checkpoint_sha256",
+                    "input_shape",
+                    "input_mean",
+                    "input_std",
+                    "class_labels",
+                )
+            },
+        }
+    except (OSError, RuntimeError, TypeError, ValueError) as error:
+        return {
+            **unavailable,
+            "status": "failed",
+            "artifact_status": "available",
+            "model_id": manifest["model_id"],
+            "model_version": manifest["model_version"],
+            "artifact_sha256": manifest["artifact_sha256"],
+            "checkpoint_sha256": manifest["checkpoint_sha256"],
+            "reason": str(error),
+        }
+
+
+def _load_inference_metadata(artifact, metadata, provider, precision):
+    artifact, metadata = Path(artifact).resolve(), Path(metadata).resolve()
+    if not artifact.exists() or not metadata.is_file():
+        raise ValueError(f"{provider} artifact or metadata is unavailable")
+    try:
+        value = json.loads(metadata.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"{provider} metadata is unreadable") from error
+    required = {
+        "schema_version", "review_status", "artifact_format", "artifact_sha256",
+        "checkpoint_sha256", "model_id", "model_version", "provider", "precision",
+        "input_shape", "input_mean", "input_std", "class_labels", "provenance",
+    }
+    if (
+        not isinstance(value, dict)
+        or set(value) != required
+        or value.get("schema_version") != "1.0"
+        or value.get("review_status") != "reviewed"
+        or value.get("provider") != provider
+        or value.get("precision") != precision
+        or not is_sha256(value.get("artifact_sha256"))
+        or not is_sha256(value.get("checkpoint_sha256"))
+        or not isinstance(value.get("input_shape"), list)
+        or value["input_shape"][:2] != [1, 3]
+        or len(value["input_shape"]) != 4
+        or any(isinstance(item, bool) or not isinstance(item, int) or item < 1 for item in value["input_shape"])
+        or any(
+            not isinstance(value.get(name), list)
+            or len(value[name]) != 3
+            or any(
+                isinstance(item, bool)
+                or not isinstance(item, (int, float))
+                or not math.isfinite(item)
+                or (name == "input_std" and item <= 0)
+                for item in value[name]
+            )
+            for name in ("input_mean", "input_std")
+        )
+        or not isinstance(value.get("class_labels"), list)
+        or not value["class_labels"]
+        or any(not isinstance(item, str) or not item.strip() for item in value["class_labels"])
+        or any(not isinstance(value.get(name), str) or not value[name].strip() for name in ("model_id", "model_version", "provenance"))
+    ):
+        raise ValueError(f"{provider} metadata is not reviewed and complete")
+    actual = coreml_artifact_sha256(artifact) if artifact.is_dir() else file_sha256(artifact)
+    if actual != value["artifact_sha256"]:
+        raise ValueError(f"{provider} artifact hash does not match metadata")
+    expected_format = "torchscript" if provider == "pytorch-cpu-fp32" else "mlprogram"
+    if value["artifact_format"] != expected_format:
+        raise ValueError(f"{provider} artifact format is invalid")
+    return value
+
+
+def _frame_input(frame, metadata):
+    if frame is None or getattr(frame, "pixels", None) is None:
+        raise ValueError("decoded source pixels are unavailable for inference")
+    import cv2
+    import numpy as np
+
+    pixels = frame.pixels
+    if isinstance(pixels, memoryview):
+        pixels = np.frombuffer(pixels, dtype=np.uint8).reshape(frame.height, frame.width, 3)
+    else:
+        pixels = np.asarray(pixels)
+    if pixels.ndim != 3 or pixels.shape[2] != 3:
+        raise ValueError("decoded source pixels are not three-channel video")
+    if frame.pixel_format == "bgr24":
+        pixels = cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB)
+    elif frame.pixel_format != "rgb24":
+        raise ValueError(f"unsupported decoded pixel format: {frame.pixel_format}")
+    _, _, height, width = metadata["input_shape"]
+    resized = cv2.resize(pixels, (width, height), interpolation=cv2.INTER_AREA)
+    sample = resized.transpose(2, 0, 1)[None].astype(np.float32) / 255
+    mean = np.asarray(metadata["input_mean"], dtype=np.float32).reshape(1, 3, 1, 1)
+    std = np.asarray(metadata["input_std"], dtype=np.float32).reshape(1, 3, 1, 1)
+    return (sample - mean) / std
+
+
+def _torchscript_runner(artifact):
+    if importlib.util.find_spec("torch") is None:
+        raise ValueError("torch is unavailable")
+    import torch
+
+    model = torch.jit.load(str(artifact), map_location="cpu")
+    model.eval()
+    return lambda sample: model(torch.from_numpy(sample))
+
+
+def _coreml_runner(artifact):
+    if importlib.util.find_spec("coremltools") is None:
+        raise ValueError("coremltools is unavailable")
+    import coremltools as ct
+    model = ct.models.MLModel(str(artifact))
+    input_name = model.get_spec().description.input[0].name
+    return lambda sample: model.predict({input_name: sample})
+
+
+def _numeric_output(value):
+    if hasattr(value, "detach"):
+        value = value.detach().cpu().reshape(-1).tolist()
+    elif hasattr(value, "reshape") and hasattr(value, "tolist"):
+        value = value.reshape(-1).tolist()
+    if isinstance(value, Mapping):
+        value = [item for key in sorted(value) for item in _numeric_output(value[key])]
+    if not isinstance(value, (list, tuple)):
+        value = [value]
+    flattened = []
+    for item in value:
+        flattened.extend(_numeric_output(item) if isinstance(item, (list, tuple, Mapping)) else [float(item)])
+    return flattened
+
+
+def _parity(cpu, coreml):
+    if cpu["status"] != "measured" or coreml["status"] != "measured":
+        return {"status": "not_run", "reason": "inference is gated"}
+    if cpu["_identity"] != coreml["_identity"]:
+        return {
+            "status": "failed",
+            "reason": "CPU/Core ML model lineage or input contract differs",
+        }
+    left, right = cpu["_output"], coreml["_output"]
+    if len(left) != len(right):
+        return {"status": "failed", "reason": "CPU/Core ML output lengths differ"}
+    drift = max(abs(a - b) for a, b in zip(left, right))
+    same_class = max(range(len(left)), key=left.__getitem__) == max(
+        range(len(right)), key=right.__getitem__
+    )
+    return {
+        "status": "passed" if same_class and drift <= 1e-3 else "failed",
+        "reason": None if same_class and drift <= 1e-3 else "CPU FP32/Core ML FP16 semantic parity failed",
+        "max_abs_drift": drift,
+        "tolerance": 1e-3,
+        "same_class": same_class,
     }
 
 

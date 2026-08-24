@@ -42,6 +42,13 @@ def load_companion(source: str | Path, source_sha256: str) -> dict[str, Any] | N
     path = companion_path(source)
     if not path.is_file():
         return None
+    return load_companion_file(path, source_sha256)
+
+
+def load_companion_file(path: str | Path, source_sha256: str) -> dict[str, Any]:
+    path = Path(path).expanduser().resolve()
+    if not path.is_file():
+        raise ContractError("reviewed companion manifest is unavailable")
     if path.stat().st_size > MAX_MANIFEST_BYTES:
         raise ContractError("reviewed companion manifest is larger than 10 MiB")
     try:
