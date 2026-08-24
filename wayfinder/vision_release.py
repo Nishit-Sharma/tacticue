@@ -6,7 +6,7 @@ import math
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from .artifacts import file_sha256, is_sha256, is_unique_text_list
+from .artifacts import is_sha256, is_unique_text_list, resolve_hashed_cache_file
 from .extraction.annotations import AnnotationReviewStatus, DatasetSplit, load_annotations
 
 
@@ -198,34 +198,54 @@ def load_promoted_ability_release(
         or not asset["name"].strip()
     ):
         raise ValueError("ability-classifier runtime release fields are invalid")
-    checkpoint = _bound_path(cache, asset, "relative_path", "sha256", "checkpoint")
-    promotion_path = _bound_path(
+    checkpoint = resolve_hashed_cache_file(
         cache,
-        asset,
-        "promotion_record_path",
-        "promotion_record_sha256",
-        "promotion record",
+        asset.get("relative_path"),
+        asset.get("sha256"),
+        label="ability classifier checkpoint",
     )
-    card_path = _bound_path(
-        cache, asset, "model_card_path", "model_card_sha256", "model card"
-    )
-    gate_path = _bound_path(
-        cache, asset, "gate_report_path", "gate_report_sha256", "gate report"
-    )
-    parity_path = _bound_path(
+    promotion_path = resolve_hashed_cache_file(
         cache,
-        asset,
-        "parity_report_path",
-        "parity_report_sha256",
-        "parity report",
+        asset.get("promotion_record_path"),
+        asset.get("promotion_record_sha256"),
+        label="ability classifier promotion record",
     )
-    corpus_path = _bound_path(
-        cache, asset, "corpus_path", "corpus_sha256", "corpus"
+    card_path = resolve_hashed_cache_file(
+        cache,
+        asset.get("model_card_path"),
+        asset.get("model_card_sha256"),
+        label="ability classifier model card",
     )
-    _bound_path(
-        cache, asset, "prediction_path", "prediction_sha256", "prediction"
+    gate_path = resolve_hashed_cache_file(
+        cache,
+        asset.get("gate_report_path"),
+        asset.get("gate_report_sha256"),
+        label="ability classifier gate report",
     )
-    _bound_path(cache, asset, "rollback_path", "rollback_sha256", "rollback checkpoint")
+    parity_path = resolve_hashed_cache_file(
+        cache,
+        asset.get("parity_report_path"),
+        asset.get("parity_report_sha256"),
+        label="ability classifier parity report",
+    )
+    corpus_path = resolve_hashed_cache_file(
+        cache,
+        asset.get("corpus_path"),
+        asset.get("corpus_sha256"),
+        label="ability classifier corpus",
+    )
+    resolve_hashed_cache_file(
+        cache,
+        asset.get("prediction_path"),
+        asset.get("prediction_sha256"),
+        label="ability classifier prediction",
+    )
+    resolve_hashed_cache_file(
+        cache,
+        asset.get("rollback_path"),
+        asset.get("rollback_sha256"),
+        label="ability classifier rollback checkpoint",
+    )
 
     promotion = _json_object(promotion_path, "promotion record")
     card = _json_object(card_path, "model card")
@@ -341,19 +361,6 @@ def load_promoted_ability_release(
     ):
         raise ValueError("ability classifier declared support does not match its classes")
     return checkpoint, runtime
-
-
-def _bound_path(cache, values, path_key, hash_key, label):
-    relative = values.get(path_key)
-    digest = values.get(hash_key)
-    if not isinstance(relative, str) or not relative.strip() or not is_sha256(digest):
-        raise ValueError(f"ability classifier {label} path/hash is invalid")
-    path = (cache / relative).resolve()
-    if cache not in path.parents or not path.is_file():
-        raise ValueError(f"ability classifier {label} is unavailable")
-    if file_sha256(path) != digest:
-        raise ValueError(f"ability classifier {label} hash does not match")
-    return path
 
 
 def _json_object(path, label):

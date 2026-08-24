@@ -70,6 +70,31 @@ def is_sha256(value: object) -> bool:
     )
 
 
+def resolve_hashed_cache_file(
+    cache: Path | str,
+    relative_path: object,
+    sha256: object,
+    *,
+    label: str = "artifact",
+) -> Path:
+    """Resolve one existing cache file bound to its lowercase SHA-256 digest."""
+
+    root = Path(cache).expanduser().resolve()
+    if (
+        not isinstance(relative_path, str)
+        or not relative_path.strip()
+        or Path(relative_path).is_absolute()
+        or not is_sha256(sha256)
+    ):
+        raise ValueError(f"{label} path/hash is invalid")
+    path = (root / relative_path).resolve()
+    if root not in path.parents or not path.is_file():
+        raise ValueError(f"{label} is unavailable")
+    if file_sha256(path) != sha256:
+        raise ValueError(f"{label} hash does not match")
+    return path
+
+
 def is_unique_text_list(value: object) -> bool:
     """Validate a JSON text list with nonblank, case-insensitively unique items."""
 
