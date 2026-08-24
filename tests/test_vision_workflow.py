@@ -1,0 +1,328 @@
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
+
+import numpy as np
+from sqlalchemy import select
+
+from backend.workflow import LocalWorkflowService, VisionExtractionResult
+from tests.test_observations import _game_state
+from wayfinder.artifacts import ArtifactStore, file_sha256
+from wayfinder.domain import (
+    Detection,
+    MapGame,
+    Observation,
+    RawSample,
+    Round,
+    Segment,
+    Series,
+    Source,
+    StageRun,
+    StateInterval,
+)
+from wayfinder.extraction.clips import ClipSpec
+from wayfinder.extraction.contract import Frame
+from wayfinder.extraction.layouts import load_layout_registry
+from wayfinder.extraction.observations import (
+    AbilityUse,
+    CombatEvent,
+    DetectedFact,
+    DetectorVersion,
+    ExtractedObservation,
+    ObservationKind,
+    TeamRole,
+    ObservationContext,
+)
+from wayfinder.extraction.vision import extract_visual_facts
+from wayfinder.review import ReviewService
+from wayfinder.store import WayfinderStore
+
+
+class VisionWorkflowTests(unittest.TestCase):
+    def test_missing_reviewed_lane_assets_emit_coverage_without_fabricating_facts(self):
+        source_sha256 = "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64"
+        provenance = {
+            "source_sha256": source_sha256,
+            "contract_version": "1.0",
+            "contract_hash": "c" * 64,
+            "layout_registry_hash": "d" * 64,
+            "detector_hashes": {},
+            "template_hashes": {},
+            "model_hashes": {},
+            "temporal_rule_versions": {},
+        }
+        result = extract_visual_facts(
+            [Frame(source_sha256, 5_000, 150, 1920, 1080, None)],
+            context=ObservationContext(
+                source_sha256,
+                source_sha256,
+                "1",
+                "Ascent",
+                "ascent-2025-01",
+                "Fnatic",
+                "MKOI",
+            ),
+            game_state=_game_state(),
+            roster=(),
+            layout_registry=load_layout_registry(),
+            provenance=provenance,
+        )
+        self.assertEqual(result.facts, ())
+        self.assertEqual(result.observations, ())
+        self.assertEqual(
+            [(row["lane"], row["coverage"]) for row in result.coverage],
+            [("killfeed", "unreadable"), ("objective", "unreadable"), ("side_rail", "unreadable")],
+        )
+
+    def test_versioned_result_persists_once_through_existing_fact_tables(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            artifacts = ArtifactStore(root / "artifacts")
+            with store.session() as session:
+                source = Source(
+                    kind="local_file", locator="match.mp4", content_sha256="a" * 64
+                )
+                segment = Segment(source=source, start_ms=0, end_ms=30_000)
+                series = Series(segment=segment, target_team="Fnatic", opponent="MKOI")
+                game = MapGame(
+                    series=series,
+                    ordinal=1,
+                    official_map="Ascent",
+                    completed=True,
+                    metadata_json={"meta_window_id": "window-a"},
+                )
+                round_ = Round(
+                    map_game=game,
+                    number=1,
+                    setup_start_ms=0,
+                    live_start_ms=1_000,
+                    resolution_ms=20_000,
+                )
+                session.add(
+                    StateInterval(
+                        segment=segment,
+                        round=round_,
+                        start_ms=1_000,
+                        end_ms=20_000,
+                        broadcast_state="live_observer_feed",
+                        game_state="official_round",
+                    )
+                )
+                session.flush()
+                game_id = game.id
+
+            fact = DetectedFact(
+                "fact-1",
+                "a" * 64,
+                5_000,
+                ObservationKind.KILL,
+                CombatEvent(
+                    "Boaster",
+                    "flyuh",
+                    TeamRole.TARGET,
+                    TeamRole.OPPONENT,
+                    weapon="Vandal",
+                ),
+                DetectorVersion("killfeed-roi", "1.0"),
+                0.98,
+                "killfeed",
+                evidence=("crop-sha256:" + "b" * 64,),
+                end_ms=5_501,
+                layout_id="layout-a",
+                layout_version="1.0",
+                rule_version="killfeed-row@1.0",
+                region="killfeed",
+            )
+            extracted = ExtractedObservation(
+                "obs-1",
+                "a" * 64,
+                str(game_id),
+                1,
+                "Ascent",
+                "map-revision-a",
+                ObservationKind.KILL,
+                fact.value,
+                5_000,
+                5_501,
+                ClipSpec("1", "a" * 64, 2_000, 9_000),
+                ("fact-1",),
+                ("killfeed-roi@1.0",),
+                0.98,
+                fact.evidence,
+                (),
+            )
+            provenance = {
+                "source_sha256": "a" * 64,
+                "contract_version": "1.0",
+                "contract_hash": "c" * 64,
+                "layout_registry_hash": "d" * 64,
+                "detector_hashes": {"killfeed": "e" * 64},
+                "template_hashes": {},
+                "model_hashes": {},
+                "temporal_rule_versions": {"killfeed": "killfeed-row@1.0"},
+            }
+            result = VisionExtractionResult(
+                (fact,),
+                (extracted,),
+                (
+                    {
+                        "timestamp_ms": 5_000,
+                        "end_ms": 5_501,
+                        "lane": "killfeed",
+                        "coverage": "visible",
+                    },
+                    {
+                        "timestamp_ms": 6_000,
+                        "end_ms": 6_501,
+                        "lane": "side_rail",
+                        "coverage": "unreadable",
+                        "reason": "reviewed ability assets unavailable",
+                    },
+                ),
+                provenance,
+            )
+            service = LocalWorkflowService(store, artifacts)
+            first = service.persist_vision_result(game_id, result)
+            second = service.persist_vision_result(game_id, result)
+
+            self.assertEqual(first, second)
+            next_provenance = {
+                **provenance,
+                "model_hashes": {"killfeed": "f" * 64},
+            }
+            service.persist_vision_result(
+                game_id, replace(result, provenance=next_provenance)
+            )
+            with store.session() as session:
+                self.assertEqual(len(list(session.scalars(select(RawSample)))), 4)
+                detections = list(session.scalars(select(Detection).order_by(Detection.id)))
+                observations = list(
+                    session.scalars(select(Observation).order_by(Observation.id))
+                )
+                detection = detections[-1]
+                observation = observations[-1]
+                self.assertEqual(len(detections), 2)
+                self.assertEqual(len(observations), 2)
+                self.assertEqual(detection.output_json["fact_id"], "fact-1")
+                self.assertEqual(
+                    observation.value_json["extracted_observation_id"], "obs-1"
+                )
+                self.assertEqual(
+                    observation.value_json["vision_provenance"]["model_hashes"],
+                    {"killfeed": "f" * 64},
+                )
+                self.assertFalse(observation.reviewed)
+                runs = list(
+                    session.scalars(
+                        select(StageRun)
+                        .where(StageRun.map_game_id == game_id)
+                        .order_by(StageRun.id)
+                    )
+                )
+            self.assertEqual(
+                [(row.stage_key, row.status) for row in runs],
+                [
+                    ("vision_detections", "completed"),
+                    ("vision_observations", "completed"),
+                    ("vision_detections", "completed"),
+                    ("vision_observations", "completed"),
+                ],
+            )
+            for run in runs:
+                self.assertEqual(run.input_json["source_sha256"], "a" * 64)
+                self.assertEqual(run.input_json["contract_hash"], "c" * 64)
+                self.assertEqual(run.input_json["layout_registry_hash"], "d" * 64)
+                self.assertIn("detector_hashes", run.input_json)
+                self.assertIn("template_hashes", run.input_json)
+                self.assertIn("model_hashes", run.input_json)
+                self.assertIn("temporal_rule_versions", run.input_json)
+            active = ReviewService(store).review_items(map_game_id=game_id)
+            self.assertEqual(
+                [row.kind for row in active],
+                [
+                    "vision_coverage",
+                    "vision_coverage",
+                    "vision_detection",
+                    "vision_observation",
+                ],
+            )
+            store.close()
+
+    def test_review_crops_materialize_before_and_after_ability_evidence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            source.write_bytes(b"review crop source")
+            source_sha256 = file_sha256(source)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+            fact = DetectedFact(
+                "ability-use-1",
+                source_sha256,
+                1_000,
+                ObservationKind.ABILITY_USE,
+                AbilityUse(
+                    TeamRole.TARGET,
+                    "Boaster",
+                    "Sova",
+                    "Recon Bolt",
+                    "available:1",
+                    "available:0",
+                ),
+                DetectorVersion("ability-transition", "1.0"),
+                0.99,
+                "side_rail_temporal",
+                end_ms=2_000,
+                layout_id="vct-emea-2025-stage2-mapfeed-1080p",
+                layout_version="1.0",
+                region="side_rail:0",
+            )
+            result = VisionExtractionResult(
+                (fact,),
+                (),
+                (),
+                {
+                    "source_sha256": source_sha256,
+                    "contract_version": "1.0",
+                    "contract_hash": "c" * 64,
+                    "layout_registry_hash": "d" * 64,
+                    "detector_hashes": {},
+                    "template_hashes": {},
+                    "model_hashes": {},
+                    "temporal_rule_versions": {},
+                },
+            )
+
+            def visit(_source, plan, visitor, **_kwargs):
+                for index, timestamp_ms in enumerate(plan.timestamps_ms):
+                    visitor(
+                        Frame(
+                            source_sha256,
+                            timestamp_ms,
+                            index,
+                            1920,
+                            1080,
+                            np.full((1080, 1920, 3), index, dtype=np.uint8),
+                        )
+                    )
+
+            with patch("backend.workflow.visit_selective", side_effect=visit):
+                materialized = service._materialize_vision_crops(result, source)
+
+            evidence = materialized.facts[0].evidence
+            self.assertEqual(
+                [row.split(":", 1)[0] for row in evidence],
+                ["before-crop-sha256", "after-crop-sha256"],
+            )
+            for row in evidence:
+                path, media_type = service.evidence_artifact(row.rsplit(":", 1)[-1])
+                self.assertTrue(path.is_file())
+                self.assertEqual(media_type, "image/png")
+            store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

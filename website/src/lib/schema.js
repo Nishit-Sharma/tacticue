@@ -45,7 +45,25 @@ export function isReviewQueue(value) {
     isRecord(value) &&
     typeof value.critical_count === "number" &&
     Array.isArray(value.items) &&
-    value.items.every((item) => isRecord(item) && typeof item.key === "string")
+    value.items.every((item) => (
+      isRecord(item) &&
+      typeof item.key === "string" &&
+      (!item.source_evidence || (
+        Array.isArray(item.source_evidence) &&
+        item.source_evidence.every((row) => (
+          isRecord(row) &&
+          (!row.clip_url || Boolean(safeEvidenceHref(row.clip_url))) &&
+          (!row.frame_url || Boolean(safeEvidenceHref(row.frame_url)))
+        ))
+      )) &&
+      (!item.competing_facts || (
+        Array.isArray(item.competing_facts) &&
+        item.competing_facts.every((row) => (
+          isRecord(row) &&
+          (row.confidence === undefined || (Number.isFinite(row.confidence) && row.confidence >= 0 && row.confidence <= 1))
+        ))
+      ))
+    ))
   );
 }
 

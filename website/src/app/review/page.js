@@ -1,4 +1,5 @@
 "use client";
+/* eslint-disable @next/next/no-img-element */
 
 import React from "react";
 import { isReviewQueue, safeEvidenceHref } from "@/lib/schema";
@@ -12,17 +13,20 @@ function formatTime(value) {
 function EvidenceSource({ row, index }) {
   const href = safeEvidenceHref(row.clip_url) || safeEvidenceHref(row.frame_url);
   return (
-    <li>
-      <strong>{row.label || `Source evidence ${index + 1}`}</strong>
-      {Number.isFinite(row.timestamp_ms) ? <span className="muted"> · {formatTime(row.timestamp_ms)}</span> : null}
+    <li className="evidence-source">
+      <div><strong>{row.label || `Source evidence ${index + 1}`}</strong>{Number.isFinite(row.timestamp_ms) ? <span className="muted"> · {formatTime(row.timestamp_ms)}</span> : null}</div>
+      {href && row.role === "clip" ? <video src={href} controls muted playsInline preload="metadata" aria-label={row.label || `Evidence clip ${index + 1}`} /> : null}
+      {href && row.role !== "clip" ? <img src={href} loading="lazy" alt={row.label || `Evidence crop ${index + 1}`} /> : null}
       {row.observation ? <div>{row.observation}</div> : null}
-      {href ? <div><a href={href} target="_blank" rel="noreferrer">Open source evidence</a></div> : <div className="muted">Clip or frame unavailable</div>}
+      {href ? <a href={href} target="_blank" rel="noreferrer">Open source evidence</a> : <div className="muted">Clip or frame unavailable</div>}
     </li>
   );
 }
 
 function ReviewItem({ item, onSaved }) {
   const [choice, setChoice] = React.useState("");
+  const [decision, setDecision] = React.useState("");
+  const [editedFact, setEditedFact] = React.useState("");
   const [reason, setReason] = React.useState("");
   const [author, setAuthor] = React.useState("");
   const [saving, setSaving] = React.useState(false);
@@ -32,10 +36,11 @@ function ReviewItem({ item, onSaved }) {
   const reasonRef = React.useRef(null);
   const authorRef = React.useRef(null);
   const choices = Array.isArray(item.competing_facts) ? item.competing_facts : [];
-  const selected = choice === "" ? undefined : choices[Number(choice)];
+  const visionReview = item.kind === "vision_detection" || item.kind === "vision_observation";
+  const selected = visionReview ? choices[0] : choice === "" ? undefined : choices[Number(choice)];
   const correctionKind = selected?.correction_kind || item.correction_kind;
   const targetId = selected?.target_id || item.target_id;
-  const canCorrect = selected?.replacement && correctionKind && Number.isInteger(targetId);
+  const canCorrect = correctionKind && Number.isInteger(targetId) && (visionReview ? Boolean(decision) : selected?.replacement);
 
   async function submit(event) {
     event.preventDefault();
@@ -55,6 +60,20 @@ function ReviewItem({ item, onSaved }) {
       window.requestAnimationFrame(() => authorRef.current?.focus());
       return;
     }
+    let replacement = selected?.replacement;
+    if (visionReview) {
+      replacement = { decision };
+      if (decision === "edit") {
+        try {
+          const parsed = JSON.parse(editedFact);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error();
+          replacement = { decision, ...parsed };
+        } catch {
+          setMessage("Enter the edited fact as a valid JSON object.");
+          return;
+        }
+      }
+    }
     setSaving(true);
     try {
       const response = await fetch("/api/workflow/review", {
@@ -64,7 +83,7 @@ function ReviewItem({ item, onSaved }) {
           correction_kind: correctionKind,
           map_game_id: item.map_game_id,
           target_id: targetId,
-          replacement: selected.replacement,
+          replacement,
           reason,
           author,
           review_item_key: item.key,
@@ -102,7 +121,7 @@ function ReviewItem({ item, onSaved }) {
         <section aria-labelledby={`evidence-${item.key}`}>
           <h3 id={`evidence-${item.key}`}>Source evidence</h3>
           {item.source_evidence?.length ? (
-            <ul className="evidence-list">{item.source_evidence.map((row, index) => <EvidenceSource key={row.id || index} row={row} index={index} />)}</ul>
+            <ul className="evidence-list evidence-grid">{item.source_evidence.map((row, index) => <EvidenceSource key={row.id || index} row={row} index={index} />)}</ul>
           ) : (
             <div className="empty-state">No source frame or clip was attached. Treat this boundary as unknown until it is reviewed in the VOD.</div>
           )}
@@ -110,16 +129,47 @@ function ReviewItem({ item, onSaved }) {
 
         {choices.length ? (
           <form className="stack" onSubmit={submit} noValidate>
-            <fieldset className="stack" aria-describedby={`status-${item.key}`}>
-              <legend className="field-label">Choose the observed fact</legend>
-              {choices.map((fact, index) => (
-                <label key={fact.id || index} className="source-row panel-body">
-                  <input ref={index === 0 ? choiceRef : undefined} type="radio" name={`fact-${item.key}`} value={index} checked={choice === String(index)} onChange={(event) => setChoice(event.target.value)} />{" "}
-                  <strong>{fact.label || `Candidate ${index + 1}`}</strong>
-                  {fact.evidence ? <div className="muted">{fact.evidence}</div> : null}
-                </label>
-              ))}
-            </fieldset>
+            {visionReview ? (
+              <>
+                <section className="fact-evidence" aria-labelledby={`fact-${item.key}`}>
+                  <div className="fact-meta">
+                    <h3 id={`fact-${item.key}`}>Detector fact</h3>
+                    <span>{Number.isFinite(selected?.confidence) ? `${Math.round(selected.confidence * 100)}% confidence` : "Confidence unavailable"}</span>
+                    <span>Coverage: {selected?.coverage || "unknown"}</span>
+                  </div>
+                  <pre>{JSON.stringify(selected?.original || {}, null, 2)}</pre>
+                </section>
+                <fieldset className="decision-grid" aria-describedby={`status-${item.key}`}>
+                  <legend className="field-label">Review decision</legend>
+                  {["accept", "edit", "reject"].map((value, index) => (
+                    <label key={value} className="source-row panel-body">
+                      <input ref={index === 0 ? choiceRef : undefined} type="radio" name={`decision-${item.key}`} value={value} checked={decision === value} onChange={(event) => {
+                        setDecision(event.target.value);
+                        if (event.target.value === "edit" && !editedFact) setEditedFact(JSON.stringify(selected?.original || {}, null, 2));
+                      }} />{" "}
+                      <strong>{value[0].toUpperCase() + value.slice(1)}</strong>
+                    </label>
+                  ))}
+                </fieldset>
+                {decision === "edit" ? (
+                  <label className="field" htmlFor={`edited-${item.key}`}>
+                    <span className="field-label">Edited fact JSON</span>
+                    <textarea id={`edited-${item.key}`} className="input mono" value={editedFact} onChange={(event) => setEditedFact(event.target.value)} aria-describedby={`status-${item.key}`} />
+                  </label>
+                ) : null}
+              </>
+            ) : (
+              <fieldset className="stack" aria-describedby={`status-${item.key}`}>
+                <legend className="field-label">Choose the observed fact</legend>
+                {choices.map((fact, index) => (
+                  <label key={fact.id || index} className="source-row panel-body">
+                    <input ref={index === 0 ? choiceRef : undefined} type="radio" name={`fact-${item.key}`} value={index} checked={choice === String(index)} onChange={(event) => setChoice(event.target.value)} />{" "}
+                    <strong>{fact.label || `Candidate ${index + 1}`}</strong>
+                    {fact.evidence ? <div className="muted">{fact.evidence}</div> : null}
+                  </label>
+                ))}
+              </fieldset>
+            )}
             <label className="field" htmlFor={`reason-${item.key}`}>
               <span className="field-label">Correction reason</span>
               <textarea ref={reasonRef} id={`reason-${item.key}`} className="input" value={reason} onChange={(event) => setReason(event.target.value)} placeholder="State what you verified in the source footage" aria-invalid={Boolean(message) && !reason.trim()} aria-describedby={`status-${item.key}`} />

@@ -49,6 +49,16 @@ POLICIES = {
         frozenset({"side"}),
         ("canonical_game_state", "tactical_claims", "dossier"),
     ),
+    "detection": CorrectionPolicy(
+        "detections",
+        frozenset({"decision", "label", "output_json"}),
+        ("vision_observations", "deep_observations", "tactical_claims", "dossier"),
+    ),
+    "observation": CorrectionPolicy(
+        "observations",
+        frozenset({"decision", "kind", "value_json"}),
+        ("deep_observations", "tactical_claims", "dossier"),
+    ),
 }
 
 
