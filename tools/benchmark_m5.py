@@ -23,7 +23,10 @@ from wayfinder.artifacts import file_sha256, is_sha256
 from wayfinder.extraction.decode import DecodePlan, decode_selective
 from wayfinder.extraction.layouts import crop_region, load_layout_registry
 from wayfinder.extraction.vision import preprocess_ability_slot
-from wayfinder.vision_release import validate_ability_runtime_contract
+from wayfinder.vision_release import (
+    ability_runtime_contract_sha256,
+    validate_ability_runtime_contract,
+)
 
 
 def main() -> int:
@@ -467,7 +470,6 @@ def _load_inference_metadata(
 def _frame_input(pixels, pixel_format, runtime_contract):
     if pixels is None:
         raise ValueError("reviewed side-rail pixels are unavailable for inference")
-    import cv2
     import numpy as np
 
     if isinstance(pixels, memoryview):
@@ -476,11 +478,9 @@ def _frame_input(pixels, pixel_format, runtime_contract):
         pixels = np.asarray(pixels)
     if pixels.ndim != 3 or pixels.shape[2] != 3:
         raise ValueError("decoded source pixels are not three-channel video")
-    if pixel_format == "rgb24":
-        pixels = cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
-    elif pixel_format != "bgr24":
-        raise ValueError(f"unsupported decoded pixel format: {pixel_format}")
-    return preprocess_ability_slot(pixels, runtime_contract)
+    return preprocess_ability_slot(
+        pixels, runtime_contract, pixel_format=pixel_format
+    )
 
 
 def _torchscript_runner(artifact):
@@ -519,10 +519,21 @@ def _numeric_output(value):
 
 def _parity(cpu, coreml):
     if cpu["status"] != "measured" or coreml["status"] != "measured":
-        return {"status": "not_run", "reason": "inference is gated"}
+        return {
+            "status": "not_run",
+            "cpu_fp32": "unavailable",
+            "coreml_fp16": "unavailable",
+            "onnx_runtime": "unavailable",
+            "nvidia": "unavailable",
+            "reason": "inference is gated",
+        }
     if cpu["_identity"] != coreml["_identity"]:
         return {
             "status": "failed",
+            "cpu_fp32": "failed",
+            "coreml_fp16": "failed",
+            "onnx_runtime": "unavailable",
+            "nvidia": "unavailable",
             "reason": "CPU/Core ML model lineage or input contract differs",
         }
     left, right = cpu["_output"], coreml["_output"]
@@ -532,9 +543,33 @@ def _parity(cpu, coreml):
     same_class = max(range(len(left)), key=left.__getitem__) == max(
         range(len(right)), key=right.__getitem__
     )
+    passed = same_class and drift <= 1e-3
+    reviewed = all(
+        row.get("review_status") == "reviewed" for row in (cpu, coreml)
+    )
+    identity = cpu["_identity"]
     return {
-        "status": "passed" if same_class and drift <= 1e-3 else "failed",
-        "reason": None if same_class and drift <= 1e-3 else "CPU FP32/Core ML FP16 semantic parity failed",
+        "status": "passed" if passed and reviewed else "gated" if passed else "failed",
+        "cpu_fp32": "passed" if passed else "failed",
+        "coreml_fp16": "passed" if passed else "failed",
+        "onnx_runtime": "unavailable",
+        "nvidia": "unavailable",
+        "review_status": "reviewed" if reviewed else "unreviewed",
+        "model_id": identity["model_id"],
+        "model_version": identity["model_version"],
+        "checkpoint_sha256": identity["checkpoint_sha256"],
+        "cpu_artifact_sha256": cpu["artifact_sha256"],
+        "coreml_artifact_sha256": coreml["artifact_sha256"],
+        "runtime_contract_sha256": ability_runtime_contract_sha256(
+            identity["runtime_contract"]
+        ),
+        "reason": (
+            None
+            if passed and reviewed
+            else "artifact metadata is not reviewed"
+            if passed
+            else "CPU FP32/Core ML FP16 semantic parity failed"
+        ),
         "max_abs_drift": drift,
         "tolerance": 1e-3,
         "same_class": same_class,

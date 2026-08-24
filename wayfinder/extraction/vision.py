@@ -266,7 +266,9 @@ class _ReviewedTorchAbilityClassifier:
 
     def __call__(self, crop, binding):
         tensor = self.torch.from_numpy(
-            preprocess_ability_slot(crop.pixels, self.runtime)
+            preprocess_ability_slot(
+                crop.pixels, self.runtime, pixel_format=crop.pixel_format
+            )
         )
         with self.torch.no_grad():
             output = self.model(tensor)
@@ -298,7 +300,9 @@ class _ReviewedTorchAbilityClassifier:
         return AbilitySlotReading(binding.player, binding.agent, life, abilities)
 
 
-def preprocess_ability_slot(pixels, runtime_contract: Mapping[str, Any]):
+def preprocess_ability_slot(
+    pixels, runtime_contract: Mapping[str, Any], *, pixel_format: str = "bgr24"
+):
     """Apply the reviewed whole-slot classifier input contract."""
 
     import cv2
@@ -310,10 +314,13 @@ def preprocess_ability_slot(pixels, runtime_contract: Mapping[str, Any]):
     value = np.asarray(pixels)
     if value.ndim != 3 or value.shape[2] != 3:
         raise ValueError("ability slot pixels must be three-channel BGR")
-    rgb = cv2.cvtColor(
-        cv2.resize(value, (width, height), interpolation=cv2.INTER_LINEAR),
-        cv2.COLOR_BGR2RGB,
-    )
+    resized = cv2.resize(value, (width, height), interpolation=cv2.INTER_LINEAR)
+    if pixel_format == "bgr24":
+        rgb = cv2.cvtColor(resized, cv2.COLOR_BGR2RGB)
+    elif pixel_format == "rgb24":
+        rgb = resized
+    else:
+        raise ValueError(f"unsupported ability slot pixel format: {pixel_format}")
     sample = rgb.transpose(2, 0, 1)[None].astype(np.float32) / 255
     mean = np.asarray(runtime["input"]["mean"], dtype=np.float32).reshape(1, 3, 1, 1)
     std = np.asarray(runtime["input"]["std"], dtype=np.float32).reshape(1, 3, 1, 1)

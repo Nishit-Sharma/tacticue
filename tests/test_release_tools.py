@@ -612,6 +612,22 @@ class ReleaseToolTests(unittest.TestCase):
             (ROOT / "benchmarks" / "report.schema.json").read_text(encoding="utf-8")
         )
         self.assertIn("status", schema["required"])
+
+        m5_schema = json.loads(
+            (ROOT / "benchmarks" / "m5-report.schema.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("inference_roi", m5_schema["properties"])
+        inference_lane = m5_schema["$defs"]["inferenceLane"]
+        self.assertIn("review_status", inference_lane["required"])
+        parity = m5_schema["$defs"]["parityStage"]["properties"]
+        self.assertTrue(
+            {
+                "checkpoint_sha256",
+                "cpu_artifact_sha256",
+                "coreml_artifact_sha256",
+                "runtime_contract_sha256",
+            }.issubset(parity)
+        )
         completed = subprocess.run(
             [sys.executable, "tools/dev.py", "--help"],
             cwd=ROOT,

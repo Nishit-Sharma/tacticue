@@ -138,6 +138,7 @@ class Crop:
     region: str
     source_xywh: Tuple[int, int, int, int]
     pixels: Any = field(repr=False, compare=False)
+    pixel_format: str = "bgr24"
 
 
 def load_layout_registry(path: str | Path = DEFAULT_LAYOUTS) -> LayoutRegistry:
@@ -217,7 +218,7 @@ def crop_region(
     shape = getattr(pixels, "shape", ())
     if tuple(shape[:2]) != (height, width):
         raise ContractError("cropped pixel dimensions do not match the reviewed ROI")
-    return Crop(reviewed.name, (x, y, width, height), pixels)
+    return Crop(reviewed.name, (x, y, width, height), pixels, frame.pixel_format)
 
 
 def _load_profile(value: object) -> LayoutProfile:

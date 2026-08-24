@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from wayfinder.accel.coreml import coreml_artifact_sha256
 from wayfinder.artifacts import file_sha256, is_sha256
 from wayfinder.evaluation import (
     VISION_CAPABILITY_POLICY,
@@ -44,6 +45,7 @@ from wayfinder.extraction.decode import visit_selective
 from wayfinder.vision_release import (
     FIXED_ROI_ABILITY_TASK,
     split_lineage,
+    validate_ability_parity_evidence,
     validate_ability_runtime_contract,
 )
 
@@ -90,6 +92,7 @@ def main() -> int:
     promote.add_argument("parity", type=Path)
     promote.add_argument("rollback_checkpoint", type=Path)
     promote.add_argument("output", type=Path)
+    promote.add_argument("--coreml-artifact", type=Path, required=True)
     promote.add_argument(
         "--layout-registry", type=Path, default=ROOT / "data/vision/layouts.json"
     )
@@ -243,6 +246,15 @@ def main() -> int:
             decision["eligible"] = False
             decision["reasons"].append("parity report hash does not match the model card")
         if (
+            not args.coreml_artifact.exists()
+            or coreml_artifact_sha256(args.coreml_artifact)
+            != card.get("coreml_artifact_sha256")
+        ):
+            decision["eligible"] = False
+            decision["reasons"].append(
+                "Core ML artifact hash does not match the model card"
+            )
+        if (
             not args.rollback_checkpoint.is_file()
             or file_sha256(args.rollback_checkpoint)
             != card.get("rollback_checkpoint_sha256")
@@ -265,6 +277,7 @@ def main() -> int:
             "corpus_sha256": card["corpus_sha256"],
             "gate_report_sha256": card["gate_report_sha256"],
             "parity_report_sha256": card["parity_report_sha256"],
+            "coreml_artifact_sha256": card["coreml_artifact_sha256"],
             "model_card_sha256": file_sha256(args.model_card),
             "rollback_model_id": card["rollback_model_id"],
             "rollback_checkpoint_sha256": card["rollback_checkpoint_sha256"],
@@ -1082,11 +1095,8 @@ def training_eligibility(rows, baseline, *, capability):
         reasons.append(str(error))
     if not any(row.split == DatasetSplit.TRAIN for row in capability_rows):
         reasons.append("training split is missing")
-    if not any(
-        row.split in {DatasetSplit.VALIDATION, DatasetSplit.TEST}
-        for row in capability_rows
-    ):
-        reasons.append("independent validation or test split is missing")
+    if not any(row.split == DatasetSplit.VALIDATION for row in capability_rows):
+        reasons.append("independent validation split is missing")
     if (
         len({row.series_id for row in capability_rows}) < 2
         or len({row.package_id for row in capability_rows}) < 2
@@ -1148,6 +1158,7 @@ def train_fixed_roi(
         if row.raw_label
         and row.raw_label.startswith(f"{capability}:")
         and row.coverage == CoverageState.VISIBLE
+        and row.split != DatasetSplit.TEST
     )
     samples, labels, classes = _whole_slot_training_samples(selected, crop_cache)
     if len(labels) < 2:
@@ -1421,7 +1432,9 @@ def _train_mobilenet_v3_small(samples, labels, schedule):
 
     prepared = tuple((tensor(content), label_ids[label], split) for content, label, split in samples)
     training = tuple(row for row in prepared if row[2] == DatasetSplit.TRAIN.value)
-    validation = tuple(row for row in prepared if row[2] != DatasetSplit.TRAIN.value)
+    validation = tuple(
+        row for row in prepared if row[2] == DatasetSplit.VALIDATION.value
+    )
     weights = MobileNet_V3_Small_Weights.IMAGENET1K_V1
     model = mobilenet_v3_small(weights=weights).cpu()
     weights_path = Path(torch.hub.get_dir()) / "checkpoints" / Path(weights.url).name
@@ -1468,7 +1481,7 @@ def promotion_eligibility(report, *, model_card, parity):
         "schema_version", "model_id", "model_version", "architecture", "capability",
         "checkpoint_sha256", "corpus_sha256", "gate_report_sha256", "cpu_oracle",
         "parity_report_sha256", "coreml_parity", "rollback_model_id",
-        "rollback_checkpoint_sha256",
+        "rollback_checkpoint_sha256", "coreml_artifact_sha256",
     )
     for field in required:
         if not isinstance(model_card.get(field), str) or not model_card[field].strip():
@@ -1479,6 +1492,7 @@ def promotion_eligibility(report, *, model_card, parity):
         "gate_report_sha256",
         "parity_report_sha256",
         "rollback_checkpoint_sha256",
+        "coreml_artifact_sha256",
     ):
         value = model_card.get(field, "")
         if isinstance(value, str) and not is_sha256(value):
@@ -1508,7 +1522,15 @@ def promotion_eligibility(report, *, model_card, parity):
         reasons.append("this lane must declare its supported abilities")
     if capability == "ability_state":
         try:
-            validate_ability_runtime_contract(model_card.get("runtime_contract"))
+            runtime = validate_ability_runtime_contract(model_card.get("runtime_contract"))
+            validate_ability_parity_evidence(
+                parity,
+                checkpoint_sha256=model_card.get("checkpoint_sha256"),
+                coreml_artifact_sha256=model_card.get("coreml_artifact_sha256"),
+                model_id=model_card.get("model_id"),
+                model_version=model_card.get("model_version"),
+                runtime_contract=runtime,
+            )
         except ValueError as error:
             reasons.append(str(error))
     passed = (

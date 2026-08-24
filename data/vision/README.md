@@ -34,7 +34,8 @@ HUD coverage separate from fact correctness and records capability, critical
 error, timing, review-burden, and CPU/Core ML parity gates. `train` and `promote`
 refuse unless the deterministic baseline, corpus lineage, hashes, rollback
 metadata, and measured parity evidence justify the action. `train` consumes only
-reviewed annotations and hash-matching external crop bytes. Ability rows that
+reviewed train/validation annotations and hash-matching external crop bytes;
+held-out test rows remain evaluation-only. Ability rows that
 share one source crop and rail slot are grouped into one whole-slot class with
 the agent, life state, and complete reviewed ability list. Training then writes
 an unreviewed TorchScript candidate, runtime-consumable class/input contract, and

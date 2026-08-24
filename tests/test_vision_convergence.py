@@ -91,6 +91,25 @@ def _runtime_contract():
     }
 
 
+def _parity_evidence(checkpoint_sha, coreml_sha, runtime):
+    from wayfinder.vision_release import ability_runtime_contract_sha256
+
+    return {
+        "status": "passed",
+        "cpu_fp32": "passed",
+        "coreml_fp16": "passed",
+        "onnx_runtime": "unavailable",
+        "nvidia": "unavailable",
+        "review_status": "reviewed",
+        "model_id": "ability-state",
+        "model_version": "1",
+        "checkpoint_sha256": checkpoint_sha,
+        "cpu_artifact_sha256": checkpoint_sha,
+        "coreml_artifact_sha256": coreml_sha,
+        "runtime_contract_sha256": ability_runtime_contract_sha256(runtime),
+    }
+
+
 def _promoted_bundle(root):
     import torch
 
@@ -114,6 +133,9 @@ def _promoted_bundle(root):
     rollback = cache / "ability-rollback.torchscript"
     rollback.write_bytes(b"previous reviewed checkpoint")
     rollback_sha = file_sha256(rollback)
+    coreml = cache / "ability.mlpackage"
+    coreml.write_bytes(b"reviewed coreml artifact")
+    coreml_sha = file_sha256(coreml)
 
     corpus = cache / "corpus.jsonl"
     rows = (
@@ -149,12 +171,7 @@ def _promoted_bundle(root):
         },
     }
     parity = cache / "parity.json"
-    parity_value = {
-        "cpu_fp32": "passed",
-        "coreml_fp16": "passed",
-        "onnx_runtime": "unavailable",
-        "nvidia": "unavailable",
-    }
+    parity_value = _parity_evidence(checkpoint_sha, coreml_sha, _runtime_contract())
     parity_sha = _write_json(parity, parity_value)
     gate = cache / "gate.json"
     gate_value = {
@@ -183,6 +200,7 @@ def _promoted_bundle(root):
         "corpus_sha256": corpus_sha,
         "gate_report_sha256": gate_sha,
         "parity_report_sha256": parity_sha,
+        "coreml_artifact_sha256": coreml_sha,
         "split_lineage": split_lineage,
         "cpu_oracle": "fp32",
         "coreml_parity": "passed",
@@ -205,6 +223,7 @@ def _promoted_bundle(root):
         "corpus_sha256": corpus_sha,
         "gate_report_sha256": gate_sha,
         "parity_report_sha256": parity_sha,
+        "coreml_artifact_sha256": coreml_sha,
         "model_card_sha256": card_sha,
         "rollback_model_id": "ability-state@0",
         "rollback_checkpoint_sha256": rollback_sha,
@@ -263,7 +282,10 @@ class PromotedAbilityRuntimeTests(unittest.TestCase):
                 adapters["ability_package_ids"], {"package-a", "package-b"}
             )
 
-            parity.write_text(json.dumps({"cpu_fp32": "failed"}), encoding="utf-8")
+            parity.write_text(
+                json.dumps({**json.loads(parity.read_text()), "checkpoint_sha256": "0" * 64}),
+                encoding="utf-8",
+            )
             with self.assertRaisesRegex(ValueError, "parity.*hash"):
                 load_production_vision_adapters(
                     Path(__file__).resolve().parents[1],
@@ -288,6 +310,7 @@ class WholeSlotTrainingTests(unittest.TestCase):
                 (11, "train", "series-a", "package-a", ("spent", "available:1")),
                 (20, "validation", "series-b", "package-b", ("available:2", "available:1")),
                 (21, "validation", "series-b", "package-b", ("spent", "available:1")),
+                (30, "test", "series-c", "package-c", ("spent", "spent")),
             ):
                 ok, encoded = cv2.imencode(
                     ".png", np.full((2, 3, 3), index, dtype=np.uint8)
@@ -389,6 +412,19 @@ class WholeSlotTrainingTests(unittest.TestCase):
 
 
 class FixedROICoreMLBenchmarkTests(unittest.TestCase):
+    def test_runtime_preprocessing_is_color_order_independent(self):
+        import numpy as np
+
+        bgr = np.array(
+            [[[1, 2, 3], [10, 20, 30]], [[4, 5, 6], [40, 50, 60]]],
+            dtype=np.uint8,
+        )
+        rgb = bgr[:, :, ::-1].copy()
+        np.testing.assert_allclose(
+            preprocess_ability_slot(bgr, _runtime_contract(), pixel_format="bgr24"),
+            preprocess_ability_slot(rgb, _runtime_contract(), pixel_format="rgb24"),
+        )
+
     def test_coreml_logits_metadata_benchmarks_the_reviewed_side_rail_crop(self):
         import numpy as np
 
@@ -497,6 +533,10 @@ class FixedROICoreMLBenchmarkTests(unittest.TestCase):
             self.assertEqual(report["inference_roi"]["region"], "side_rail:0")
             self.assertEqual(report["inference_roi"]["source_xywh"], [2, 0, 2, 4])
             self.assertEqual(report["parity"]["status"], "passed")
+            self.assertEqual(report["parity"]["checkpoint_sha256"], checkpoint_sha)
+            self.assertEqual(
+                report["parity"]["coreml_artifact_sha256"], file_sha256(coreml)
+            )
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -92,6 +93,80 @@ def validate_ability_runtime_contract(value: object) -> dict[str, object]:
     }
 
 
+def ability_runtime_contract_sha256(value: object) -> str:
+    runtime = validate_ability_runtime_contract(value)
+    encoded = json.dumps(runtime, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def validate_ability_parity_evidence(
+    value: object,
+    *,
+    checkpoint_sha256: str | None = None,
+    coreml_artifact_sha256: str | None = None,
+    model_id: str | None = None,
+    model_version: str | None = None,
+    runtime_contract: object | None = None,
+) -> dict[str, object]:
+    required = {
+        "status",
+        "cpu_fp32",
+        "coreml_fp16",
+        "onnx_runtime",
+        "nvidia",
+        "review_status",
+        "model_id",
+        "model_version",
+        "checkpoint_sha256",
+        "cpu_artifact_sha256",
+        "coreml_artifact_sha256",
+        "runtime_contract_sha256",
+    }
+    if not isinstance(value, Mapping) or not required.issubset(value):
+        raise ValueError("ability classifier parity evidence is incomplete")
+    checked = dict(value)
+    if (
+        checked["status"] != "passed"
+        or checked["cpu_fp32"] != "passed"
+        or checked["coreml_fp16"] != "passed"
+        or checked["review_status"] != "reviewed"
+        or checked["onnx_runtime"] not in {"passed", "failed", "unavailable"}
+        or checked["nvidia"] not in {"passed", "failed", "unavailable"}
+        or not all(
+            isinstance(checked[name], str) and checked[name].strip()
+            for name in ("model_id", "model_version")
+        )
+        or not all(
+            is_sha256(checked[name])
+            for name in (
+                "checkpoint_sha256",
+                "cpu_artifact_sha256",
+                "coreml_artifact_sha256",
+                "runtime_contract_sha256",
+            )
+        )
+        or checked["cpu_artifact_sha256"] != checked["checkpoint_sha256"]
+    ):
+        raise ValueError("ability classifier parity evidence did not pass")
+    expected = {
+        "checkpoint_sha256": checkpoint_sha256,
+        "coreml_artifact_sha256": coreml_artifact_sha256,
+        "model_id": model_id,
+        "model_version": model_version,
+        "runtime_contract_sha256": (
+            ability_runtime_contract_sha256(runtime_contract)
+            if runtime_contract is not None
+            else None
+        ),
+    }
+    if any(
+        expected_value is not None and checked[name] != expected_value
+        for name, expected_value in expected.items()
+    ):
+        raise ValueError("ability classifier parity lineage does not match")
+    return checked
+
+
 def load_promoted_ability_release(
     cache: Path, asset: Mapping[str, object]
 ) -> tuple[Path, dict[str, object]]:
@@ -151,6 +226,8 @@ def load_promoted_ability_release(
     gate = _json_object(gate_path, "gate report")
     parity = _json_object(parity_path, "parity report")
     runtime = validate_ability_runtime_contract(card.get("runtime_contract"))
+    if not is_sha256(card.get("coreml_artifact_sha256")):
+        raise ValueError("ability classifier Core ML artifact hash is invalid")
     rows = load_annotations(corpus_path)
     lineage = split_lineage(rows)
 
@@ -165,6 +242,7 @@ def load_promoted_ability_release(
         "corpus_sha256": asset["corpus_sha256"],
         "gate_report_sha256": asset["gate_report_sha256"],
         "parity_report_sha256": asset["parity_report_sha256"],
+        "coreml_artifact_sha256": card.get("coreml_artifact_sha256"),
         "model_card_sha256": asset["model_card_sha256"],
         "rollback_model_id": card.get("rollback_model_id"),
         "rollback_checkpoint_sha256": asset["rollback_sha256"],
@@ -185,6 +263,7 @@ def load_promoted_ability_release(
         "corpus_sha256": asset["corpus_sha256"],
         "gate_report_sha256": asset["gate_report_sha256"],
         "parity_report_sha256": asset["parity_report_sha256"],
+        "coreml_artifact_sha256": card.get("coreml_artifact_sha256"),
         "rollback_checkpoint_sha256": asset["rollback_sha256"],
         "split_lineage": lineage,
         "cpu_oracle": "fp32",
@@ -192,6 +271,14 @@ def load_promoted_ability_release(
     }
     if any(card.get(name) != expected for name, expected in card_fields.items()):
         raise ValueError("ability classifier model-card lineage does not match")
+    validate_ability_parity_evidence(
+        parity,
+        checkpoint_sha256=asset["sha256"],
+        coreml_artifact_sha256=card.get("coreml_artifact_sha256"),
+        model_id=card.get("model_id"),
+        model_version=card.get("model_version"),
+        runtime_contract=runtime,
+    )
     if not rows or any(
         row.review_status != AnnotationReviewStatus.REVIEWED for row in rows
     ):

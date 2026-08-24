@@ -154,8 +154,9 @@ vision assets are local-only: set `WAYFINDER_VISION_RUNTIME_MANIFEST`,
 or pass the equivalent `real-vod` flags. Ability rules and objective templates
 remain hash-bound reviewed assets. A fixed-ROI ability classifier additionally
 requires a single promotion record that cross-binds its checkpoint, model card,
-held-out gate report, parity report, reviewed corpus lineage, and rollback
-checkpoint; missing or partial configuration fails closed. Seeded crop bytes and unreviewed training
+held-out gate report, exact Core ML artifact/parity report, reviewed corpus
+lineage, and rollback checkpoint; missing or partial configuration fails closed.
+Seeded crop bytes and unreviewed training
 candidates must be written to external directories:
 
 ```bash
