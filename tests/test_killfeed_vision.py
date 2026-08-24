@@ -1,5 +1,8 @@
 import unittest
+import sys
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest import mock
 
 import numpy as np
 
@@ -11,6 +14,8 @@ from wayfinder.extraction.killfeed import (
     OCRRead,
     RosterPlayer,
     TRADE_RULE_VERSION,
+    _structural_presence,
+    _tesseract_ocr,
     add_trade_candidates,
 )
 from wayfinder.extraction.layouts import (
@@ -48,6 +53,24 @@ ROSTER = (
 
 
 class KillfeedVisionTests(unittest.TestCase):
+    def test_presence_gate_requires_both_broadcast_team_colors(self):
+        row = np.zeros((36, 100, 3), dtype=np.uint8)
+        row[:, :50] = (80, 80, 210)
+        row[:, 50:] = (160, 180, 100)
+        self.assertGreater(_structural_presence(row), 0.2)
+        self.assertEqual(_structural_presence(np.zeros_like(row)), 0.0)
+
+    def test_default_ocr_keeps_the_longest_name_token_and_its_confidence(self):
+        adapter = SimpleNamespace(
+            Output=SimpleNamespace(DICT="dict"),
+            image_to_data=lambda *_args, **_kwargs: {
+                "text": ("FNC", "Alfajer", ""),
+                "conf": (80, 44, -1),
+            },
+        )
+        with mock.patch.dict(sys.modules, {"pytesseract": adapter}):
+            self.assertEqual(_tesseract_ocr(np.zeros((36, 230, 3)), "killer"), OCRRead("Alfajer", 0.44))
+
     def test_reader_binds_unique_roster_names_and_only_explicit_icons(self):
         def ocr(_pixels, field):
             return OCRRead("Alpha" if field == "killer" else "Charlie", 0.99)
@@ -125,7 +148,8 @@ class KillfeedVisionTests(unittest.TestCase):
         second = reader.read(_frame(1_100), _layout(), ROSTER, round_id="round-1")
         tracker.observe(first)
         tracker.observe(second)
-        facts = tracker.observe(replace(second, timestamp_ms=1_200, rows=()))
+        self.assertEqual(tracker.observe(replace(second, timestamp_ms=1_200, rows=())), ())
+        facts = tracker.observe(replace(second, timestamp_ms=5_101, rows=()))
         self.assertEqual(len(facts), 1)
         self.assertTrue(facts[0].value.headshot)
 
@@ -144,7 +168,8 @@ class KillfeedVisionTests(unittest.TestCase):
         gone = replace(second, timestamp_ms=1_200, rows=())
         self.assertEqual(tracker.observe(first), ())
         self.assertEqual(tracker.observe(second), ())
-        facts = tracker.observe(gone)
+        self.assertEqual(tracker.observe(gone), ())
+        facts = tracker.observe(replace(gone, timestamp_ms=5_101))
 
         self.assertEqual(len(facts), 1)
         fact = facts[0]
@@ -154,17 +179,17 @@ class KillfeedVisionTests(unittest.TestCase):
             (fact.value.first_seen_ms, fact.value.last_visible_ms), (1_000, 1_100)
         )
 
-        later = replace(first, timestamp_ms=2_000)
+        later = replace(first, timestamp_ms=6_000)
         tracker.observe(later)
-        replay = replace(later, timestamp_ms=2_150, coverage=CoverageState.REPLAY, rows=())
+        replay = replace(later, timestamp_ms=6_150, coverage=CoverageState.REPLAY, rows=())
         self.assertEqual(len(tracker.observe(replay)), 1)
-        resumed = replace(later, timestamp_ms=2_200)
+        resumed = replace(later, timestamp_ms=6_200)
         self.assertEqual(tracker.observe(resumed), ())
-        self.assertEqual(tracker.observe(replace(resumed, timestamp_ms=2_300, rows=())), ())
+        self.assertEqual(tracker.observe(replace(resumed, timestamp_ms=6_300, rows=())), ())
         self.assertEqual(tracker.flush(), ())
 
     def test_round_scoped_trade_keeps_versioned_rule(self):
-        tracker = KillfeedTracker()
+        tracker = KillfeedTracker(max_gap_ms=0)
         reader = KillfeedReader(
             ocr=lambda _pixels, field: OCRRead(
                 "Alpha" if field == "killer" else "Charlie", 0.99

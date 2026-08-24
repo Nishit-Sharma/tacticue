@@ -733,6 +733,13 @@ def run_real_vod(
                         )
                     )
                 ) if game_ids else []
+                round_numbers = dict(
+                    session.execute(
+                        select(Round.id, Round.number).where(
+                            Round.map_game_id.in_(game_ids)
+                        )
+                    ).all()
+                ) if game_ids else {}
             persisted_coverage = tuple(
                 row.payload_json
                 for row in samples
@@ -792,6 +799,11 @@ def run_real_vod(
             report = real_vod_report(
                 source_sha256=source_digest,
                 batch_status=str(batch["status"]),
+                batch_errors=tuple(
+                    str(row["error"])
+                    for row in batch.get("sources", ())
+                    if row.get("error")
+                ),
                 stage_statuses=stage_statuses,
                 coverage=coverage,
                 fact_count=detection_count,
@@ -808,6 +820,35 @@ def run_real_vod(
             report["target_team"] = target_team
             report["meta_window_id"] = meta_window_id
             report["map_game_count"] = len(game_ids)
+            game_ordinals = {game_id: index for index, game_id in enumerate(game_ids, 1)}
+            predictions = []
+            for item in review_items:
+                if item.kind != "vision_detection" or not item.competing_facts:
+                    continue
+                first_fact = item.competing_facts[0]
+                original = first_fact.get("original")
+                if not isinstance(original, Mapping) or not isinstance(
+                    original.get("output_json"), Mapping
+                ):
+                    continue
+                predictions.append({
+                    "map_game_ordinal": game_ordinals[item.map_game_id],
+                    "round_number": round_numbers.get(item.round_id),
+                    "code": item.code,
+                    "start_ms": item.start_ms,
+                    "end_ms": item.end_ms,
+                    "confidence": first_fact.get("confidence"),
+                    "output": original["output_json"],
+                    "crop_sha256": next(
+                        (
+                            evidence["id"].split(":", 1)[1]
+                            for evidence in item.source_evidence
+                            if evidence.get("role") == "crop"
+                        ),
+                        None,
+                    ),
+                })
+            report["predictions"] = predictions
             return report
         finally:
             store.close()
@@ -827,6 +868,7 @@ def real_vod_report(
     vision_correction_count: int,
     recomputation_stage_count: int,
     dossier: Mapping[str, object],
+    batch_errors: Sequence[str] = (),
     review_decision: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
     coverage = tuple(dict(row) for row in coverage)
@@ -846,6 +888,14 @@ def real_vod_report(
         and stage_statuses.get("vision_observations") == "completed"
     )
     layout_bound_intervals = sum(bool(row.get("layout_id")) for row in coverage)
+    decoded_review_frames = len(
+        {
+            row.get("timestamp_ms")
+            for row in coverage
+            if row.get("review_candidate") is True
+            and isinstance(row.get("timestamp_ms"), int)
+        }
+    )
     extracted = layout_bound_intervals > 0 or fact_count > 0
     corrected = vision_correction_count > 0
     recomputed = corrected and recomputation_stage_count > 0
@@ -853,6 +903,7 @@ def real_vod_report(
         "ingest": {
             "status": "passed" if batch_status == "completed" else "failed",
             "batch_status": batch_status,
+            "reason": "; ".join(batch_errors) or None,
         },
         "vision_stage": {
             "status": "passed" if vision_stage_completed else "failed",
@@ -863,9 +914,11 @@ def real_vod_report(
             "status": "passed" if extracted else "gated",
             "coverage_rows": len(coverage),
             "layout_bound_coverage_interval_count": layout_bound_intervals,
-            "decoded_frame_count": None,
+            "decoded_frame_count": decoded_review_frames or None,
             "decoded_frame_count_reason": (
-                "compressed coverage does not retain the decoded frame count"
+                None
+                if decoded_review_frames
+                else "compressed gameplay coverage does not retain the decoded frame count"
             ),
             "fact_count": fact_count,
             "observation_count": observation_count,
@@ -887,7 +940,11 @@ def real_vod_report(
             "vision_correction_count": vision_correction_count,
             "reason": None
             if corrected
-            else "no reviewable gameplay fact exists without canonical reviewed Round ownership",
+            else (
+                "no human-reviewed gameplay fact correction was supplied"
+                if reviewable_item_count
+                else "no reviewable gameplay fact exists without canonical reviewed Round ownership"
+            ),
         },
         "selective_recomputation": {
             "status": "passed" if recomputed else "gated",
@@ -920,7 +977,7 @@ def real_vod_report(
         },
         "quality": {
             "status": "gated",
-            "reason": "the VOD has no reviewed fact corpus or measured predictions",
+            "reason": "predictions have not been evaluated against an independent reviewed fact corpus",
         },
         "critical_integrity": {
             "status": "gated",
@@ -1645,6 +1702,7 @@ def seed_vision_candidates(
                 plan["split"], layout.layout_id, layout.layout_version, name, digest,
                 sample["coverage"], "unreviewed", "decoder-seed@1.0", slot=slot,
                 timestamp_ms=frame.timestamp_ms, raw_label=f"candidate:{sample['reason']}",
+                round_id=sample.get("round_id"),
             ))
             evidence[digest] = {
                 "timestamp_ms": frame.timestamp_ms, "frame_index": frame.frame_index,
@@ -1710,6 +1768,13 @@ def _seed_plan(path):
                 or any(
                     not isinstance(region, str) or not region.strip()
                     for region in row["regions"]
+                )
+                or (
+                    row.get("round_id") is not None
+                    and (
+                        not isinstance(row["round_id"], str)
+                        or not row["round_id"].strip()
+                    )
                 )
             ):
                 raise ValueError

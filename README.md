@@ -13,7 +13,7 @@ Wayfinder is a local-first Valorant VOD analyzer for fast professional opponent 
 
 - Python 3.11+
 - Node.js 20+
-- `ffmpeg` and `yt-dlp` dependencies needed by the source and extraction paths
+- `ffmpeg`, `yt-dlp`, and the `tesseract` executable needed by the source and OCR paths
 - Optional reviewed model checkpoints for detector or accelerator-specific stages
 
 ## Install once

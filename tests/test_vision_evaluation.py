@@ -341,6 +341,7 @@ class VisionSeedTests(unittest.TestCase):
                                 "coverage": "visible",
                                 "reason": "live_candidate",
                                 "regions": ["killfeed"],
+                                "round_id": "round-1",
                             },
                             {
                                 "timestamp_ms": 1_000,
@@ -375,6 +376,7 @@ class VisionSeedTests(unittest.TestCase):
             rows = [json.loads(line) for line in first.read_text().splitlines()]
             self.assertEqual([row["review_status"] for row in rows], ["unreviewed"] * 2)
             self.assertEqual([row["coverage"] for row in rows], ["visible", "replay"])
+            self.assertEqual([row["round_id"] for row in rows], ["round-1", None])
             self.assertEqual(first_report["manifest_sha256"], second_report["manifest_sha256"])
             self.assertEqual(first_report["hard_negatives"]["replay"]["status"], "seeded")
             self.assertEqual(first_report["hard_negatives"]["timeout"]["status"], "gated")

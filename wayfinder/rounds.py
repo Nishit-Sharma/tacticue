@@ -132,6 +132,10 @@ class CriticalAmbiguity:
     end_ms: int
     round_number: int | None = None
 
+    @property
+    def permits_live_ownership(self) -> bool:
+        return self.code == "missing_setup"
+
     def to_dict(self) -> dict[str, object]:
         return {
             "code": self.code,
@@ -197,6 +201,16 @@ class OfficialRound:
         )
 
     @property
+    def live_owned(self) -> bool:
+        """Whether corroborated live bounds own facts despite missing Setup footage."""
+
+        return (
+            self.live_start_ms is not None
+            and self.resolution_ms is not None
+            and all(row.permits_live_ownership for row in self.ambiguities)
+        )
+
+    @property
     def tactical_duration_ms(self) -> int:
         return sum(interval.tactical_duration_ms for interval in self.intervals)
 
@@ -258,6 +272,10 @@ class MapGameState:
     @property
     def ready_rounds(self) -> tuple[OfficialRound, ...]:
         return tuple(round_ for round_ in self.rounds if round_.ready)
+
+    @property
+    def live_owned_rounds(self) -> tuple[OfficialRound, ...]:
+        return tuple(round_ for round_ in self.rounds if round_.live_owned)
 
     def to_dict(self) -> dict[str, object]:
         return {

@@ -23,6 +23,7 @@ from wayfinder.domain import (
     StateInterval,
 )
 from wayfinder.extraction.clips import ClipSpec
+from wayfinder.extraction.broadcast_signals import extract_broadcast_intervals
 from wayfinder.extraction.contract import Frame
 from wayfinder.extraction.layouts import load_layout_registry
 from wayfinder.extraction.observations import (
@@ -35,12 +36,63 @@ from wayfinder.extraction.observations import (
     TeamRole,
     ObservationContext,
 )
-from wayfinder.extraction.vision import extract_visual_facts
+from wayfinder.extraction.vision import (
+    compress_coverage,
+    extract_visual_facts,
+    review_coverage,
+    review_timestamps,
+)
 from wayfinder.review import ReviewService
+from wayfinder.game_state import reconstruct_game_state
+from wayfinder.reviewed_manifest import index_samples, load_companion_file, round_signals
 from wayfinder.store import WayfinderStore
 
 
 class VisionWorkflowTests(unittest.TestCase):
+    def test_checked_in_partial_vod_companion_owns_three_reviewed_rounds(self):
+        source_sha256 = "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64"
+        payload = load_companion_file(
+            Path(__file__).resolve().parents[1]
+            / "data/vision/five-minute-reviewed-companion.json",
+            source_sha256,
+        )
+        samples = index_samples(payload)
+        state = reconstruct_game_state(
+            extract_broadcast_intervals(
+                [row.broadcast for row in samples], end_ms=payload["end_ms"]
+            ),
+            round_signals(payload),
+        )
+
+        self.assertEqual(
+            [(row.number, row.start_ms) for row in state.ready_rounds],
+            [(1, 0), (2, 98_000), (3, 170_500)],
+        )
+        self.assertEqual(state.completion.value, "truncated")
+
+    def test_round_review_sampling_is_bounded_and_never_compressed_away(self):
+        source_sha256 = "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64"
+        timestamps = review_timestamps(0, 312_020)
+        self.assertEqual(len(timestamps), 63)
+        self.assertEqual(timestamps[:2], (0, 5_000))
+        frame = Frame(
+            source_sha256,
+            timestamps[0],
+            0,
+            1920,
+            1080,
+            np.zeros((1080, 1920, 3), dtype=np.uint8),
+        )
+        first = review_coverage(frame, load_layout_registry())
+        second = review_coverage(
+            replace(frame, timestamp_ms=timestamps[1]), load_layout_registry()
+        )
+
+        self.assertEqual(first["lane"], "round_ownership")
+        self.assertTrue(first["review_candidate"])
+        self.assertEqual(first["coverage"], "visible")
+        self.assertEqual(len(compress_coverage((first, second))), 2)
+
     def test_missing_reviewed_lane_assets_emit_coverage_without_fabricating_facts(self):
         source_sha256 = "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64"
         provenance = {
@@ -301,7 +353,7 @@ class VisionWorkflowTests(unittest.TestCase):
                     visitor(
                         Frame(
                             source_sha256,
-                            timestamp_ms,
+                            timestamp_ms + 17,
                             index,
                             1920,
                             1080,
@@ -321,6 +373,86 @@ class VisionWorkflowTests(unittest.TestCase):
                 path, media_type = service.evidence_artifact(row.rsplit(":", 1)[-1])
                 self.assertTrue(path.is_file())
                 self.assertEqual(media_type, "image/png")
+            store.close()
+
+    def test_round_review_frame_is_content_addressed_without_a_round_or_fact(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            source.write_bytes(b"round review source")
+            source_sha256 = file_sha256(source)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+            result = VisionExtractionResult(
+                (),
+                (),
+                (
+                    {
+                        "timestamp_ms": 1_000,
+                        "end_ms": 1_001,
+                        "lane": "round_ownership",
+                        "coverage": "visible",
+                        "reason": "review only",
+                        "layout_id": "reviewed-layout",
+                        "layout_version": "1.0",
+                        "review_candidate": True,
+                    },
+                ),
+                {
+                    "source_sha256": source_sha256,
+                    "contract_version": "1.0",
+                    "contract_hash": "c" * 64,
+                    "layout_registry_hash": "d" * 64,
+                    "detector_hashes": {},
+                    "template_hashes": {},
+                    "model_hashes": {},
+                    "temporal_rule_versions": {},
+                },
+            )
+
+            def visit(_source, _plan, visitor, **_kwargs):
+                raw = memoryview(bytearray(4 * 16)).cast("B", shape=(4, 16))
+                visitor(
+                    Frame(
+                        source_sha256,
+                        1_000,
+                        0,
+                        4,
+                        4,
+                        raw,
+                        pixel_format="rgb24",
+                    )
+                )
+
+            with patch("backend.workflow.visit_selective", side_effect=visit):
+                materialized = service._materialize_vision_crops(result, source)
+            digest = materialized.coverage[0]["frame_sha256"]
+            self.assertEqual(service.evidence_artifact(digest)[1], "image/jpeg")
+
+            with store.session() as session:
+                source_row = Source(
+                    kind="local_file", locator=str(source), content_sha256=source_sha256
+                )
+                segment = Segment(source=source_row, start_ms=0, end_ms=2_000)
+                game = MapGame(
+                    series=Series(segment=segment, target_team="Fnatic", opponent="MKOI"),
+                    ordinal=1,
+                    official_map="Ascent",
+                )
+                session.add(game)
+                session.flush()
+                game_id = game.id
+            service.persist_vision_result(game_id, materialized)
+            item = ReviewService(store).review_items(map_game_id=game_id)[0]
+            self.assertEqual(item.kind, "vision_coverage")
+            self.assertIsNone(item.correction_kind)
+            self.assertEqual(
+                item.source_evidence[0]["frame_url"],
+                f"/api/workflow/evidence/{digest}",
+            )
+            with store.session() as session:
+                self.assertEqual(len(list(session.scalars(select(Detection)))), 0)
+                self.assertEqual(len(list(session.scalars(select(Observation)))), 0)
             store.close()
 
 

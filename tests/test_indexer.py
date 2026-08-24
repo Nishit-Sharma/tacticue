@@ -8,6 +8,7 @@ from wayfinder.indexer import (
     IndexSample,
     MetadataCatalog,
     SeriesMetadata,
+    SourceBinding,
     build_broadcast_index,
 )
 from wayfinder.pipeline import BroadcastIndexPipeline
@@ -71,6 +72,35 @@ def map_samples(start, teams, official_map, terminal=True):
 
 
 class BroadcastIndexerTests(unittest.TestCase):
+    def test_exact_map_binding_keeps_audience_interstitial_inside_one_map(self):
+        metadata = MetadataCatalog(
+            aliases=catalog().aliases,
+            series=catalog().series,
+            source_binding=SourceBinding(
+                "fnatic-giantx", 1, "vlr", "match-1", "game-1", "https://vlr.gg/1"
+            ),
+        )
+        rows = [
+            sample(0, "live"),
+            sample(1_000, "live"),
+            sample(2_000, "desk"),
+            sample(3_000, "desk"),
+            sample(4_000, "live"),
+            sample(5_000, "live"),
+        ]
+
+        index = build_broadcast_index(
+            rows,
+            source_key="bound-map",
+            end_ms=6_000,
+            metadata=metadata,
+            target_team="Fnatic",
+        )
+
+        self.assertEqual(len(index.map_games), 1)
+        self.assertTrue(index.map_games[0].selected_for_deep_analysis)
+        self.assertEqual((index.map_games[0].start_ms, index.map_games[0].end_ms), (0, 6_000))
+
     def test_one_map_highlights_and_unrelated_content_stay_auditable(self):
         rows = map_samples(0, ("FNC", "GX"), "Ascent")
         rows.extend(

@@ -490,6 +490,7 @@ def extract_candidate(
     *,
     source_path: Path,
     source_sha256: str,
+    readable_end_ms: int,
     candidate: Any,
     game_state: MapGameState,
     game_id: int,
@@ -512,9 +513,37 @@ def extract_candidate(
         registry = load_layout_registry(root / "data/vision/layouts.json")
     except (OSError, ValueError) as error:
         return unavailable(source_sha256, provenance_value, candidate.start_ms, f"reviewed layout or map revision is unavailable: {error}")
-    requested = timestamps(game_state)
+    requested = tuple(
+        timestamp
+        for timestamp in timestamps(game_state)
+        if timestamp <= readable_end_ms
+    )
     if not requested:
-        return unavailable(source_sha256, provenance_value, candidate.start_ms, "canonical reviewed live Round ownership is unavailable")
+        requested = tuple(
+            timestamp
+            for timestamp in review_timestamps(candidate.start_ms, candidate.end_ms)
+            if timestamp <= readable_end_ms
+        )
+        if not requested:
+            return unavailable(source_sha256, provenance_value, candidate.start_ms, "canonical reviewed live Round ownership is unavailable")
+        coverage: list[dict[str, Any]] = []
+        try:
+            visit_selective(
+                source_path,
+                DecodePlan.requested(timestamps_ms=requested),
+                lambda frame: coverage.append(review_coverage(frame, registry)),
+                source_id=source_sha256,
+            )
+            return VisionExtractionResult(
+                (), (), compress_coverage(coverage), provenance_value
+            )
+        except (ContractError, OSError, RuntimeError, ValueError) as error:
+            return unavailable(
+                source_sha256,
+                provenance_value,
+                requested[0],
+                f"Round ownership review decode failed closed: {error}",
+            )
 
     def adapter(name: str) -> Any:
         hashes = {**provenance_value["template_hashes"], **provenance_value["model_hashes"]}
@@ -722,7 +751,7 @@ def roster(competitive: Mapping[str, Any] | None, target_key: str | None) -> tup
 def timestamps(game_state: MapGameState, maximum: int = 4_000) -> tuple[int, ...]:
     windows = [
         (max(interval.start_ms, broadcast.start_ms), min(interval.end_ms, broadcast.end_ms))
-        for round_ in game_state.ready_rounds
+        for round_ in game_state.live_owned_rounds
         for interval in round_.intervals
         for broadcast in game_state.broadcast_intervals
         if interval.kind.value != "pause" and broadcast.state == BroadcastState.LIVE_OBSERVER_FEED
@@ -731,6 +760,36 @@ def timestamps(game_state: MapGameState, maximum: int = 4_000) -> tuple[int, ...
     duration = sum(end - start for start, end in windows)
     step = max(500, ((duration // maximum + 499) // 500) * 500) if duration else 500
     return tuple(sorted({value for start, end in windows for value in range(start, end, step)})[:maximum])
+
+
+def review_timestamps(start_ms: int, end_ms: int, maximum: int = 64) -> tuple[int, ...]:
+    if start_ms < 0 or end_ms <= start_ms or maximum < 1:
+        return ()
+    step = max(
+        500,
+        ((end_ms - start_ms + maximum - 1) // maximum + 499) // 500 * 500,
+    )
+    return tuple(range(start_ms, end_ms, step))[:maximum]
+
+
+def review_coverage(frame: Frame, registry: LayoutRegistry) -> dict[str, Any]:
+    match = identify_layout(frame, registry=registry, coverage=CoverageState.VISIBLE)
+    return {
+        "timestamp_ms": frame.timestamp_ms,
+        "end_ms": frame.timestamp_ms + 1,
+        "lane": "round_ownership",
+        "coverage": match.coverage.value,
+        "reason": (
+            "source-bound frame decoded for Round ownership review; no gameplay fact was created"
+            if match.layout is not None
+            else match.reason
+        ),
+        "layout_id": match.layout.layout_id if match.layout is not None else None,
+        "layout_version": (
+            match.layout.layout_version if match.layout is not None else None
+        ),
+        "review_candidate": True,
+    }
 
 
 def unavailable(source_sha256: str, provenance_value: Mapping[str, Any], timestamp_ms: int, reason: str) -> VisionExtractionResult:
@@ -808,7 +867,7 @@ def jsonable(value: Any) -> Any:
 def round_at(game_state: MapGameState, timestamp_ms: int):
     if not any(row.start_ms <= timestamp_ms < row.end_ms and row.state == BroadcastState.LIVE_OBSERVER_FEED for row in game_state.broadcast_intervals):
         return None
-    return next((round_ for round_ in game_state.ready_rounds if any(row.start_ms <= timestamp_ms < row.end_ms and row.kind.value != "pause" for row in round_.intervals)), None)
+    return next((round_ for round_ in game_state.live_owned_rounds if any(row.start_ms <= timestamp_ms < row.end_ms and row.kind.value != "pause" for row in round_.intervals)), None)
 
 
 def compress_coverage(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:
@@ -817,7 +876,12 @@ def compress_coverage(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any]
         row, lane = dict(value), str(value["lane"])
         previous = latest.get(lane)
         signature = lambda item: tuple(item.get(key) for key in ("coverage", "reason", "layout_id", "layout_version"))
-        if previous is not None and signature(row) == signature(previous):
+        if (
+            previous is not None
+            and not row.get("review_candidate")
+            and not previous.get("review_candidate")
+            and signature(row) == signature(previous)
+        ):
             previous["end_ms"] = row["end_ms"]
         else:
             compressed.append(row)

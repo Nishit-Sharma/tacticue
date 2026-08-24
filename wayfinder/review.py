@@ -413,6 +413,21 @@ def _vision_items(
             _optional_int(row.get("timestamp_ms")),
             _optional_int(row.get("end_ms")),
             False,
+            source_evidence=(
+                (
+                    {
+                        "id": f"frame:{row['frame_sha256']}",
+                        "label": "Source frame",
+                        "role": "frame",
+                        "timestamp_ms": row.get("timestamp_ms"),
+                        "frame_url": f"/api/workflow/evidence/{row['frame_sha256']}",
+                    },
+                )
+                if isinstance(row.get("frame_sha256"), str)
+                and row["frame_sha256"] in artifact_sha256
+                and is_sha256(row["frame_sha256"])
+                else ()
+            ),
             effect="Coverage remains explicit and does not create a gameplay fact.",
         )
         for index, row in enumerate(

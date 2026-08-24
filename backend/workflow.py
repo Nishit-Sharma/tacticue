@@ -40,8 +40,13 @@ from wayfinder.extraction.broadcast_signals import (
 )
 from wayfinder.extraction.clips import ClipSpec, evidence_clip, regenerate_clip
 from wayfinder.extraction.contract import ContractError
-from wayfinder.extraction.decode import DecodePlan, probe_duration_ms, visit_selective
-from wayfinder.extraction.layouts import crop_region, load_layout_registry
+from wayfinder.extraction.decode import (
+    DecodePlan,
+    probe_duration_ms,
+    probe_readable_end_ms,
+    visit_selective,
+)
+from wayfinder.extraction.layouts import crop_region, frame_pixel_array, load_layout_registry
 from wayfinder.extraction.observations import ExtractedObservation, ObservationKind
 from wayfinder.extraction.vision import (
     VisionExtractionResult,
@@ -862,6 +867,7 @@ class LocalWorkflowService:
             )
         catalog = self._metadata_catalog(manifest, target_team, source_sha256)
         duration_ms = probe_duration_ms(source_path)
+        readable_end_ms = probe_readable_end_ms(source_path, duration_ms=duration_ms)
         reviewed_samples = index_samples(manifest) if reviewed_override is not None else ()
         end_ms = int(manifest["end_ms"]) if reviewed_override is not None else duration_ms
         signals = round_signals(manifest) if reviewed_override is not None else ()
@@ -904,7 +910,7 @@ class LocalWorkflowService:
                 )
                 prepared_states[candidate.deep_queue_key] = (candidate, state)
                 key_prefix = (candidate.series_key or "unknown", candidate.ordinal or 1)
-                for round_ in state.ready_rounds:
+                for round_ in state.live_owned_rounds:
                     observation_windows[(*key_prefix, round_.number)] = tuple(
                         (
                             max(stage.start_ms, broadcast.start_ms),
@@ -1096,6 +1102,7 @@ class LocalWorkflowService:
                     contexts=contexts,
                     source_path=source_path,
                     source_sha256=source_sha256,
+                    readable_end_ms=readable_end_ms,
                     target_team=target_team,
                     meta_window_id=meta_window_id,
                 )
@@ -1179,12 +1186,14 @@ class LocalWorkflowService:
         contexts: Mapping[tuple[str, int, int], RoundContext],
         source_path: Path,
         source_sha256: str,
+        readable_end_ms: int,
         target_team: str,
         meta_window_id: str,
     ) -> tuple[AnalysisObservation, ...]:
         result = extract_vision_candidate(
             source_path=source_path,
             source_sha256=source_sha256,
+            readable_end_ms=readable_end_ms,
             candidate=candidate,
             game_state=game_state,
             game_id=game_id,
@@ -1248,8 +1257,15 @@ class LocalWorkflowService:
                         fact.layout_id,
                         fact.region,
                     )
-                )
-        if not requests:
+                    )
+        review_frames = {
+            int(row["timestamp_ms"])
+            for row in result.coverage
+            if row.get("review_candidate") is True
+            and isinstance(row.get("timestamp_ms"), int)
+            and not isinstance(row.get("timestamp_ms"), bool)
+        }
+        if not requests and not review_frames:
             return result
         if file_sha256(source_path) != result.provenance["source_sha256"]:
             raise ContractError("vision crop source content changed after extraction")
@@ -1260,14 +1276,42 @@ class LocalWorkflowService:
             ).layouts
         }
         evidence: dict[str, list[str]] = {}
+        frame_evidence: dict[int, str] = {}
+        requested_timestamps = tuple(sorted(set(requests) | review_frames))
+        matched_timestamps: set[int] = set()
 
         def store_crops(frame: Any) -> None:
             try:
                 import cv2
+                import numpy as np
             except ImportError as error:
                 raise RuntimeError("OpenCV is required to materialize review crops") from error
+            timestamp_ms = min(
+                (value for value in requested_timestamps if value not in matched_timestamps),
+                key=lambda value: abs(value - frame.timestamp_ms),
+                default=None,
+            )
+            if timestamp_ms is None or abs(timestamp_ms - frame.timestamp_ms) > 50:
+                raise ContractError("vision evidence frame timestamp exceeds one-frame drift")
+            matched_timestamps.add(timestamp_ms)
+            if timestamp_ms in review_frames:
+                pixels = np.asarray(frame_pixel_array(frame))
+                if pixels.shape != (frame.height, frame.width, 3):
+                    raise ContractError("vision review frame pixels do not match metadata")
+                if frame.pixel_format == "rgb24":
+                    pixels = cv2.cvtColor(pixels, cv2.COLOR_RGB2BGR)
+                elif frame.pixel_format != "bgr24":
+                    raise ContractError("vision review frame pixel format is unsupported")
+                encoded, buffer = cv2.imencode(
+                    ".jpg", pixels, [cv2.IMWRITE_JPEG_QUALITY, 85]
+                )
+                if not encoded:
+                    raise RuntimeError("OpenCV could not encode a vision review frame")
+                reference = self.artifacts.put_bytes(buffer.tobytes(), "image/jpeg")
+                self.store.register_artifact(reference)
+                frame_evidence[timestamp_ms] = reference.sha256
             for fact_id, prefix, layout_id, region in requests.get(
-                frame.timestamp_ms, ()
+                timestamp_ms, ()
             ):
                 layout = layouts.get(layout_id)
                 if layout is None:
@@ -1282,12 +1326,16 @@ class LocalWorkflowService:
 
         visit_selective(
             source_path,
-            DecodePlan.requested(timestamps_ms=tuple(requests)),
+            DecodePlan.requested(timestamps_ms=requested_timestamps),
             store_crops,
             source_id=result.provenance["source_sha256"],
         )
+        if matched_timestamps != set(requested_timestamps):
+            raise ContractError("vision evidence frame decode was incomplete")
         if sum(map(len, evidence.values())) != sum(map(len, requests.values())):
             raise ContractError("vision evidence crop decode was incomplete")
+        if set(frame_evidence) != review_frames:
+            raise ContractError("vision review frame decode was incomplete")
         return replace(
             result,
             facts=tuple(
@@ -1298,6 +1346,17 @@ class LocalWorkflowService:
                     ),
                 )
                 for fact in result.facts
+            ),
+            coverage=tuple(
+                {
+                    **dict(row),
+                    **(
+                        {"frame_sha256": frame_evidence[int(row["timestamp_ms"])]}
+                        if row.get("review_candidate") is True
+                        else {}
+                    ),
+                }
+                for row in result.coverage
             ),
         )
 
@@ -1628,7 +1687,7 @@ class LocalWorkflowService:
                 "Unknown",
             )
             key_prefix = (candidate.series_key or "unknown", candidate.ordinal or 1)
-            for round_ in state.ready_rounds:
+            for round_ in state.live_owned_rounds:
                 key = (*key_prefix, round_.number)
                 contexts[key] = RoundContext(
                     meta_window_id=meta_window_id,

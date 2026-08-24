@@ -204,7 +204,7 @@ def crop_region(
 ) -> Crop:
     if (frame.width, frame.height) != (layout.width, layout.height):
         raise ContractError("frame dimensions do not match the reviewed layout")
-    frame_pixels = _frame_pixel_array(frame)
+    frame_pixels = frame_pixel_array(frame)
     frame_shape = getattr(frame_pixels, "shape", ())
     if len(frame_shape) < 2 or tuple(frame_shape[:2]) != (frame.height, frame.width):
         raise ContractError("frame pixel dimensions do not match frame metadata")
@@ -222,7 +222,7 @@ def crop_region(
     return Crop(reviewed.name, (x, y, width, height), pixels, frame.pixel_format)
 
 
-def _frame_pixel_array(frame: Frame) -> Any:
+def frame_pixel_array(frame: Frame) -> Any:
     pixels = frame.pixels
     if not isinstance(pixels, memoryview):
         return pixels

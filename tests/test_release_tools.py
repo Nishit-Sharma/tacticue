@@ -562,9 +562,75 @@ class ReleaseToolTests(unittest.TestCase):
         self.assertFalse(report["capability_flags"]["full_core_vision"])
         self.assertEqual(report["status"], "gated")
 
+        candidate = real_vod_report(
+            source_sha256="a" * 64,
+            batch_status="completed",
+            stage_statuses={
+                "vision_detections": "completed",
+                "vision_observations": "completed",
+                "dossier": "completed",
+            },
+            coverage=(
+                {
+                    "timestamp_ms": 0,
+                    "lane": "round_ownership",
+                    "coverage": "visible",
+                    "layout_id": "layout-a",
+                    "review_candidate": True,
+                },
+                {
+                    "timestamp_ms": 5_000,
+                    "lane": "round_ownership",
+                    "coverage": "visible",
+                    "layout_id": "layout-a",
+                    "review_candidate": True,
+                },
+            ),
+            fact_count=0,
+            observation_count=0,
+            reviewable_item_count=0,
+            reviewed_item_count=0,
+            coverage_item_count=2,
+            vision_correction_count=0,
+            recomputation_stage_count=0,
+            dossier={"partial": True, "unknowns": ["Round review required"]},
+        )
+        self.assertEqual(candidate["steps"]["pixel_extraction"]["status"], "passed")
+        self.assertEqual(candidate["steps"]["pixel_extraction"]["decoded_frame_count"], 2)
+        self.assertEqual(candidate["steps"]["review"]["status"], "gated")
+        self.assertEqual(candidate["steps"]["correction"]["status"], "gated")
+        self.assertEqual(
+            candidate["steps"]["correction"]["reason"],
+            "no reviewable gameplay fact exists without canonical reviewed Round ownership",
+        )
+
+        candidate_with_fact = real_vod_report(
+            source_sha256="a" * 64,
+            batch_status="completed",
+            stage_statuses={
+                "vision_detections": "completed",
+                "vision_observations": "completed",
+                "dossier": "completed",
+            },
+            coverage=(),
+            fact_count=1,
+            observation_count=1,
+            reviewable_item_count=1,
+            reviewed_item_count=0,
+            coverage_item_count=0,
+            vision_correction_count=0,
+            recomputation_stage_count=0,
+            dossier={"partial": True, "unknowns": ["Fact review required"]},
+        )
+        self.assertEqual(
+            candidate_with_fact["steps"]["correction"]["reason"],
+            "no human-reviewed gameplay fact correction was supplied",
+        )
+
         failed = real_vod_report(
             source_sha256="a" * 64,
             batch_status="failed",
+            batch_errors=("production stage failed",),
             stage_statuses={},
             coverage=(),
             fact_count=0,
@@ -577,6 +643,7 @@ class ReleaseToolTests(unittest.TestCase):
             dossier={},
         )
         self.assertEqual(failed["status"], "failed")
+        self.assertEqual(failed["steps"]["ingest"]["reason"], "production stage failed")
 
     def test_failed_measurements_are_not_downgraded_to_external_gates(self):
         gated = {"coreml_primary": {"status": "gated"}}

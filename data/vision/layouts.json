@@ -3,7 +3,7 @@
   "layouts": [
     {
       "layout_id": "vct-emea-2025-stage2-mapfeed-1080p",
-      "layout_version": "1.0",
+      "layout_version": "1.1",
       "package_id": "vct-emea-2025-stage2",
       "width": 1920,
       "height": 1080,
@@ -14,7 +14,7 @@
         "minimap": [0.0, 0.035, 0.225, 0.355],
         "scoreboard": [0.337, 0.0, 0.326, 0.115],
         "objective": [0.445, 0.0, 0.11, 0.14],
-        "killfeed": [0.7, 0.075, 0.295, 0.325],
+        "killfeed": [0.7, 0.09, 0.295, 0.2],
         "selected_player_hud": [0.24, 0.69, 0.57, 0.31],
         "replay_marker": [0.4, 0.0, 0.2, 0.18],
         "side_rail_left": [0.008, 0.505, 0.18, 0.49],

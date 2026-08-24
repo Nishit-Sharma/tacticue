@@ -215,6 +215,48 @@ def probe_duration_ms(source: str | Path) -> int:
     return duration_ms
 
 
+def probe_readable_end_ms(source: str | Path, *, duration_ms: int) -> int:
+    """Return the final decoded video-frame timestamp, not the container duration."""
+
+    ffprobe = shutil.which("ffprobe")
+    if not ffprobe:
+        raise ContractError("ffprobe is required to inspect the readable video tail")
+    start_seconds = max(0, duration_ms - 2_000) / 1_000
+    result = subprocess.run(
+        (
+            ffprobe,
+            "-v",
+            "error",
+            "-select_streams",
+            "v:0",
+            "-read_intervals",
+            f"{start_seconds:.3f}%",
+            "-show_entries",
+            "frame=best_effort_timestamp_time",
+            "-of",
+            "json",
+            str(source),
+        ),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    try:
+        frames = json.loads(result.stdout)["frames"]
+        end_ms = round(
+            max(float(frame["best_effort_timestamp_time"]) for frame in frames) * 1_000
+        )
+    except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+        raise ContractError(
+            result.stderr.strip() or "ffprobe returned no readable video-tail frame"
+        ) from error
+    if result.returncode or end_ms < 0:
+        raise ContractError(
+            result.stderr.strip() or "ffprobe returned an invalid readable video tail"
+        )
+    return end_ms
+
+
 def _visit_opencv(
     source: str | Path,
     plan: DecodePlan,

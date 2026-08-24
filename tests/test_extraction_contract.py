@@ -24,7 +24,7 @@ from wayfinder.extraction import (
     decode_selective,
 )
 from wayfinder.extraction.automatic_broadcast import AutomaticCandidateStream
-from wayfinder.extraction.decode import visit_selective
+from wayfinder.extraction.decode import probe_readable_end_ms, visit_selective
 from wayfinder.indexer import MetadataCatalog, SeriesMetadata
 
 
@@ -76,6 +76,19 @@ class ArrayCapture(FakeCapture):
         return True, np.full((self.height, self.width, 3), self.position % 255, dtype=np.uint8)
 
 
+class ProbeResult:
+    returncode = 0
+    stderr = ""
+    stdout = json.dumps(
+        {
+            "frames": [
+                {"best_effort_timestamp_time": "311.946"},
+                {"best_effort_timestamp_time": "311.979"},
+            ]
+        }
+    )
+
+
 def manifest_payload(checkpoint_hash, *, labels=("target_player", "opponent_utility"), status="reviewed"):
     return {
         "contract_version": "1.0",
@@ -98,6 +111,14 @@ def manifest_payload(checkpoint_hash, *, labels=("target_player", "opponent_util
 
 
 class ExtractionContractTests(unittest.TestCase):
+    @mock.patch("wayfinder.extraction.decode.shutil.which", return_value="/usr/bin/ffprobe")
+    @mock.patch("wayfinder.extraction.decode.subprocess.run", return_value=ProbeResult())
+    def test_readable_tail_uses_decoded_frame_not_container_duration(self, run, _which):
+        self.assertEqual(
+            probe_readable_end_ms("source.mp4", duration_ms=312_020), 311_979
+        )
+        self.assertIn("310.020%", run.call_args.args[0])
+
     def test_videotoolbox_backend_error_after_delivery_does_not_repeat_frames(self):
         frame = Frame("generated", 0, 0, 1, 1, np.zeros((1, 1, 3), dtype=np.uint8))
         seen = []

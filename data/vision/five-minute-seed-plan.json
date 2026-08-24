@@ -25,6 +25,7 @@
       "timestamp_ms": 30000,
       "coverage": "visible",
       "reason": "live_candidate",
+      "round_id": "round-1",
       "regions": ["side_rail", "killfeed", "objective"]
     },
     {
@@ -43,12 +44,13 @@
       "timestamp_ms": 120000,
       "coverage": "visible",
       "reason": "live_candidate",
+      "round_id": "round-2",
       "regions": ["side_rail", "killfeed", "objective"]
     },
     {
       "timestamp_ms": 150000,
       "coverage": "hidden",
-      "reason": "hidden_hud_desk",
+      "reason": "hidden_hud_audience",
       "regions": ["side_rail", "killfeed", "objective"]
     },
     {
@@ -67,12 +69,14 @@
       "timestamp_ms": 220000,
       "coverage": "visible",
       "reason": "live_candidate",
+      "round_id": "round-3",
       "regions": ["side_rail", "killfeed", "objective"]
     },
     {
       "timestamp_ms": 300000,
       "coverage": "visible",
       "reason": "live_candidate",
+      "round_id": "round-3",
       "regions": ["side_rail", "killfeed", "objective"]
     }
   ]

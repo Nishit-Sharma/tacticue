@@ -195,6 +195,31 @@ class ReviewedGameStateTests(unittest.TestCase):
         self.assertIn(TruncationReason.EARLY_EOF, result.truncation_reasons)
         self.assertLess(result.end_ms, 60_000)
 
+    def test_reviewed_live_bounds_own_facts_when_setup_was_not_broadcast(self):
+        result = reconstruct_game_state(
+            [interval(0, 10_000, "live_observer_feed")],
+            [
+                RoundSignal(
+                    2_000,
+                    RoundSignalKind.LIVE_START,
+                    "reviewed-analyst",
+                    1,
+                    reviewed=True,
+                ),
+                RoundSignal(
+                    8_000,
+                    RoundSignalKind.ROUND_OUTCOME,
+                    "reviewed-analyst",
+                    1,
+                    reviewed=True,
+                ),
+            ],
+        )
+
+        self.assertEqual(result.ready_rounds, ())
+        self.assertEqual([row.number for row in result.live_owned_rounds], [1])
+        self.assertEqual(result.rounds[0].ambiguities[0].code, "missing_setup")
+
 
 if __name__ == "__main__":
     unittest.main()

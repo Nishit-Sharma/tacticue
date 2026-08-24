@@ -26,8 +26,16 @@ registered five-minute source. `tools/vision.py seed` selectively decodes only
 those timestamps and writes unreviewed JSONL plus crop-hash evidence; with
 `--crop-cache` it also writes the matching content-addressed PNG bytes to an
 external directory. It does not turn the plan or its outputs into Ground Truth.
+Live samples may carry candidate `round_id` values without becoming reviewed.
 Missing timeout and compression hard negatives remain explicit gates until
 another reviewed broadcast supplies them.
+
+`five-minute-reviewed-companion.json` binds the human-reviewed Setup, live-start,
+outcome, replay, and interstitial decisions to that exact source. When earlier
+Setup footage is unavailable or replay-obscured, the first visible live-observer
+millisecond is the reviewed Setup boundary. The companion intentionally ends
+after the source's third and final visible Round; it does not invent the rest of
+a Map Game.
 
 `tools/vision.py evaluate` scores only reviewed annotation rows. Its report keeps
 HUD coverage separate from fact correctness and records capability, critical

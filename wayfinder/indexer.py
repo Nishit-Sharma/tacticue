@@ -379,7 +379,10 @@ def build_broadcast_index(
             candidate_samples.extend(rows)
             if interval.state == BroadcastState.MAP_END:
                 finalize(interval.end_ms, True)
-            elif interval.state == BroadcastState.DESK_INTERMISSION:
+            elif (
+                interval.state == BroadcastState.DESK_INTERMISSION
+                and metadata.source_binding is None
+            ):
                 finalize(interval.start_ms, False)
         elif interval.state == BroadcastState.DESK_INTERMISSION:
             pending_start = None

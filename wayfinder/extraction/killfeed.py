@@ -18,7 +18,7 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.0"
+KILLFEED_RULE_VERSION = "killfeed-row@1.2"
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
 _NAME_OCR = "--psm 7 --oem 3"
@@ -100,7 +100,7 @@ class KillfeedReader:
         icons: Callable[[Any], KillfeedIconRead | None] | None = None,
         row_count: int = 6,
         min_presence: float = 0.2,
-        min_ocr_confidence: float = 0.75,
+        min_ocr_confidence: float = 0.40,
         match_threshold: float = 0.82,
         match_margin: float = 0.08,
     ):
@@ -189,8 +189,13 @@ class KillfeedReader:
             if presence < self.min_presence:
                 return None
             width = pixels.shape[1]
-            killer_read = self._ocr(pixels[:, : max(1, int(width * 0.4))], "killer")
-            victim_read = self._ocr(pixels[:, min(width - 1, int(width * 0.6)) :], "victim")
+            killer_read = self._ocr(
+                pixels[:, int(width * 0.18) : max(1, int(width * 0.58))], "killer"
+            )
+            victim_read = self._ocr(
+                pixels[:, min(width - 1, int(width * 0.67)) : int(width * 0.98)],
+                "victim",
+            )
             if not _valid_ocr(killer_read) or not _valid_ocr(victim_read):
                 return None
             icon = self._icons(pixels[:, int(width * 0.35) : max(1, int(width * 0.65))])
@@ -269,7 +274,10 @@ class _ActiveRow:
 class KillfeedTracker:
     """Turn persistent live rows into one first-seen/last-visible kill fact."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_gap_ms: int = 4_000) -> None:
+        if max_gap_ms < 0:
+            raise ContractError("killfeed gap tolerance must be non-negative")
+        self.max_gap_ms = max_gap_ms
         self._context: tuple[str, str, str | None, str | None] | None = None
         self._active: dict[tuple[object, ...], _ActiveRow] = {}
         self._blocked: set[tuple[object, ...]] = set()
@@ -304,7 +312,11 @@ class KillfeedTracker:
             self._blocked, self._prime = set(keys), False
         else:
             self._blocked.intersection_update(keys)
-        emitted.extend(self._finalize(key) for key in tuple(self._active) if key not in keys)
+        emitted.extend(
+            self._finalize(key)
+            for key, active in tuple(self._active.items())
+            if key not in keys and sample.timestamp_ms - active.last_ms > self.max_gap_ms
+        )
         for row in sample.rows:
             if row.key in self._blocked:
                 continue
@@ -354,7 +366,7 @@ class KillfeedTracker:
             active.first_ms,
             ObservationKind.KILL,
             value,
-            DetectorVersion("killfeed-roi", "1.0"),
+            DetectorVersion("killfeed-roi", "1.1"),
             active.confidence,
             "killfeed",
             evidence=tuple(dict.fromkeys(active.evidence)),
@@ -513,10 +525,19 @@ def _pixel_hash(pixels: Any) -> str:
 
 
 def _structural_presence(pixels: Any) -> float:
-    # ponytail: cheap contrast gate; replace with a reviewed row template if metrics miss.
+    # VCT kill rows contain both team-color panels; checking both channel orders keeps
+    # OpenCV BGR and VideoToolbox RGB frames on the same cheap gate.
     try:
-        return min(1.0, float(pixels.std()) / 64.0)
-    except (AttributeError, TypeError, ValueError):
+        import cv2
+
+        scores = []
+        for conversion in (cv2.COLOR_BGR2HSV, cv2.COLOR_RGB2HSV):
+            hue, saturation, value = cv2.split(cv2.cvtColor(pixels, conversion))
+            red = (((hue < 15) | (hue > 165)) & (saturation > 50) & (value > 75)).mean()
+            teal = ((hue > 65) & (hue < 110) & (saturation > 25) & (value > 75)).mean()
+            scores.append(min(float(red), float(teal)))
+        return min(1.0, max(scores) * 5.0)
+    except (AttributeError, ImportError, TypeError, ValueError):
         return 0.0
 
 
@@ -532,10 +553,10 @@ def _tesseract_ocr(pixels: Any, _field: str) -> OCRRead:
         values = []
         for text, confidence in zip(result.get("text", ()), result.get("conf", ())):
             text, confidence = str(text).strip(), float(confidence)
-            if text and confidence >= 0:
-                values.append((text, confidence / 100))
-        return OCRRead(" ".join(text for text, _ in values), min(
-            (confidence for _, confidence in values), default=0.0
-        ))
+            token = _TOKEN.sub("", text)
+            if token and confidence >= 0:
+                values.append((text, confidence / 100, len(token)))
+        text, confidence, _ = max(values, key=lambda row: (row[2], row[1]), default=("", 0.0, 0))
+        return OCRRead(text, confidence)
     except _ADAPTER_ERRORS:
         return OCRRead("", 0.0)

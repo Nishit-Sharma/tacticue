@@ -1,0 +1,290 @@
+{
+  "contract_version": "1.0",
+  "review_status": "reviewed",
+  "reviewer": "Nishit-Sharma",
+  "reviewed_at": "2026-08-24T02:45:40-04:00",
+  "source_sha256": "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64",
+  "end_ms": 312020,
+  "target_team": "Fnatic",
+  "metadata": {
+    "aliases": {},
+    "series": []
+  },
+  "index_samples": [
+    {
+      "timestamp_ms": 0,
+      "official_map": "Ascent",
+      "identity_confidence": 0.99,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@0"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:setup-scoreboard"]}
+    },
+    {
+      "timestamp_ms": 5000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@5000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:setup-scoreboard"]}
+    },
+    {
+      "timestamp_ms": 63000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@63000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-1-outcome"]}
+    },
+    {
+      "timestamp_ms": 64000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@64000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-1-resolution"]}
+    },
+    {
+      "timestamp_ms": 65000,
+      "confidence": 1.0,
+      "observer_feed": false,
+      "replay_bug": true,
+      "evidence": ["candidate:source-frame@65000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-1-replay"]}
+    },
+    {
+      "timestamp_ms": 90000,
+      "confidence": 1.0,
+      "observer_feed": false,
+      "replay_bug": true,
+      "evidence": ["candidate:source-frame@90000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-1-replay"]}
+    },
+    {
+      "timestamp_ms": 97000,
+      "confidence": 1.0,
+      "observer_feed": false,
+      "replay_bug": true,
+      "evidence": ["candidate:source-frame@97000"],
+      "hud": {"overlay_present": false, "confidence": 1.0, "evidence": ["candidate:replay-transition"]}
+    },
+    {
+      "timestamp_ms": 98000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@98000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-2-setup-visible"]}
+    },
+    {
+      "timestamp_ms": 100500,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@100500"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-2-live-start"]}
+    },
+    {
+      "timestamp_ms": 141000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@141000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-2-outcome"]}
+    },
+    {
+      "timestamp_ms": 145000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@145000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-2-resolution"]}
+    },
+    {
+      "timestamp_ms": 150000,
+      "confidence": 1.0,
+      "observer_feed": false,
+      "replay_bug": false,
+      "desk_layout": true,
+      "evidence": ["candidate:source-frame@150000", "candidate:audience-interstitial"],
+      "hud": {"overlay_present": false, "confidence": 1.0, "evidence": ["candidate:hud-hidden"]}
+    },
+    {
+      "timestamp_ms": 151000,
+      "confidence": 1.0,
+      "observer_feed": false,
+      "replay_bug": false,
+      "desk_layout": true,
+      "evidence": ["candidate:source-frame@151000", "candidate:audience-interstitial"],
+      "hud": {"overlay_present": false, "confidence": 1.0, "evidence": ["candidate:hud-hidden"]}
+    },
+    {
+      "timestamp_ms": 160000,
+      "confidence": 1.0,
+      "observer_feed": false,
+      "replay_bug": true,
+      "evidence": ["candidate:source-frame@160000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-2-replay"]}
+    },
+    {
+      "timestamp_ms": 170000,
+      "confidence": 1.0,
+      "observer_feed": false,
+      "replay_bug": false,
+      "wipe_transition": true,
+      "evidence": ["candidate:source-frame@170000", "candidate:replay-overlay-transition"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-3-scoreboard-under-wipe"]}
+    },
+    {
+      "timestamp_ms": 170500,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@170500"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-3-setup-visible"]}
+    },
+    {
+      "timestamp_ms": 171000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@171000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-3-setup-visible"]}
+    },
+    {
+      "timestamp_ms": 178500,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@178500"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-3-live-start"]}
+    },
+    {
+      "timestamp_ms": 304000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@304000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-3-outcome"]}
+    },
+    {
+      "timestamp_ms": 311000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["candidate:source-frame@311000"],
+      "hud": {"overlay_present": true, "confidence": 1.0, "evidence": ["candidate:round-3-resolution"]}
+    }
+  ],
+  "round_signals": [
+    {
+      "timestamp_ms": 0,
+      "kind": "setup",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 1,
+      "score": [0, 0],
+      "side": "attack",
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["human-certified:first-visible-live@0"]
+    },
+    {
+      "timestamp_ms": 7500,
+      "kind": "live_start",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 1,
+      "score": [0, 0],
+      "side": "attack",
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["candidate:source-frame@7500"]
+    },
+    {
+      "timestamp_ms": 63000,
+      "kind": "round_outcome",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 1,
+      "score": [0, 1],
+      "side": "attack",
+      "winner": "Fnatic",
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["candidate:score-change@63000"]
+    },
+    {
+      "timestamp_ms": 98000,
+      "kind": "setup",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 2,
+      "score": [0, 1],
+      "side": "attack",
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["human-certified:first-visible-live@98000"]
+    },
+    {
+      "timestamp_ms": 100500,
+      "kind": "live_start",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 2,
+      "score": [0, 1],
+      "side": "attack",
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["candidate:source-frame@100500"]
+    },
+    {
+      "timestamp_ms": 141000,
+      "kind": "round_outcome",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 2,
+      "score": [0, 2],
+      "side": "attack",
+      "winner": "Fnatic",
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["candidate:score-change@141000"]
+    },
+    {
+      "timestamp_ms": 170500,
+      "kind": "setup",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 3,
+      "score": [0, 2],
+      "side": "attack",
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["human-certified:first-visible-live@170500"]
+    },
+    {
+      "timestamp_ms": 178500,
+      "kind": "live_start",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 3,
+      "score": [0, 2],
+      "side": "attack",
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["candidate:source-frame@178500"]
+    },
+    {
+      "timestamp_ms": 304000,
+      "kind": "round_outcome",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 3,
+      "score": [0, 3],
+      "side": "attack",
+      "winner": "Fnatic",
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["candidate:score-change@304000"]
+    }
+  ],
+  "observations": [],
+  "unknowns": [
+    "Human review defines Setup at the first visible live-observer millisecond when earlier Setup footage is unavailable or obscured by replay.",
+    "The source ends after Round 3 and is intentionally a partial or truncated Map Game.",
+    "Ability labels, objective templates, quality gates, and held-out promotion evidence are not supplied by this companion."
+  ]
+}
