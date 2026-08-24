@@ -8,7 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
-from ..artifacts import file_sha256, is_sha256
+from ..artifacts import file_sha256, is_sha256, resolve_hashed_cache_file
 from ..rounds import MapGameState
 from ..vision_release import (
     load_promoted_ability_release,
@@ -136,8 +136,11 @@ def load_production_vision_adapters(
         digest = raw["sha256"]
         if not is_sha256(digest):
             raise ValueError("vision runtime asset hash is invalid")
-        path = _bound_runtime_path(
-            cache, raw.get("relative_path"), digest, f"asset {raw['name']}"
+        path = resolve_hashed_cache_file(
+            cache,
+            raw.get("relative_path"),
+            digest,
+            label=f"vision runtime asset {raw['name']}",
         )
         if kind == "ability_rules":
             if set(raw) != {"kind", "name", "relative_path", "sha256", "review_status"}:
@@ -190,25 +193,12 @@ def load_production_vision_adapters(
     return adapters
 
 
-def _bound_runtime_path(
-    cache: Path, relative: object, digest: object, label: str
-) -> Path:
-    if not isinstance(relative, str) or not relative.strip() or not is_sha256(digest):
-        raise ValueError(f"vision runtime {label} path/hash is invalid")
-    path = (cache / relative).resolve()
-    if cache not in path.parents or not path.is_file():
-        raise ValueError(f"vision runtime {label} is unavailable")
-    if file_sha256(path) != digest:
-        raise ValueError(f"vision runtime {label} hash does not match")
-    return path
-
-
 def _validate_objective_template_review(cache, asset, *, state, threshold) -> str:
-    review_path = _bound_runtime_path(
+    review_path = resolve_hashed_cache_file(
         cache,
         asset.get("review_record_path"),
         asset.get("review_record_sha256"),
-        "objective-template review record",
+        label="vision runtime objective-template review record",
     )
     try:
         review = json.loads(review_path.read_text(encoding="utf-8"))
@@ -261,20 +251,23 @@ def _validate_objective_template_review(cache, asset, *, state, threshold) -> st
         or calibration.get("terminal") != asset["terminal"]
     ):
         raise ValueError("objective-template review provenance is invalid")
-    source_path = _bound_runtime_path(
+    source_path = resolve_hashed_cache_file(
         cache,
         review["source_vod_path"],
         review["source_vod_sha256"],
-        "objective-template source Broadcast VOD",
+        label="vision runtime objective-template source Broadcast VOD",
     )
-    _bound_runtime_path(
-        cache, review["crop_path"], review["crop_sha256"], "objective-template crop"
+    resolve_hashed_cache_file(
+        cache,
+        review["crop_path"],
+        review["crop_sha256"],
+        label="vision runtime objective-template crop",
     )
-    layout_path = _bound_runtime_path(
+    layout_path = resolve_hashed_cache_file(
         cache,
         review["layout_registry_path"],
         review["layout_registry_sha256"],
-        "objective-template layout registry",
+        label="vision runtime objective-template layout registry",
     )
     registry = load_layout_registry(layout_path)
     layouts = tuple(
