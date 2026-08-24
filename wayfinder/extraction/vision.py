@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from dataclasses import asdict, dataclass
 from enum import Enum
 from pathlib import Path
@@ -100,6 +101,7 @@ def load_production_vision_adapters(
         or not isinstance(manifest.get("assets"), list)
     ):
         raise ValueError("vision runtime manifest must be explicitly reviewed")
+    adapters["template_hashes"]["runtime_manifest"] = manifest_sha256
     objective_templates: dict[str, list[tuple[Any, SpikeState, float, bool | None]]] = {}
     for raw in manifest["assets"]:
         if not isinstance(raw, Mapping) or not {
@@ -128,6 +130,7 @@ def load_production_vision_adapters(
             if "ability_rules" in adapters:
                 raise ValueError("vision runtime manifest contains duplicate ability rules")
             adapters["ability_rules"] = _load_ability_rules(path)
+            adapters["template_hashes"]["ability_rules"] = digest
         elif kind == "objective_template":
             if set(raw) != {
                 "kind", "name", "relative_path", "sha256", "review_status",
@@ -157,7 +160,8 @@ def load_production_vision_adapters(
         elif kind == "ability_classifier":
             if set(raw) != {
                 "kind", "name", "relative_path", "sha256", "review_status",
-                "package_id", "input_shape", "classes", "min_confidence",
+                "package_id", "input_shape", "input_mean", "input_std", "classes",
+                "min_confidence",
             }:
                 raise ValueError("ability-classifier runtime asset fields are invalid")
             if "ability_classifier" in adapters:
@@ -250,6 +254,8 @@ class _ReviewedTorchAbilityClassifier:
             import torch
 
             shape = asset["input_shape"]
+            mean = asset["input_mean"]
+            std = asset["input_std"]
             classes = asset["classes"]
             min_confidence = asset["min_confidence"]
             if (
@@ -260,6 +266,18 @@ class _ReviewedTorchAbilityClassifier:
                 or shape[0] != 1
                 or shape[1] != 3
                 or any(isinstance(item, bool) or not isinstance(item, int) or item < 1 for item in shape)
+                or any(
+                    not isinstance(values, list)
+                    or len(values) != 3
+                    or any(
+                        isinstance(item, bool)
+                        or not isinstance(item, (int, float))
+                        or not math.isfinite(item)
+                        or (values is std and item <= 0)
+                        for item in values
+                    )
+                    for values in (mean, std)
+                )
                 or not isinstance(classes, list)
                 or len(classes) < 2
                 or isinstance(min_confidence, bool)
@@ -270,34 +288,64 @@ class _ReviewedTorchAbilityClassifier:
             checked = []
             for row in classes:
                 if not isinstance(row, Mapping) or set(row) != {
-                    "agent", "ability", "state", "available", "charges", "life_state"
+                    "agent", "life_state", "abilities"
                 }:
                     raise TypeError("invalid class metadata")
-                LifeState(row["life_state"])
+                life = LifeState(row["life_state"])
+                abilities = row["abilities"]
                 if (
                     not isinstance(row["agent"], str)
                     or not row["agent"].strip()
-                    or not isinstance(row["ability"], str)
-                    or not row["ability"].strip()
-                    or (row["state"] is not None and (not isinstance(row["state"], str) or not row["state"].strip()))
-                    or (row["available"] is not None and not isinstance(row["available"], bool))
-                    or (
-                        row["charges"] is not None
-                        and (
-                            isinstance(row["charges"], bool)
-                            or not isinstance(row["charges"], int)
-                            or row["charges"] < 0
-                        )
-                    )
-                    or all(row[name] is None for name in ("state", "available", "charges"))
+                    or not isinstance(abilities, list)
+                    or (life == LifeState.ALIVE) != bool(abilities)
                 ):
                     raise TypeError("invalid class semantics")
-                checked.append(dict(row))
+                checked_abilities = []
+                for ability in abilities:
+                    if not isinstance(ability, Mapping) or set(ability) != {
+                        "ability", "state", "available", "charges"
+                    }:
+                        raise TypeError("invalid ability class semantics")
+                    if (
+                        not isinstance(ability["ability"], str)
+                        or not ability["ability"].strip()
+                        or (
+                            ability["state"] is not None
+                            and (
+                                not isinstance(ability["state"], str)
+                                or not ability["state"].strip()
+                            )
+                        )
+                        or (
+                            ability["available"] is not None
+                            and not isinstance(ability["available"], bool)
+                        )
+                        or (
+                            ability["charges"] is not None
+                            and (
+                                isinstance(ability["charges"], bool)
+                                or not isinstance(ability["charges"], int)
+                                or ability["charges"] < 0
+                            )
+                        )
+                        or all(
+                            ability[name] is None
+                            for name in ("state", "available", "charges")
+                        )
+                    ):
+                        raise TypeError("invalid ability class semantics")
+                    checked_abilities.append(dict(ability))
+                names = [ability["ability"].casefold() for ability in checked_abilities]
+                if len(names) != len(set(names)):
+                    raise TypeError("ability class names must be unique")
+                checked.append({**dict(row), "abilities": checked_abilities})
             self.model = torch.jit.load(str(checkpoint), map_location="cpu")
             self.model.eval()
             self.shape = tuple(shape)
             self.classes = tuple(checked)
             self.min_confidence = float(min_confidence)
+            self.mean = torch.tensor(mean, dtype=torch.float32).reshape(1, 3, 1, 1)
+            self.std = torch.tensor(std, dtype=torch.float32).reshape(1, 3, 1, 1)
             self.torch = torch
         except (ImportError, OSError, RuntimeError, TypeError, ValueError) as error:
             raise ValueError("reviewed ability classifier is unavailable or invalid") from error
@@ -309,6 +357,7 @@ class _ReviewedTorchAbilityClassifier:
         height, width = self.shape[2:]
         pixels = cv2.cvtColor(cv2.resize(crop.pixels, (width, height)), cv2.COLOR_BGR2RGB)
         tensor = self.torch.from_numpy(np.asarray(pixels).transpose(2, 0, 1).copy()).float().div(255).unsqueeze(0)
+        tensor = (tensor - self.mean) / self.std
         with self.torch.no_grad():
             output = self.model(tensor)
             if len(output.shape) != 2 or tuple(output.shape) != (1, len(self.classes)):
@@ -321,19 +370,20 @@ class _ReviewedTorchAbilityClassifier:
         if not binding.agent or row["agent"].casefold() != binding.agent.casefold():
             return None
         life = LifeState(row["life_state"])
-        abilities = () if life != LifeState.ALIVE else (
+        abilities = tuple(
             AbilityReading(
                 AbilityState(
                     binding.team_role,
                     binding.player,
                     binding.agent,
-                    row["ability"],
-                    state=row["state"],
-                    available=row["available"],
-                    charges=row["charges"],
+                    ability["ability"],
+                    state=ability["state"],
+                    available=ability["available"],
+                    charges=ability["charges"],
                 ),
                 float(confidence.item()),
-            ),
+            )
+            for ability in row["abilities"]
         )
         return AbilitySlotReading(binding.player, binding.agent, life, abilities)
 

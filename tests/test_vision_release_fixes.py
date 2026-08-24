@@ -15,11 +15,13 @@ from wayfinder.extraction.observations import (
     AbilityState,
     DetectedFact,
     DetectorVersion,
+    IdentityBinding,
     ObservationKind,
     TeamRole,
 )
 from wayfinder.extraction.vision import load_production_vision_adapters
 from wayfinder.extraction.vision import VisionExtractionResult
+from wayfinder.extraction.layouts import Crop
 from wayfinder.domain import MapGame
 from sqlalchemy import select
 from wayfinder.store import WayfinderStore
@@ -56,6 +58,22 @@ class ProductionVisionConstructionTests(unittest.TestCase):
             template_bytes = encoded.tobytes()
             template_digest = sha256(template_bytes).hexdigest()
             (cache / f"{template_digest}.png").write_bytes(template_bytes)
+            import torch
+
+            class FixedAbilityClassifier(torch.nn.Module):
+                def __init__(self):
+                    super().__init__()
+                    self.register_buffer("scores", torch.tensor([[10.0, 0.0]]))
+
+                def forward(self, value):
+                    return self.scores + value.sum() * 0
+
+            classifier_path = cache / "ability.torchscript"
+            traced = torch.jit.trace(
+                FixedAbilityClassifier().eval(), torch.zeros((1, 3, 2, 2))
+            )
+            torch.jit.save(traced, classifier_path)
+            classifier_digest = sha256(classifier_path.read_bytes()).hexdigest()
             manifest = {
                 "schema_version": "1.0",
                 "review_status": "reviewed",
@@ -78,6 +96,43 @@ class ProductionVisionConstructionTests(unittest.TestCase):
                         "threshold": 0.99,
                         "terminal": False,
                     },
+                    {
+                        "kind": "ability_classifier",
+                        "name": "side-rail-state",
+                        "relative_path": classifier_path.name,
+                        "sha256": classifier_digest,
+                        "review_status": "reviewed",
+                        "package_id": "vct-emea-2025-stage2",
+                        "input_shape": [1, 3, 2, 2],
+                        "input_mean": [0.485, 0.456, 0.406],
+                        "input_std": [0.229, 0.224, 0.225],
+                        "min_confidence": 0.9,
+                        "classes": [
+                            {
+                                "agent": "Sova",
+                                "life_state": "alive",
+                                "abilities": [
+                                    {
+                                        "ability": "Recon Bolt",
+                                        "state": None,
+                                        "available": True,
+                                        "charges": 1,
+                                    },
+                                    {
+                                        "ability": "Shock Bolt",
+                                        "state": None,
+                                        "available": True,
+                                        "charges": 2,
+                                    },
+                                ],
+                            },
+                            {
+                                "agent": "Sova",
+                                "life_state": "dead",
+                                "abilities": [],
+                            },
+                        ],
+                    },
                 ],
             }
             manifest_path = root / "runtime.json"
@@ -93,8 +148,25 @@ class ProductionVisionConstructionTests(unittest.TestCase):
             self.assertIn("killfeed_reader", adapters)
             self.assertEqual(adapters["ability_rules"].rule_version, "reviewed-test@1")
             self.assertIn("killfeed_reader", adapters["template_hashes"])
+            self.assertEqual(
+                adapters["template_hashes"]["runtime_manifest"], manifest_digest
+            )
+            self.assertEqual(adapters["template_hashes"]["ability_rules"], rules_digest)
             self.assertIn("objective_reader", adapters)
             self.assertIn("objective_reader", adapters["template_hashes"])
+            self.assertEqual(
+                adapters["model_hashes"]["ability_classifier"], classifier_digest
+            )
+            reading = adapters["ability_classifier"](
+                Crop("side_rail:0", (0, 0, 2, 2), np.zeros((2, 2, 3), dtype=np.uint8)),
+                IdentityBinding(
+                    TeamRole.TARGET, "fnatic:boaster", 0, "Boaster", "Sova"
+                ),
+            )
+            self.assertEqual(
+                [row.value.ability for row in reading.abilities],
+                ["Recon Bolt", "Shock Bolt"],
+            )
 
             store = WayfinderStore(root / "wayfinder.sqlite3")
             try:
@@ -201,7 +273,27 @@ class FixedROITrainingTests(unittest.TestCase):
                 encoding="utf-8",
             )
             baseline_path = root / "baseline.json"
-            baseline_path.write_text("{}", encoding="utf-8")
+            baseline_path.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "status": "failed",
+                        "baseline": baseline.baseline,
+                        "split": "validation",
+                        "truth_count": 2,
+                        "prediction_count": 2,
+                        "sampling_interval_ms": 1_000,
+                        "coverage": {},
+                        "capabilities": baseline.capabilities,
+                        "capability_flags": {},
+                        "critical_errors": {},
+                        "timing": {},
+                        "review_burden": {},
+                        "parity": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
 
             seen = {}
 
@@ -212,8 +304,6 @@ class FixedROITrainingTests(unittest.TestCase):
                 return b"safe-torchscript-fixture", {"validation_accuracy": 1.0}
 
             result = train_fixed_roi(
-                rows,
-                baseline,
                 capability="ability_state",
                 annotations_path=annotations,
                 baseline_path=baseline_path,
@@ -234,6 +324,8 @@ class FixedROITrainingTests(unittest.TestCase):
             self.assertEqual(sha256(checkpoint.read_bytes()).hexdigest(), card["checkpoint_sha256"])
             self.assertEqual(card["review_status"], "unreviewed")
             self.assertEqual(card["seed"], 17)
+            self.assertIsNone(card["pretrained_weights"])
+            self.assertEqual(card["input"]["mean"], [0.485, 0.456, 0.406])
 
     def test_training_rejects_missing_or_mismatched_crop_content(self):
         # The full eligibility test above covers reviewed/split/baseline gates; this
@@ -242,8 +334,6 @@ class FixedROITrainingTests(unittest.TestCase):
             root = Path(directory)
             with self.assertRaisesRegex(ValueError, "crop cache"):
                 train_fixed_roi(
-                    (),
-                    SimpleNamespace(capabilities={}, baseline={}),
                     capability="ability_state",
                     annotations_path=root / "missing.jsonl",
                     baseline_path=root / "missing.json",

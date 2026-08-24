@@ -138,11 +138,7 @@ def main() -> int:
             _emit(report.to_dict(), args.output)
             return 0 if report.status == "passed" else 1
         if args.command == "train":
-            rows = load_annotations(args.annotations)
-            report = _load_report(args.baseline_report)
             trained = train_fixed_roi(
-                rows,
-                report,
                 capability=args.capability,
                 annotations_path=args.annotations,
                 baseline_path=args.baseline_report,
@@ -1086,8 +1082,6 @@ def training_eligibility(rows, baseline, *, capability):
 
 
 def train_fixed_roi(
-    rows,
-    baseline,
     *,
     capability: str,
     annotations_path: Path,
@@ -1123,6 +1117,8 @@ def train_fixed_roi(
         or learning_rate <= 0
     ):
         raise ValueError("training seed and schedule are invalid")
+    rows = load_annotations(annotations_path)
+    baseline = _load_report(baseline_path)
     decision = training_eligibility(rows, baseline, capability=capability)
     if not decision["eligible"]:
         raise VisionEvaluationError("; ".join(decision["reasons"]))
@@ -1160,6 +1156,17 @@ def train_fixed_roi(
         raise ValueError("trainer did not return a TorchScript artifact")
     if not isinstance(metrics, Mapping):
         raise ValueError("trainer did not return measured metrics")
+    metrics = dict(metrics)
+    pretrained_weights = metrics.pop("pretrained_weights", None)
+    if trainer is None and (
+        not isinstance(pretrained_weights, Mapping)
+        or pretrained_weights.get("name")
+        != "MobileNet_V3_Small_Weights.IMAGENET1K_V1"
+        or not isinstance(pretrained_weights.get("url"), str)
+        or not pretrained_weights["url"].startswith("https://")
+        or not is_sha256(pretrained_weights.get("sha256"))
+    ):
+        raise ValueError("pretrained weight provenance is incomplete")
     output.parent.mkdir(parents=True, exist_ok=True)
     if output.exists():
         raise ValueError("training output already exists")
@@ -1175,13 +1182,20 @@ def train_fixed_roi(
         "corpus_sha256": file_sha256(annotations_path),
         "baseline_report_sha256": file_sha256(baseline_path),
         "class_labels": list(labels),
-        "input": {"shape": [1, 3, 224, 224], "dtype": "float32", "range": [0, 1]},
+        "input": {
+            "shape": [1, 3, 224, 224],
+            "dtype": "float32",
+            "range": [0, 1],
+            "mean": [0.485, 0.456, 0.406],
+            "std": [0.229, 0.224, 0.225],
+        },
+        "pretrained_weights": dict(pretrained_weights) if pretrained_weights else None,
         "split_lineage": _split_lineage(rows),
         "supported_agents": sorted({row.agent for row in selected if row.agent}, key=str.casefold),
         "supported_abilities": sorted({row.ability for row in selected if row.ability}, key=str.casefold),
         "seed": seed,
         "schedule": schedule,
-        "metrics": dict(metrics),
+        "metrics": metrics,
         "cpu_oracle": "fp32",
         "coreml_parity": "unavailable",
         "promotion_status": "blocked_pending_held_out_gates_and_review",
@@ -1201,7 +1215,7 @@ def train_fixed_roi(
         "checkpoint": str(checkpoint),
         "model_card": str(model_card),
         "checkpoint_sha256": checkpoint_sha256,
-        "metrics": dict(metrics),
+        "metrics": metrics,
     }
 
 
@@ -1212,23 +1226,33 @@ def _train_mobilenet_v3_small(samples, labels, schedule):
     import cv2
     import numpy as np
     import torch
-    from torchvision.models import mobilenet_v3_small
+    from torchvision.models import MobileNet_V3_Small_Weights, mobilenet_v3_small
 
     torch.manual_seed(schedule["seed"])
     torch.use_deterministic_algorithms(True)
     label_ids = {label: index for index, label in enumerate(labels)}
+    mean = torch.tensor([0.485, 0.456, 0.406]).reshape(3, 1, 1)
+    std = torch.tensor([0.229, 0.224, 0.225]).reshape(3, 1, 1)
 
     def tensor(content):
         pixels = cv2.imdecode(np.frombuffer(content, np.uint8), cv2.IMREAD_COLOR)
         if pixels is None:
             raise ValueError("reviewed crop cannot be decoded")
         pixels = cv2.cvtColor(cv2.resize(pixels, (224, 224)), cv2.COLOR_BGR2RGB)
-        return torch.from_numpy(pixels.transpose(2, 0, 1).copy()).float().div(255)
+        value = torch.from_numpy(pixels.transpose(2, 0, 1).copy()).float().div(255)
+        return (value - mean) / std
 
     prepared = tuple((tensor(content), label_ids[label], split) for content, label, split in samples)
     training = tuple(row for row in prepared if row[2] == DatasetSplit.TRAIN.value)
     validation = tuple(row for row in prepared if row[2] != DatasetSplit.TRAIN.value)
-    model = mobilenet_v3_small(weights=None, num_classes=len(labels)).cpu()
+    weights = MobileNet_V3_Small_Weights.IMAGENET1K_V1
+    model = mobilenet_v3_small(weights=weights).cpu()
+    weights_path = Path(torch.hub.get_dir()) / "checkpoints" / Path(weights.url).name
+    if not weights_path.is_file():
+        raise VisionEvaluationError("pretrained torchvision weights are unavailable")
+    model.classifier[-1] = torch.nn.Linear(
+        model.classifier[-1].in_features, len(labels)
+    )
     optimizer = torch.optim.Adam(model.parameters(), lr=schedule["learning_rate"])
     loss_fn = torch.nn.CrossEntropyLoss()
     generator = torch.Generator().manual_seed(schedule["seed"])
@@ -1253,6 +1277,11 @@ def _train_mobilenet_v3_small(samples, labels, schedule):
     return buffer.getvalue(), {
         "validation_accuracy": correct / len(validation) if validation else None,
         "validation_count": len(validation),
+        "pretrained_weights": {
+            "name": "MobileNet_V3_Small_Weights.IMAGENET1K_V1",
+            "url": weights.url,
+            "sha256": file_sha256(weights_path),
+        },
     }
 
 

@@ -5,6 +5,7 @@ import argparse
 import importlib.metadata
 import importlib.util
 import json
+import math
 import platform
 import subprocess
 import sys
@@ -66,8 +67,8 @@ def benchmark_source(
     cpu_metadata: Path | None = None,
     coreml_artifact: Path | None = None,
     coreml_metadata: Path | None = None,
-    cpu_runner: Callable[[], object] | None = None,
-    coreml_runner: Callable[[], object] | None = None,
+    cpu_runner: Callable[[object], object] | None = None,
+    coreml_runner: Callable[[object], object] | None = None,
 ) -> dict[str, object]:
     """Measure one real decode twice; unavailable model paths stay gated."""
 
@@ -112,6 +113,8 @@ def benchmark_source(
         last = decoded
     assert last is not None
     stats = last.stats
+    decoded_frames = tuple(getattr(last, "frames", ()))
+    inference_frame = decoded_frames[0] if decoded_frames else None
     cpu = _inference_lane(
         artifact=cpu_artifact,
         metadata=cpu_metadata,
@@ -119,6 +122,7 @@ def benchmark_source(
         precision="fp32",
         semantic_role="oracle",
         runner=cpu_runner,
+        frame=inference_frame,
     )
     coreml = _inference_lane(
         artifact=coreml_artifact,
@@ -127,6 +131,7 @@ def benchmark_source(
         precision="fp16",
         semantic_role="acceleration_target",
         runner=coreml_runner,
+        frame=inference_frame,
     )
     parity = _parity(cpu, coreml)
     host_identity = dict(host or _host_identity())
@@ -144,7 +149,10 @@ def benchmark_source(
             if decode_failed or inference_failed or parity["status"] == "failed"
             else "passed" if fully_measured else "gated"
         ),
-        "measurement_scope": "selective requested samples, not sequential source-frame decode",
+        "measurement_scope": (
+            "selective requested samples; inference uses the first decoded source frame, "
+            "not sequential source-frame decode"
+        ),
         "source": str(source.resolve()),
         "source_sha256": file_sha256(source),
         "host": host_identity,
@@ -177,8 +185,8 @@ def benchmark_source(
         },
         "runs": runs,
         "inference": {
-            "cpu_fp32": {key: value for key, value in cpu.items() if key != "_output"},
-            "coreml_fp16": {key: value for key, value in coreml.items() if key != "_output"},
+            "cpu_fp32": {key: value for key, value in cpu.items() if not key.startswith("_")},
+            "coreml_fp16": {key: value for key, value in coreml.items() if not key.startswith("_")},
             "int8": {
                 "status": "excluded",
                 "reason": "INT8 is outside the accepted release scope",
@@ -201,7 +209,8 @@ def _inference_lane(
     provider: str,
     precision: str,
     semantic_role: str,
-    runner: Callable[[], object] | None,
+    runner: Callable[[object], object] | None,
+    frame: object | None,
 ) -> dict[str, object]:
     unavailable = {
         "status": "gated",
@@ -226,19 +235,20 @@ def _inference_lane(
         raise ValueError(f"{provider} artifact metadata is required")
     manifest = _load_inference_metadata(artifact, metadata, provider, precision)
     try:
+        sample = _frame_input(frame, manifest)
         active_runner = runner or (
-            _torchscript_runner(artifact, manifest)
+            _torchscript_runner(artifact)
             if provider == "pytorch-cpu-fp32"
-            else _coreml_runner(artifact, manifest)
+            else _coreml_runner(artifact)
         )
         started = time.perf_counter_ns()
-        first_output = active_runner()
+        first_output = active_runner(sample)
         first_ms = (time.perf_counter_ns() - started) / 1_000_000
         warm_started = time.perf_counter_ns()
         warm_output = None
         warm_runs = 5
         for _ in range(warm_runs):
-            warm_output = active_runner()
+            warm_output = active_runner(sample)
         warm_total_ms = (time.perf_counter_ns() - warm_started) / 1_000_000
         output = _numeric_output(warm_output)
         if not output or len(output) != len(_numeric_output(first_output)):
@@ -260,6 +270,18 @@ def _inference_lane(
             "peak_memory_bytes": peak_rss_bytes(),
             "reason": None,
             "_output": output,
+            "_identity": {
+                name: manifest[name]
+                for name in (
+                    "model_id",
+                    "model_version",
+                    "checkpoint_sha256",
+                    "input_shape",
+                    "input_mean",
+                    "input_std",
+                    "class_labels",
+                )
+            },
         }
     except (OSError, RuntimeError, TypeError, ValueError) as error:
         return {
@@ -285,7 +307,7 @@ def _load_inference_metadata(artifact, metadata, provider, precision):
     required = {
         "schema_version", "review_status", "artifact_format", "artifact_sha256",
         "checkpoint_sha256", "model_id", "model_version", "provider", "precision",
-        "input_shape", "class_labels", "provenance",
+        "input_shape", "input_mean", "input_std", "class_labels", "provenance",
     }
     if (
         not isinstance(value, dict)
@@ -297,8 +319,21 @@ def _load_inference_metadata(artifact, metadata, provider, precision):
         or not is_sha256(value.get("artifact_sha256"))
         or not is_sha256(value.get("checkpoint_sha256"))
         or not isinstance(value.get("input_shape"), list)
-        or not value["input_shape"]
+        or value["input_shape"][:2] != [1, 3]
+        or len(value["input_shape"]) != 4
         or any(isinstance(item, bool) or not isinstance(item, int) or item < 1 for item in value["input_shape"])
+        or any(
+            not isinstance(value.get(name), list)
+            or len(value[name]) != 3
+            or any(
+                isinstance(item, bool)
+                or not isinstance(item, (int, float))
+                or not math.isfinite(item)
+                or (name == "input_std" and item <= 0)
+                for item in value[name]
+            )
+            for name in ("input_mean", "input_std")
+        )
         or not isinstance(value.get("class_labels"), list)
         or not value["class_labels"]
         or any(not isinstance(item, str) or not item.strip() for item in value["class_labels"])
@@ -314,27 +349,48 @@ def _load_inference_metadata(artifact, metadata, provider, precision):
     return value
 
 
-def _torchscript_runner(artifact, metadata):
+def _frame_input(frame, metadata):
+    if frame is None or getattr(frame, "pixels", None) is None:
+        raise ValueError("decoded source pixels are unavailable for inference")
+    import cv2
+    import numpy as np
+
+    pixels = frame.pixels
+    if isinstance(pixels, memoryview):
+        pixels = np.frombuffer(pixels, dtype=np.uint8).reshape(frame.height, frame.width, 3)
+    else:
+        pixels = np.asarray(pixels)
+    if pixels.ndim != 3 or pixels.shape[2] != 3:
+        raise ValueError("decoded source pixels are not three-channel video")
+    if frame.pixel_format == "bgr24":
+        pixels = cv2.cvtColor(pixels, cv2.COLOR_BGR2RGB)
+    elif frame.pixel_format != "rgb24":
+        raise ValueError(f"unsupported decoded pixel format: {frame.pixel_format}")
+    _, _, height, width = metadata["input_shape"]
+    resized = cv2.resize(pixels, (width, height), interpolation=cv2.INTER_AREA)
+    sample = resized.transpose(2, 0, 1)[None].astype(np.float32) / 255
+    mean = np.asarray(metadata["input_mean"], dtype=np.float32).reshape(1, 3, 1, 1)
+    std = np.asarray(metadata["input_std"], dtype=np.float32).reshape(1, 3, 1, 1)
+    return (sample - mean) / std
+
+
+def _torchscript_runner(artifact):
     if importlib.util.find_spec("torch") is None:
         raise ValueError("torch is unavailable")
     import torch
 
     model = torch.jit.load(str(artifact), map_location="cpu")
     model.eval()
-    sample = torch.zeros(metadata["input_shape"], dtype=torch.float32)
-    return lambda: model(sample)
+    return lambda sample: model(torch.from_numpy(sample))
 
 
-def _coreml_runner(artifact, metadata):
+def _coreml_runner(artifact):
     if importlib.util.find_spec("coremltools") is None:
         raise ValueError("coremltools is unavailable")
     import coremltools as ct
-    import numpy as np
-
     model = ct.models.MLModel(str(artifact))
     input_name = model.get_spec().description.input[0].name
-    sample = np.zeros(metadata["input_shape"], dtype=np.float32)
-    return lambda: model.predict({input_name: sample})
+    return lambda sample: model.predict({input_name: sample})
 
 
 def _numeric_output(value):
@@ -355,6 +411,11 @@ def _numeric_output(value):
 def _parity(cpu, coreml):
     if cpu["status"] != "measured" or coreml["status"] != "measured":
         return {"status": "not_run", "reason": "inference is gated"}
+    if cpu["_identity"] != coreml["_identity"]:
+        return {
+            "status": "failed",
+            "reason": "CPU/Core ML model lineage or input contract differs",
+        }
     left, right = cpu["_output"], coreml["_output"]
     if len(left) != len(right):
         return {"status": "failed", "reason": "CPU/Core ML output lengths differ"}

@@ -120,7 +120,7 @@ VISION_CAPABILITY_POLICY = {
         "critical": True,
         "requires_supported_agents": False,
         "requires_supported_abilities": False,
-        "requires_ocr": True,
+        "requires_ocr": False,
         "baseline_components": ("template", "transition"),
     },
 }
