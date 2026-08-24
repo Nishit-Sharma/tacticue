@@ -366,6 +366,59 @@ class ReleaseToolTests(unittest.TestCase):
             coreml = root / "model.mlpackage"
             coreml.write_bytes(b"reviewed coreml mlprogram")
             checkpoint_hash = sha256(checkpoint.read_bytes()).hexdigest()
+            source_hash = sha256(source.read_bytes()).hexdigest()
+            registry = root / "layouts.json"
+            registry.write_text(
+                json.dumps(
+                    {
+                        "schema_version": "1.0",
+                        "layouts": [
+                            {
+                                "layout_id": "reviewed-layout",
+                                "layout_version": "1",
+                                "package_id": "package-a",
+                                "width": 2,
+                                "height": 2,
+                                "source_sha256": [source_hash],
+                                "regions": {"side_rail:0": [0, 0, 0.5, 1]},
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            registry_hash = sha256(registry.read_bytes()).hexdigest()
+            runtime_contract = {
+                "task": "fixed_roi_ability_slot_classifier",
+                "region": "side_rail",
+                "package_ids": ["package-a"],
+                "input": {
+                    "name": "images",
+                    "shape": [1, 3, 2, 2],
+                    "dtype": "float32",
+                    "channel_order": "RGB",
+                    "resize_rule": "stretch_bilinear",
+                    "mean": [0.485, 0.456, 0.406],
+                    "std": [0.229, 0.224, 0.225],
+                },
+                "output": {"name": "logits"},
+                "classes": [
+                    {
+                        "agent": "Omen",
+                        "life_state": "alive",
+                        "abilities": [
+                            {
+                                "ability": "Dark Cover",
+                                "state": None,
+                                "available": True,
+                                "charges": 2,
+                            }
+                        ],
+                    },
+                    {"agent": "Omen", "life_state": "dead", "abilities": []},
+                ],
+                "min_confidence": 0.9,
+            }
 
             def metadata(path, artifact, provider, precision):
                 payload = {
@@ -378,10 +431,7 @@ class ReleaseToolTests(unittest.TestCase):
                     "model_version": "1",
                     "provider": provider,
                     "precision": precision,
-                    "input_shape": [1, 3, 2, 2],
-                    "input_mean": [0.485, 0.456, 0.406],
-                    "input_std": [0.229, 0.224, 0.225],
-                    "class_labels": ["available", "spent"],
+                    "runtime_contract": runtime_contract,
                     "provenance": "reviewed test artifact",
                 }
                 path.write_text(json.dumps(payload), encoding="utf-8")
@@ -398,8 +448,14 @@ class ReleaseToolTests(unittest.TestCase):
                 host=host,
                 cpu_artifact=checkpoint,
                 cpu_metadata=cpu_meta,
+                cpu_metadata_sha256=sha256(cpu_meta.read_bytes()).hexdigest(),
                 coreml_artifact=coreml,
                 coreml_metadata=coreml_meta,
+                coreml_metadata_sha256=sha256(coreml_meta.read_bytes()).hexdigest(),
+                layout_registry=registry,
+                layout_registry_sha256=registry_hash,
+                layout_id="reviewed-layout",
+                rail_slot=0,
                 cpu_runner=lambda sample: (
                     self.assertEqual(sample.shape, (1, 3, 2, 2)) or [0.9, 0.1]
                 ),
@@ -430,8 +486,14 @@ class ReleaseToolTests(unittest.TestCase):
                 host=host,
                 cpu_artifact=checkpoint,
                 cpu_metadata=cpu_meta,
+                cpu_metadata_sha256=sha256(cpu_meta.read_bytes()).hexdigest(),
                 coreml_artifact=coreml,
                 coreml_metadata=coreml_meta,
+                coreml_metadata_sha256=sha256(coreml_meta.read_bytes()).hexdigest(),
+                layout_registry=registry,
+                layout_registry_sha256=registry_hash,
+                layout_id="reviewed-layout",
+                rail_slot=0,
                 cpu_runner=lambda _sample: [0.9, 0.1],
                 coreml_runner=lambda _sample: [0.8999, 0.1001],
             )
@@ -447,6 +509,10 @@ class ReleaseToolTests(unittest.TestCase):
                     decode=lambda *_args, **_kwargs: decoded,
                     host=host,
                     cpu_artifact=checkpoint,
+                    layout_registry=registry,
+                    layout_registry_sha256=registry_hash,
+                    layout_id="reviewed-layout",
+                    rail_slot=0,
                     cpu_runner=lambda _sample: [1.0],
                 )
 
@@ -546,6 +612,22 @@ class ReleaseToolTests(unittest.TestCase):
             (ROOT / "benchmarks" / "report.schema.json").read_text(encoding="utf-8")
         )
         self.assertIn("status", schema["required"])
+
+        m5_schema = json.loads(
+            (ROOT / "benchmarks" / "m5-report.schema.json").read_text(encoding="utf-8")
+        )
+        self.assertIn("inference_roi", m5_schema["properties"])
+        inference_lane = m5_schema["$defs"]["inferenceLane"]
+        self.assertIn("review_status", inference_lane["required"])
+        parity = m5_schema["$defs"]["parityStage"]["properties"]
+        self.assertTrue(
+            {
+                "checkpoint_sha256",
+                "cpu_artifact_sha256",
+                "coreml_artifact_sha256",
+                "runtime_contract_sha256",
+            }.issubset(parity)
+        )
         completed = subprocess.run(
             [sys.executable, "tools/dev.py", "--help"],
             cwd=ROOT,

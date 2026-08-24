@@ -151,9 +151,12 @@ To exercise correction and selective recomputation, add a persisted reviewed
 companion plus a human-reviewed decision file and its explicit SHA-256. Production
 vision assets are local-only: set `WAYFINDER_VISION_RUNTIME_MANIFEST`,
 `WAYFINDER_VISION_RUNTIME_MANIFEST_SHA256`, and `WAYFINDER_VISION_CACHE` together,
-or pass the equivalent `real-vod` flags. A reviewed runtime manifest may bind
-fixed-ROI ability TorchScript, ability rules, and objective templates; missing or
-partial configuration fails closed. Seeded crop bytes and unreviewed training
+or pass the equivalent `real-vod` flags. Ability rules and objective templates
+remain hash-bound reviewed assets. A fixed-ROI ability classifier additionally
+requires a single promotion record that cross-binds its checkpoint, model card,
+held-out gate report, exact Core ML artifact/parity report, reviewed corpus
+lineage, and rollback checkpoint; missing or partial configuration fails closed.
+Seeded crop bytes and unreviewed training
 candidates must be written to external directories:
 
 ```bash
@@ -169,6 +172,11 @@ latency, memory, host/runtime identity, provider, and artifact fields. A true
 cold/warm-cache comparison stays gated because the command does not control the
 OS cache.
 CPU FP32 and Core ML FP16 remain gated until reviewed TorchScript and ML Program
-artifacts plus their metadata are supplied with `--cpu-artifact`,
-`--cpu-metadata`, `--coreml-artifact`, and `--coreml-metadata`; INT8 is
-explicitly excluded.
+artifacts plus explicit metadata hashes and a source-bound reviewed side-rail ROI
+are supplied with `--cpu-artifact`, `--cpu-metadata`,
+`--cpu-metadata-sha256`, `--coreml-artifact`, `--coreml-metadata`,
+`--coreml-metadata-sha256`, `--layout-registry`,
+`--layout-registry-sha256`, `--layout-id`, and `--rail-slot`; INT8 is explicitly
+excluded. `tools/export_coreml.py --metadata <candidate-model-card>` preserves
+the legacy detector path and emits the fixed-ROI classifier logits contract used
+by this benchmark.

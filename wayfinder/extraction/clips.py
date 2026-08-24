@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
-from ..artifacts import ArtifactReference, ArtifactStore, file_sha256
+from ..artifacts import ArtifactReference, ArtifactStore, file_sha256, is_sha256
 from .contract import ContractError
 
 
@@ -30,9 +30,7 @@ class ClipSpec:
             raise ContractError(f"unsupported clip spec: {self.version}")
         if not self.source_id.strip():
             raise ContractError("clip source_id is required")
-        if len(self.source_sha256) != 64 or any(
-            char not in "0123456789abcdef" for char in self.source_sha256.lower()
-        ):
+        if not is_sha256(self.source_sha256):
             raise ContractError("clip source_sha256 must be a SHA-256 hex digest")
         if self.start_ms < 0 or self.end_ms <= self.start_ms:
             raise ContractError("clip interval must be non-empty and ordered")

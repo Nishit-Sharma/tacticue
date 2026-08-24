@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Mapping, Sequence, Tuple
 
-from ..artifacts import file_sha256
+from ..artifacts import file_sha256, is_sha256
 
 from .contract import (
     CONTRACT_VERSION,
@@ -65,7 +65,7 @@ class ModelManifest:
                 contract_version=str(value["contract_version"]),
                 model_id=str(value["model_id"]),
                 model_version=str(value["model_version"]),
-                checkpoint_sha256=str(value["checkpoint_sha256"]).lower(),
+                checkpoint_sha256=str(value["checkpoint_sha256"]),
                 task=str(value["task"]),
                 class_labels=tuple(str(label) for label in labels_value),
                 provenance=str(value["provenance"]),
@@ -119,9 +119,7 @@ class ModelManifest:
             raise UntrustedCheckpointError(f"unsupported model contract: {self.contract_version}")
         if not self.model_id or not self.model_version or not self.task:
             raise UntrustedCheckpointError("model id, version, and task are required")
-        if len(self.checkpoint_sha256) != 64 or any(
-            character not in "0123456789abcdef" for character in self.checkpoint_sha256.lower()
-        ):
+        if not is_sha256(self.checkpoint_sha256):
             raise UntrustedCheckpointError("checkpoint_sha256 must be a SHA-256 hex digest")
         if len(set(self.class_labels)) != len(self.class_labels):
             raise UntrustedCheckpointError("class labels must be unique")
@@ -135,7 +133,7 @@ class ModelManifest:
             raise UntrustedCheckpointError("reviewed class labels are required")
         if not checkpoint.is_file():
             raise UntrustedCheckpointError(f"checkpoint is missing: {checkpoint}")
-        if file_sha256(checkpoint) != self.checkpoint_sha256.lower():
+        if file_sha256(checkpoint) != self.checkpoint_sha256:
             raise UntrustedCheckpointError("checkpoint hash does not match metadata")
 
 

@@ -20,6 +20,7 @@ from .coreml import (
     coreml_artifact_sha256,
     pytorch_fallback_backend,
     write_coreml_artifact_manifest,
+    write_coreml_classifier_artifact_manifest,
 )
 from .parity import ParityIssue, ParityReport, ParityTolerance, compare_detections, compare_records
 from .report import BenchmarkReport, StageReport, peak_rss_bytes
@@ -40,6 +41,7 @@ __all__ = [
     "peak_rss_bytes",
     "pytorch_fallback_backend",
     "write_coreml_artifact_manifest",
+    "write_coreml_classifier_artifact_manifest",
     "NvidiaArtifact",
     "NvidiaError",
     "NvidiaHardwareGate",

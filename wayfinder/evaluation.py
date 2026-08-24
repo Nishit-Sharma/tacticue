@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
+from .artifacts import is_sha256
 from .extraction.annotations import (
     AnnotationReviewStatus,
     AnnotationRow,
@@ -90,6 +91,8 @@ VISION_GATES = {
 VISION_CAPABILITY_POLICY = {
     "identity": {
         "critical": True,
+        "requires_round_id": True,
+        "round_scoped": False,
         "requires_supported_agents": True,
         "requires_supported_abilities": False,
         "requires_ocr": True,
@@ -97,6 +100,8 @@ VISION_CAPABILITY_POLICY = {
     },
     "ability_state": {
         "critical": True,
+        "requires_round_id": True,
+        "round_scoped": False,
         "requires_supported_agents": True,
         "requires_supported_abilities": True,
         "requires_ocr": False,
@@ -104,6 +109,8 @@ VISION_CAPABILITY_POLICY = {
     },
     "ability_use": {
         "critical": True,
+        "requires_round_id": True,
+        "round_scoped": True,
         "requires_supported_agents": True,
         "requires_supported_abilities": True,
         "requires_ocr": False,
@@ -111,6 +118,8 @@ VISION_CAPABILITY_POLICY = {
     },
     "kill": {
         "critical": True,
+        "requires_round_id": True,
+        "round_scoped": True,
         "requires_supported_agents": True,
         "requires_supported_abilities": False,
         "requires_ocr": True,
@@ -118,6 +127,8 @@ VISION_CAPABILITY_POLICY = {
     },
     "objective_terminal": {
         "critical": True,
+        "requires_round_id": True,
+        "round_scoped": True,
         "requires_supported_agents": False,
         "requires_supported_abilities": False,
         "requires_ocr": False,
@@ -218,9 +229,7 @@ def validate_fixture(
         source = {}
         errors.append("source must be an object")
     sha256 = source.get("sha256")
-    if not isinstance(sha256, str) or len(sha256) != 64 or any(
-        character not in "0123456789abcdef" for character in sha256
-    ):
+    if not is_sha256(sha256):
         errors.append("source.sha256 must be a 64-character content hash")
 
     map_game = fixture.get("map_game")
@@ -511,8 +520,9 @@ def evaluate_vision(
         raise VisionEvaluationError("vision truth must contain only reviewed rows")
     if any(
         row.coverage == CoverageState.VISIBLE
-        and _annotation_capability(row)
-        in CRITICAL_VISION_CAPABILITIES
+        and VISION_CAPABILITY_POLICY.get(_annotation_capability(row), {}).get(
+            "requires_round_id", False
+        )
         and row.round_id is None
         for row in truth
     ):
@@ -769,8 +779,9 @@ def _cross_round_duplicate_count(rows: Sequence[AnnotationRow]) -> int:
     for row in rows:
         if (
             row.coverage != CoverageState.VISIBLE
-            or _annotation_capability(row)
-            not in {"ability_use", "kill", "objective_terminal"}
+            or not VISION_CAPABILITY_POLICY.get(
+                _annotation_capability(row), {}
+            ).get("round_scoped", False)
         ):
             continue
         signature = (

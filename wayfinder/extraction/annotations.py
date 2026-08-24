@@ -6,6 +6,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Iterable, Mapping, Tuple
 
+from ..artifacts import is_sha256
 from .contract import ContractError, CoverageState
 from .observations import TeamRole
 
@@ -75,7 +76,7 @@ class AnnotationRow:
         ):
             if not isinstance(value, str) or not value.strip():
                 raise ContractError(f"annotation {name} is required")
-        if not _is_sha256(self.source_sha256) or not _is_sha256(self.crop_sha256):
+        if not is_sha256(self.source_sha256) or not is_sha256(self.crop_sha256):
             raise ContractError("annotation source and crop hashes must be SHA-256 digests")
         if self.slot is not None and (
             isinstance(self.slot, bool)
@@ -209,9 +210,3 @@ def _jsonable(value):
     if isinstance(value, dict):
         return {key: _jsonable(item) for key, item in value.items()}
     return value
-
-
-def _is_sha256(value: str) -> bool:
-    return isinstance(value, str) and len(value) == 64 and all(
-        character in "0123456789abcdef" for character in value
-    )

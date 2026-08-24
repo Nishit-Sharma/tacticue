@@ -34,13 +34,18 @@ HUD coverage separate from fact correctness and records capability, critical
 error, timing, review-burden, and CPU/Core ML parity gates. `train` and `promote`
 refuse unless the deterministic baseline, corpus lineage, hashes, rollback
 metadata, and measured parity evidence justify the action. `train` consumes only
-reviewed annotations and hash-matching external crop bytes, then writes an
-unreviewed TorchScript candidate and model card outside the repository.
+reviewed train/validation annotations and hash-matching external crop bytes;
+held-out test rows remain evaluation-only. Ability rows that
+share one source crop and rail slot are grouped into one whole-slot class with
+the agent, life state, and complete reviewed ability list. Training then writes
+an unreviewed TorchScript candidate, runtime-consumable class/input contract, and
+CPU artifact metadata outside the repository.
 
 Fact labels use `<capability>:<lane-specific-value>` for `identity`,
 `ability_state`, `ability_use`, `kill`, and `objective_terminal`. The evaluator
 matches timing/ROI first, then compares the full label and bound identity.
-Reviewed Ability Use, kill, and objective-terminal facts also carry `round_id`;
+Every visible reviewed core capability carries `round_id`. Ability Use, kill,
+and objective-terminal events are additionally cross-Round duplicate-scoped;
 missing or mismatched ownership fails the critical-integrity gate. A baseline is
 reported as measured only when `evaluate --baseline` receives explicit
 template/OCR/transition evidence; runtime availability alone is not a result.

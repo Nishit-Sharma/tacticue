@@ -13,10 +13,13 @@
     "checkpoint_sha256",
     "corpus_sha256",
     "gate_report_sha256",
+    "parity_report_sha256",
+    "coreml_artifact_sha256",
     "split_lineage",
     "cpu_oracle",
     "coreml_parity",
     "rollback_model_id",
+    "rollback_checkpoint_sha256",
     "supported_agents",
     "supported_abilities"
   ],
@@ -31,10 +34,13 @@
     "checkpoint_sha256": { "$ref": "#/$defs/sha256" },
     "corpus_sha256": { "$ref": "#/$defs/sha256" },
     "gate_report_sha256": { "$ref": "#/$defs/sha256" },
+    "parity_report_sha256": { "$ref": "#/$defs/sha256" },
+    "coreml_artifact_sha256": { "$ref": "#/$defs/sha256" },
     "split_lineage": { "type": "object" },
     "cpu_oracle": { "const": "fp32" },
     "coreml_parity": { "enum": ["passed", "failed", "unavailable"] },
     "rollback_model_id": { "$ref": "#/$defs/nonEmpty" },
+    "rollback_checkpoint_sha256": { "$ref": "#/$defs/sha256" },
     "supported_agents": {
       "type": "array",
       "uniqueItems": true,
@@ -44,6 +50,23 @@
       "type": "array",
       "uniqueItems": true,
       "items": { "$ref": "#/$defs/nonEmpty" }
+    },
+    "runtime_contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["task", "region", "package_ids", "input", "output", "classes", "min_confidence"],
+      "properties": {
+        "task": { "const": "fixed_roi_ability_slot_classifier" },
+        "region": { "const": "side_rail" },
+        "package_ids": {
+          "type": "array", "minItems": 1, "uniqueItems": true,
+          "items": { "$ref": "#/$defs/nonEmpty" }
+        },
+        "input": { "type": "object" },
+        "output": { "type": "object" },
+        "classes": { "type": "array", "minItems": 2 },
+        "min_confidence": { "type": "number", "minimum": 0, "maximum": 1 }
+      }
     }
   },
   "allOf": [
@@ -60,6 +83,12 @@
         "properties": { "capability": { "enum": ["ability_state", "ability_use"] } }
       },
       "then": { "properties": { "supported_abilities": { "minItems": 1 } } }
+    },
+    {
+      "if": {
+        "properties": { "capability": { "const": "ability_state" } }
+      },
+      "then": { "required": ["runtime_contract"] }
     }
   ],
   "$defs": {

@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from wayfinder.accel.coreml import coreml_artifact_sha256
 from wayfinder.artifacts import file_sha256, is_sha256
 from wayfinder.evaluation import (
     VISION_CAPABILITY_POLICY,
@@ -41,6 +42,12 @@ from wayfinder.extraction import (
     write_annotations,
 )
 from wayfinder.extraction.decode import visit_selective
+from wayfinder.vision_release import (
+    FIXED_ROI_ABILITY_TASK,
+    split_lineage,
+    validate_ability_parity_evidence,
+    validate_ability_runtime_contract,
+)
 
 
 def main() -> int:
@@ -83,7 +90,9 @@ def main() -> int:
     promote.add_argument("model_card", type=Path)
     promote.add_argument("gate_report", type=Path)
     promote.add_argument("parity", type=Path)
+    promote.add_argument("rollback_checkpoint", type=Path)
     promote.add_argument("output", type=Path)
+    promote.add_argument("--coreml-artifact", type=Path, required=True)
     promote.add_argument(
         "--layout-registry", type=Path, default=ROOT / "data/vision/layouts.json"
     )
@@ -216,7 +225,7 @@ def main() -> int:
             decision["reasons"].append(
                 "promotion gate report must use the held-out test split"
             )
-        if card.get("split_lineage") != _split_lineage(corpus):
+        if card.get("split_lineage") != split_lineage(corpus):
             decision["eligible"] = False
             decision["reasons"].append(
                 "model-card split lineage does not match the corpus"
@@ -233,6 +242,27 @@ def main() -> int:
         if file_sha256(args.gate_report) != card.get("gate_report_sha256"):
             decision["eligible"] = False
             decision["reasons"].append("gate report hash does not match the model card")
+        if file_sha256(args.parity) != card.get("parity_report_sha256"):
+            decision["eligible"] = False
+            decision["reasons"].append("parity report hash does not match the model card")
+        if (
+            not args.coreml_artifact.exists()
+            or coreml_artifact_sha256(args.coreml_artifact)
+            != card.get("coreml_artifact_sha256")
+        ):
+            decision["eligible"] = False
+            decision["reasons"].append(
+                "Core ML artifact hash does not match the model card"
+            )
+        if (
+            not args.rollback_checkpoint.is_file()
+            or file_sha256(args.rollback_checkpoint)
+            != card.get("rollback_checkpoint_sha256")
+        ):
+            decision["eligible"] = False
+            decision["reasons"].append(
+                "rollback checkpoint hash does not match the model card"
+            )
         if not decision["eligible"]:
             _emit(decision)
             return 1
@@ -246,13 +276,16 @@ def main() -> int:
             "checkpoint_sha256": card["checkpoint_sha256"],
             "corpus_sha256": card["corpus_sha256"],
             "gate_report_sha256": card["gate_report_sha256"],
+            "parity_report_sha256": card["parity_report_sha256"],
+            "coreml_artifact_sha256": card["coreml_artifact_sha256"],
             "model_card_sha256": file_sha256(args.model_card),
             "rollback_model_id": card["rollback_model_id"],
+            "rollback_checkpoint_sha256": card["rollback_checkpoint_sha256"],
+            "split_lineage": card["split_lineage"],
             "capability_flags": {
                 **report.capability_flags,
                 "full_core_vision": False,
             },
-            "parity": parity,
         }
         _emit(promotion, args.output)
         return 0
@@ -1062,11 +1095,8 @@ def training_eligibility(rows, baseline, *, capability):
         reasons.append(str(error))
     if not any(row.split == DatasetSplit.TRAIN for row in capability_rows):
         reasons.append("training split is missing")
-    if not any(
-        row.split in {DatasetSplit.VALIDATION, DatasetSplit.TEST}
-        for row in capability_rows
-    ):
-        reasons.append("independent validation or test split is missing")
+    if not any(row.split == DatasetSplit.VALIDATION for row in capability_rows):
+        reasons.append("independent validation split is missing")
     if (
         len({row.series_id for row in capability_rows}) < 2
         or len({row.package_id for row in capability_rows}) < 2
@@ -1128,19 +1158,13 @@ def train_fixed_roi(
         if row.raw_label
         and row.raw_label.startswith(f"{capability}:")
         and row.coverage == CoverageState.VISIBLE
+        and row.split != DatasetSplit.TEST
     )
-    labels = tuple(sorted({row.raw_label for row in selected}))
+    samples, labels, classes = _whole_slot_training_samples(selected, crop_cache)
     if len(labels) < 2:
-        raise VisionEvaluationError("fixed-ROI training requires at least two reviewed labels")
-    samples = []
-    for row in selected:
-        path = crop_cache / f"{row.crop_sha256}.png"
-        if not path.is_file():
-            raise ValueError(f"reviewed crop cache is missing {row.crop_sha256}")
-        content = path.read_bytes()
-        if file_sha256(path) != row.crop_sha256 or not content.startswith(b"\x89PNG\r\n\x1a\n"):
-            raise ValueError(f"reviewed crop cache hash does not match {row.crop_sha256}")
-        samples.append((content, row.raw_label, row.split.value))
+        raise VisionEvaluationError(
+            "fixed-ROI training requires at least two reviewed whole-slot classes"
+        )
     schedule = {
         "seed": seed,
         "epochs": epochs,
@@ -1150,7 +1174,7 @@ def train_fixed_roi(
         "deterministic_algorithms": True,
     }
     checkpoint_bytes, metrics = (trainer or _train_mobilenet_v3_small)(
-        tuple(samples), labels, schedule
+        samples, labels, schedule
     )
     if not isinstance(checkpoint_bytes, bytes) or not checkpoint_bytes:
         raise ValueError("trainer did not return a TorchScript artifact")
@@ -1171,11 +1195,32 @@ def train_fixed_roi(
     if output.exists():
         raise ValueError("training output already exists")
     checkpoint_sha256 = hashlib.sha256(checkpoint_bytes).hexdigest()
+    model_id = f"{capability}-mobilenet-v3-small"
+    model_version = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    runtime_contract = validate_ability_runtime_contract(
+        {
+            "task": FIXED_ROI_ABILITY_TASK,
+            "region": "side_rail",
+            "package_ids": sorted({row.package_id for row in selected}),
+            "input": {
+                "name": "images",
+                "shape": [1, 3, 224, 224],
+                "dtype": "float32",
+                "channel_order": "RGB",
+                "resize_rule": "stretch_bilinear",
+                "mean": [0.485, 0.456, 0.406],
+                "std": [0.229, 0.224, 0.225],
+            },
+            "output": {"name": "logits"},
+            "classes": list(classes),
+            "min_confidence": 0.9,
+        }
+    )
     card = {
         "schema_version": "candidate-1.0",
         "review_status": "unreviewed",
-        "model_id": f"{capability}-mobilenet-v3-small",
-        "model_version": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),
+        "model_id": model_id,
+        "model_version": model_version,
         "architecture": "mobilenet_v3_small",
         "capability": capability,
         "checkpoint_sha256": checkpoint_sha256,
@@ -1190,9 +1235,19 @@ def train_fixed_roi(
             "std": [0.229, 0.224, 0.225],
         },
         "pretrained_weights": dict(pretrained_weights) if pretrained_weights else None,
-        "split_lineage": _split_lineage(rows),
-        "supported_agents": sorted({row.agent for row in selected if row.agent}, key=str.casefold),
-        "supported_abilities": sorted({row.ability for row in selected if row.ability}, key=str.casefold),
+        "runtime_contract": runtime_contract,
+        "split_lineage": split_lineage(rows),
+        "supported_agents": sorted(
+            {row["agent"] for row in classes}, key=str.casefold
+        ),
+        "supported_abilities": sorted(
+            {
+                ability["ability"]
+                for row in classes
+                for ability in row["abilities"]
+            },
+            key=str.casefold,
+        ),
         "seed": seed,
         "schedule": schedule,
         "metrics": metrics,
@@ -1207,15 +1262,148 @@ def train_fixed_roi(
         (temporary / "candidate-model-card.json").write_text(
             json.dumps(card, indent=2, sort_keys=True) + "\n", encoding="utf-8"
         )
+        (temporary / "cpu-artifact-metadata.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "1.0",
+                    "review_status": "unreviewed",
+                    "artifact_format": "torchscript",
+                    "artifact_sha256": checkpoint_sha256,
+                    "checkpoint_sha256": checkpoint_sha256,
+                    "model_id": model_id,
+                    "model_version": model_version,
+                    "provider": "pytorch-cpu-fp32",
+                    "precision": "fp32",
+                    "runtime_contract": runtime_contract,
+                    "provenance": str(Path(annotations_path).resolve()),
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         temporary.replace(output)
     checkpoint = output / "model.torchscript"
     model_card = output / "candidate-model-card.json"
+    cpu_metadata = output / "cpu-artifact-metadata.json"
     return {
         "status": "trained_unreviewed",
         "checkpoint": str(checkpoint),
         "model_card": str(model_card),
+        "cpu_metadata": str(cpu_metadata),
         "checkpoint_sha256": checkpoint_sha256,
         "metrics": metrics,
+    }
+
+
+def _whole_slot_training_samples(rows, crop_cache):
+    groups = {}
+    for row in rows:
+        if row.slot is None or not row.agent:
+            raise VisionEvaluationError(
+                "fixed-ROI ability training requires a bound rail slot and agent"
+            )
+        key = (
+            row.source_sha256,
+            row.crop_sha256,
+            row.slot,
+            row.timestamp_ms,
+            row.start_ms,
+            row.end_ms,
+            row.split.value,
+            row.broadcast_id,
+            row.series_id,
+            row.package_id,
+            row.agent,
+            row.player,
+        )
+        groups.setdefault(key, []).append(row)
+
+    expected_by_agent = {}
+    parsed = []
+    for key, group in sorted(groups.items()):
+        dead = [row for row in group if row.raw_label == "ability_state:dead"]
+        if dead:
+            if len(group) != 1 or dead[0].ability is not None:
+                raise VisionEvaluationError(
+                    "dead whole-slot classes cannot carry individual abilities"
+                )
+            value = {"agent": key[-2], "life_state": "dead", "abilities": []}
+        else:
+            abilities = []
+            seen = set()
+            for row in sorted(group, key=lambda item: (item.ability or "").casefold()):
+                if not row.ability or row.ability.casefold() in seen:
+                    raise VisionEvaluationError(
+                        "whole-slot classes require unique named abilities"
+                    )
+                seen.add(row.ability.casefold())
+                abilities.append(_ability_state_class(row))
+            expected_by_agent.setdefault(key[-2].casefold(), set()).update(seen)
+            value = {
+                "agent": key[-2],
+                "life_state": "alive",
+                "abilities": abilities,
+            }
+        parsed.append((key, value))
+
+    for _key, value in parsed:
+        if value["life_state"] == "alive" and {
+            row["ability"].casefold() for row in value["abilities"]
+        } != expected_by_agent[value["agent"].casefold()]:
+            raise VisionEvaluationError(
+                "every alive crop/slot class must contain the complete reviewed ability list"
+            )
+
+    class_by_label = {}
+    prepared = []
+    for key, value in parsed:
+        canonical = json.dumps(value, sort_keys=True, separators=(",", ":"))
+        label = f"slot-class:{hashlib.sha256(canonical.encode()).hexdigest()[:16]}"
+        class_by_label[label] = value
+        path = crop_cache / f"{key[1]}.png"
+        if not path.is_file():
+            raise ValueError(f"reviewed crop cache is missing {key[1]}")
+        content = path.read_bytes()
+        if file_sha256(path) != key[1] or not content.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError(f"reviewed crop cache hash does not match {key[1]}")
+        prepared.append((content, label, key[6]))
+    labels = tuple(sorted(class_by_label))
+    return (
+        tuple(prepared),
+        labels,
+        tuple(class_by_label[label] for label in labels),
+    )
+
+
+def _ability_state_class(row):
+    parts = row.raw_label.split(":")[1:]
+    state = available = charges = None
+    try:
+        if parts[0] == "available":
+            available = True
+            charges = int(parts[1]) if len(parts) == 2 else None
+        elif parts[0] in {"spent", "unavailable"} and len(parts) == 1:
+            available, charges = False, 0
+        elif parts[0] == "charges" and len(parts) == 2:
+            charges = int(parts[1])
+            available = charges > 0
+        elif parts[0] == "state" and len(parts) == 2 and parts[1]:
+            state = parts[1]
+        else:
+            raise ValueError
+    except (IndexError, TypeError, ValueError) as error:
+        raise VisionEvaluationError(
+            f"unsupported reviewed ability-state label: {row.raw_label}"
+        ) from error
+    if charges is not None and charges < 0:
+        raise VisionEvaluationError("ability charges cannot be negative")
+    return {
+        "ability": row.ability,
+        "state": state,
+        "available": available,
+        "charges": charges,
     }
 
 
@@ -1244,7 +1432,9 @@ def _train_mobilenet_v3_small(samples, labels, schedule):
 
     prepared = tuple((tensor(content), label_ids[label], split) for content, label, split in samples)
     training = tuple(row for row in prepared if row[2] == DatasetSplit.TRAIN.value)
-    validation = tuple(row for row in prepared if row[2] != DatasetSplit.TRAIN.value)
+    validation = tuple(
+        row for row in prepared if row[2] == DatasetSplit.VALIDATION.value
+    )
     weights = MobileNet_V3_Small_Weights.IMAGENET1K_V1
     model = mobilenet_v3_small(weights=weights).cpu()
     weights_path = Path(torch.hub.get_dir()) / "checkpoints" / Path(weights.url).name
@@ -1290,12 +1480,20 @@ def promotion_eligibility(report, *, model_card, parity):
     required = (
         "schema_version", "model_id", "model_version", "architecture", "capability",
         "checkpoint_sha256", "corpus_sha256", "gate_report_sha256", "cpu_oracle",
-        "coreml_parity", "rollback_model_id",
+        "parity_report_sha256", "coreml_parity", "rollback_model_id",
+        "rollback_checkpoint_sha256", "coreml_artifact_sha256",
     )
     for field in required:
         if not isinstance(model_card.get(field), str) or not model_card[field].strip():
             reasons.append(f"model card is missing {field}")
-    for field in ("checkpoint_sha256", "corpus_sha256", "gate_report_sha256"):
+    for field in (
+        "checkpoint_sha256",
+        "corpus_sha256",
+        "gate_report_sha256",
+        "parity_report_sha256",
+        "rollback_checkpoint_sha256",
+        "coreml_artifact_sha256",
+    ):
         value = model_card.get(field, "")
         if isinstance(value, str) and not is_sha256(value):
             reasons.append(f"model card {field} must be a SHA-256 digest")
@@ -1322,6 +1520,19 @@ def promotion_eligibility(report, *, model_card, parity):
         "requires_supported_abilities"
     ) and not supported_abilities:
         reasons.append("this lane must declare its supported abilities")
+    if capability == "ability_state":
+        try:
+            runtime = validate_ability_runtime_contract(model_card.get("runtime_contract"))
+            validate_ability_parity_evidence(
+                parity,
+                checkpoint_sha256=model_card.get("checkpoint_sha256"),
+                coreml_artifact_sha256=model_card.get("coreml_artifact_sha256"),
+                model_id=model_card.get("model_id"),
+                model_version=model_card.get("model_version"),
+                runtime_contract=runtime,
+            )
+        except ValueError as error:
+            reasons.append(str(error))
     passed = (
         capability in report.capabilities
         and report.capabilities[capability]["status"] == "passed"
@@ -1487,21 +1698,6 @@ def _seed_plan(path):
     except (KeyError, TypeError, ValueError) as error:
         raise VisionEvaluationError("invalid seed samples") from error
     return value
-
-
-def _split_lineage(rows):
-    return {
-        split.value: {
-            "broadcast_ids": sorted(
-                {row.broadcast_id for row in rows if row.split == split}
-            ),
-            "series_ids": sorted({row.series_id for row in rows if row.split == split}),
-            "package_ids": sorted(
-                {row.package_id for row in rows if row.split == split}
-            ),
-        }
-        for split in DatasetSplit
-    }
 
 
 def _crop_png(crop):
