@@ -170,6 +170,7 @@ class AbilityTransitionRule:
     ability: str
     max_charges: int
     rechargeable: bool = False
+    hud_slot: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -181,6 +182,7 @@ class AbilityTransitionRule:
             or not isinstance(self.max_charges, int)
             or self.max_charges <= 0
             or not isinstance(self.rechargeable, bool)
+            or self.hud_slot not in {None, "C", "Q", "E", "X"}
         ):
             raise ContractError("ability rule requires agent, ability, and max charges")
 
@@ -206,6 +208,13 @@ class AbilityRuleSet:
         keys = [(rule.agent.casefold(), rule.ability.casefold()) for rule in self.rules]
         if len(keys) != len(set(keys)):
             raise ContractError("ability rules must be versioned, non-empty, and unique")
+        slot_keys = [
+            (rule.agent.casefold(), rule.hud_slot)
+            for rule in self.rules
+            if rule.hud_slot is not None
+        ]
+        if len(slot_keys) != len(set(slot_keys)):
+            raise ContractError("ability rules cannot reuse one HUD slot for an agent")
         if not self.complete_agent_coverage and not self.coverage_reason:
             raise ContractError("incomplete ability coverage requires a reason")
 
@@ -271,19 +280,29 @@ def read_ability_charge_dots(pixels, *, side: str) -> Tuple[int, int, int]:
 
 
 def read_ability_slot_candidate(
-    crop: Crop, binding: IdentityBinding, rules: AbilityRuleSet
+    crop: Crop,
+    binding: IdentityBinding,
+    rules: AbilityRuleSet,
+    *,
+    life_state: LifeState = LifeState.UNKNOWN,
 ) -> AbilitySlotReading | None:
     """Map visible C/Q/E charge dots to a source-bound review candidate."""
 
+    if LifeState(life_state) != LifeState.ALIVE:
+        return None
     try:
         slot = int(crop.region.rsplit(":", 1)[1])
     except (IndexError, ValueError):
         return None
-    agent_rules = tuple(
-        rule for rule in rules.rules if rule.agent.casefold() == binding.agent.casefold()
-    )
-    if len(agent_rules) != 3:
+    by_slot = {
+        rule.hud_slot: rule
+        for rule in rules.rules
+        if rule.agent.casefold() == binding.agent.casefold()
+        and rule.hud_slot in {"C", "Q", "E"}
+    }
+    if set(by_slot) != {"C", "Q", "E"}:
         return None
+    agent_rules = tuple(by_slot[slot] for slot in ("C", "Q", "E"))
     charges = read_ability_charge_dots(
         crop.pixels, side="left" if slot < 5 else "right"
     )
@@ -307,7 +326,7 @@ def read_ability_slot_candidate(
         for count, rule in zip(charges, agent_rules)
     )
     return AbilitySlotReading(
-        binding.player, binding.agent, LifeState.ALIVE, abilities
+        binding.player, binding.agent, life_state, abilities
     )
 
 
@@ -547,6 +566,17 @@ def reduce_ability_timeline(
                     _abstention(
                         binding,
                         "no reviewed transition rule for this patch",
+                        ability=value.ability,
+                    )
+                )
+                continue
+            count = _count(value)
+            if count is None or count > rule.max_charges:
+                trackers.pop(key, None)
+                abstentions.append(
+                    _abstention(
+                        binding,
+                        "ability state is outside the reviewed rule",
                         ability=value.ability,
                     )
                 )

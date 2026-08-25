@@ -156,6 +156,11 @@ def _source_bindings(
                 provider_match_id=str(row.get("provider_match_id", "")),
                 provider_game_id=str(row.get("provider_game_id", "")),
                 source_url=str(row.get("source_url", "")),
+                hud_player_order=(
+                    tuple(row["hud_player_order"])
+                    if isinstance(row.get("hud_player_order"), list)
+                    else None
+                ),
             )
             series = known_series.get(binding.series_key)
             if series is None or binding.map_ordinal > len(series.maps):

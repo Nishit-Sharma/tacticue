@@ -2,7 +2,7 @@
   "schema_version": "1.1",
   "review_status": "human_reviewed",
   "source_sha256": "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64",
-  "companion_sha256": "234f9ad75403cd9c1e967de3f097a3e62c7b92d2cc3daeb88e39da00b6b927df",
+  "companion_sha256": "7a4cb2eb2292156848f4958e6d1d0c20077af59d017bebf38fe186597ebe05ce",
   "map_game_ordinal": 1,
   "review_item": {
     "kind": "vision_detection",

@@ -428,13 +428,13 @@
       "series_key": "vct-emea-2025-stage2-koi-fnatic",
       "ordinal": 1,
       "round_number": 2,
-      "timestamp_ms": 123800,
+      "timestamp_ms": 122400,
       "kind": "kill",
       "value": "Alfajer>MONSTEERR",
       "player": "Alfajer",
       "team_role": "target_team",
       "attributes": {"killer": "Alfajer", "killer_role": "target_team", "victim": "MONSTEERR", "victim_role": "opponent"},
-      "evidence_ids": ["human-certified:numbered-contact-sheet", "decoded-frame:first-full@123800"],
+      "evidence_ids": ["human-certified:numbered-contact-sheet", "decoded-frame:first-full@122400"],
       "reviewed": true
     },
     {

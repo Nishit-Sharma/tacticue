@@ -5,6 +5,7 @@ from pathlib import Path
 import numpy as np
 
 from wayfinder.extraction import (
+    ContractError,
     CoverageState,
     Crop,
     DetectedFact,
@@ -103,7 +104,49 @@ def _sample(
     )
 
 
+def _agent_sample(timestamp_ms, charges, *, agent, ability, round_id="round-1"):
+    sample = _sample(timestamp_ms, charges, round_id=round_id)
+    fact = sample.reading.facts[0]
+    binding = replace(fact.identity, player="kaajak", agent=agent)
+    value = AbilityState(
+        binding.team_role,
+        binding.player,
+        binding.agent,
+        ability,
+        state=f"charges:{charges}",
+        available=charges > 0,
+        charges=charges,
+    )
+    return replace(
+        sample,
+        reading=replace(
+            sample.reading,
+            facts=(
+                replace(
+                    fact,
+                    detection_id=f"{agent}-{ability}-{timestamp_ms}-{charges}",
+                    identity=binding,
+                    value=value,
+                ),
+            ),
+        ),
+    )
+
+
 class AbilityRailReaderTests(unittest.TestCase):
+    def test_duplicate_patch_specific_hud_slot_is_rejected(self):
+        with self.assertRaisesRegex(ContractError, "cannot reuse one HUD slot"):
+            AbilityRuleSet(
+                "patch-a",
+                "candidate@1",
+                (
+                    AbilityTransitionRule("Yoru", "Fakeout", 1, hud_slot="C"),
+                    AbilityTransitionRule("Yoru", "Blindside", 2, hud_slot="C"),
+                ),
+                complete_agent_coverage=False,
+                coverage_reason="candidate test",
+            )
+
     def test_candidate_charge_reader_maps_c_q_e_dots_to_agent_rules(self):
         import cv2
 
@@ -115,16 +158,21 @@ class AbilityRailReaderTests(unittest.TestCase):
             "patch-a",
             "candidate@1",
             (
-                AbilityTransitionRule("Omen", "Shrouded Step", 2),
-                AbilityTransitionRule("Omen", "Paranoia", 1),
-                AbilityTransitionRule("Omen", "Dark Cover", 2, True),
+                AbilityTransitionRule("Omen", "Shrouded Step", 2, hud_slot="C"),
+                AbilityTransitionRule("Omen", "Paranoia", 1, hud_slot="Q"),
+                AbilityTransitionRule(
+                    "Omen", "Dark Cover", 2, True, hud_slot="E"
+                ),
             ),
             complete_agent_coverage=False,
             coverage_reason="candidate test",
         )
 
         reading = read_ability_slot_candidate(
-            Crop("side_rail:0", (0, 0, 346, 98), pixels), binding, rules
+            Crop("side_rail:0", (0, 0, 346, 98), pixels),
+            binding,
+            rules,
+            life_state=LifeState.ALIVE,
         )
 
         self.assertEqual(
@@ -140,6 +188,96 @@ class AbilityRailReaderTests(unittest.TestCase):
         pixels[70:95, 140:170] = 255
 
         self.assertEqual(read_ability_charge_dots(pixels, side="left"), (2, 1, 0))
+
+    def test_candidate_charge_reader_abstains_without_a_reviewed_live_player_state(self):
+        pixels = np.zeros((98, 346, 3), dtype=np.uint8)
+        binding = replace(_bindings()[0], agent="Yoru")
+        rules = AbilityRuleSet(
+            "historical-patch",
+            "candidate@1",
+            (
+                AbilityTransitionRule("Yoru", "Fakeout", 1),
+                AbilityTransitionRule("Yoru", "Blindside", 2),
+                AbilityTransitionRule("Yoru", "Gatecrash", 1),
+            ),
+            complete_agent_coverage=False,
+            coverage_reason="candidate test",
+        )
+
+        self.assertIsNone(
+            read_ability_slot_candidate(
+                Crop("side_rail:0", (0, 0, 346, 98), pixels), binding, rules
+            )
+        )
+
+    def test_candidate_charge_reader_abstains_without_patch_specific_hud_slots(self):
+        pixels = np.zeros((98, 346, 3), dtype=np.uint8)
+        binding = replace(_bindings()[0], agent="Harbor")
+        rules = AbilityRuleSet(
+            "historical-patch",
+            "candidate@1",
+            (
+                AbilityTransitionRule("Harbor", "Cascade", 2),
+                AbilityTransitionRule("Harbor", "Cove", 1),
+                AbilityTransitionRule("Harbor", "High Tide", 1, True),
+            ),
+            complete_agent_coverage=False,
+            coverage_reason="candidate test",
+        )
+
+        self.assertIsNone(
+            read_ability_slot_candidate(
+                Crop("side_rail:0", (0, 0, 346, 98), pixels),
+                binding,
+                rules,
+                life_state=LifeState.ALIVE,
+            )
+        )
+
+    def test_patch_rules_can_move_harbor_abilities_between_hud_slots(self):
+        import cv2
+
+        pixels = np.zeros((98, 346, 3), dtype=np.uint8)
+        for x in (64, 111):
+            cv2.circle(pixels, (x, 84), 4, (255, 255, 255), -1)
+        crop = Crop("side_rail:0", (0, 0, 346, 98), pixels)
+        binding = replace(_bindings()[0], agent="Harbor")
+        historical = AbilityRuleSet(
+            "historical-patch",
+            "candidate@historical",
+            (
+                AbilityTransitionRule("Harbor", "Cascade", 2, hud_slot="C"),
+                AbilityTransitionRule("Harbor", "Cove", 1, hud_slot="Q"),
+                AbilityTransitionRule(
+                    "Harbor", "High Tide", 1, True, hud_slot="E"
+                ),
+            ),
+            complete_agent_coverage=False,
+            coverage_reason="historical Harbor test",
+        )
+        current = AbilityRuleSet(
+            "current-patch",
+            "candidate@current",
+            (
+                AbilityTransitionRule("Harbor", "Storm Surge", 1, hud_slot="C"),
+                AbilityTransitionRule("Harbor", "High Tide", 1, hud_slot="Q"),
+                AbilityTransitionRule("Harbor", "Cove", 1, True, hud_slot="E"),
+            ),
+            complete_agent_coverage=False,
+            coverage_reason="current Harbor test",
+        )
+
+        for rules, names in (
+            (historical, ("Cascade", "Cove", "High Tide")),
+            (current, ("Storm Surge", "High Tide", "Cove")),
+        ):
+            with self.subTest(patch=rules.patch_window_id):
+                reading = read_ability_slot_candidate(
+                    crop, binding, rules, life_state=LifeState.ALIVE
+                )
+                self.assertEqual(
+                    tuple(row.value.ability for row in reading.abilities), names
+                )
 
     def test_duplicate_player_binding_is_rejected(self):
         bindings = _bindings()
@@ -373,6 +511,79 @@ class AbilityTimelineTests(unittest.TestCase):
         self.assertTrue(any("illegal transition" in row.reason for row in illegal.abstentions))
         self.assertFalse(wrong_patch.states)
         self.assertTrue(any("patch" in row.reason for row in wrong_patch.abstentions))
+
+    def test_same_agent_uses_patch_specific_charges_and_rejects_impossible_state(self):
+        historical = AbilityRuleSet(
+            "historical-patch",
+            "rules@historical",
+            (AbilityTransitionRule("Yoru", "Blindside", 2),),
+            complete_agent_coverage=False,
+            coverage_reason="historical Yoru coverage",
+        )
+        current = AbilityRuleSet(
+            "current-patch",
+            "rules@current",
+            (AbilityTransitionRule("Yoru", "Blindside", 1),),
+            complete_agent_coverage=False,
+            coverage_reason="current Yoru coverage",
+        )
+        historical_result = reduce_ability_timeline(
+            tuple(
+                _agent_sample(timestamp, charges, agent="Yoru", ability="Blindside")
+                for timestamp, charges in (
+                    (1_000, 2),
+                    (1_100, 2),
+                    (2_000, 1),
+                    (2_100, 1),
+                )
+            ),
+            historical,
+            patch_window_id="historical-patch",
+        )
+        current_result = reduce_ability_timeline(
+            tuple(
+                _agent_sample(timestamp, charges, agent="Yoru", ability="Blindside")
+                for timestamp, charges in (
+                    (1_000, 1),
+                    (1_100, 1),
+                    (2_000, 0),
+                    (2_100, 0),
+                )
+            ),
+            current,
+            patch_window_id="current-patch",
+        )
+        impossible = reduce_ability_timeline(
+            tuple(
+                _agent_sample(timestamp, 2, agent="Yoru", ability="Blindside")
+                for timestamp in (1_000, 1_100)
+            ),
+            current,
+            patch_window_id="current-patch",
+        )
+
+        self.assertEqual(len(historical_result.uses), 1)
+        self.assertEqual(len(current_result.uses), 1)
+        self.assertFalse(impossible.states)
+        self.assertFalse(impossible.uses)
+        self.assertTrue(
+            any("outside the reviewed rule" in row.reason for row in impossible.abstentions)
+        )
+
+    def test_single_frame_charge_jitter_does_not_emit_use(self):
+        result = reduce_ability_timeline(
+            (
+                _sample(1_000, 2),
+                _sample(1_100, 2),
+                _sample(2_000, 1),
+                _sample(2_100, 2),
+                _sample(2_200, 2),
+            ),
+            self.rules,
+            patch_window_id="patch-a",
+        )
+
+        self.assertFalse(result.uses)
 
     def test_incomplete_rule_registry_stays_gated(self):
         capabilities = ability_capabilities(self.rules)

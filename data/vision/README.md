@@ -82,11 +82,16 @@ match its digest, and runtime must match the reviewed Patch Window; there is no
 production network fallback.
 
 `read_ability_charge_dots` and `read_objective_indicator_candidate` are cheap
-source-HUD candidate readers for the reviewed EMEA layout. They seed utility
-charge transitions and the carried-to-planted timer transition, but they are
-not production adapters: human-reviewed, source-bound ability and objective
-labels must pass the existing evaluation and runtime-manifest gates first.
-`five-minute-ability-objective-review-candidate.json` records the resulting
-Round 3 utility transitions and plant timestamp for fast human review.
-`nrg-giantx-haven-review-candidate.json` records the separate Champions-layout
-ROIs and cross-broadcast killfeed/objective candidates without promoting them.
+source-HUD candidate readers. The objective reader requires the planted-spike
+icon and deliberately ignores the red low-clock timer. The charge reader also
+requires a separately reviewed live-player state; neither reader is a
+production adapter. Patch-bound rules, exact ten-slot source identity, and
+human-reviewed labels must pass the existing evaluation and runtime-manifest
+gates first.
+
+`five-minute-ability-objective-review-candidate.json` keeps only the two
+user-reviewed Round 3 utility uses and corrected plant timestamp; the incorrect
+automatic charge-dot list was withdrawn, with two explicit rejections retained
+as review history.
+`nrg-giantx-haven-review-candidate.json` records the reviewed replay/plant
+timings plus eight full-clip killfeed candidates without promoting them.

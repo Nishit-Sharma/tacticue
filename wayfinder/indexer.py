@@ -64,6 +64,7 @@ class SourceBinding:
     provider_match_id: str
     provider_game_id: str
     source_url: str
+    hud_player_order: Tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if not all(
@@ -83,6 +84,16 @@ class SourceBinding:
             or self.map_ordinal < 1
         ):
             raise ValueError("source binding map ordinal must be positive")
+        if self.hud_player_order is not None and (
+            not isinstance(self.hud_player_order, tuple)
+            or len(self.hud_player_order) != 10
+            or not all(
+                isinstance(player, str) and player.strip()
+                for player in self.hud_player_order
+            )
+            or len({player.casefold() for player in self.hud_player_order}) != 10
+        ):
+            raise ValueError("source binding HUD player order must name ten unique slots")
 
     @property
     def evidence(self) -> Tuple[str, ...]:
@@ -95,7 +106,7 @@ class SourceBinding:
         )
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        value: dict[str, object] = {
             "series_key": self.series_key,
             "map_ordinal": self.map_ordinal,
             "provider": self.provider,
@@ -103,6 +114,9 @@ class SourceBinding:
             "provider_game_id": self.provider_game_id,
             "source_url": self.source_url,
         }
+        if self.hud_player_order is not None:
+            value["hud_player_order"] = list(self.hud_player_order)
+        return value
 
 
 @dataclass(frozen=True)

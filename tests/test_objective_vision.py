@@ -1,5 +1,6 @@
 import unittest
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 
@@ -21,6 +22,13 @@ ROSTER = (
     RosterPlayer("Alpha", TeamRole.TARGET, "Jett"),
     RosterPlayer("Bravo", TeamRole.TARGET, "Sova"),
     RosterPlayer("Charlie", TeamRole.OPPONENT, "Omen"),
+)
+REAL_VOD = (
+    Path(__file__).parents[1]
+    / "data"
+    / "MKOI vs FNC - VCT EMEA 2025 Stage 2 - W2 D3 - Map 1"
+    / "video"
+    / "MKOI vs. FNC - VCT EMEA 2025 Stage 2 - W2 D3 - Map 1.mp4"
 )
 
 
@@ -57,24 +65,56 @@ def _sample(state, timestamp_ms, *, terminal=None, player="Alpha", site=None):
 
 
 class ObjectiveVisionTests(unittest.TestCase):
-    def test_candidate_indicator_separates_white_round_timer_from_red_spike_timer(self):
-        carried = np.zeros((152, 212, 3), dtype=np.uint8)
-        carried[10:55, 75:135] = 255
-        planted = carried.copy()
-        planted[10:55, 75:135] = (0, 0, 255)
-        planted_rgb = carried.copy()
-        planted_rgb[10:55, 75:135] = (255, 0, 0)
+    def test_candidate_indicator_ignores_red_round_clock_and_requires_spike_icon(self):
+        red_clock = np.zeros((152, 212, 3), dtype=np.uint8)
+        red_clock[10:42, 75:135] = (0, 0, 255)
+        planted_bgr = red_clock.copy()
+        planted_bgr[58:92, 82:130] = (0, 0, 255)
+        planted_rgb = red_clock.copy()
+        planted_rgb[58:92, 82:130] = (255, 0, 0)
 
         self.assertEqual(
-            read_objective_indicator_candidate(carried).state, SpikeState.CARRIED
+            read_objective_indicator_candidate(red_clock).state,
+            SpikeState.NOT_PLANTED,
         )
         self.assertEqual(
-            read_objective_indicator_candidate(planted).state, SpikeState.PLANTED
+            read_objective_indicator_candidate(planted_bgr).state,
+            SpikeState.PLANTED,
         )
         self.assertEqual(
             read_objective_indicator_candidate(planted_rgb).state,
             SpikeState.PLANTED,
         )
+
+    def test_direct_not_planted_to_planted_transition_emits_plant(self):
+        tracker = ObjectiveTracker(confirmations=1)
+        tracker.observe(_sample(SpikeState.NOT_PLANTED, 1_000, player=""))
+
+        facts = tracker.observe(_sample(SpikeState.PLANTED, 2_000, player=""))
+
+        self.assertEqual([fact.value.event for fact in facts], [ObjectiveEvent.PLANT])
+
+    @unittest.skipUnless(REAL_VOD.is_file(), "tracked five-minute VOD is unavailable")
+    def test_real_vod_low_clock_is_not_a_plant_and_spike_icon_is(self):
+        import cv2
+
+        capture = cv2.VideoCapture(str(REAL_VOD))
+        states = []
+        try:
+            for timestamp_ms in (263600, 278000):
+                capture.set(cv2.CAP_PROP_POS_MSEC, timestamp_ms)
+                ok, frame = capture.read()
+                self.assertTrue(ok)
+                height, width = frame.shape[:2]
+                crop = frame[
+                    : int(0.14 * height),
+                    int(0.445 * width) : int(0.555 * width),
+                ]
+                states.append(read_objective_indicator_candidate(crop).state)
+        finally:
+            capture.release()
+
+        self.assertEqual(states, [SpikeState.NOT_PLANTED, SpikeState.PLANTED])
 
     def test_missing_template_adapter_is_unreadable_not_an_event(self):
         sample = ObjectiveReader().read(

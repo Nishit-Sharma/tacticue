@@ -509,9 +509,17 @@ def extract_candidate(
     root = Path(__file__).resolve().parents[2]
     provenance_value = provenance(root, source_sha256, adapters)
     window = recorded_context.resolve_window(meta_window_id)
+    source_binding = recorded_context.source_binding(source_sha256)
     roster_rows, default_bindings = roster(
         recorded_context.map_game_context(candidate.series_key, candidate.ordinal),
         recorded_context.metadata.resolve_team(target_team),
+        (
+            source_binding.hud_player_order
+            if source_binding is not None
+            and source_binding.series_key == candidate.series_key
+            and source_binding.map_ordinal == candidate.ordinal
+            else None
+        ),
     )
     official_map = candidate.official_map or "Unknown"
     opponent = next((team for team in candidate.team_keys if team.casefold() != target_team.casefold()), "Unknown")
@@ -745,22 +753,45 @@ def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any]) -> d
     )
 
 
-def roster(competitive: Mapping[str, Any] | None, target_key: str | None) -> tuple[tuple[RosterPlayer, ...], Mapping[int, IdentityBinding] | None]:
+def roster(
+    competitive: Mapping[str, Any] | None,
+    target_key: str | None,
+    hud_player_order: tuple[str, ...] | None = None,
+) -> tuple[tuple[RosterPlayer, ...], Mapping[int, IdentityBinding] | None]:
     compositions = competitive.get("compositions") if competitive else None
     if not isinstance(compositions, Mapping) or target_key not in compositions or len(compositions) != 2:
         return (), None
-    rows, bindings, seen = [], {}, set()
-    for team_index, team in enumerate((target_key, *sorted(key for key in compositions if key != target_key))):
+    rows, seen = [], set()
+    team_order = (target_key, *sorted(key for key in compositions if key != target_key))
+    for team in team_order:
         players = compositions[team]
         if not isinstance(players, Mapping) or len(players) != 5:
             return (), None
-        role = TeamRole.TARGET if team_index == 0 else TeamRole.OPPONENT
-        for slot, (player, agent) in enumerate(players.items()):
+        role = TeamRole.TARGET if team == target_key else TeamRole.OPPONENT
+        for player, agent in players.items():
             if not isinstance(player, str) or not isinstance(agent, str) or player.casefold() in seen:
                 return (), None
             seen.add(player.casefold())
             rows.append(RosterPlayer(player, role, agent))
-            bindings[team_index * 5 + slot] = IdentityBinding(role, f"{team}:{player.casefold()}", slot, player, agent)
+    if hud_player_order is None:
+        return tuple(rows), None
+    players_by_name = {
+        player.casefold(): (team, player, agent)
+        for team, team_players in compositions.items()
+        for player, agent in team_players.items()
+    }
+    if (
+        len(hud_player_order) != 10
+        or {player.casefold() for player in hud_player_order} != set(players_by_name)
+    ):
+        return tuple(rows), None
+    bindings = {}
+    for global_slot, raw_player in enumerate(hud_player_order):
+        team, player, agent = players_by_name[raw_player.casefold()]
+        role = TeamRole.TARGET if team == target_key else TeamRole.OPPONENT
+        bindings[global_slot] = IdentityBinding(
+            role, f"{team}:{player.casefold()}", global_slot % 5, player, agent
+        )
     return tuple(rows), bindings
 
 

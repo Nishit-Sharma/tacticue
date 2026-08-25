@@ -30,7 +30,7 @@ class ObjectiveIndicator:
 
 
 def read_objective_indicator_candidate(pixels: Any) -> ObjectiveIndicator | None:
-    """Read the VCT timer color for review candidates; it is not a promoted adapter."""
+    """Read the planted-spike icon for review candidates; never infer a carrier."""
 
     try:
         import cv2
@@ -40,38 +40,37 @@ def read_objective_indicator_candidate(pixels: Any) -> ObjectiveIndicator | None
         if image.ndim != 3 or image.shape[2] != 3 or min(image.shape[:2]) < 1:
             raise ContractError("objective pixels must be a non-empty color image")
         height, width = image.shape[:2]
-        timer = image[: max(1, int(height * 0.45)), int(width * 0.25) : int(width * 0.75)]
         hsv = tuple(
-            cv2.split(cv2.cvtColor(timer, conversion))
+            cv2.split(cv2.cvtColor(image, conversion))
             for conversion in (cv2.COLOR_BGR2HSV, cv2.COLOR_RGB2HSV)
         )
-        red_fraction = max(
-            float(
-                (
-                    ((hue < 10) | (hue > 160))
-                    & (saturation > 120)
-                    & (value > 120)
-                ).mean()
-            )
-            for hue, saturation, value in hsv
-        )
-        white_fraction = max(
-            float(((saturation < 55) & (value > 190)).mean())
-            for _hue, saturation, value in hsv
-        )
-        if red_fraction >= 0.01:
+        planted_area = 0
+        for hue, saturation, value in hsv:
+            red = (
+                ((hue < 10) | (hue > 160))
+                & (saturation > 120)
+                & (value > 120)
+            ).astype(np.uint8)
+            total, _labels, stats, _centroids = cv2.connectedComponentsWithStats(red)
+            for x, y, component_width, component_height, area in stats[1:total]:
+                if (
+                    component_width >= width * 0.12
+                    and component_height >= height * 0.12
+                    and y + component_height >= height * 0.54
+                ):
+                    planted_area = max(planted_area, int(area))
+        if planted_area:
+            fraction = planted_area / float(height * width)
             return ObjectiveIndicator(
                 SpikeState.PLANTED,
-                min(0.99, 0.9 + red_fraction),
-                evidence=(f"candidate:red-timer:{red_fraction:.4f}",),
+                min(0.99, 0.95 + fraction),
+                evidence=(f"candidate:planted-spike-icon:{fraction:.4f}",),
             )
-        if white_fraction >= 0.01:
-            return ObjectiveIndicator(
-                SpikeState.CARRIED,
-                min(0.99, 0.9 + white_fraction),
-                evidence=(f"candidate:white-timer:{white_fraction:.4f}",),
-            )
-        return None
+        return ObjectiveIndicator(
+            SpikeState.NOT_PLANTED,
+            0.95,
+            evidence=("candidate:planted-spike-icon-absent",),
+        )
     except ImportError as error:
         raise ContractError("OpenCV is required for objective candidates") from error
 
@@ -252,6 +251,7 @@ class ObjectiveTracker:
 
     _LEGAL = {
         (SpikeState.NOT_PLANTED, SpikeState.CARRIED): ObjectiveEvent.CARRIER,
+        (SpikeState.NOT_PLANTED, SpikeState.PLANTED): ObjectiveEvent.PLANT,
         (SpikeState.CARRIED, SpikeState.DROPPED): ObjectiveEvent.DROP,
         (SpikeState.DROPPED, SpikeState.CARRIED): ObjectiveEvent.PICKUP,
         (SpikeState.CARRIED, SpikeState.PLANTED): ObjectiveEvent.PLANT,
