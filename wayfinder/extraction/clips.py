@@ -90,13 +90,15 @@ def regenerate_clip(
     *,
     ffmpeg: str = "ffmpeg",
     runner: Runner = subprocess.run,
+    verified_source_sha256: str | None = None,
 ) -> ArtifactReference:
     """Materialize and content-address a clip after verifying the source bytes."""
 
     source = Path(source_path).resolve()
     if not source.is_file():
         raise FileNotFoundError(source)
-    if file_sha256(source) != spec.source_sha256:
+    source_sha256 = verified_source_sha256 or file_sha256(source)
+    if source_sha256 != spec.source_sha256:
         raise ContractError("clip source content does not match the recorded fingerprint")
 
     duration_seconds = (spec.end_ms - spec.start_ms) / 1_000

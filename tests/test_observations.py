@@ -294,7 +294,17 @@ class ObservationExtractionTests(unittest.TestCase):
                 self.assertTrue(check)
                 Path(command[-1]).write_bytes(b"regenerated evidence clip")
 
-            clip_reference = regenerate_clip(spec, source, store, runner=fake_ffmpeg)
+            with unittest.mock.patch(
+                "wayfinder.extraction.clips.file_sha256",
+                side_effect=AssertionError("verified source should not be rehashed"),
+            ):
+                clip_reference = regenerate_clip(
+                    spec,
+                    source,
+                    store,
+                    runner=fake_ffmpeg,
+                    verified_source_sha256=source_sha,
+                )
 
             self.assertEqual(spec_reference.sha256, spec.sha256)
             self.assertEqual(

@@ -73,21 +73,24 @@
         },
         "review": {
           "type": "object", "additionalProperties": false,
-          "required": ["status", "reviewable_item_count", "reviewed_item_count", "coverage_item_count", "reason"],
+          "required": ["status", "reviewable_item_count", "reviewed_item_count", "reviewed_label_count", "coverage_item_count", "reason"],
           "properties": {
             "status": { "$ref": "#/$defs/stepStatus" },
             "reviewable_item_count": { "$ref": "#/$defs/count" },
             "reviewed_item_count": { "$ref": "#/$defs/count" },
+            "reviewed_label_count": { "$ref": "#/$defs/count" },
             "coverage_item_count": { "$ref": "#/$defs/count" },
             "reason": { "$ref": "#/$defs/reason" }
           }
         },
         "correction": {
           "type": "object", "additionalProperties": false,
-          "required": ["status", "vision_correction_count", "reason"],
+          "required": ["status", "vision_correction_count", "reviewed_label_correction_count", "reviewed_label_count", "reason"],
           "properties": {
             "status": { "$ref": "#/$defs/stepStatus" },
             "vision_correction_count": { "$ref": "#/$defs/count" },
+            "reviewed_label_correction_count": { "$ref": "#/$defs/count" },
+            "reviewed_label_count": { "$ref": "#/$defs/count" },
             "reason": { "$ref": "#/$defs/reason" }
           }
         },
@@ -198,6 +201,21 @@
       "additionalProperties": false,
       "if": { "properties": { "status": { "const": "applied" } } },
       "then": { "required": ["map_game_id", "review_item_key", "correction_id"] }
+    },
+    "reviewed_labels": {
+      "type": "object",
+      "required": ["status", "label_count", "correction_ids"],
+      "properties": {
+        "status": { "enum": ["not_supplied", "applied"] },
+        "map_game_id": { "type": "integer", "minimum": 1 },
+        "round_numbers": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "uniqueItems": true },
+        "label_count": { "$ref": "#/$defs/count" },
+        "correction_ids": { "type": "array", "items": { "type": "integer", "minimum": 1 }, "uniqueItems": true },
+        "complete_map_game": { "type": "boolean" }
+      },
+      "additionalProperties": false,
+      "if": { "properties": { "status": { "const": "applied" } } },
+      "then": { "required": ["map_game_id", "round_numbers", "complete_map_game"] }
     }
   },
   "$defs": {

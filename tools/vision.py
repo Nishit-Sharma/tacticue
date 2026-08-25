@@ -36,6 +36,7 @@ from wayfinder.extraction import (
     DatasetSplit,
     DecodePlan,
     crop_region,
+    evidence_clip,
     load_annotations,
     load_layout_registry,
     validate_split_groups,
@@ -118,6 +119,8 @@ def main() -> int:
     real_vod.add_argument("--reviewed-companion", type=Path)
     real_vod.add_argument("--review-decision", type=Path)
     real_vod.add_argument("--review-decision-sha256")
+    real_vod.add_argument("--review-labels", type=Path)
+    real_vod.add_argument("--review-labels-sha256")
     real_vod.add_argument("--runtime-manifest", type=Path)
     real_vod.add_argument("--runtime-manifest-sha256")
     real_vod.add_argument("--runtime-cache", type=Path)
@@ -186,6 +189,8 @@ def main() -> int:
                 reviewed_companion=args.reviewed_companion,
                 review_decision=args.review_decision,
                 review_decision_sha256=args.review_decision_sha256,
+                review_labels=args.review_labels,
+                review_labels_sha256=args.review_labels_sha256,
                 runtime_manifest=args.runtime_manifest,
                 runtime_manifest_sha256=args.runtime_manifest_sha256,
                 runtime_cache=args.runtime_cache,
@@ -612,6 +617,8 @@ def run_real_vod(
     reviewed_companion: Path | None = None,
     review_decision: Path | None = None,
     review_decision_sha256: str | None = None,
+    review_labels: Path | None = None,
+    review_labels_sha256: str | None = None,
     runtime_manifest: Path | None = None,
     runtime_manifest_sha256: str | None = None,
     runtime_cache: Path | None = None,
@@ -656,6 +663,11 @@ def run_real_vod(
         source_sha256=source_digest,
         companion=companion_path,
     )
+    labels = _load_reviewed_labels(
+        review_labels,
+        expected_sha256=review_labels_sha256,
+        source_sha256=source_digest,
+    )
     with tempfile.TemporaryDirectory(prefix="wayfinder-real-vod-") as directory:
         root = Path(directory)
         store = WayfinderStore(root / "wayfinder.sqlite3")
@@ -697,6 +709,11 @@ def run_real_vod(
             game_ids = [int(row["id"]) for row in batch.get("map_games", ())]
             if _reviewed_scenario is not None:
                 _reviewed_scenario(service, game_ids)
+            applied_labels = (
+                _apply_reviewed_labels(service, game_ids, labels)
+                if labels is not None
+                else {"status": "not_supplied", "label_count": 0, "correction_ids": []}
+            )
             applied_decision = _apply_real_vod_review_decision(
                 service, game_ids, decision
             ) if decision is not None else {"status": "not_supplied"}
@@ -799,10 +816,13 @@ def run_real_vod(
                 for row in corrections
                 if row.target_type in {"detections", "observations"}
             ]
-            vision_correction_ids = {row.id for row in vision_corrections}
+            label_corrections = [
+                row for row in corrections if row.correction_kind == "round_observations"
+            ]
+            correction_ids = {row.id for row in (*vision_corrections, *label_corrections)}
             recomputation_stage_count = sum(
                 row.map_game_id in game_ids
-                and row.input_json.get("correction_id") in vision_correction_ids
+                and row.input_json.get("correction_id") in correction_ids
                 and row.status == "completed"
                 and not row.stale
                 for row in stages
@@ -823,6 +843,8 @@ def run_real_vod(
                 reviewed_item_count=reviewed_count,
                 coverage_item_count=coverage_item_count,
                 vision_correction_count=len(vision_corrections),
+                reviewed_label_correction_count=len(label_corrections),
+                reviewed_label_count=int(applied_labels["label_count"]),
                 recomputation_stage_count=recomputation_stage_count,
                 dossier=dossier,
                 review_decision=applied_decision,
@@ -830,6 +852,7 @@ def run_real_vod(
             report["source"] = str(source)
             report["target_team"] = target_team
             report["meta_window_id"] = meta_window_id
+            report["reviewed_labels"] = applied_labels
             report["map_game_count"] = len(game_ids)
             game_ordinals = {game_id: index for index, game_id in enumerate(game_ids, 1)}
             predictions = []
@@ -1004,6 +1027,8 @@ def real_vod_report(
     vision_correction_count: int,
     recomputation_stage_count: int,
     dossier: Mapping[str, object],
+    reviewed_label_correction_count: int = 0,
+    reviewed_label_count: int = 0,
     batch_errors: Sequence[str] = (),
     review_decision: Mapping[str, object] | None = None,
 ) -> dict[str, object]:
@@ -1033,7 +1058,7 @@ def real_vod_report(
         }
     )
     extracted = layout_bound_intervals > 0 or fact_count > 0
-    corrected = vision_correction_count > 0
+    corrected = vision_correction_count + reviewed_label_correction_count > 0
     recomputed = corrected and recomputation_stage_count > 0
     steps = {
         "ingest": {
@@ -1063,17 +1088,22 @@ def real_vod_report(
             else "the vision stage returned unavailable before decoding a reviewed Round sample",
         },
         "review": {
-            "status": "passed" if reviewed_item_count else "gated",
+            "status": "passed"
+            if reviewed_item_count + reviewed_label_count
+            else "gated",
             "reviewable_item_count": reviewable_item_count,
             "reviewed_item_count": reviewed_item_count,
+            "reviewed_label_count": reviewed_label_count,
             "coverage_item_count": coverage_item_count,
             "reason": None
-            if reviewed_item_count
+            if reviewed_item_count + reviewed_label_count
             else "no reviewable gameplay fact has a recorded review decision",
         },
         "correction": {
             "status": "passed" if corrected else "gated",
             "vision_correction_count": vision_correction_count,
+            "reviewed_label_correction_count": reviewed_label_correction_count,
+            "reviewed_label_count": reviewed_label_count,
             "reason": None
             if corrected
             else (
@@ -1131,6 +1161,245 @@ def real_vod_report(
         },
         "capability_flags": {"full_core_vision": False},
         "review_decision": dict(review_decision or {"status": "not_supplied"}),
+    }
+
+
+def _load_reviewed_labels(
+    path: Path | None, *, expected_sha256: str | None, source_sha256: str
+) -> dict[str, object] | None:
+    if path is None:
+        if expected_sha256 is not None:
+            raise ValueError("reviewed label hash was supplied without a label file")
+        return None
+    path = Path(path).expanduser().resolve()
+    if not is_sha256(expected_sha256) or not path.is_file() or file_sha256(path) != expected_sha256:
+        raise ValueError("reviewed label file hash does not match")
+    value = _read_object(path)
+    scope = value.get("reviewed_round_scope")
+    kills = value.get("killfeed_events")
+    spike_deaths = value.get("spike_detonation_deaths")
+    round_ids = scope.get("round_ids") if isinstance(scope, Mapping) else None
+    event_counts = (
+        scope.get("killfeed_event_counts") if isinstance(scope, Mapping) else None
+    )
+    if (
+        value.get("schema_version") != "candidate-1.1"
+        or value.get("source_sha256") != source_sha256
+        or not isinstance(value.get("reviewer"), str)
+        or not value["reviewer"].strip()
+        or isinstance(value.get("map_game_ordinal"), bool)
+        or not isinstance(value.get("map_game_ordinal"), int)
+        or value["map_game_ordinal"] < 1
+        or not isinstance(scope, Mapping)
+        or scope.get("review_status") != "human_reviewed"
+        or not isinstance(round_ids, list)
+        or not round_ids
+        or any(not isinstance(row, str) or not row.isdigit() for row in round_ids)
+        or len(round_ids) != len(set(round_ids))
+        or scope.get("round_count") != len(set(round_ids))
+        or not isinstance(event_counts, Mapping)
+        or set(event_counts) != set(round_ids)
+        or any(
+            isinstance(count, bool) or not isinstance(count, int) or count < 0
+            for count in event_counts.values()
+        )
+        or not isinstance(kills, list)
+        or not isinstance(spike_deaths, list)
+        or any(not isinstance(row, Mapping) for row in (*kills, *spike_deaths))
+        or Counter(row.get("round_id") for row in kills)
+        != Counter({round_id: count for round_id, count in event_counts.items() if count})
+        or any(
+            row.get("round_id") not in round_ids
+            or row.get("review_status") != "human_reviewed"
+            or isinstance(row.get("timestamp_ms"), bool)
+            or not isinstance(row.get("timestamp_ms"), int)
+            or row["timestamp_ms"] < 0
+            or isinstance(row.get("source_timestamp_ms"), bool)
+            or not isinstance(row.get("source_timestamp_ms"), int)
+            or row["source_timestamp_ms"] < 0
+            or any(
+                not isinstance(row.get(field), str) or not row[field].strip()
+                for field in ("killer", "victim", "evidence")
+            )
+            or not row["evidence"].startswith("crop-sha256:")
+            or not is_sha256(row["evidence"].removeprefix("crop-sha256:"))
+            for row in kills
+        )
+        or any(
+            row.get("round_id") not in round_ids
+            or row.get("review_status") != "human_reviewed"
+            or row.get("cause") != "spike_detonation"
+            or row.get("ordinary_kills") is not False
+            or not isinstance(row.get("players"), list)
+            or not row["players"]
+            or any(not isinstance(player, str) or not player.strip() for player in row["players"])
+            or any(
+                isinstance(row.get(field), bool) or not isinstance(row.get(field), int)
+                for field in ("start_ms", "end_ms", "source_start_ms", "source_end_ms")
+            )
+            or any(
+                row[field] < 0
+                for field in ("start_ms", "end_ms", "source_start_ms", "source_end_ms")
+            )
+            or row["end_ms"] <= row["start_ms"]
+            for row in spike_deaths
+        )
+    ):
+        raise ValueError("reviewed labels are not source-bound human-reviewed rows")
+    return {**value, "reviewed_labels_sha256": expected_sha256}
+
+
+def _apply_reviewed_labels(service, game_ids, labels):
+    from sqlalchemy import select
+
+    from wayfinder.domain import MapGame, Round
+
+    ordinal = labels["map_game_ordinal"]
+    if ordinal > len(game_ids):
+        raise ValueError("reviewed labels do not target an actual Map Game")
+    game_id = game_ids[ordinal - 1]
+    with service.store.session() as session:
+        game = session.get(MapGame, game_id)
+        if game is None:
+            raise ValueError("reviewed labels do not target an actual Map Game")
+        rounds = {
+            row.number: {
+                "id": row.id,
+                "start_ms": row.setup_start_ms,
+                "end_ms": row.metadata_json.get("end_ms", row.resolution_ms),
+            }
+            for row in session.scalars(
+                select(Round).where(Round.map_game_id == game_id).order_by(Round.number)
+            )
+        }
+        source_id = game.series.segment.source_id
+        context = game.metadata_json.get("competitive_context", {})
+        compositions = context.get("compositions", {}) if isinstance(context, Mapping) else {}
+        target_players = {
+            str(player).casefold()
+            for team, players in compositions.items()
+            if str(team).casefold() == game.series.target_team.casefold()
+            and isinstance(players, Mapping)
+            for player in players
+        }
+        all_players = {
+            str(player).casefold()
+            for players in compositions.values()
+            if isinstance(players, Mapping)
+            for player in players
+        }
+    if not target_players:
+        raise ValueError("reviewed labels require a recorded Target Team roster")
+    labeled_players = {
+        str(row[field]).casefold()
+        for row in labels["killfeed_events"]
+        for field in ("killer", "victim")
+    } | {
+        str(player).casefold()
+        for row in labels["spike_detonation_deaths"]
+        for player in row["players"]
+    }
+    if not labeled_players <= all_players:
+        raise ValueError("reviewed labels contain a player outside the recorded rosters")
+    labeled_rounds = {
+        int(round_id) for round_id in labels["reviewed_round_scope"]["round_ids"]
+    }
+    if not labeled_rounds or any(number not in rounds for number in labeled_rounds):
+        raise ValueError("reviewed labels require reviewed official Round ownership")
+    source_path = service._source_artifact_path(labels["source_sha256"])
+
+    def clip_evidence(round_number, timestamp_ms):
+        bounds = rounds[round_number]
+        start_ms, end_ms = bounds["start_ms"], bounds["end_ms"]
+        if (
+            not isinstance(start_ms, int)
+            or not isinstance(end_ms, int)
+            or not start_ms <= timestamp_ms < end_ms
+        ):
+            raise ValueError("reviewed label is outside its owning Round")
+        spec = evidence_clip(
+            source_id=str(source_id),
+            source_sha256=labels["source_sha256"],
+            timestamp_ms=timestamp_ms,
+            interval_start_ms=start_ms,
+            interval_end_ms=end_ms,
+        )
+        return service._materialize_evidence_clip(spec, source_path).sha256
+
+    def role(player):
+        return "target_team" if str(player).casefold() in target_players else "opponent"
+
+    grouped = {number: [] for number in labeled_rounds}
+    prefix = str(labels["source_sha256"])[:12]
+    for row in labels["killfeed_events"]:
+        round_number = int(row["round_id"])
+        killer, victim = str(row["killer"]), str(row["victim"])
+        timestamp_ms = int(row["timestamp_ms"])
+        evidence_id = clip_evidence(round_number, timestamp_ms)
+        grouped.setdefault(round_number, []).append({
+            "id": f"reviewed:{prefix}:r{round_number}:kill:{timestamp_ms}:{killer}:{victim}",
+            "timestamp_ms": timestamp_ms,
+            "kind": "kill",
+            "value": f"{killer}>{victim}",
+            "player": killer,
+            "team_role": role(killer),
+            "evidence_ids": [evidence_id],
+            "attributes": {
+                "source_sha256": labels["source_sha256"],
+                "killer": killer,
+                "killer_role": role(killer),
+                "victim": victim,
+                "victim_role": role(victim),
+                "ordinary_kill": True,
+                "source_timestamp_ms": int(row["source_timestamp_ms"]),
+                "reviewed_scope_complete_map_game": False,
+                "reviewed_scope_complete_round_killfeed": True,
+            },
+        })
+    for row in labels["spike_detonation_deaths"]:
+        round_number = int(row["round_id"])
+        evidence_id = clip_evidence(round_number, int(row["start_ms"]))
+        for player in row["players"]:
+            timestamp_ms = int(row["start_ms"])
+            grouped.setdefault(round_number, []).append({
+                "id": f"reviewed:{prefix}:r{round_number}:spike-death:{player}",
+                "timestamp_ms": timestamp_ms,
+                "kind": "spike_detonation_death",
+                "value": str(player),
+                "player": str(player),
+                "team_role": role(player),
+                "evidence_ids": [evidence_id],
+                "attributes": {
+                    "source_sha256": labels["source_sha256"],
+                    "cause": "spike_detonation",
+                    "ordinary_kill": False,
+                    "tactical_interpretation": str(row["tactical_interpretation"]),
+                    "reviewed_scope_complete_map_game": False,
+                    "reviewed_scope_complete_round_killfeed": True,
+                },
+            })
+    corrections = [
+        service.apply_correction(
+            correction_kind="round_observations",
+            map_game_id=game_id,
+            target_id=rounds[number]["id"],
+            replacement={
+                "observations": observations,
+                "reviewed_scope_complete_round_killfeed": True,
+                "reviewed_labels_sha256": labels["reviewed_labels_sha256"],
+            },
+            reason="Apply the approved two-Round killfeed and spike-detonation labels.",
+            author=str(labels["reviewer"]),
+        )
+        for number, observations in sorted(grouped.items())
+    ]
+    return {
+        "status": "applied",
+        "map_game_id": game_id,
+        "round_numbers": sorted(grouped),
+        "label_count": sum(len(rows) for rows in grouped.values()),
+        "correction_ids": [row["id"] for row in corrections],
+        "complete_map_game": False,
     }
 
 

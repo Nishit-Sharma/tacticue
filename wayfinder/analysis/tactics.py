@@ -272,15 +272,17 @@ def derive_tactical_claims(
     meta_window_id: str,
 ) -> tuple[Claim, ...]:
     observation_rows = tuple(exact_meta_rows(observations, meta_window_id))
+    target_rows = tuple(
+        row
+        for row in observation_rows
+        if row.team_role == "target_team" and row.reviewed
+    )
     round_rows = tuple(exact_meta_rows(rounds, meta_window_id))
     claims = []
-    pattern_keys = sorted(
-        {
-            (row.kind, row.value)
-            for row in observation_rows
-            if row.team_role == "target_team"
-            and row.kind
-            in {
+    patterns: dict[tuple[str, str], list[AnalysisObservation]] = {}
+    rows_by_kind: dict[str, list[AnalysisObservation]] = {}
+    for row in target_rows:
+        if row.kind in {
                 "ability_use",
                 "commitment",
                 "direction_change",
@@ -298,13 +300,10 @@ def derive_tactical_claims(
                 "setup_position",
                 "spike_plant",
                 "utility",
-            }
-        }
-    )
-    for kind, value in pattern_keys:
-        matching = [
-            row for row in observation_rows if row.kind == kind and row.value == value
-        ]
+        }:
+            patterns.setdefault((row.kind, row.value), []).append(row)
+            rows_by_kind.setdefault(row.kind, []).append(row)
+    for (kind, value), matching in sorted(patterns.items()):
         first = matching[0]
         details = dict(first.attributes)
         claim_type = (
@@ -314,7 +313,7 @@ def derive_tactical_claims(
         )
         for scope in useful_scopes(matching, meta_window_id):
             claim = aggregate_tendency(
-                observation_rows,
+                rows_by_kind[kind],
                 round_rows,
                 meta_window_id=meta_window_id,
                 kind=kind,

@@ -59,6 +59,17 @@ POLICIES = {
         frozenset({"decision", "kind", "value_json"}),
         ("deep_observations", "tactical_claims", "dossier"),
     ),
+    "round_observations": CorrectionPolicy(
+        "rounds",
+        frozenset(
+            {
+                "observations",
+                "reviewed_scope_complete_round_killfeed",
+                "reviewed_labels_sha256",
+            }
+        ),
+        ("vision_observations", "deep_observations", "tactical_claims", "dossier"),
+    ),
 }
 
 

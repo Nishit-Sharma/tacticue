@@ -18,6 +18,7 @@ from .domain import (
     RawSample,
     Round,
     Series,
+    Source,
     StageRun,
     StateInterval,
 )
@@ -166,6 +167,8 @@ class ReviewService:
                 effective_replacement(
                     corrections, target_type=target_type, target_id=target_id
                 ),
+                session=session,
+                game=game,
             )
             reviewed_replacement = replacement_for_revision(
                 corrections,
@@ -203,6 +206,9 @@ class ReviewService:
         )
 
     def corrections(self, map_game_id: int) -> list[dict[str, Any]]:
+        with self.store.session() as session:
+            if session.get(MapGame, map_game_id) is None:
+                raise ValueError(f"map game {map_game_id} does not exist")
         rows = self.store.corrections_for_map_game(map_game_id)
         return [self.correction_dict(row) for row in rows]
 
@@ -632,6 +638,9 @@ def _validate_values(
     target: Any,
     replacement: Mapping[str, Any],
     effective: Mapping[str, Any],
+    *,
+    session: Any,
+    game: MapGame,
 ) -> None:
     if correction_kind in {"detection", "observation"}:
         decision = replacement.get("decision")
@@ -658,6 +667,7 @@ def _validate_values(
         end = replacement.get("end_ms", effective.get("end_ms", target.end_ms))
         if not _is_non_negative_int(start) or not _is_non_negative_int(end) or end <= start:
             raise ValueError("corrected interval must have non-negative start_ms < end_ms")
+        _validate_effective_intervals(session, target, replacement)
     elif correction_kind == "live_replay":
         if replacement.get("broadcast_state") not in {
             "live_observer_feed",
@@ -685,6 +695,27 @@ def _validate_values(
             not _is_non_negative_int(replacement["number"]) or replacement["number"] < 1
         ):
             raise ValueError("round number must be positive")
+        if "number" in replacement:
+            sibling_rounds = list(
+                session.scalars(
+                    select(Round).where(Round.map_game_id == game.id).order_by(Round.id)
+                )
+            )
+            round_corrections = list(
+                session.scalars(
+                    select(GroundTruthCorrection)
+                    .where(GroundTruthCorrection.map_game_id == game.id)
+                    .order_by(GroundTruthCorrection.id)
+                )
+            )
+            numbers = []
+            for sibling in sibling_rounds:
+                number = effective_replacement(
+                    round_corrections, target_type="rounds", target_id=sibling.id
+                ).get("number", sibling.number)
+                numbers.append(replacement["number"] if sibling.id == target.id else number)
+            if len(numbers) != len(set(numbers)):
+                raise ValueError("corrected Round numbers must be unique within a Map Game")
         for key in ("setup_start_ms", "live_start_ms", "resolution_ms"):
             value = replacement.get(key)
             if value is not None and not _is_non_negative_int(value):
@@ -705,8 +736,189 @@ def _validate_values(
         winner = replacement.get("winner")
         if winner is not None and (not isinstance(winner, str) or not winner.strip()):
             raise ValueError("winner must be a non-empty string")
+    elif correction_kind == "round_observations":
+        _validate_round_observations(
+            session,
+            game,
+            target,
+            replacement,
+            effective,
+        )
     elif correction_kind == "side" and replacement.get("side") not in {"attack", "defense"}:
         raise ValueError("side must be attack or defense")
+
+
+def _validate_round_observations(
+    session: Any,
+    game: MapGame,
+    target: Round,
+    replacement: Mapping[str, Any],
+    effective: Mapping[str, Any],
+) -> None:
+    values = replacement.get("observations")
+    complete_killfeed = replacement.get("reviewed_scope_complete_round_killfeed")
+    reviewed_labels_sha256 = replacement.get("reviewed_labels_sha256")
+    if not isinstance(values, list) or (not values and complete_killfeed is not True):
+        raise ValueError("round observations must be non-empty unless the reviewed killfeed is complete")
+    if complete_killfeed is not None and (
+        complete_killfeed is not True or not is_sha256(reviewed_labels_sha256)
+    ):
+        raise ValueError("complete reviewed killfeed requires its reviewed label hash")
+    allowed = {
+        "id",
+        "timestamp_ms",
+        "kind",
+        "value",
+        "evidence_ids",
+        "player",
+        "team_role",
+        "location",
+        "attributes",
+    }
+    setup_start_ms = effective.get("setup_start_ms", target.setup_start_ms)
+    round_end_ms = effective.get(
+        "end_ms", target.metadata_json.get("end_ms", target.resolution_ms)
+    )
+    intervals = _effective_interval_rows(session, game.series.segment_id)
+    source_sha256 = game.series.segment.source.content_sha256
+    evidence_ids = {
+        evidence_id
+        for value in values
+        if isinstance(value, Mapping)
+        for evidence_id in value.get("evidence_ids", [])
+        if isinstance(evidence_id, str)
+    }
+    artifacts = set(
+        session.scalars(select(Artifact.sha256).where(Artifact.sha256.in_(evidence_ids)))
+    )
+    source_artifacts = set(
+        session.scalars(
+            select(Source.content_sha256).where(Source.content_sha256.in_(evidence_ids))
+        )
+    )
+    if artifacts != evidence_ids or source_artifacts:
+        raise ValueError("round observation evidence must resolve to non-source artifacts")
+    ids = []
+    for value in values:
+        if not isinstance(value, Mapping) or set(value) - allowed:
+            raise ValueError("round observations contain unsupported fields")
+        identifier = value.get("id")
+        timestamp_ms = value.get("timestamp_ms")
+        kind = value.get("kind")
+        evidence = value.get("evidence_ids")
+        if not isinstance(identifier, str) or not identifier.strip():
+            raise ValueError("round observations require an id")
+        if not _is_non_negative_int(timestamp_ms):
+            raise ValueError("round observation timestamps must be non-negative")
+        if setup_start_ms is not None and timestamp_ms < setup_start_ms:
+            raise ValueError("round observation precedes its owning Round")
+        if isinstance(round_end_ms, int) and timestamp_ms >= round_end_ms:
+            raise ValueError("round observation must precede its owning Round end")
+        if not isinstance(kind, str) or not kind.strip():
+            raise ValueError("round observations require a kind")
+        if not isinstance(value.get("value"), str) or not value["value"].strip():
+            raise ValueError("round observations require a value")
+        if value.get("team_role") not in {"target_team", "opponent"}:
+            raise ValueError("round observation team_role must be target_team or opponent")
+        if not isinstance(evidence, list) or not evidence or any(
+            not isinstance(row, str) or not row.strip() for row in evidence
+        ):
+            raise ValueError("round observations require evidence identifiers")
+        if not isinstance(value.get("attributes", {}), Mapping):
+            raise ValueError("round observation attributes must be an object")
+        attributes = value.get("attributes", {})
+        if attributes.get("source_sha256") != source_sha256:
+            raise ValueError("round observation evidence does not match its Map Game source")
+        if not _timestamp_is_live(timestamp_ms, target.id, intervals):
+            raise ValueError("round observation is outside effective live Round evidence")
+        spike_death = (
+            kind == "spike_detonation_death"
+            or attributes.get("cause") == "spike_detonation"
+            or attributes.get("ordinary_kill") is False
+        )
+        if kind == "kill" and spike_death:
+            raise ValueError("spike detonation deaths cannot be ordinary kills")
+        if kind == "spike_detonation_death" and not (
+            attributes.get("cause") == "spike_detonation"
+            and attributes.get("ordinary_kill") is False
+        ):
+            raise ValueError("spike detonation deaths require an explicit non-kill cause")
+        ids.append(identifier)
+    if len(ids) != len(set(ids)):
+        raise ValueError("round observation ids must be unique")
+
+
+def _effective_interval_rows(
+    session: Any,
+    segment_id: int,
+    corrections: list[GroundTruthCorrection] | None = None,
+) -> list[dict[str, Any]]:
+    intervals = list(
+        session.scalars(
+            select(StateInterval)
+            .where(StateInterval.segment_id == segment_id)
+            .order_by(StateInterval.start_ms, StateInterval.id)
+        )
+    )
+    interval_ids = [row.id for row in intervals]
+    if corrections is None:
+        corrections = list(
+            session.scalars(
+                select(GroundTruthCorrection)
+                .where(
+                    GroundTruthCorrection.target_type == "state_intervals",
+                    GroundTruthCorrection.target_id.in_(interval_ids),
+                )
+                .order_by(GroundTruthCorrection.id)
+            )
+        )
+    rows = []
+    for interval in intervals:
+        value = {
+            "id": interval.id,
+            "round_id": interval.round_id,
+            "start_ms": interval.start_ms,
+            "end_ms": interval.end_ms,
+            "broadcast_state": interval.broadcast_state,
+        }
+        value.update(
+            effective_replacement(
+                corrections, target_type="state_intervals", target_id=interval.id
+            )
+        )
+        rows.append(value)
+    return rows
+
+
+def _validate_effective_intervals(
+    session: Any, target: StateInterval, replacement: Mapping[str, Any]
+) -> None:
+    rows = _effective_interval_rows(session, target.segment_id)
+    for row in rows:
+        if row["id"] == target.id:
+            row.update(replacement)
+    previous_end = -1
+    for row in sorted(rows, key=lambda value: (value["start_ms"], value["end_ms"], value["id"])):
+        if row["start_ms"] < previous_end:
+            raise ValueError("corrected broadcast intervals must not overlap")
+        previous_end = row["end_ms"]
+
+
+def _timestamp_is_live(
+    timestamp_ms: int, round_id: int, intervals: list[dict[str, Any]]
+) -> bool:
+    live = any(
+        row["round_id"] == round_id
+        and row["broadcast_state"] == "live_observer_feed"
+        and row["start_ms"] <= timestamp_ms < row["end_ms"]
+        for row in intervals
+    )
+    replay = any(
+        row["broadcast_state"] in {"replay", "replay_transition"}
+        and row["start_ms"] <= timestamp_ms < row["end_ms"]
+        for row in intervals
+    )
+    return live and not replay
 
 
 def _is_non_negative_int(value: Any) -> bool:

@@ -1,10 +1,75 @@
 import unittest
+from unittest.mock import patch
 
 from wayfinder.analysis.aggregate import AnalysisObservation, RoundContext
-from wayfinder.analysis.tactics import derive_round_tactics, tactical_observations
+from wayfinder.analysis.aggregate import aggregate_tendency as real_aggregate_tendency
+from wayfinder.analysis.tactics import (
+    derive_round_tactics,
+    derive_tactical_claims,
+    tactical_observations,
+)
 
 
 class TacticalInterpretationTests(unittest.TestCase):
+    def test_claim_aggregation_only_receives_matching_observation_kind(self):
+        context = RoundContext(
+            "patch-a&stage-1", "map-1", 1, 100, "Ascent", "Fnatic", "GiantX", "attack"
+        )
+        observations = tuple(
+            AnalysisObservation(
+                str(index),
+                context,
+                index,
+                kind,
+                value,
+                (f"evidence-{index}",),
+                reviewed=True,
+            )
+            for index, (kind, value) in enumerate(
+                (("setup", "default"), ("setup", "stack"), ("pivot", "B"))
+            )
+        )
+
+        with patch(
+            "wayfinder.analysis.tactics.aggregate_tendency",
+            wraps=real_aggregate_tendency,
+        ) as aggregate:
+            derive_tactical_claims(
+                observations, (context,), meta_window_id=context.meta_window_id
+            )
+
+        self.assertTrue(aggregate.call_args_list)
+        for call in aggregate.call_args_list:
+            rows = call.args[0]
+            self.assertEqual({row.kind for row in rows}, {call.kwargs["kind"]})
+
+    def test_opponent_events_cannot_inflate_target_team_tells(self):
+        context = RoundContext(
+            "patch-a&stage-1", "map-1", 1, 100, "Ascent", "Fnatic", "GiantX", "attack"
+        )
+        observations = (
+            AnalysisObservation(
+                "target", context, 10, "pressure_commitment", "A Main->B Site", ("target-evidence",), reviewed=True
+            ),
+            AnalysisObservation(
+                "opponent-1", context, 20, "pressure_commitment", "A Main->B Site", ("opponent-evidence-1",), team_role="opponent", reviewed=True
+            ),
+            AnalysisObservation(
+                "opponent-2", context, 30, "pressure_commitment", "A Main->B Site", ("opponent-evidence-2",), team_role="opponent", reviewed=True
+            ),
+            AnalysisObservation(
+                "unreviewed-target", context, 40, "pressure_commitment", "A Main->B Site", ("unreviewed-evidence",)
+            ),
+        )
+
+        claims = derive_tactical_claims(
+            observations, (context,), meta_window_id=context.meta_window_id
+        )
+
+        self.assertTrue(claims)
+        self.assertTrue(all(row.numerator == 1 for row in claims))
+        self.assertTrue(all(row.status == "insufficient_evidence" for row in claims))
+
     def test_resolution_evidence_is_not_projected_into_tactical_time(self):
         context = RoundContext(
             "patch-a&stage-1",

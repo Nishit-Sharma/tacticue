@@ -38,22 +38,28 @@ class ArtifactStore:
     def _put_stream(self, stream: BinaryIO, media_type: Optional[str]) -> ArtifactReference:
         digest = hashlib.sha256()
         size = 0
-        with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as temporary:
-            temp_path = Path(temporary.name)
-            while chunk := stream.read(1024 * 1024):
-                digest.update(chunk)
-                temporary.write(chunk)
-                size += len(chunk)
+        temp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(dir=self.root, delete=False) as temporary:
+                temp_path = Path(temporary.name)
+                while chunk := stream.read(1024 * 1024):
+                    digest.update(chunk)
+                    temporary.write(chunk)
+                    size += len(chunk)
 
-        sha256 = digest.hexdigest()
-        relative = Path(sha256[:2]) / sha256[2:4] / sha256
-        destination = self.root / relative
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        if destination.exists():
-            temp_path.unlink()
-        else:
-            os.replace(temp_path, destination)
-        return ArtifactReference(sha256, relative.as_posix(), size, media_type)
+            sha256 = digest.hexdigest()
+            relative = Path(sha256[:2]) / sha256[2:4] / sha256
+            destination = self.root / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            if destination.exists():
+                temp_path.unlink()
+            else:
+                os.replace(temp_path, destination)
+            temp_path = None
+            return ArtifactReference(sha256, relative.as_posix(), size, media_type)
+        finally:
+            if temp_path is not None:
+                temp_path.unlink(missing_ok=True)
 
 
 def file_sha256(path: Path | str) -> str:

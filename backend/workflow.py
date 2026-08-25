@@ -112,6 +112,7 @@ class LocalWorkflowService:
         self.runner = JobRunner(store)
         self.ingestor = Ingestor(store=store, artifacts=artifacts)
         self._evidence_clip_cache: dict[str, ArtifactReference] = {}
+        self._verified_clip_sources: dict[tuple[str, int, int, int, int], str] = {}
         self.recorded_context = recorded_context or default_recorded_context(
             Path(__file__).resolve().parents[1]
         )
@@ -231,9 +232,19 @@ class LocalWorkflowService:
                     and game.metadata_json.get("meta_window_id")
                     == batch_run.input_json.get("meta_window_id")
                 ]
-        return self.store.reset_running_stage_runs(
+        reset = self.store.reset_running_stage_runs(
             job_key, map_game_ids=map_game_ids
         )
+        for run in runs:
+            if run.stage_key.startswith("source:"):
+                reset += self.store.reset_running_stage_runs(
+                    self._source_analysis_job_key(
+                        str(run.input_json.get("source", "")),
+                        str(run.input_json.get("target_team", "")),
+                        str(run.input_json.get("meta_window_id", "")),
+                    )
+                )
+        return reset
 
     def run_batch(self, batch_id: str) -> None:
         batch = self.batch(batch_id)
@@ -344,14 +355,13 @@ class LocalWorkflowService:
                     ),
                 )
                 for map_game_id in map_game_ids:
-                    if self._has_corrections(map_game_id):
-                        continue
+                    baseline_watermark = self._correction_watermark(map_game_id)
                     self.runner.run_stage(
                         job_key=f"map-game:{map_game_id}",
                         stage_key="dossier",
                         idempotency_key=(
                             f"map-game:{map_game_id}:dossier:"
-                            f"{dossier_result.artifact.sha256}"
+                            f"{dossier_result.artifact.sha256}:baseline:{baseline_watermark}"
                         ),
                         map_game_id=map_game_id,
                         input_json={
@@ -381,6 +391,9 @@ class LocalWorkflowService:
                         artifacts=self.artifacts,
                         runner=self.runner,
                         correction=correction,
+                        veto_trends=self.recorded_context.team_map_profiles(
+                            batch["meta_window_id"]
+                        ),
                     )
             return self.artifacts.put_bytes(
                 json.dumps(
@@ -441,6 +454,7 @@ class LocalWorkflowService:
             "progress": round(100 * terminal / len(sources)) if sources else 100,
             "target_team": batch_run.input_json.get("target_team", ""),
             "meta_window_id": batch_run.input_json.get("meta_window_id", ""),
+            "partial": status == "partial",
             "sources": sources,
             "map_games": self._map_games(
                 sources,
@@ -530,11 +544,31 @@ class LocalWorkflowService:
         for playbook in payload.get("map_playbooks", []):
             records.extend(playbook.get("claims", []))
             records.extend(playbook.get("ranked_counterplay", []))
+            for key in (
+                "setups",
+                "site_pressure",
+                "utility_usage",
+                "mid_round_pivots",
+                "reactions",
+            ):
+                records.extend(playbook.get(key, []))
+            combat = playbook.get("combat_summary", {})
+            records.extend(combat.get("ordinary_kills", []))
+            records.extend(combat.get("spike_detonation_deaths", []))
+        for round_ in payload.get("round_explorer", {}).get("rounds", []):
+            records.extend(round_.get("observations", []))
+            records.extend(round_.get("reactions", []))
+            records.extend(round_.get("pivots", []))
         try:
+            evidence_ids = set()
             for record in records:
                 for evidence_id in record.get("evidence_ids", []):
-                    self.evidence_artifact(evidence_id)
-        except (AttributeError, ValueError):
+                    if not is_sha256(evidence_id):
+                        return False
+                    evidence_ids.add(evidence_id)
+            for evidence_id in evidence_ids:
+                self.evidence_artifact(evidence_id)
+        except (AttributeError, TypeError, ValueError):
             return False
         return True
 
@@ -576,6 +610,9 @@ class LocalWorkflowService:
             artifacts=self.artifacts,
             runner=self.runner,
             correction=correction,
+            veto_trends=self.recorded_context.team_map_profiles(
+                self._map_game_meta_window(correction.map_game_id)
+            ),
         )
         return review.correction_dict(correction)
 
@@ -1011,15 +1048,17 @@ class LocalWorkflowService:
             )
             if game_id is None:
                 raise RuntimeError("canonical Game State completed without a Map Game")
-            if not self._has_corrections(game_id):
-                self.runner.run_stage(
-                    job_key=f"map-game:{game_id}",
-                    stage_key="canonical_game_state",
-                    idempotency_key=f"map-game:{game_id}:canonical:{reference.sha256}",
-                    map_game_id=game_id,
-                    input_json={"source_id": source_id, "deep_queue_key": candidate.deep_queue_key},
-                    operation=lambda: reference,
-                )
+            self.runner.run_stage(
+                job_key=f"map-game:{game_id}",
+                stage_key="canonical_game_state",
+                idempotency_key=(
+                    f"map-game:{game_id}:canonical:{reference.sha256}:"
+                    f"baseline:{self._correction_watermark(game_id)}"
+                ),
+                map_game_id=game_id,
+                input_json={"source_id": source_id, "deep_queue_key": candidate.deep_queue_key},
+                operation=lambda: reference,
+            )
             candidate_states[candidate.deep_queue_key] = (candidate, state, game_id)
             self._publish_progressive_dossier(
                 game_id=game_id,
@@ -1141,8 +1180,7 @@ class LocalWorkflowService:
                 )
             )
         for game_id in {int(row.context.map_game_id) for row in tactical_rounds}:
-            if self._has_corrections(game_id):
-                continue
+            baseline_watermark = self._correction_watermark(game_id)
             owned_observations = [
                 row.to_dict() for row in observations if int(row.context.map_game_id) == game_id
             ]
@@ -1157,7 +1195,10 @@ class LocalWorkflowService:
                 self.runner.run_stage(
                     job_key=f"map-game:{game_id}",
                     stage_key=stage_key,
-                    idempotency_key=f"map-game:{game_id}:{stage_key}:{hashlib.sha256(encoded).hexdigest()}",
+                    idempotency_key=(
+                        f"map-game:{game_id}:{stage_key}:{hashlib.sha256(encoded).hexdigest()}:"
+                        f"baseline:{baseline_watermark}"
+                    ),
                     map_game_id=game_id,
                     operation=lambda value=encoded: self.artifacts.put_bytes(value, "application/json"),
                 )
@@ -1638,12 +1679,26 @@ class LocalWorkflowService:
         )
 
     def _has_corrections(self, map_game_id: int) -> bool:
+        return self._correction_watermark(map_game_id) > 0
+
+    def _correction_watermark(self, map_game_id: int) -> int:
         with self.store.session() as session:
-            return session.scalar(
-                select(GroundTruthCorrection.id)
-                .where(GroundTruthCorrection.map_game_id == map_game_id)
-                .limit(1)
-            ) is not None
+            return int(
+                session.scalar(
+                    select(GroundTruthCorrection.id)
+                    .where(GroundTruthCorrection.map_game_id == map_game_id)
+                    .order_by(GroundTruthCorrection.id.desc())
+                    .limit(1)
+                )
+                or 0
+            )
+
+    def _map_game_meta_window(self, map_game_id: int | None) -> str:
+        with self.store.session() as session:
+            game = session.get(MapGame, map_game_id) if map_game_id is not None else None
+            if game is None:
+                raise ValueError("correction has no affected Map Game")
+            return str(game.metadata_json.get("meta_window_id", ""))
 
     def _metadata_catalog(
         self,
@@ -1778,7 +1833,25 @@ class LocalWorkflowService:
     ) -> ArtifactReference:
         clip = self._evidence_clip_cache.get(spec.sha256)
         if clip is None:
-            clip = regenerate_clip(spec, source_path, self.artifacts)
+            source = source_path.resolve()
+            stat = source.stat()
+            source_key = (
+                str(source),
+                stat.st_dev,
+                stat.st_ino,
+                stat.st_size,
+                stat.st_mtime_ns,
+            )
+            source_sha256 = self._verified_clip_sources.get(source_key)
+            if source_sha256 is None:
+                source_sha256 = file_sha256(source)
+                self._verified_clip_sources[source_key] = source_sha256
+            clip = regenerate_clip(
+                spec,
+                source,
+                self.artifacts,
+                verified_source_sha256=source_sha256,
+            )
             self.store.register_artifact(clip)
             self._evidence_clip_cache[spec.sha256] = clip
         return clip
@@ -1810,6 +1883,20 @@ class LocalWorkflowService:
                     "official_map": official_map,
                     "map_games": [str(game_id)],
                     "round_count": 0,
+                    "setups": [],
+                    "mid_round_pivots": [],
+                    "utility_usage": [],
+                    "site_pressure": [],
+                    "reactions": [],
+                    "combat_summary": {
+                        "ordinary_kill_count": 0,
+                        "spike_detonation_death_count": 0,
+                        "scope": {"reviewed_round_count": 0, "complete_map_game": False},
+                        "teams": [],
+                        "players": [],
+                        "ordinary_kills": [],
+                        "spike_detonation_deaths": [],
+                    },
                     "claims": [],
                     "ranked_counterplay": [],
                     "unknowns": ["Official Rounds or reviewed observations are not ready"],
@@ -1914,7 +2001,9 @@ class LocalWorkflowService:
                         reviewed=bool(row.get("reviewed")),
                     )
                 )
-        observations = list(collapse_repeated_observations(observations))
+        observations = [
+            row for row in collapse_repeated_observations(observations) if row.reviewed
+        ]
         tactical_inputs = [
             (
                 context,
@@ -2302,12 +2391,14 @@ def _valid_dossier_payload(
     patterns = payload.get("pattern_library")
     rounds = payload.get("round_explorer")
     playbooks = payload.get("map_playbooks")
+    veto_trends = payload.get("veto_trends")
     if not all(
         (
             isinstance(brief, Mapping),
             isinstance(patterns, Mapping),
             isinstance(rounds, Mapping),
             isinstance(playbooks, list),
+            isinstance(veto_trends, list),
             isinstance(payload.get("unknowns"), list),
         )
     ):
@@ -2334,7 +2425,23 @@ def _valid_dossier_payload(
             return False
         if not all(
             isinstance(playbook.get(key), list)
-            for key in ("map_games", "claims", "ranked_counterplay", "unknowns")
+            for key in (
+                "map_games",
+                "setups",
+                "mid_round_pivots",
+                "utility_usage",
+                "site_pressure",
+                "reactions",
+                "claims",
+                "ranked_counterplay",
+                "unknowns",
+            )
+        ):
+            return False
+        combat = playbook.get("combat_summary")
+        if not isinstance(combat, Mapping) or not all(
+            isinstance(combat.get(key), list)
+            for key in ("teams", "players", "ordinary_kills", "spike_detonation_deaths")
         ):
             return False
         claim_groups += (playbook["claims"],)

@@ -1,11 +1,20 @@
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
-from wayfinder.artifacts import file_sha256, resolve_hashed_cache_file
+from wayfinder.artifacts import ArtifactStore, file_sha256, resolve_hashed_cache_file
 
 
 class HashedCacheFileTests(unittest.TestCase):
+    def test_failed_artifact_move_removes_temporary_file(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = ArtifactStore(Path(temporary) / "artifacts")
+            with patch("wayfinder.artifacts.os.replace", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    store.put_bytes(b"reviewed artifact")
+            self.assertEqual([path for path in store.root.rglob("*") if path.is_file()], [])
+
     def test_resolves_existing_hash_bound_relative_file(self):
         with tempfile.TemporaryDirectory() as temporary:
             cache = Path(temporary) / "cache"

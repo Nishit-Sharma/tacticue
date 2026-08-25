@@ -2,6 +2,8 @@
   "schema_version": "candidate-1.1",
   "review_status": "partially_reviewed",
   "ground_truth": false,
+  "reviewer": "Nishit-Sharma",
+  "map_game_ordinal": 1,
   "source_url": "https://www.youtube.com/watch?v=7Il2nPL_dOI&t=98s",
   "source_offset_ms": 98000,
   "clip_duration_ms": 300000,

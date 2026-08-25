@@ -167,9 +167,28 @@ def _real_case(case):
                 else None
             )
             full_dossier_ms = dossier_run.updated_at_ms - batch_run.created_at_ms
+            warm_batch = service.submit_batch(
+                sources=[str(source)],
+                target_team=case["target_team"],
+                meta_window_id=meta_window_id,
+            )
             started = time.perf_counter()
-            service.run_batch(batch["id"])
+            service.run_batch(warm_batch["id"])
             warm_ms = (time.perf_counter() - started) * 1_000
+            warm_result = service.batch(warm_batch["id"])
+            warm_source_run = next(
+                row
+                for row in service.store.stage_runs_for_job(
+                    service._batch_key(warm_batch["id"])
+                )
+                if row.stage_key == "source:0"
+            )
+            warm_reexecuted = (
+                warm_batch["id"] != batch["id"]
+                and warm_result["status"] == "completed"
+                and warm_source_run.status == "completed"
+                and warm_source_run.output_artifact_id is not None
+            )
             disk_bytes = sum(path.stat().st_size for path in root.rglob("*") if path.is_file())
         finally:
             store.close()
@@ -185,6 +204,7 @@ def _real_case(case):
         and first_map_ms is not None
         and first_map_ms <= first_budget
         and full_dossier_ms <= dossier_budget
+        and warm_reexecuted
         and (
             case["kind"] != "long_broadcast"
             or index_run is not None
@@ -204,6 +224,7 @@ def _real_case(case):
         "full_dossier_ms": full_dossier_ms,
         "stage_wall_ms": stage_wall_ms,
         "warm_wall_ms": round(warm_ms, 3),
+        "warm_batch_reexecuted": warm_reexecuted,
         "cached_speedup": round(speedup, 3) if speedup is not None else None,
         "peak_rss_bytes": peak_rss_bytes(),
         "temporary_disk_bytes": disk_bytes,

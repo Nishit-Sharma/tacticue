@@ -61,7 +61,7 @@ class VisionReviewTests(unittest.TestCase):
         detector_accepted = _apply_vision_corrections(
             (original,), [correction(2, "detections", 9, {"decision": "accept"})]
         )
-        self.assertTrue(detector_accepted[0].reviewed)
+        self.assertFalse(detector_accepted[0].reviewed)
         edited = _apply_vision_corrections(
             (original,),
             [
@@ -94,6 +94,7 @@ class VisionReviewTests(unittest.TestCase):
             ],
         )
         self.assertEqual(detector_edited[0].kind, "utility")
+        self.assertFalse(detector_edited[0].reviewed)
         self.assertEqual(original.value, "Boaster->flyuh")
         rejected = _apply_vision_corrections(
             (original,), [correction(3, "detections", 9, {"decision": "reject"})]

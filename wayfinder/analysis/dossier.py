@@ -169,6 +169,12 @@ def _map_playbook(
     map_recommendations = [
         row for row in recommendations if row.inference_id in claim_ids
     ]
+    reviewed_ids = {
+        observation.id
+        for round_ in map_rounds
+        for observation in round_.observations
+        if observation.reviewed
+    }
     unknowns = []
     if not map_rounds:
         unknowns.append("no Map Games available for this Official Map")
@@ -189,6 +195,7 @@ def _map_playbook(
             }
             for round_ in map_rounds
             for pivot in round_.pivots
+            if pivot.observation_id in reviewed_ids
         ],
         "utility_usage": _map_observations(map_rounds, {"ability_use", "utility"}),
         "site_pressure": _map_observations(
@@ -202,7 +209,10 @@ def _map_playbook(
             }
             for round_ in map_rounds
             for reaction in round_.reactions
+            if reaction.opponent_observation_id in reviewed_ids
+            and reaction.target_observation_id in reviewed_ids
         ],
+        "combat_summary": _combat_summary(map_rounds),
         "claims": [row.to_dict() for row in map_claims],
         "ranked_counterplay": [row.to_dict() for row in map_recommendations],
         "unknowns": unknowns,
@@ -216,8 +226,78 @@ def _map_observations(
         observation.to_dict()
         for round_ in rounds
         for observation in round_.observations
-        if observation.kind in kinds and observation.team_role == "target_team"
+        if observation.reviewed
+        and observation.kind in kinds
+        and observation.team_role == "target_team"
     ]
+
+
+def _combat_summary(rounds: Sequence[TacticalRound]) -> dict[str, object]:
+    kills = []
+    spike_deaths = []
+    players: dict[str, dict[str, int]] = {}
+    teams = {
+        "target_team": {"ordinary_kills": 0, "ordinary_deaths": 0, "spike_detonation_deaths": 0},
+        "opponent": {"ordinary_kills": 0, "ordinary_deaths": 0, "spike_detonation_deaths": 0},
+    }
+    for round_ in rounds:
+        for observation in round_.observations:
+            if not observation.reviewed:
+                continue
+            attributes = dict(observation.attributes)
+            vision = attributes.get("vision_value")
+            vision = vision if isinstance(vision, dict) else {}
+            cause = attributes.get("cause", vision.get("cause"))
+            ordinary = attributes.get("ordinary_kill", vision.get("ordinary_kill"))
+            if observation.kind == "spike_detonation_death" or (
+                cause == "spike_detonation" and ordinary is False
+            ):
+                spike_deaths.append(observation.to_dict())
+                teams[observation.team_role]["spike_detonation_deaths"] += 1
+                continue
+            killer = attributes.get("killer", vision.get("killer"))
+            victim = attributes.get("victim", vision.get("victim"))
+            is_kill = observation.kind == "kill" or (
+                observation.kind == "combat"
+                and attributes.get("vision_kind") == "kill"
+            )
+            if not is_kill or not isinstance(killer, str) or not isinstance(victim, str):
+                continue
+            kills.append(observation.to_dict())
+            players.setdefault(killer, {"kills": 0, "deaths": 0})["kills"] += 1
+            players.setdefault(victim, {"kills": 0, "deaths": 0})["deaths"] += 1
+            killer_role = attributes.get("killer_role", observation.team_role)
+            victim_role = attributes.get(
+                "victim_role", "opponent" if killer_role == "target_team" else "target_team"
+            )
+            if killer_role in teams:
+                teams[killer_role]["ordinary_kills"] += 1
+            if victim_role in teams:
+                teams[victim_role]["ordinary_deaths"] += 1
+    return {
+        "ordinary_kill_count": len(kills),
+        "spike_detonation_death_count": len(spike_deaths),
+        "scope": {
+            "reviewed_round_count": len(
+                {
+                    (row.context.map_game_id, row.context.round_number)
+                    for round_ in rounds
+                    for row in round_.observations
+                    if row.reviewed and row.kind in {"kill", "combat", "spike_detonation_death"}
+                }
+            ),
+            "complete_map_game": False,
+        },
+        "teams": [
+            {"team_role": role, **counts} for role, counts in teams.items()
+        ],
+        "players": [
+            {"player": player, **counts}
+            for player, counts in sorted(players.items())
+        ],
+        "ordinary_kills": kills,
+        "spike_detonation_deaths": spike_deaths,
+    }
 
 
 def _veto_payload(value: Optional[Any]) -> Optional[dict[str, object]]:

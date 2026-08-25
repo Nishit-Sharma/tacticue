@@ -6,12 +6,231 @@ from pathlib import Path
 
 from sqlalchemy import select
 
+from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import MapGame, Round, Segment, Series, Source, StateInterval
 from wayfinder.review import ReviewService
 from wayfinder.store import WayfinderStore
 
 
 class ReviewCorrectionTests(unittest.TestCase):
+    def test_interval_correction_cannot_overlap_replay_and_live(self):
+        with tempfile.TemporaryDirectory() as directory:
+            store = WayfinderStore(Path(directory) / "wayfinder.sqlite3")
+            with store.session() as session:
+                source = Source(
+                    kind="local_file", locator="match.mp4", content_sha256="e" * 64
+                )
+                segment = Segment(source=source, start_ms=0, end_ms=12_000)
+                series = Series(segment=segment, target_team="NRG", opponent="GIANTX")
+                game = MapGame(series=series, ordinal=1, official_map="Haven")
+                round_obj = Round(
+                    map_game=game,
+                    number=1,
+                    setup_start_ms=1_000,
+                    live_start_ms=2_000,
+                    resolution_ms=9_000,
+                )
+                round_two = Round(
+                    map_game=game,
+                    number=2,
+                    setup_start_ms=9_000,
+                    live_start_ms=10_000,
+                    resolution_ms=11_000,
+                )
+                live = StateInterval(
+                    segment=segment,
+                    round=round_obj,
+                    start_ms=1_000,
+                    end_ms=9_000,
+                    broadcast_state="live_observer_feed",
+                    game_state="round_live",
+                )
+                replay = StateInterval(
+                    segment=segment,
+                    start_ms=9_000,
+                    end_ms=11_000,
+                    broadcast_state="replay",
+                    game_state="none",
+                )
+                session.add_all((live, replay, round_two))
+                session.flush()
+                game_id, replay_id, round_id = game.id, replay.id, round_obj.id
+
+            with self.assertRaisesRegex(ValueError, "must not overlap"):
+                ReviewService(store).apply_correction(
+                    correction_kind="interval",
+                    map_game_id=game_id,
+                    target_id=replay_id,
+                    replacement={"start_ms": 8_000, "end_ms": 11_000},
+                    reason="Invalid overlap.",
+                    author="analyst@example.com",
+                )
+            with self.assertRaisesRegex(ValueError, "must be unique"):
+                ReviewService(store).apply_correction(
+                    correction_kind="round",
+                    map_game_id=game_id,
+                    target_id=round_id,
+                    replacement={"number": 2},
+                    reason="Invalid duplicate Round number.",
+                    author="analyst@example.com",
+                )
+            store.close()
+
+    def test_round_observations_are_reviewed_append_only_and_round_owned(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            artifacts = ArtifactStore(root / "artifacts")
+            kill_evidence = artifacts.put_bytes(b"kill", "image/png")
+            spike_evidence = artifacts.put_bytes(b"spike", "video/mp4")
+            store.register_artifact(kill_evidence)
+            store.register_artifact(spike_evidence)
+            with store.session() as session:
+                source = Source(
+                    kind="local_file", locator="match.mp4", content_sha256="d" * 64
+                )
+                segment = Segment(source=source, start_ms=0, end_ms=20_000)
+                series = Series(segment=segment, target_team="NRG", opponent="GIANTX")
+                game = MapGame(series=series, ordinal=1, official_map="Haven", completed=True)
+                round_obj = Round(
+                    map_game=game,
+                    number=1,
+                    setup_start_ms=1_000,
+                    live_start_ms=2_000,
+                    resolution_ms=10_000,
+                    metadata_json={"end_ms": 12_000},
+                )
+                intervals = (
+                    StateInterval(
+                        segment=segment,
+                        round=round_obj,
+                        start_ms=1_000,
+                        end_ms=8_000,
+                        broadcast_state="live_observer_feed",
+                        game_state="round_live",
+                    ),
+                    StateInterval(
+                        segment=segment,
+                        start_ms=8_000,
+                        end_ms=9_000,
+                        broadcast_state="replay",
+                        game_state="none",
+                    ),
+                    StateInterval(
+                        segment=segment,
+                        round=round_obj,
+                        start_ms=9_000,
+                        end_ms=12_000,
+                        broadcast_state="live_observer_feed",
+                        game_state="round_live",
+                        round_stage="resolution",
+                    ),
+                )
+                session.add_all(intervals)
+                session.flush()
+                game_id, round_id = game.id, round_obj.id
+
+            observations = [
+                {
+                    "id": "reviewed:r1:kill",
+                    "timestamp_ms": 10_500,
+                    "kind": "kill",
+                    "value": "brawk>Cloud",
+                    "player": "brawk",
+                    "team_role": "target_team",
+                    "evidence_ids": [kill_evidence.sha256],
+                    "attributes": {
+                        "source_sha256": "d" * 64,
+                        "killer": "brawk",
+                        "killer_role": "target_team",
+                        "victim": "Cloud",
+                        "victim_role": "opponent",
+                        "ordinary_kill": True,
+                    },
+                },
+                {
+                    "id": "reviewed:r1:spike-death",
+                    "timestamp_ms": 11_000,
+                    "kind": "spike_detonation_death",
+                    "value": "Cloud",
+                    "player": "Cloud",
+                    "team_role": "opponent",
+                    "evidence_ids": [spike_evidence.sha256],
+                    "attributes": {
+                        "source_sha256": "d" * 64,
+                        "cause": "spike_detonation",
+                        "ordinary_kill": False,
+                    },
+                },
+            ]
+            service = ReviewService(store)
+            with self.assertRaisesRegex(ValueError, "unless the reviewed killfeed is complete"):
+                service.apply_correction(
+                    correction_kind="round_observations",
+                    map_game_id=game_id,
+                    target_id=round_id,
+                    replacement={"observations": []},
+                    reason="Incomplete empty review.",
+                    author="analyst@example.com",
+                )
+            correction = service.apply_correction(
+                correction_kind="round_observations",
+                map_game_id=game_id,
+                target_id=round_id,
+                replacement={"observations": observations},
+                reason="Reviewed the round events.",
+                author="analyst@example.com",
+            )
+            duplicate = service.apply_correction(
+                correction_kind="round_observations",
+                map_game_id=game_id,
+                target_id=round_id,
+                replacement={"observations": observations},
+                reason="Reviewed the round events.",
+                author="analyst@example.com",
+            )
+            self.assertEqual(duplicate.id, correction.id)
+            self.assertEqual(
+                service.correction_dict(correction)["replacement"]["observations"],
+                observations,
+            )
+
+            unbound = [dict(observations[0], evidence_ids=["f" * 64])]
+            with self.assertRaisesRegex(ValueError, "resolve to non-source artifacts"):
+                service.apply_correction(
+                    correction_kind="round_observations",
+                    map_game_id=game_id,
+                    target_id=round_id,
+                    replacement={"observations": unbound},
+                    reason="Unbound evidence.",
+                    author="analyst@example.com",
+                )
+
+            replay_owned = [dict(observations[0], timestamp_ms=8_500)]
+            with self.assertRaisesRegex(ValueError, "outside effective live"):
+                service.apply_correction(
+                    correction_kind="round_observations",
+                    map_game_id=game_id,
+                    target_id=round_id,
+                    replacement={"observations": replay_owned},
+                    reason="Replay is not reviewed live evidence.",
+                    author="analyst@example.com",
+                )
+
+            invalid = [dict(observations[0], timestamp_ms=12_000)]
+            with self.assertRaisesRegex(ValueError, "owning Round end"):
+                service.apply_correction(
+                    correction_kind="round_observations",
+                    map_game_id=game_id,
+                    target_id=round_id,
+                    replacement={"observations": invalid},
+                    reason="Outside the reviewed Round.",
+                    author="analyst@example.com",
+                )
+            with self.assertRaisesRegex(ValueError, "map game 999999 does not exist"):
+                service.corrections(999999)
+            store.close()
+
     def test_supersession_is_same_scope_and_active_leaf_only(self):
         with tempfile.TemporaryDirectory() as directory:
             store = WayfinderStore(Path(directory) / "wayfinder.sqlite3")

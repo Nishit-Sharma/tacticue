@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 from sqlalchemy import select
 
+from backend.recompute import _source_stage_payload
 from backend.workflow import LocalWorkflowService
 from wayfinder.analysis import (
     AnalysisObservation,
@@ -37,6 +38,47 @@ from wayfinder.store import WayfinderStore
 
 
 class SelectiveInvalidationTests(unittest.TestCase):
+    def test_recompute_uses_newest_uncorrected_baseline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            artifacts = ArtifactStore(root / "artifacts")
+            service = LocalWorkflowService(store, artifacts)
+            with store.session() as session:
+                source = Source(
+                    kind="local_file", locator="fixture.mp4", content_sha256="f" * 64
+                )
+                segment = Segment(source=source, start_ms=0, end_ms=10_000)
+                series = Series(segment=segment, target_team="Fnatic", opponent="GIANTX")
+                game = MapGame(series=series, ordinal=1, official_map="Ascent")
+                session.add(game)
+                session.flush()
+                game_id = game.id
+
+            for name, payload, input_json in (
+                ("old", {"version": "old"}, {}),
+                ("corrected", {"version": "corrected"}, {"correction_id": 1}),
+                ("new", {"version": "new"}, {}),
+            ):
+                service.runner.run_stage(
+                    job_key=f"map-game:{game_id}",
+                    stage_key="tactical_claims",
+                    idempotency_key=f"baseline:{name}",
+                    map_game_id=game_id,
+                    input_json=input_json,
+                    operation=lambda value=payload: artifacts.put_bytes(
+                        json.dumps(value).encode(), "application/json"
+                    ),
+                )
+
+            self.assertEqual(
+                _source_stage_payload(
+                    store, artifacts, game_id, "tactical_claims"
+                ),
+                {"version": "new"},
+            )
+            store.close()
+
     def test_effective_replacement_merges_chains_and_fails_closed(self):
         def correction(
             id,
@@ -203,16 +245,34 @@ class SelectiveInvalidationTests(unittest.TestCase):
                     ("affected", "unrelated"), contexts, (0, 20_000), evidence
                 )
             ]
+            observations.append(
+                AnalysisObservation(
+                    id="baseline-kill",
+                    context=contexts[0],
+                    timestamp_ms=3_000,
+                    kind="kill",
+                    value="baseline>Cloud",
+                    player="baseline",
+                    team_role="target_team",
+                    attributes={
+                        "killer": "baseline",
+                        "killer_role": "target_team",
+                        "victim": "Cloud",
+                        "victim_role": "opponent",
+                        "ordinary_kill": True,
+                    },
+                    evidence_ids=(evidence[0],),
+                    reviewed=True,
+                )
+            )
             tactical = [
                 derive_round_tactics(
                     context,
-                    [observation],
+                    [row for row in observations if row.context == context],
                     live_start_ms=offset + 1_000,
                     end_ms=offset + 9_000,
                 )
-                for context, observation, offset in zip(
-                    contexts, observations, (0, 20_000)
-                )
+                for context, offset in zip(contexts, (0, 20_000))
             ]
             claims = derive_tactical_claims(
                 observations, contexts, meta_window_id=meta_window_id
@@ -272,6 +332,86 @@ class SelectiveInvalidationTests(unittest.TestCase):
                         select(StageRun).where(StageRun.map_game_id == game_ids[1])
                     )
                 }
+
+            reviewed = service.apply_correction(
+                correction_kind="round_observations",
+                map_game_id=game_ids[0],
+                target_id=round_ids[0],
+                replacement={
+                    "observations": [
+                        {
+                            "id": "reviewed-ordinary-kill",
+                            "timestamp_ms": 3_500,
+                            "kind": "kill",
+                            "value": "Alfajer>Cloud",
+                            "player": "Alfajer",
+                            "team_role": "target_team",
+                            "evidence_ids": [evidence[0]],
+                            "attributes": {
+                                "source_sha256": "c" * 64,
+                                "killer": "Alfajer",
+                                "killer_role": "target_team",
+                                "victim": "Cloud",
+                                "victim_role": "opponent",
+                                "ordinary_kill": True,
+                            },
+                        },
+                        {
+                            "id": "reviewed-spike-death",
+                            "timestamp_ms": 4_000,
+                            "kind": "spike_detonation_death",
+                            "value": "Cloud",
+                            "player": "Cloud",
+                            "team_role": "opponent",
+                            "evidence_ids": [evidence[0]],
+                            "attributes": {
+                                "source_sha256": "c" * 64,
+                                "cause": "spike_detonation",
+                                "ordinary_kill": False,
+                            },
+                        },
+                    ],
+                    "reviewed_scope_complete_round_killfeed": True,
+                    "reviewed_labels_sha256": "d" * 64,
+                },
+                reason="Reviewed the killfeed and spike detonation.",
+                author="analyst@example.com",
+            )
+            labeled = service.dossier(
+                target_team="Fnatic", meta_window_id=meta_window_id
+            )
+            ascent = next(
+                row for row in labeled["map_playbooks"] if row["official_map"] == "Ascent"
+            )
+            self.assertEqual(ascent["combat_summary"]["ordinary_kill_count"], 1)
+            self.assertEqual(ascent["combat_summary"]["spike_detonation_death_count"], 1)
+            self.assertEqual(
+                ascent["combat_summary"]["teams"][0]["ordinary_kills"], 1
+            )
+
+            service.apply_correction(
+                correction_kind="round_observations",
+                map_game_id=game_ids[0],
+                target_id=round_ids[0],
+                replacement={
+                    "observations": [],
+                    "reviewed_scope_complete_round_killfeed": True,
+                    "reviewed_labels_sha256": "d" * 64,
+                },
+                reason="Reviewed the Round and confirmed no killfeed events.",
+                author="analyst@example.com",
+                supersedes_id=reviewed["id"],
+            )
+            cleared = service.dossier(
+                target_team="Fnatic", meta_window_id=meta_window_id
+            )
+            ascent = next(
+                row for row in cleared["map_playbooks"] if row["official_map"] == "Ascent"
+            )
+            self.assertEqual(ascent["combat_summary"]["ordinary_kill_count"], 0)
+            self.assertEqual(
+                ascent["combat_summary"]["spike_detonation_death_count"], 0
+            )
 
             service.apply_correction(
                 correction_kind="live_replay",

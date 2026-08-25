@@ -9,6 +9,108 @@ from wayfinder.competitive import TeamMapProfile
 
 
 class DossierTests(unittest.TestCase):
+    def test_reviewed_kill_statistics_exclude_spike_deaths_and_unreviewed_rows(self):
+        contexts = tuple(
+            RoundContext(
+                "champions-2025",
+                "haven-1",
+                number,
+                300_000,
+                "Haven",
+                "NRG",
+                "GIANTX",
+                "attack",
+            )
+            for number in (1, 2)
+        )
+        kills = (
+            (1, "brawk", "Cloud", "target_team", "opponent"),
+            (1, "brawk", "grubinho", "target_team", "opponent"),
+            (1, "brawk", "ara", "target_team", "opponent"),
+            (1, "Flickless", "mada", "opponent", "target_team"),
+            (1, "Ethan", "westside", "target_team", "opponent"),
+            (1, "brawk", "Flickless", "target_team", "opponent"),
+            (2, "grubinho", "s0m", "opponent", "target_team"),
+            (2, "mada", "westside", "target_team", "opponent"),
+        )
+        rows = [
+            AnalysisObservation(
+                f"kill-{index}",
+                contexts[round_number - 1],
+                10_000 + index,
+                "kill",
+                f"{killer}>{victim}",
+                (f"kill-evidence-{index}",),
+                player=killer,
+                team_role=killer_role,
+                attributes={
+                    "killer": killer,
+                    "killer_role": killer_role,
+                    "victim": victim,
+                    "victim_role": victim_role,
+                    "ordinary_kill": True,
+                },
+                reviewed=True,
+            )
+            for index, (round_number, killer, victim, killer_role, victim_role) in enumerate(kills)
+        ]
+        rows.extend(
+            AnalysisObservation(
+                f"spike-{player}",
+                contexts[1],
+                250_000,
+                "spike_detonation_death",
+                player,
+                (f"spike-evidence-{player}",),
+                player=player,
+                team_role="opponent",
+                attributes={"cause": "spike_detonation", "ordinary_kill": False},
+                reviewed=True,
+            )
+            for player in ("Cloud", "Flickless", "grubinho", "ara")
+        )
+        rows.append(
+            AnalysisObservation(
+                "unreviewed-fake",
+                contexts[1],
+                260_000,
+                "kill",
+                "fake>Cloud",
+                ("fake-evidence",),
+                player="fake",
+                attributes={"killer": "fake", "victim": "Cloud"},
+            )
+        )
+        tactical = tuple(
+            derive_round_tactics(
+                context,
+                (row for row in rows if row.context == context),
+                live_start_ms=1_000,
+                end_ms=299_000,
+            )
+            for context in contexts
+        )
+        dossier = build_dossier(
+            target_team="NRG",
+            meta_window_id="champions-2025",
+            rounds=tactical,
+            claims=(),
+            recommendations=(),
+            official_maps=("Haven",),
+        ).to_dict()
+        summary = dossier["map_playbooks"][0]["combat_summary"]
+        teams = {row["team_role"]: row for row in summary["teams"]}
+
+        self.assertEqual(summary["ordinary_kill_count"], 8)
+        self.assertEqual(summary["spike_detonation_death_count"], 4)
+        self.assertEqual(summary["scope"], {"reviewed_round_count": 2, "complete_map_game": False})
+        self.assertEqual(teams["target_team"]["ordinary_kills"], 6)
+        self.assertEqual(teams["target_team"]["ordinary_deaths"], 2)
+        self.assertEqual(teams["opponent"]["ordinary_kills"], 2)
+        self.assertEqual(teams["opponent"]["ordinary_deaths"], 6)
+        self.assertEqual(teams["opponent"]["spike_detonation_deaths"], 4)
+        self.assertNotIn("unreviewed-fake", {row["id"] for row in summary["ordinary_kills"]})
+
     def test_four_surfaces_are_traceable_and_partial_maps_stay_unknown(self):
         contexts = tuple(
             RoundContext(

@@ -35,6 +35,7 @@ export function isWorkflowBatch(value) {
     typeof value.progress === "number" &&
     typeof value.target_team === "string" &&
     typeof value.meta_window_id === "string" &&
+    typeof value.partial === "boolean" &&
     Array.isArray(value.sources) &&
     Array.isArray(value.map_games)
   );
@@ -89,10 +90,12 @@ export function isDossier(value) {
     isRecord(value) &&
     typeof value.target_team === "string" &&
     typeof value.meta_window_id === "string" &&
+    typeof value.partial === "boolean" &&
     isRecord(value.emergency_brief) &&
     Array.isArray(value.map_playbooks) &&
     isRecord(value.pattern_library) &&
     isRecord(value.round_explorer) &&
+    Array.isArray(value.veto_trends) &&
     Array.isArray(value.unknowns)
   )) return false;
   const claims = [
@@ -109,7 +112,12 @@ export function isDossier(value) {
   return (
     claims.every((rows) => Array.isArray(rows) && rows.every((row) => isEvidenceRecord(row, "inference"))) &&
     recommendations.every((rows) => Array.isArray(rows) && rows.every((row) => isEvidenceRecord(row, "recommendation"))) &&
-    value.map_playbooks.every((playbook) => isRecord(playbook) && Array.isArray(playbook.map_games) && Array.isArray(playbook.unknowns)) &&
+    value.map_playbooks.every((playbook) => (
+      isRecord(playbook) &&
+      ["map_games", "setups", "mid_round_pivots", "utility_usage", "site_pressure", "reactions", "unknowns"].every((key) => Array.isArray(playbook[key])) &&
+      isRecord(playbook.combat_summary) &&
+      ["teams", "players", "ordinary_kills", "spike_detonation_deaths"].every((key) => Array.isArray(playbook.combat_summary[key]))
+    )) &&
     Array.isArray(value.emergency_brief.unknowns) &&
     Array.isArray(value.pattern_library.unknowns) &&
     Array.isArray(value.round_explorer.rounds) &&

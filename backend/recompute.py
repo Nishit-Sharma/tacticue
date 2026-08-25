@@ -29,6 +29,7 @@ def recompute_correction(
     artifacts: ArtifactStore,
     runner: JobRunner,
     correction: GroundTruthCorrection,
+    veto_trends: tuple[Any, ...] = (),
 ) -> None:
     if correction.map_game_id is None:
         return
@@ -114,6 +115,14 @@ def recompute_correction(
                 for row in stored.get("observations", [])
                 if isinstance(row, Mapping)
             )
+            reviewed_round_rows, complete_round_killfeed = _reviewed_round_observations(
+                corrections_by_game[game.id], model.id, context
+            )
+            if complete_round_killfeed:
+                observations = tuple(
+                    row for row in observations if not _is_combat_lane(row)
+                )
+            observations += reviewed_round_rows
             observations = tuple(
                 row
                 for row in observations
@@ -127,7 +136,9 @@ def recompute_correction(
                 observations, corrections_by_game[game.id]
             )
             live_start = values.get("live_start_ms")
-            end_ms = values.get("resolution_ms") or stored.get("end_ms")
+            end_ms = values.get("end_ms") or stored.get("end_ms") or values.get(
+                "resolution_ms"
+            )
             if (
                 not isinstance(live_start, int)
                 or not isinstance(end_ms, int)
@@ -135,14 +146,17 @@ def recompute_correction(
             ):
                 raise ValueError("accepted correction still lacks valid live Round boundaries")
             tactical_rows = tactical_observations(observations, end_ms=end_ms)
+            reviewed_tactical_rows = tuple(
+                row for row in tactical_rows if row.reviewed
+            )
             tactical = derive_round_tactics(
                 context,
-                tactical_rows,
+                reviewed_tactical_rows,
                 live_start_ms=live_start,
                 end_ms=end_ms,
             )
             all_contexts.append(context)
-            all_observations.extend(tactical_rows)
+            all_observations.extend(reviewed_tactical_rows)
             all_tactical.append(tactical)
             if game.id == game_id:
                 affected_observations.extend(observations)
@@ -164,6 +178,7 @@ def recompute_correction(
             dict.fromkeys(str(effective_games[row.id]["official_map"]) for row in games)
         ),
         veto_forecast=previous.get("veto_forecast"),
+        veto_trends=veto_trends,
     ).to_dict()
     dossier["effective_ground_truth"] = {
         str(row.id): {
@@ -332,6 +347,49 @@ def _observation(value: Mapping[str, Any], context: RoundContext) -> AnalysisObs
     )
 
 
+def _reviewed_round_observations(
+    corrections: list[GroundTruthCorrection], round_id: int, context: RoundContext
+) -> tuple[tuple[AnalysisObservation, ...], bool]:
+    replacement = effective_replacement(
+        corrections, target_type="rounds", target_id=round_id
+    )
+    values = replacement.get("observations", ())
+    return (
+        tuple(
+            AnalysisObservation(
+                id=str(value["id"]),
+                context=context,
+                timestamp_ms=int(value["timestamp_ms"]),
+                kind=str(value["kind"]),
+                value=str(value["value"]),
+                evidence_ids=tuple(value["evidence_ids"]),
+                location=value.get("location"),
+                player=value.get("player"),
+                team_role=str(value["team_role"]),
+                attributes=dict(value.get("attributes", {})),
+                reviewed=True,
+            )
+            for value in values
+            if isinstance(value, Mapping)
+        ),
+        replacement.get("reviewed_scope_complete_round_killfeed") is True,
+    )
+
+
+def _is_combat_lane(observation: AnalysisObservation) -> bool:
+    attributes = dict(observation.attributes)
+    vision = attributes.get("vision_value")
+    vision = vision if isinstance(vision, Mapping) else {}
+    return (
+        observation.kind in {"kill", "spike_detonation_death"}
+        or (
+            observation.kind == "combat"
+            and attributes.get("vision_kind") == "kill"
+        )
+        or attributes.get("cause", vision.get("cause")) == "spike_detonation"
+    )
+
+
 def _apply_vision_corrections(
     observations: tuple[AnalysisObservation, ...], corrections: list[GroundTruthCorrection]
 ) -> tuple[AnalysisObservation, ...]:
@@ -358,10 +416,6 @@ def _apply_vision_corrections(
             continue
         changes: dict[str, Any] = {
             "reviewed": observation_edit.get("decision") in {"accept", "edit"}
-            or any(
-                value.get("decision") in {"accept", "edit"}
-                for value in detection_edits
-            )
             or observation.reviewed
         }
         for edit in (*detection_edits, observation_edit):
@@ -405,12 +459,18 @@ def _guarded_reference(
 def _observation_is_live(
     timestamp_ms: int, round_id: int, intervals: list[dict[str, Any]]
 ) -> bool:
-    return any(
+    live = any(
         row["round_id"] == round_id
         and row["broadcast_state"] == "live_observer_feed"
         and row["start_ms"] <= timestamp_ms < row["end_ms"]
         for row in intervals
     )
+    replay = any(
+        row["broadcast_state"] in {"replay", "replay_transition"}
+        and row["start_ms"] <= timestamp_ms < row["end_ms"]
+        for row in intervals
+    )
+    return live and not replay
 
 
 def _source_stage_payload(
@@ -425,7 +485,7 @@ def _source_stage_payload(
                     StageRun.stage_key == stage_key,
                     StageRun.status == "completed",
                 )
-                .order_by(StageRun.id)
+                .order_by(StageRun.id.desc())
             )
         )
     run = next(

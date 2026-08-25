@@ -12,12 +12,18 @@ from types import SimpleNamespace
 from tools.benchmark import _report_status
 from tools.benchmark_m5 import benchmark_source
 from tools.vision import (
+    _apply_reviewed_labels,
+    _load_reviewed_labels,
     _reviewed_kill_evaluation,
     acquire_assets,
     promotion_corpus_coverage,
     promotion_eligibility,
     real_vod_report,
 )
+from wayfinder.artifacts import ArtifactStore
+from wayfinder.domain import MapGame, Round, Segment, Series, Source, StateInterval
+from wayfinder.review import ReviewService
+from wayfinder.store import WayfinderStore
 from wayfinder.extraction import (
     AnnotationRow,
     Frame,
@@ -32,6 +38,166 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleaseToolTests(unittest.TestCase):
+    def test_reviewed_round_labels_are_hash_source_and_semantics_bound(self):
+        candidate = ROOT / "data/vision/nrg-giantx-haven-review-candidate.json"
+        digest = sha256(candidate.read_bytes()).hexdigest()
+        loaded = _load_reviewed_labels(
+            candidate,
+            expected_sha256=digest,
+            source_sha256="2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc",
+        )
+        self.assertEqual(len(loaded["killfeed_events"]), 8)
+        self.assertEqual(len(loaded["spike_detonation_deaths"]), 1)
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            payload = json.loads(candidate.read_text())
+            payload["reviewed_round_scope"]["round_count"] = 3
+            payload["reviewed_round_scope"]["round_ids"].append("3")
+            payload["reviewed_round_scope"]["killfeed_event_counts"]["3"] = 0
+            labels_path = root / "labels.json"
+            labels_path.write_text(json.dumps(payload), encoding="utf-8")
+            loaded = _load_reviewed_labels(
+                labels_path,
+                expected_sha256=sha256(labels_path.read_bytes()).hexdigest(),
+                source_sha256=payload["source_sha256"],
+            )
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            artifacts = ArtifactStore(root / "artifacts")
+            source_path = root / "nrg.mp4"
+            source_path.write_bytes(b"source")
+            with store.session() as session:
+                source = Source(
+                    kind="local_file",
+                    locator="nrg.mp4",
+                    content_sha256=loaded["source_sha256"],
+                )
+                segment = Segment(source=source, start_ms=0, end_ms=300_000)
+                series = Series(segment=segment, target_team="NRG", opponent="GIANTX")
+                game = MapGame(
+                    series=series,
+                    ordinal=1,
+                    official_map="Haven",
+                    completed=False,
+                    metadata_json={
+                        "competitive_context": {
+                            "compositions": {
+                                "nrg": {
+                                    "brawk": "Sova",
+                                    "mada": "Neon",
+                                    "s0m": "Viper",
+                                    "Ethan": "Omen",
+                                    "skuba": "Killjoy",
+                                },
+                                "giantx": {
+                                    "Cloud": "Sova",
+                                    "westside": "Cypher",
+                                    "grubinho": "Omen",
+                                    "Flickless": "Breach",
+                                    "ara": "Neon",
+                                },
+                            }
+                        }
+                    },
+                )
+                rounds = (
+                    Round(
+                        map_game=game,
+                        number=1,
+                        setup_start_ms=0,
+                        live_start_ms=10_000,
+                        resolution_ms=110_000,
+                        metadata_json={"end_ms": 120_000},
+                    ),
+                    Round(
+                        map_game=game,
+                        number=2,
+                        setup_start_ms=120_000,
+                        live_start_ms=140_000,
+                        resolution_ms=250_000,
+                        metadata_json={"end_ms": 260_000},
+                    ),
+                    Round(
+                        map_game=game,
+                        number=3,
+                        setup_start_ms=260_000,
+                        live_start_ms=270_000,
+                        resolution_ms=295_000,
+                        metadata_json={"end_ms": 300_000},
+                    ),
+                )
+                intervals = (
+                    StateInterval(
+                        segment=segment,
+                        round=rounds[0],
+                        start_ms=0,
+                        end_ms=120_000,
+                        broadcast_state="live_observer_feed",
+                        game_state="official_round",
+                    ),
+                    StateInterval(
+                        segment=segment,
+                        round=rounds[1],
+                        start_ms=120_000,
+                        end_ms=260_000,
+                        broadcast_state="live_observer_feed",
+                        game_state="official_round",
+                    ),
+                    StateInterval(
+                        segment=segment,
+                        round=rounds[2],
+                        start_ms=260_000,
+                        end_ms=300_000,
+                        broadcast_state="live_observer_feed",
+                        game_state="official_round",
+                    ),
+                )
+                session.add_all(intervals)
+                session.flush()
+                game_id = game.id
+
+            review = ReviewService(store)
+            def materialize_evidence_clip(spec, _path):
+                reference = artifacts.put_bytes(spec.to_bytes(), "video/mp4")
+                store.register_artifact(reference)
+                return reference
+
+            service = SimpleNamespace(
+                store=store,
+                _source_artifact_path=lambda _sha256: source_path,
+                _materialize_evidence_clip=materialize_evidence_clip,
+                apply_correction=lambda **payload: review.correction_dict(
+                    review.apply_correction(**payload)
+                ),
+            )
+            applied = _apply_reviewed_labels(service, [game_id], loaded)
+            self.assertEqual(applied["label_count"], 12)
+            self.assertEqual(applied["round_numbers"], [1, 2, 3])
+            self.assertEqual(len(applied["correction_ids"]), 3)
+            corrections = review.corrections(game_id)
+            self.assertEqual(len(corrections), 3)
+            self.assertEqual(corrections[2]["replacement"]["observations"], [])
+            self.assertTrue(
+                corrections[2]["replacement"]["reviewed_scope_complete_round_killfeed"]
+            )
+            self.assertEqual(
+                corrections[2]["replacement"]["reviewed_labels_sha256"],
+                loaded["reviewed_labels_sha256"],
+            )
+            store.close()
+
+        with TemporaryDirectory() as directory:
+            tampered = Path(directory) / "labels.json"
+            payload = json.loads(candidate.read_text())
+            payload["spike_detonation_deaths"][0]["ordinary_kills"] = True
+            tampered.write_text(json.dumps(payload), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "source-bound human-reviewed"):
+                _load_reviewed_labels(
+                    tampered,
+                    expected_sha256=sha256(tampered.read_bytes()).hexdigest(),
+                    source_sha256=payload["source_sha256"],
+                )
+
     def test_reviewed_kill_evaluation_measures_misses_and_timing(self):
         observations = [
             {

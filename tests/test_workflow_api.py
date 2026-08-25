@@ -79,6 +79,26 @@ class WorkflowApiTests(unittest.TestCase):
                 idempotency_key="owned-source-acquire",
             )
             store.complete_stage_run(acquire.id, source_artifact.id)
+            pending_acquire, _ = store.get_or_create_stage_run(
+                job_key=service._source_job_key(pending["id"], 0),
+                stage_key="source_acquire",
+                idempotency_key="pending-source-acquire",
+            )
+            pending_acquire, acquired = store.claim_stage_run(
+                pending_acquire.id,
+                expected_updated_at_ms=pending_acquire.updated_at_ms,
+            )
+            self.assertTrue(acquired)
+            broadcast_index, _ = store.get_or_create_stage_run(
+                job_key=service._source_job_key(abandoned["id"], 1),
+                stage_key="broadcast_index",
+                idempotency_key="owned-broadcast-index",
+            )
+            broadcast_index, acquired = store.claim_stage_run(
+                broadcast_index.id,
+                expected_updated_at_ms=broadcast_index.updated_at_ms,
+            )
+            self.assertTrue(acquired)
 
             with store.session() as session:
                 def map_game(source, name):
@@ -190,6 +210,10 @@ class WorkflowApiTests(unittest.TestCase):
                     recovered.prepare_batch_recovery(batch_id)
                     if batch_id == abandoned["id"]:
                         self.assertEqual(
+                            recovered_store.stage_run(broadcast_index.id).status,
+                            "pending",
+                        )
+                        self.assertEqual(
                             recovered_store.stage_run(owned_running.id).status,
                             "pending",
                         )
@@ -204,6 +228,11 @@ class WorkflowApiTests(unittest.TestCase):
                         self.assertEqual(
                             recovered_store.stage_run(unrelated_running.id).status,
                             "running",
+                        )
+                    if batch_id == pending["id"]:
+                        self.assertEqual(
+                            recovered_store.stage_run(pending_acquire.id).status,
+                            "pending",
                         )
                     recovered.run_batch(batch_id)
 
@@ -268,6 +297,7 @@ class WorkflowApiTests(unittest.TestCase):
                 service.run_batch(batch_id)
                 batch = service.batch(batch_id)
                 self.assertEqual(batch["status"], "partial")
+                self.assertTrue(batch["partial"])
                 self.assertEqual(
                     [row["status"] for row in batch["sources"]],
                     ["completed", "failed"],
@@ -280,6 +310,7 @@ class WorkflowApiTests(unittest.TestCase):
                 )
                 service.run_batch(duplicate["id"])
                 duplicate = service.batch(duplicate["id"])
+                self.assertFalse(duplicate["partial"])
                 self.assertEqual([row["progress"] for row in duplicate["sources"]], [100, 100])
 
                 source_id = batch["sources"][0]["result"]["source_id"]
@@ -411,6 +442,17 @@ class WorkflowApiTests(unittest.TestCase):
                         "official_map": "Ascent",
                         "map_games": [str(game_id)],
                         "round_count": 0,
+                        "setups": [],
+                        "mid_round_pivots": [],
+                        "utility_usage": [],
+                        "site_pressure": [],
+                        "reactions": [],
+                        "combat_summary": {
+                            "teams": [],
+                            "players": [],
+                            "ordinary_kills": [],
+                            "spike_detonation_deaths": [],
+                        },
                         "claims": [],
                         "ranked_counterplay": [],
                         "unknowns": [],

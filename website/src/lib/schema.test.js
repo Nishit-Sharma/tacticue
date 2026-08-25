@@ -11,6 +11,7 @@ test("workflow payload guards reject partial transport data", () => {
     progress: 50,
     target_team: "Fnatic",
     meta_window_id: "stage-1",
+    partial: false,
     sources: [],
     map_games: [],
   }), true);
@@ -33,15 +34,40 @@ test("workflow payload guards reject partial transport data", () => {
   assert.equal(isDossier({
     target_team: "Fnatic",
     meta_window_id: "stage-1",
+    partial: false,
     emergency_brief: { strengths: [], weaknesses: [], tells: [], ranked_counterplay: [], unknowns: [] },
     map_playbooks: [],
     pattern_library: { claims: [], unknowns: [] },
     round_explorer: { rounds: [], unknowns: [] },
+    veto_trends: [],
+    unknowns: [],
+  }), true);
+  assert.equal(isDossier({
+    target_team: "NRG",
+    meta_window_id: "champions-2025",
+    partial: true,
+    emergency_brief: { strengths: [], weaknesses: [], tells: [], ranked_counterplay: [], unknowns: [] },
+    map_playbooks: [{
+      map_games: [1],
+      setups: [],
+      mid_round_pivots: [],
+      utility_usage: [],
+      site_pressure: [],
+      reactions: [],
+      claims: [],
+      ranked_counterplay: [],
+      combat_summary: { teams: [], players: [], ordinary_kills: [], spike_detonation_deaths: [] },
+      unknowns: [],
+    }],
+    pattern_library: { claims: [], unknowns: [] },
+    round_explorer: { rounds: [], unknowns: [] },
+    veto_trends: [],
     unknowns: [],
   }), true);
   assert.equal(isDossier({
     target_team: "Fnatic",
     meta_window_id: "stage-1",
+    partial: false,
     emergency_brief: {
       strengths: [],
       weaknesses: [],
@@ -52,6 +78,17 @@ test("workflow payload guards reject partial transport data", () => {
     map_playbooks: [],
     pattern_library: { claims: [], unknowns: [] },
     round_explorer: { rounds: [], unknowns: [] },
+    veto_trends: [],
+    unknowns: [],
+  }), false);
+  assert.equal(isDossier({
+    target_team: "Fnatic",
+    meta_window_id: "stage-1",
+    emergency_brief: { strengths: [], weaknesses: [], tells: [], ranked_counterplay: [], unknowns: [] },
+    map_playbooks: [],
+    pattern_library: { claims: [], unknowns: [] },
+    round_explorer: { rounds: [], unknowns: [] },
+    veto_trends: [],
     unknowns: [],
   }), false);
   assert.equal(isDossier({ target_team: "Fnatic" }), false);

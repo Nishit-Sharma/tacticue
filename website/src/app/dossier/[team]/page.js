@@ -133,6 +133,38 @@ function EmergencyBrief({ brief }) {
   );
 }
 
+function TacticalRows({ title, rows, empty }) {
+  return (
+    <details className="claim">
+      <summary><span className="status-line"><strong>{title}</strong><span className="muted">{list(rows).length} reviewed events</span></span></summary>
+      <div className="detail-body stack">
+        {list(rows).length ? list(rows).map((row, index) => (
+          <div key={row.id || row.observation_id || index}>
+            <strong>{row.player || row.from_location || row.kind || "Observed"}</strong>
+            <span className="muted"> · {row.value || row.to_location || row.location || "location unknown"}</span>
+            <EvidenceList values={row.evidence_ids} empty="No evidence link recorded" />
+          </div>
+        )) : <div className="muted">{empty}</div>}
+      </div>
+    </details>
+  );
+}
+
+function CombatSummary({ summary }) {
+  const players = list(summary?.players);
+  const teams = list(summary?.teams);
+  return (
+    <details className="claim">
+      <summary><span className="status-line"><strong>Reviewed combat</strong><span className="muted">{summary?.ordinary_kill_count ?? 0} ordinary kills · {summary?.spike_detonation_death_count ?? 0} spike deaths excluded</span></span></summary>
+      <div className="detail-body stack">
+        <EvidenceList values={teams.map((row) => `${String(row.team_role).replace("_", " ")}: ${row.ordinary_kills} kills, ${row.ordinary_deaths} deaths · ${row.spike_detonation_deaths} spike deaths excluded`)} empty="No reviewed team combat totals" />
+        <EvidenceList values={players.map((row) => `${row.player}: ${row.kills} kills, ${row.deaths} deaths`)} empty="No reviewed ordinary kills" />
+        <p className="muted">Spike-detonation deaths are tracked separately and never added to player kill totals.</p>
+      </div>
+    </details>
+  );
+}
+
 function MapPlaybooks({ playbooks }) {
   return (
     <section id="maps" className="panel dossier-section" aria-labelledby="maps-heading">
@@ -141,6 +173,18 @@ function MapPlaybooks({ playbooks }) {
         {list(playbooks).length ? list(playbooks).map((playbook) => (
           <article key={playbook.official_map} className="stack">
             <div className="status-line"><h3>{playbook.official_map}</h3><span className="status-badge">{playbook.round_count ?? 0} rounds</span><span className="muted">{list(playbook.map_games).length} Map Games</span></div>
+            <div className="workflow-grid">
+              <div className="stack">
+                <TacticalRows title="Setups" rows={playbook.setups} empty="No reviewed setup positions" />
+                <TacticalRows title="Site pressure" rows={playbook.site_pressure} empty="No reviewed site-pressure signal" />
+                <TacticalRows title="Utility usage" rows={playbook.utility_usage} empty="No reviewed utility use" />
+              </div>
+              <div className="stack">
+                <TacticalRows title="Mid-round pivots" rows={playbook.mid_round_pivots} empty="No reviewed pivot" />
+                <TacticalRows title="Reactions" rows={playbook.reactions} empty="No reviewed reaction" />
+                <CombatSummary summary={playbook.combat_summary} />
+              </div>
+            </div>
             {list(playbook.claims).map((row) => <ClaimCard key={row.id} claim={row} />)}
             {list(playbook.ranked_counterplay).map((row) => <RecommendationCard key={row.id} recommendation={row} />)}
             {!list(playbook.claims).length && !list(playbook.ranked_counterplay).length ? <div className="empty-state">No reviewed tendency or counterplay is available for this map.</div> : null}
@@ -234,6 +278,25 @@ function VetoForecast({ forecast }) {
   );
 }
 
+function VetoTrends({ trends }) {
+  return (
+    <section id="veto-trends" className="panel dossier-section" aria-labelledby="veto-trends-heading">
+      <div className="panel-header"><div className="section-label">Recorded map data</div><h2 id="veto-trends-heading">Veto trends</h2></div>
+      <div className="panel-body stack">
+        {list(trends).length ? list(trends).map((row, index) => (
+          <div className="metric-grid" key={`${row.team || "team"}:${row.official_map || index}`}>
+            <div className="metric"><span className="section-label">Map</span><strong>{row.official_map || "Unknown"}</strong></div>
+            <div className="metric"><span className="section-label">Team</span><strong>{row.team || "Unknown"}</strong></div>
+            <div className="metric"><span className="section-label">Preference</span><strong>{percent(row.preference)}</strong></div>
+            <div className="metric"><span className="section-label">Strength</span><strong>{percent(row.strength)}</strong></div>
+            <div className="metric"><span className="section-label">Sample</span><strong>{row.opportunities ?? "Unknown"}</strong></div>
+          </div>
+        )) : <div className="empty-state">No recorded map trends are available for this Meta Window.</div>}
+      </div>
+    </section>
+  );
+}
+
 export default function DossierPage() {
   const params = useParams();
   const searchParams = useSearchParams();
@@ -281,7 +344,7 @@ export default function DossierPage() {
       {dossier ? (
         <div className="stack">
           <nav className="surface-nav" aria-label="Dossier sections">
-            <a href="#brief">Emergency brief</a><a href="#maps">Map playbooks</a><a href="#patterns">Patterns</a><a href="#rounds">Rounds</a><a href="#veto">Veto Forecast</a>
+            <a href="#brief">Emergency brief</a><a href="#maps">Map playbooks</a><a href="#patterns">Patterns</a><a href="#rounds">Rounds</a><a href="#veto">Veto Forecast</a><a href="#veto-trends">Veto trends</a>
           </nav>
           {dossier.partial ? <div className="alert" data-tone="warning">This dossier is partial. Critical review or analysis stages are still incomplete; unknowns remain explicit below.</div> : null}
           <EmergencyBrief brief={dossier.emergency_brief} />
@@ -289,6 +352,7 @@ export default function DossierPage() {
           <PatternLibrary library={dossier.pattern_library} />
           <RoundExplorer explorer={dossier.round_explorer} />
           <VetoForecast forecast={veto} />
+          <VetoTrends trends={dossier.veto_trends} />
           <Unknowns values={dossier.unknowns} />
         </div>
       ) : null}
