@@ -19,8 +19,8 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.7"
-KILLFEED_POST_OUTCOME_GRACE_MS = 100
+KILLFEED_RULE_VERSION = "killfeed-row@1.8"
+KILLFEED_POST_OUTCOME_GRACE_MS = 2_000
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
 _NAME_OCR = "--psm 7 --oem 3"

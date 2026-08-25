@@ -8,6 +8,7 @@ import numpy as np
 
 from wayfinder.extraction.contract import CoverageState, Frame
 from wayfinder.extraction.killfeed import (
+    KILLFEED_POST_OUTCOME_GRACE_MS,
     KillfeedIconRead,
     KillfeedReader,
     KillfeedTracker,
@@ -54,6 +55,9 @@ ROSTER = (
 
 
 class KillfeedVisionTests(unittest.TestCase):
+    def test_killfeed_allows_the_reviewed_hud_settlement_window(self):
+        self.assertEqual(KILLFEED_POST_OUTCOME_GRACE_MS, 2_000)
+
     def test_presence_gate_requires_both_broadcast_team_colors(self):
         row = np.zeros((36, 100, 3), dtype=np.uint8)
         row[:, :50] = (80, 80, 210)

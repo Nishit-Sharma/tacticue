@@ -1,15 +1,17 @@
 {
   "schema_version": "candidate-1.0",
-  "review_status": "pending_human_review",
+  "review_status": "human_reviewed",
+  "reviewer": "Nishit-Sharma",
+  "reviewed_at": "2026-08-25T02:11:54-04:00",
   "source_sha256": "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64",
-  "companion_sha256": "a307611503be4a72b129feca386fe214f5d4d1917acef6f886b21f5c245cb295",
+  "companion_sha256": "a0d8d86b3bd899bc1f969d341363a449ca9748601f9d2430123c871ce5041cf9",
   "method": {
     "name": "native-frame independent roster OCR refinement",
     "sampling_interval_ms": 33,
     "production_sampling_interval_ms": 100,
-    "decoded_frame_count": 650,
+    "decoded_frame_count": 692,
     "decode_backend": "ffmpeg-videotoolbox-corevideo",
-    "identity_source": "existing user-certified killfeed identities",
+    "identity_source": "all user-certified killfeed identities",
     "timestamp_definition": "first native decoded frame where both roster names are independently readable"
   },
   "events": [
@@ -24,6 +26,7 @@
     {"id": "kill-r2-flyuh-kaajak", "round_number": 2, "current_ms": 121400, "proposed_ms": 121455},
     {"id": "kill-r2-alfajer-flyuh", "round_number": 2, "current_ms": 121500, "proposed_ms": 121522},
     {"id": "kill-r2-alfajer-monsteerr", "round_number": 2, "current_ms": 122400, "proposed_ms": 122456},
+    {"id": "kill-r2-alfajer-baddyg", "round_number": 2, "current_ms": null, "proposed_ms": 141609},
     {"id": "kill-r3-monsteerr-chronicle", "round_number": 3, "current_ms": 246500, "proposed_ms": 246046},
     {"id": "kill-r3-filu-crashies", "round_number": 3, "current_ms": 248600, "proposed_ms": 248649},
     {"id": "kill-r3-filu-alfajer", "round_number": 3, "current_ms": 252100, "proposed_ms": 252052},
@@ -31,20 +34,21 @@
     {"id": "kill-r3-kaajak-filu", "round_number": 3, "current_ms": 263200, "proposed_ms": 263664},
     {"id": "kill-r3-boaster-baddyg", "round_number": 3, "current_ms": 275700, "proposed_ms": 275709},
     {"id": "kill-r3-natank-boaster", "round_number": 3, "current_ms": 286900, "proposed_ms": 286920},
-    {"id": "kill-r3-kaajak-monsteerr", "round_number": 3, "current_ms": 302100, "proposed_ms": 302069}
+    {"id": "kill-r3-kaajak-monsteerr", "round_number": 3, "current_ms": 302100, "proposed_ms": 302069},
+    {"id": "kill-r3-kaajak-natank", "round_number": 3, "current_ms": null, "proposed_ms": 305606}
   ],
   "diagnostic_result_if_accepted": {
-    "truth_count": 19,
-    "prediction_count": 19,
+    "truth_count": 21,
+    "prediction_count": 21,
     "precision": 1.0,
     "recall": 1.0,
     "max_timing_error_ms": 67,
-    "mean_timing_error_ms": 41.94736842105263,
+    "mean_timing_error_ms": 38.0,
     "timing_gate_ms": 100,
-    "status": "would_pass_after_human_acceptance"
+    "status": "passed_after_human_review"
   },
   "unknowns": [
-    "These timing refinements are not Ground Truth until the reviewer accepts them.",
-    "Kill identities and Round ownership are unchanged."
+    "The reviewer accepted all 19 timing refinements and identified two omitted live-feed kills.",
+    "Round ownership is unchanged; complete-source truth remains unavailable because this is a partial VOD."
   ]
 }

@@ -112,7 +112,7 @@ class VisionWorkflowTests(unittest.TestCase):
         self.assertEqual(state.completion.value, "truncated")
         observations = prepare_observations(payload)
         self.assertEqual(payload["observation_sampling_interval_ms"], 100)
-        self.assertEqual(len(observations), 22)
+        self.assertEqual(len(observations), 24)
         self.assertEqual(
             {
                 round_number: sum(
@@ -120,7 +120,7 @@ class VisionWorkflowTests(unittest.TestCase):
                 )
                 for round_number in (1, 2, 3)
             },
-            {1: 5, 2: 6, 3: 11},
+            {1: 5, 2: 7, 3: 12},
         )
         self.assertEqual(
             [
@@ -156,6 +156,14 @@ class VisionWorkflowTests(unittest.TestCase):
         self.assertEqual(
             [row.value for row in observations if row.kind in {"ability_use", "spike_plant"}],
             ["Chronicle:Arc Rose", "kaajak:GATECRASH", "planted"],
+        )
+        self.assertIn(
+            "Alfajer>baddyG",
+            [row.value for row in observations if row.round_key[2] == 2],
+        )
+        self.assertIn(
+            "kaajak>nataNk",
+            [row.value for row in observations if row.round_key[2] == 3],
         )
 
     def test_nrg_companion_owns_the_two_user_approved_rounds(self):
@@ -197,7 +205,8 @@ class VisionWorkflowTests(unittest.TestCase):
             {row["id"] for row in candidate["events"]},
             {row["id"] for row in companion["observations"] if row["kind"] == "kill"},
         )
-        self.assertEqual(candidate["diagnostic_result_if_accepted"]["truth_count"], 19)
+        self.assertEqual(candidate["review_status"], "human_reviewed")
+        self.assertEqual(candidate["diagnostic_result_if_accepted"]["truth_count"], 21)
         self.assertLessEqual(
             candidate["diagnostic_result_if_accepted"]["max_timing_error_ms"],
             candidate["diagnostic_result_if_accepted"]["timing_gate_ms"],
