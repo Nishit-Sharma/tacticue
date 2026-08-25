@@ -37,7 +37,7 @@
       "output_name": "var_1226",
       "output_shape": [1, 58, 8400]
     },
-    "external_bundle": "/Users/sharm1/Downloads/wayfinder-model-runtime/minimap-newmodel-candidate"
+    "external_bundle": "wayfinder-model-runtime/minimap-newmodel-candidate"
   },
   "m5_pro_measurement": {
     "measured_at": "2026-08-25",
