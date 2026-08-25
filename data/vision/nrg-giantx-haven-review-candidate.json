@@ -9,6 +9,12 @@
   "frame_size": [1280, 720],
   "sample_interval_ms": 100,
   "sampled_frames": 2981,
+  "reviewed_round_scope": {
+    "round_count": 2,
+    "round_ids": ["1", "2"],
+    "killfeed_event_counts": {"1": 6, "2": 2},
+    "review_status": "human_reviewed"
+  },
   "hud_player_order": [
     "grubinho",
     "ara",
@@ -36,80 +42,89 @@
   ],
   "killfeed_events": [
     {
+      "round_id": "1",
       "timestamp_ms": 32900,
       "source_timestamp_ms": 130900,
       "killer": "brawk",
       "victim": "Cloud",
       "confidence": 0.3,
       "evidence": "crop-sha256:0943ab408923d86bd9101199803dad7223c3a655cfdde3890b5893a3c85544c9",
-      "review_status": "unreviewed"
+      "review_status": "human_reviewed"
     },
     {
+      "round_id": "1",
       "timestamp_ms": 82716,
       "source_timestamp_ms": 180716,
       "killer": "brawk",
       "victim": "grubinho",
       "confidence": 0.5,
       "evidence": "crop-sha256:c5228701d31269a4312fc9aff2c2b8106a8643faf344dfa9038cd20072be02bc",
-      "review_status": "unreviewed"
+      "review_status": "human_reviewed"
     },
     {
+      "round_id": "1",
       "timestamp_ms": 91725,
       "source_timestamp_ms": 189725,
       "killer": "brawk",
       "victim": "ara",
       "confidence": 0.3,
       "evidence": "crop-sha256:f470841f71ebdb8949478a9c864558a0da6289ff4c6d487f6ab8061cd31bd1a6",
-      "review_status": "unreviewed"
+      "review_status": "human_reviewed"
     },
     {
+      "round_id": "1",
       "timestamp_ms": 102402,
       "source_timestamp_ms": 200402,
       "killer": "Flickless",
       "victim": "mada",
       "confidence": 1.0,
       "evidence": "crop-sha256:cb4e7e6df2bb02795e36d097ea17ef2e138be64da7083f0c217e46e4c90cb8a0",
-      "review_status": "unreviewed"
+      "review_status": "human_reviewed"
     },
     {
+      "round_id": "1",
       "timestamp_ms": 109409,
       "source_timestamp_ms": 207409,
       "killer": "Ethan",
       "victim": "westside",
       "confidence": 1.0,
       "evidence": "crop-sha256:7629080e526eb093bffe3cdffe2c518414ff70ec767d8ee63ec1d7ea493a8e09",
-      "review_status": "unreviewed"
+      "review_status": "human_reviewed"
     },
     {
+      "round_id": "1",
       "timestamp_ms": 109910,
       "source_timestamp_ms": 207910,
       "killer": "brawk",
       "victim": "Flickless",
       "confidence": 0.9316,
       "evidence": "crop-sha256:8c4d4d88ccad9dba79ffc236eea165c170b7c9449d0d0be1256582fe51e7cf93",
-      "review_status": "unreviewed"
+      "review_status": "human_reviewed"
     },
     {
+      "round_id": "2",
       "timestamp_ms": 236203,
       "source_timestamp_ms": 334203,
       "killer": "grubinho",
       "victim": "s0m",
       "confidence": 0.9221,
       "evidence": "crop-sha256:e2816cf80c6cbb8bdfb9800006edeb02e15b61975e6220d519e9bb8e20014d0f",
-      "review_status": "unreviewed"
+      "review_status": "human_reviewed"
     },
     {
+      "round_id": "2",
       "timestamp_ms": 252219,
       "source_timestamp_ms": 350219,
       "killer": "mada",
       "victim": "westside",
       "confidence": 0.3,
       "evidence": "crop-sha256:a15836091cadd11277594999fa1363e4c8f84df62c566c7d3a8dc0973609850e",
-      "review_status": "unreviewed"
+      "review_status": "human_reviewed"
     }
   ],
   "objective_events": [
     {
+      "round_id": "1",
       "event": "plant",
       "timestamp_ms": 82000,
       "source_timestamp_ms": 180000,
@@ -117,17 +132,25 @@
       "review_status": "human_reviewed"
     }
   ],
-  "unresolved_killfeed_rows": [
+  "spike_detonation_deaths": [
     {
+      "round_id": "2",
       "start_ms": 249716,
       "end_ms": 250917,
+      "source_start_ms": 347716,
+      "source_end_ms": 348917,
+      "team": "giantx",
       "players": ["Cloud", "Flickless", "grubinho", "ara"],
-      "reason": "The feed presents environmental or spike deaths without an ordinary killer; self-kill resolution remains intentionally rejected."
+      "cause": "spike_detonation",
+      "ordinary_kills": false,
+      "review_status": "human_reviewed",
+      "tactical_interpretation": "The team accepts spike deaths to deny the opponent kill money and ultimate progress."
     }
   ],
   "unknowns": [
-    "All eight killfeed rows remain review candidates and are not Ground Truth.",
-    "The first plant and replay interval are human-reviewed; later rounds and objective transitions remain unreviewed.",
+    "All eight killfeed rows are human-reviewed source truth across two Rounds; they are not complete Map Game Ground Truth.",
+    "The four listed GIANTX deaths are human-reviewed spike-detonation deaths and are excluded from ordinary player kill statistics.",
+    "The first plant and replay interval are human-reviewed; later Rounds and objective transitions remain unreviewed.",
     "The Champions layout and normalized ROIs require held-out review before promotion."
   ]
 }

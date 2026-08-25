@@ -94,4 +94,7 @@ user-reviewed Round 3 utility uses and corrected plant timestamp; the incorrect
 automatic charge-dot list was withdrawn, with two explicit rejections retained
 as review history.
 `nrg-giantx-haven-review-candidate.json` records the reviewed replay/plant
-timings plus eight full-clip killfeed candidates without promoting them.
+timings plus eight human-reviewed killfeed events across two Rounds. Its four
+GIANTX spike-detonation deaths are excluded from ordinary kill statistics and
+carry the reviewed economy/ultimate-denial interpretation. The artifact remains
+partial because it does not cover the complete Map Game or promote the layout.

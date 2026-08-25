@@ -339,15 +339,28 @@ class CompetitiveIdentityBindingRegressionTests(unittest.TestCase):
 
         self.assertFalse(nrg["ground_truth"])
         self.assertEqual(nrg["review_status"], "partially_reviewed")
+        self.assertEqual(
+            nrg["reviewed_round_scope"],
+            {
+                "round_count": 2,
+                "round_ids": ["1", "2"],
+                "killfeed_event_counts": {"1": 6, "2": 2},
+                "review_status": "human_reviewed",
+            },
+        )
         kill_times = [row["timestamp_ms"] for row in nrg["killfeed_events"]]
         self.assertEqual(kill_times, sorted(kill_times))
         self.assertTrue(
             all(
                 row["source_timestamp_ms"]
                 == nrg["source_offset_ms"] + row["timestamp_ms"]
-                and row["review_status"] == "unreviewed"
+                and row["review_status"] == "human_reviewed"
                 for row in nrg["killfeed_events"]
             )
+        )
+        self.assertEqual(
+            [row["round_id"] for row in nrg["killfeed_events"]],
+            ["1"] * 6 + ["2"] * 2,
         )
         self.assertTrue(
             all(
@@ -365,6 +378,23 @@ class CompetitiveIdentityBindingRegressionTests(unittest.TestCase):
                 for row in nrg["objective_events"]
             )
         )
+        spike_deaths = nrg["spike_detonation_deaths"]
+        self.assertNotIn("unresolved_killfeed_rows", nrg)
+        self.assertEqual(len(spike_deaths), 1)
+        self.assertEqual(spike_deaths[0]["round_id"], "2")
+        self.assertEqual(spike_deaths[0]["cause"], "spike_detonation")
+        self.assertFalse(spike_deaths[0]["ordinary_kills"])
+        self.assertEqual(spike_deaths[0]["review_status"], "human_reviewed")
+        self.assertEqual(
+            spike_deaths[0]["source_start_ms"],
+            nrg["source_offset_ms"] + spike_deaths[0]["start_ms"],
+        )
+        self.assertEqual(
+            spike_deaths[0]["source_end_ms"],
+            nrg["source_offset_ms"] + spike_deaths[0]["end_ms"],
+        )
+        self.assertIn("kill money", spike_deaths[0]["tactical_interpretation"])
+        self.assertIn("ultimate progress", spike_deaths[0]["tactical_interpretation"])
 
 
 if __name__ == "__main__":
