@@ -1,0 +1,32 @@
+{
+  "patch_window_id": "vct-emea-stage2-patch-a",
+  "rule_version": "vct-emea-stage2-11.0-candidate@1.0",
+  "complete_agent_coverage": false,
+  "coverage_reason": "Candidate rules cover only the eight agents in the source-bound MKOI/FNATIC review VOD and are not production-reviewed.",
+  "rules": [
+    {"agent": "Sova", "ability": "Owl Drone", "max_charges": 1},
+    {"agent": "Sova", "ability": "Shock Bolt", "max_charges": 2},
+    {"agent": "Sova", "ability": "Recon Bolt", "max_charges": 1, "rechargeable": true},
+    {"agent": "Waylay", "ability": "Saturate", "max_charges": 1},
+    {"agent": "Waylay", "ability": "Lightspeed", "max_charges": 1},
+    {"agent": "Waylay", "ability": "Refract", "max_charges": 1, "rechargeable": true},
+    {"agent": "Omen", "ability": "Shrouded Step", "max_charges": 2},
+    {"agent": "Omen", "ability": "Paranoia", "max_charges": 1},
+    {"agent": "Omen", "ability": "Dark Cover", "max_charges": 2, "rechargeable": true},
+    {"agent": "Kayo", "ability": "FRAG/ment", "max_charges": 1},
+    {"agent": "Kayo", "ability": "FLASH/drive", "max_charges": 2},
+    {"agent": "Kayo", "ability": "ZERO/point", "max_charges": 1, "rechargeable": true},
+    {"agent": "Killjoy", "ability": "Nanoswarm", "max_charges": 2},
+    {"agent": "Killjoy", "ability": "ALARMBOT", "max_charges": 1, "rechargeable": true},
+    {"agent": "Killjoy", "ability": "TURRET", "max_charges": 1, "rechargeable": true},
+    {"agent": "Chamber", "ability": "Trademark", "max_charges": 1},
+    {"agent": "Chamber", "ability": "Headhunter", "max_charges": 8},
+    {"agent": "Chamber", "ability": "Rendezvous", "max_charges": 1, "rechargeable": true},
+    {"agent": "Yoru", "ability": "FAKEOUT", "max_charges": 1},
+    {"agent": "Yoru", "ability": "BLINDSIDE", "max_charges": 2},
+    {"agent": "Yoru", "ability": "GATECRASH", "max_charges": 1, "rechargeable": true},
+    {"agent": "Vyse", "ability": "Razorvine", "max_charges": 2},
+    {"agent": "Vyse", "ability": "Shear", "max_charges": 1},
+    {"agent": "Vyse", "ability": "Arc Rose", "max_charges": 1, "rechargeable": true}
+  ]
+}

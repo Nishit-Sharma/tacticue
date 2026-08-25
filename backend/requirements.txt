@@ -7,6 +7,11 @@ yt-dlp==2024.7.9
 opencv-python-headless==4.10.0.84
 ultralytics==8.2.50
 pytesseract==0.3.10
+pyobjc-core==11.1; sys_platform == "darwin"
+pyobjc-framework-Cocoa==11.1; sys_platform == "darwin"
+pyobjc-framework-Quartz==11.1; sys_platform == "darwin"
+pyobjc-framework-CoreML==11.1; sys_platform == "darwin"
+pyobjc-framework-Vision==11.1; sys_platform == "darwin"
 shapely==2.0.4
 torch==2.3.1
 torchvision==0.18.1

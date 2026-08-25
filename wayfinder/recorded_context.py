@@ -6,7 +6,13 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from .artifacts import is_sha256
-from .competitive import CompetitiveContext, normalize_snapshot, reconcile_snapshots
+from .competitive import (
+    CompetitiveContext,
+    TeamMapProfile,
+    derive_team_map_profiles,
+    normalize_snapshot,
+    reconcile_snapshots,
+)
 from .indexer import MetadataCatalog, SourceBinding
 from .maps import OfficialMapRegistry
 from .meta import MetaWindow, RosterWindow, TimeWindow, build_meta_windows
@@ -103,15 +109,16 @@ class RecordedContext:
                 values["provenance"].append(provenance)
         return values
 
+    def team_map_profiles(self, meta_window_id: str) -> tuple[TeamMapProfile, ...]:
+        self.resolve_window(meta_window_id)
+        return derive_team_map_profiles(
+            self.context.facts, meta_window_id=meta_window_id
+        )
+
     def _validate_maps(self) -> None:
-        for window in self.windows:
-            referenced = _maps_for_window(self.context, window)
-            for official_map in referenced:
-                self.maps.resolve(
-                    official_map,
-                    source_date=window.start.date(),
-                    patch_window_id=window.patch_window_id,
-                )
+        unknown = _referenced_maps(self.context) - self.maps.map_ids
+        if unknown:
+            raise ValueError(f"recorded provider data contains unknown maps: {sorted(unknown)}")
 
 
 def default_recorded_context(root: Path) -> RecordedContext:
@@ -196,11 +203,15 @@ def _windows(context: CompetitiveContext, entity_type: str) -> tuple[TimeWindow,
     )
 
 
-def _maps_for_window(context: CompetitiveContext, window: MetaWindow) -> set[str]:
+def _referenced_maps(context: CompetitiveContext) -> set[str]:
     values = set()
     for fact in context.facts:
         if fact.entity_type == "map_game" and fact.field == "official_map":
-            values.add(str(fact.value))
-        elif fact.entity_type == "veto" and fact.field == "action" and isinstance(fact.value, dict):
-            values.add(str(fact.value.get("map", "")))
+            values.add(str(fact.value).casefold())
+        elif (
+            fact.entity_type == "veto"
+            and fact.field == "action"
+            and isinstance(fact.value, dict)
+        ):
+            values.add(str(fact.value.get("map", "")).casefold())
     return {value for value in values if value}

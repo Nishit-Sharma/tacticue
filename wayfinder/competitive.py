@@ -215,6 +215,128 @@ def reconcile_snapshots(snapshots: Iterable[NormalizedSnapshot]) -> CompetitiveC
     return CompetitiveContext(facts=facts, conflicts=tuple(conflicts))
 
 
+def derive_team_map_profiles(
+    facts: Iterable[CompetitiveFact], *, meta_window_id: str
+) -> Tuple[TeamMapProfile, ...]:
+    """Derive veto inputs from recorded map scores and complete veto sequences."""
+
+    if not isinstance(meta_window_id, str) or not meta_window_id.strip():
+        raise CompetitiveSnapshotError("profile derivation requires one Meta Window")
+    index: Dict[Tuple[str, str, str], Any] = {}
+    for fact in facts:
+        if not isinstance(fact, CompetitiveFact):
+            raise CompetitiveSnapshotError("profiles require normalized competitive facts")
+        previous = index.get(fact.key)
+        if previous is not None and _canonical(previous) != _canonical(fact.value):
+            raise CompetitiveSnapshotError(f"conflicting competitive fact: {fact.key}")
+        index[fact.key] = fact.value
+
+    series_windows: Dict[str, Dict[str, str]] = {}
+    for (entity, key, field), value in index.items():
+        if entity == "series" and field in {
+            "patch_window_id",
+            "competition_phase_id",
+        }:
+            series_windows.setdefault(key, {})[field] = str(value)
+    selected_series = {
+        key
+        for key, values in series_windows.items()
+        if set(values) == {"patch_window_id", "competition_phase_id"}
+        and meta_window_id.split("@", 1)[0]
+        == f"{values['patch_window_id']}&{values['competition_phase_id']}"
+    }
+    series_teams = {
+        key: tuple(value)
+        for (entity, key, field), value in index.items()
+        if entity == "series" and field == "teams" and key in selected_series
+    }
+    games: Dict[str, Dict[str, Any]] = {}
+    vetoes: Dict[str, list[Mapping[str, Any]]] = {}
+    for (entity, key, field), value in index.items():
+        if entity == "map_game":
+            if key.rsplit(":", 1)[0] in selected_series:
+                games.setdefault(key, {})[field] = value
+        elif entity == "veto" and field == "action" and isinstance(value, Mapping):
+            series_key = key.rsplit(":", 1)[0]
+            if series_key in selected_series:
+                vetoes.setdefault(series_key, []).append(value)
+
+    opportunities: Dict[Tuple[str, str], set[str]] = {}
+    picks: Dict[Tuple[str, str], set[str]] = {}
+    bans: Dict[Tuple[str, str], set[str]] = {}
+    plays: Dict[Tuple[str, str], list[bool]] = {}
+    series_keys = set(series_teams)
+    series_keys.update(key.rsplit(":", 1)[0] for key in games)
+    series_keys.update(vetoes)
+    for series_key in series_keys:
+        teams = series_teams.get(series_key, ())
+        if len(teams) != 2:
+            continue
+        series_games = {
+            key: value
+            for key, value in games.items()
+            if key.rsplit(":", 1)[0] == series_key
+        }
+        maps = {
+            str(value["official_map"])
+            for value in series_games.values()
+            if value.get("official_map")
+        }
+        maps.update(
+            str(value["map"])
+            for value in vetoes.get(series_key, ())
+            if value.get("map")
+        )
+        for team in teams:
+            for official_map in maps:
+                opportunities.setdefault((str(team), official_map), set()).add(series_key)
+
+        for value in vetoes.get(series_key, ()):
+            actor, action, official_map = value.get("team"), value.get("action"), value.get("map")
+            if actor not in teams or action not in {"pick", "ban"} or not official_map:
+                continue
+            target = picks if action == "pick" else bans
+            target.setdefault((str(actor), str(official_map)), set()).add(series_key)
+
+        for value in series_games.values():
+            official_map = value.get("official_map")
+            if not official_map:
+                continue
+            picker = value.get("picked_by")
+            if picker in teams:
+                picks.setdefault((str(picker), str(official_map)), set()).add(series_key)
+            scores = {
+                field.removeprefix("score."): score
+                for field, score in value.items()
+                if field.startswith("score.")
+            }
+            if set(scores) != set(teams) or scores[teams[0]] == scores[teams[1]]:
+                continue
+            winner = max(teams, key=lambda team: scores[team])
+            for team in teams:
+                plays.setdefault((str(team), str(official_map)), []).append(team == winner)
+
+    profiles = []
+    for key, series in opportunities.items():
+        team, official_map = key
+        played = plays.get(key, [])
+        count = len(series)
+        wins = sum(played)
+        profiles.append(
+            TeamMapProfile(
+                team,
+                official_map,
+                meta_window_id,
+                preference=len(picks.get(key, ())) / count,
+                avoidance=len(bans.get(key, ())) / count,
+                strength=wins / len(played) if played else None,
+                weakness=(len(played) - wins) / len(played) if played else None,
+                opportunities=count,
+            )
+        )
+    return tuple(sorted(profiles, key=lambda row: (row.team, row.official_map)))
+
+
 def _normalize_vlr(
     payload: Mapping[str, Any], capture: Mapping[str, Any]
 ) -> Iterable[CompetitiveFact]:
@@ -241,6 +363,8 @@ def _normalize_vlr(
 
     event = _mapping(match, "event")
     yield _fact(capture, "series", series_key, "event", event["name"], series_id)
+    yield _fact(capture, "series", series_key, "patch_window_id", event["patch"]["id"], series_id)
+    yield _fact(capture, "series", series_key, "competition_phase_id", event["phase"]["id"], series_id)
     yield from _window_facts(capture, "patch_window", event["patch"], series_id)
     yield from _window_facts(capture, "competition_phase", event["phase"], series_id)
 
@@ -355,6 +479,8 @@ def _normalize_rib(
         series_id,
     )
     yield _fact(capture, "series", series_key, "event", series["event_name"], series_id)
+    yield _fact(capture, "series", series_key, "patch_window_id", series["patch_context"]["id"], series_id)
+    yield _fact(capture, "series", series_key, "competition_phase_id", series["phase"]["id"], series_id)
     yield from _window_facts(capture, "patch_window", series["patch_context"], series_id)
     yield from _window_facts(capture, "competition_phase", series["phase"], series_id)
 

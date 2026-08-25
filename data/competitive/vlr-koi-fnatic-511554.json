@@ -83,6 +83,14 @@
         }
       }
     ],
-    "vetoes": []
+    "vetoes": [
+      {"order": 1, "team": "fnatic", "action": "ban", "map": "Corrode"},
+      {"order": 2, "team": "koi", "action": "ban", "map": "Bind"},
+      {"order": 3, "team": "fnatic", "action": "pick", "map": "Ascent"},
+      {"order": 4, "team": "koi", "action": "pick", "map": "Haven"},
+      {"order": 5, "team": "fnatic", "action": "ban", "map": "Icebox"},
+      {"order": 6, "team": "koi", "action": "ban", "map": "Lotus"},
+      {"order": 7, "team": "automatic", "action": "pick", "map": "Sunset"}
+    ]
   }
 }

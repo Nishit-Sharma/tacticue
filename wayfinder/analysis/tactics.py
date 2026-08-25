@@ -281,9 +281,12 @@ def derive_tactical_claims(
             if row.team_role == "target_team"
             and row.kind
             in {
+                "ability_use",
                 "commitment",
                 "direction_change",
+                "execute",
                 "mid_round",
+                "objective",
                 "opening",
                 "player_centered_pattern",
                 "pivot",
@@ -292,6 +295,9 @@ def derive_tactical_claims(
                 "reaction",
                 "resolution",
                 "setup",
+                "setup_position",
+                "spike_plant",
+                "utility",
             }
         }
     )

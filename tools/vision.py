@@ -673,9 +673,17 @@ def run_real_vod(
             if not windows:
                 raise ValueError("no exact recorded Meta Window is available")
             if meta_window_id is None:
-                if len(windows) != 1:
+                team_windows = [
+                    row
+                    for row in windows
+                    if any(
+                        str(revision[0]).casefold() == target_team.casefold()
+                        for revision in row["roster_revisions"]
+                    )
+                ]
+                if len(team_windows) != 1:
                     raise ValueError("select one exact recorded Meta Window")
-                meta_window_id = str(windows[0]["id"])
+                meta_window_id = str(team_windows[0]["id"])
             submitted = service.submit_batch(
                 sources=[str(source)],
                 target_team=target_team,

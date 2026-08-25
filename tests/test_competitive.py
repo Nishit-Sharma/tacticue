@@ -4,10 +4,12 @@ from pathlib import Path
 
 from wayfinder.competitive import (
     CompetitiveSnapshotError,
+    derive_team_map_profiles,
     normalize_snapshot,
     reconcile_snapshots,
 )
 from wayfinder.meta import RosterWindow, TimeWindow, build_meta_windows
+from wayfinder.recorded_context import default_recorded_context
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "competitive"
@@ -67,6 +69,52 @@ class CompetitiveContextTests(unittest.TestCase):
         payload["capture"]["provider"] = "unknown"
         with self.assertRaises(CompetitiveSnapshotError):
             normalize_snapshot(payload)
+
+    def test_map_profiles_are_derived_from_multi_map_scores_and_vetoes(self):
+        payload = json.loads(
+            (Path("data/competitive/vlr-nrg-giantx-542267.json")).read_text(
+                encoding="utf-8"
+            )
+        )
+        profiles = {
+            (row.team, row.official_map): row
+            for row in derive_team_map_profiles(
+                normalize_snapshot(payload).facts,
+                meta_window_id="champions-2025-patch-11.05&valorant-champions-2025",
+            )
+        }
+
+        self.assertEqual(profiles[("nrg", "Lotus")].preference, 1.0)
+        self.assertEqual(profiles[("nrg", "Lotus")].strength, 1.0)
+        self.assertEqual(profiles[("giantx", "Haven")].preference, 1.0)
+        self.assertEqual(profiles[("giantx", "Haven")].weakness, 1.0)
+        self.assertEqual(profiles[("nrg", "Sunset")].avoidance, 1.0)
+        self.assertEqual(profiles[("nrg", "Abyss")].opportunities, 1)
+
+    def test_map_profiles_do_not_cross_meta_windows(self):
+        context = default_recorded_context(Path(__file__).parents[1])
+        emea = context.choices()[0]["id"]
+        profiles = context.team_map_profiles(emea)
+
+        self.assertEqual({row.team for row in profiles}, {"fnatic", "koi"})
+        self.assertNotIn("Abyss", {row.official_map for row in profiles})
+
+    def test_recorded_context_accepts_veto_only_maps_without_fake_patch_assets(self):
+        context = default_recorded_context(Path(__file__).parents[1])
+
+        self.assertIn("abyss", context.maps.map_ids)
+        self.assertEqual(
+            context.maps.resolve(
+                "Haven",
+                source_date=TimeWindow.from_iso(
+                    "champions",
+                    "2025-09-12T00:00:00Z",
+                    "2025-10-06T00:00:00Z",
+                ).start.date(),
+                patch_window_id="champions-2025-patch-11.05",
+            ).asset_state,
+            "missing",
+        )
 
     def test_meta_window_is_exact_intersection_and_preserves_roster_splits(self):
         patch = TimeWindow.from_iso(

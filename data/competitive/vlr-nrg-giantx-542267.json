@@ -1,0 +1,101 @@
+{
+  "capture": {
+    "provider": "vlr",
+    "upstream_lineage": "Riot API via VLR",
+    "source_url": "https://www.vlr.gg/542267/nrg-vs-giantx-valorant-champions-2025-ubqf/?tab=overview",
+    "retrieved_at": "2026-08-24T00:00:00Z",
+    "schema_version": "recorded-v1"
+  },
+  "match": {
+    "id": "542267",
+    "series_key": "valorant-champions-2025-nrg-giantx",
+    "best_of": 3,
+    "event": {
+      "name": "Valorant Champions 2025",
+      "patch": {
+        "id": "champions-2025-patch-11.05",
+        "name": "VALORANT 11.05",
+        "start": "2025-09-12T00:00:00Z",
+        "end": "2025-10-06T00:00:00Z"
+      },
+      "phase": {
+        "id": "valorant-champions-2025",
+        "name": "Valorant Champions 2025",
+        "start": "2025-09-12T00:00:00Z",
+        "end": "2025-10-06T00:00:00Z"
+      }
+    },
+    "teams": [
+      {
+        "id": "nrg",
+        "team_key": "nrg",
+        "name": "NRG",
+        "players": [
+          {"handle": "brawk"},
+          {"handle": "mada"},
+          {"handle": "s0m"},
+          {"handle": "Ethan"},
+          {"handle": "skuba"}
+        ]
+      },
+      {
+        "id": "giantx",
+        "team_key": "giantx",
+        "name": "GIANTX",
+        "aliases": ["GX"],
+        "players": [
+          {"handle": "Cloud"},
+          {"handle": "westside"},
+          {"handle": "grubinho"},
+          {"handle": "Flickless"},
+          {"handle": "ara"}
+        ]
+      }
+    ],
+    "maps": [
+      {
+        "id": "haven",
+        "ordinal": 1,
+        "map": "Haven",
+        "picked_by": "giantx",
+        "duration": "34:06",
+        "score": {"nrg": 13, "giantx": 1},
+        "compositions": {
+          "nrg": {"brawk": "Sova", "mada": "Neon", "s0m": "Viper", "Ethan": "Omen", "skuba": "Killjoy"},
+          "giantx": {"Cloud": "Sova", "westside": "Cypher", "grubinho": "Omen", "Flickless": "Breach", "ara": "Neon"}
+        },
+        "vod": {
+          "provider": "VALORANT Champions Tour",
+          "url": "https://www.youtube.com/watch?v=7Il2nPL_dOI",
+          "gameplay_offset_ms": 98000
+        }
+      },
+      {
+        "id": "lotus",
+        "ordinal": 2,
+        "map": "Lotus",
+        "picked_by": "nrg",
+        "duration": "43:12",
+        "score": {"nrg": 13, "giantx": 6},
+        "compositions": {
+          "nrg": {"brawk": "Vyse", "mada": "Raze", "s0m": "Omen", "Ethan": "Fade", "skuba": "Viper"},
+          "giantx": {"Cloud": "Fade", "westside": "Cypher", "grubinho": "Omen", "Flickless": "Viper", "ara": "Raze"}
+        },
+        "vod": {
+          "provider": "VALORANT Champions Tour",
+          "url": "https://www.youtube.com/watch?v=oO0OLiTSGLI",
+          "gameplay_offset_ms": 78000
+        }
+      }
+    ],
+    "vetoes": [
+      {"order": 1, "team": "giantx", "action": "ban", "map": "Corrode"},
+      {"order": 2, "team": "nrg", "action": "ban", "map": "Sunset"},
+      {"order": 3, "team": "giantx", "action": "pick", "map": "Haven"},
+      {"order": 4, "team": "nrg", "action": "pick", "map": "Lotus"},
+      {"order": 5, "team": "giantx", "action": "ban", "map": "Bind"},
+      {"order": 6, "team": "nrg", "action": "ban", "map": "Ascent"},
+      {"order": 7, "team": "automatic", "action": "pick", "map": "Abyss"}
+    ]
+  }
+}

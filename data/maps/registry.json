@@ -65,8 +65,144 @@
             "templates": {"state": "missing", "path": null, "sha256": null, "note": "No versioned template available."},
             "validation_fixtures": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed fixtures available."}
           }
+        },
+        {
+          "id": "valorant-champions-2025-identity-only",
+          "valid_from": "2025-09-12",
+          "valid_to": "2025-10-07",
+          "patch_windows": ["champions-2025-patch-11.05"],
+          "layout_revision": null,
+          "provenance": {"source": "VLR 542267 recorded Map Game", "status": "identity_only"},
+          "assets": {
+            "geometry": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed geometry available."},
+            "callouts": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed callouts available."},
+            "orientation": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed orientation available."},
+            "minimap_transform": {"state": "missing", "path": null, "sha256": null, "note": "No calibrated transform available."},
+            "masks": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed masks available."},
+            "templates": {"state": "missing", "path": null, "sha256": null, "note": "No versioned template available."},
+            "validation_fixtures": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed fixtures available."}
+          }
         }
       ]
+    },
+    {
+      "id": "haven",
+      "riot_map_id": "Haven",
+      "display_name": "Haven",
+      "revisions": [
+        {
+          "id": "valorant-champions-2025-identity-only",
+          "valid_from": "2025-09-12",
+          "valid_to": "2025-10-07",
+          "patch_windows": ["champions-2025-patch-11.05"],
+          "layout_revision": null,
+          "provenance": {"source": "VLR 542267 recorded Map Game", "status": "identity_only"},
+          "assets": {
+            "geometry": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed geometry available."},
+            "callouts": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed callouts available."},
+            "orientation": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed orientation available."},
+            "minimap_transform": {"state": "missing", "path": null, "sha256": null, "note": "No calibrated transform available."},
+            "masks": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed masks available."},
+            "templates": {"state": "missing", "path": null, "sha256": null, "note": "No versioned template available."},
+            "validation_fixtures": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed fixtures available."}
+          }
+        }
+      ]
+    },
+    {
+      "id": "abyss",
+      "riot_map_id": "Abyss",
+      "display_name": "Abyss",
+      "revisions": [{
+        "id": "vct-2025-identity-only", "valid_from": "2025-07-15", "valid_to": "2025-10-07",
+        "patch_windows": ["vct-emea-stage2-patch-a", "champions-2025-patch-11.05"], "layout_revision": null,
+        "provenance": {"source": "recorded veto sequence", "status": "identity_only"},
+        "assets": {
+          "geometry": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed geometry available."},
+          "callouts": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed callouts available."},
+          "orientation": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed orientation available."},
+          "minimap_transform": {"state": "missing", "path": null, "sha256": null, "note": "No calibrated transform available."},
+          "masks": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed masks available."},
+          "templates": {"state": "missing", "path": null, "sha256": null, "note": "No versioned template available."},
+          "validation_fixtures": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed fixtures available."}
+        }
+      }]
+    },
+    {
+      "id": "bind",
+      "riot_map_id": "Bind",
+      "display_name": "Bind",
+      "revisions": [{
+        "id": "vct-2025-identity-only", "valid_from": "2025-07-15", "valid_to": "2025-10-07",
+        "patch_windows": ["vct-emea-stage2-patch-a", "champions-2025-patch-11.05"], "layout_revision": null,
+        "provenance": {"source": "recorded veto sequence", "status": "identity_only"},
+        "assets": {
+          "geometry": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed geometry available."},
+          "callouts": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed callouts available."},
+          "orientation": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed orientation available."},
+          "minimap_transform": {"state": "missing", "path": null, "sha256": null, "note": "No calibrated transform available."},
+          "masks": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed masks available."},
+          "templates": {"state": "missing", "path": null, "sha256": null, "note": "No versioned template available."},
+          "validation_fixtures": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed fixtures available."}
+        }
+      }]
+    },
+    {
+      "id": "corrode",
+      "riot_map_id": "Corrode",
+      "display_name": "Corrode",
+      "revisions": [{
+        "id": "vct-2025-identity-only", "valid_from": "2025-07-15", "valid_to": "2025-10-07",
+        "patch_windows": ["vct-emea-stage2-patch-a", "champions-2025-patch-11.05"], "layout_revision": null,
+        "provenance": {"source": "recorded veto sequence", "status": "identity_only"},
+        "assets": {
+          "geometry": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed geometry available."},
+          "callouts": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed callouts available."},
+          "orientation": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed orientation available."},
+          "minimap_transform": {"state": "missing", "path": null, "sha256": null, "note": "No calibrated transform available."},
+          "masks": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed masks available."},
+          "templates": {"state": "missing", "path": null, "sha256": null, "note": "No versioned template available."},
+          "validation_fixtures": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed fixtures available."}
+        }
+      }]
+    },
+    {
+      "id": "icebox",
+      "riot_map_id": "Icebox",
+      "display_name": "Icebox",
+      "revisions": [{
+        "id": "vct-2025-identity-only", "valid_from": "2025-07-15", "valid_to": "2025-10-07",
+        "patch_windows": ["vct-emea-stage2-patch-a", "champions-2025-patch-11.05"], "layout_revision": null,
+        "provenance": {"source": "recorded veto sequence", "status": "identity_only"},
+        "assets": {
+          "geometry": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed geometry available."},
+          "callouts": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed callouts available."},
+          "orientation": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed orientation available."},
+          "minimap_transform": {"state": "missing", "path": null, "sha256": null, "note": "No calibrated transform available."},
+          "masks": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed masks available."},
+          "templates": {"state": "missing", "path": null, "sha256": null, "note": "No versioned template available."},
+          "validation_fixtures": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed fixtures available."}
+        }
+      }]
+    },
+    {
+      "id": "sunset",
+      "riot_map_id": "Sunset",
+      "display_name": "Sunset",
+      "revisions": [{
+        "id": "vct-2025-identity-only", "valid_from": "2025-07-15", "valid_to": "2025-10-07",
+        "patch_windows": ["vct-emea-stage2-patch-a", "champions-2025-patch-11.05"], "layout_revision": null,
+        "provenance": {"source": "recorded veto sequence", "status": "identity_only"},
+        "assets": {
+          "geometry": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed geometry available."},
+          "callouts": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed callouts available."},
+          "orientation": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed orientation available."},
+          "minimap_transform": {"state": "missing", "path": null, "sha256": null, "note": "No calibrated transform available."},
+          "masks": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed masks available."},
+          "templates": {"state": "missing", "path": null, "sha256": null, "note": "No versioned template available."},
+          "validation_fixtures": {"state": "missing", "path": null, "sha256": null, "note": "No reviewed fixtures available."}
+        }
+      }]
     }
   ]
 }

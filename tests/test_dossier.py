@@ -5,6 +5,7 @@ from wayfinder.analysis.aggregate import AnalysisObservation, RoundContext
 from wayfinder.analysis.counterplay import rank_counterplay
 from wayfinder.analysis.dossier import build_dossier
 from wayfinder.analysis.tactics import derive_round_tactics, derive_tactical_claims
+from wayfinder.competitive import TeamMapProfile
 
 
 class DossierTests(unittest.TestCase):
@@ -44,17 +45,31 @@ class DossierTests(unittest.TestCase):
             )
             for index, context in enumerate(contexts)
         )
+        utility = tuple(
+            AnalysisObservation(
+                f"utility-{index}",
+                context,
+                25_000,
+                "ability_use",
+                "Boaster:Dark Cover",
+                (f"utility-evidence-{index}",),
+                "A Main",
+                "Boaster",
+                reviewed=True,
+            )
+            for index, context in enumerate(contexts)
+        )
         tactical_rounds = tuple(
             derive_round_tactics(
                 context,
-                (observation,),
+                (observation, utility_row),
                 live_start_ms=10_000,
                 end_ms=60_000,
             )
-            for context, observation in zip(contexts, observations)
+            for context, observation, utility_row in zip(contexts, observations, utility)
         )
         claims = derive_tactical_claims(
-            observations,
+            (*observations, *utility),
             contexts,
             meta_window_id="patch-a&stage-1",
         )
@@ -67,6 +82,16 @@ class DossierTests(unittest.TestCase):
             claims=claims,
             recommendations=recommendations,
             official_maps=("Ascent", "Bind"),
+            veto_trends=(
+                TeamMapProfile(
+                    "fnatic",
+                    "Ascent",
+                    "patch-a&stage-1",
+                    preference=1.0,
+                    strength=1.0,
+                    opportunities=1,
+                ),
+            ),
         ).to_dict()
 
         self.assertEqual(
@@ -79,11 +104,13 @@ class DossierTests(unittest.TestCase):
                 "pattern_library",
                 "round_explorer",
                 "veto_forecast",
+                "veto_trends",
                 "unknowns",
             },
         )
         self.assertTrue(dossier["emergency_brief"]["tells"])
         self.assertTrue(dossier["emergency_brief"]["ranked_counterplay"])
+        self.assertEqual(dossier["veto_trends"][0]["official_map"], "Ascent")
         bind = next(
             row for row in dossier["map_playbooks"] if row["official_map"] == "Bind"
         )
@@ -107,6 +134,10 @@ class DossierTests(unittest.TestCase):
             row for row in dossier["map_playbooks"] if row["official_map"] == "Ascent"
         )
         self.assertTrue(ascent["claims"])
+        self.assertTrue(ascent["utility_usage"])
+        self.assertTrue(ascent["site_pressure"])
+        self.assertIn("mid_round_pivots", ascent)
+        self.assertIn("setups", ascent)
         self.assertTrue(
             all(row["scope"]["official_map"] == "Ascent" for row in ascent["claims"])
         )

@@ -6,6 +6,7 @@ import numpy as np
 
 from wayfinder.extraction import (
     CoverageState,
+    Crop,
     DetectedFact,
     DetectorVersion,
     Frame,
@@ -24,6 +25,8 @@ from wayfinder.extraction.abilities import (
     AbilityTransitionRule,
     LifeState,
     ability_capabilities,
+    read_ability_charge_dots,
+    read_ability_slot_candidate,
     read_ability_slots,
     reduce_ability_timeline,
 )
@@ -101,6 +104,43 @@ def _sample(
 
 
 class AbilityRailReaderTests(unittest.TestCase):
+    def test_candidate_charge_reader_maps_c_q_e_dots_to_agent_rules(self):
+        import cv2
+
+        pixels = np.zeros((98, 346, 3), dtype=np.uint8)
+        for x in (64, 74, 111):
+            cv2.circle(pixels, (x, 84), 4, (255, 255, 255), -1)
+        binding = replace(_bindings()[0], agent="Omen")
+        rules = AbilityRuleSet(
+            "patch-a",
+            "candidate@1",
+            (
+                AbilityTransitionRule("Omen", "Shrouded Step", 2),
+                AbilityTransitionRule("Omen", "Paranoia", 1),
+                AbilityTransitionRule("Omen", "Dark Cover", 2, True),
+            ),
+            complete_agent_coverage=False,
+            coverage_reason="candidate test",
+        )
+
+        reading = read_ability_slot_candidate(
+            Crop("side_rail:0", (0, 0, 346, 98), pixels), binding, rules
+        )
+
+        self.assertEqual(
+            tuple(row.value.charges for row in reading.abilities), (2, 1, 0)
+        )
+
+    def test_candidate_charge_reader_counts_only_small_white_hud_dots(self):
+        import cv2
+
+        pixels = np.zeros((98, 346, 3), dtype=np.uint8)
+        for x in (64, 74, 111):
+            cv2.circle(pixels, (x, 84), 4, (255, 255, 255), -1)
+        pixels[70:95, 140:170] = 255
+
+        self.assertEqual(read_ability_charge_dots(pixels, side="left"), (2, 1, 0))
+
     def test_duplicate_player_binding_is_rejected(self):
         bindings = _bindings()
         bindings[1] = replace(bindings[1], player=bindings[0].player)

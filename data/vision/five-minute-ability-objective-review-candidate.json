@@ -1,0 +1,41 @@
+{
+  "schema_version": "candidate-1.0",
+  "review_status": "unreviewed",
+  "ground_truth": false,
+  "source_sha256": "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64",
+  "layout_id": "vct-emea-2025-stage2-mapfeed-1080p",
+  "layout_version": "1.2",
+  "patch_window_id": "vct-emea-stage2-patch-a",
+  "sampling_interval_ms": 500,
+  "round_id": "3",
+  "ability_rule_version": "vct-emea-stage2-11.0-candidate@1.0",
+  "ability_uses": [
+    {"timestamp_ms": 181014, "player": "baddyG", "ability": "Shrouded Step", "before": 2, "after": 1},
+    {"timestamp_ms": 202002, "player": "Chronicle", "ability": "Arc Rose", "before": 1, "after": 0},
+    {"timestamp_ms": 204004, "player": "kaajak", "ability": "GATECRASH", "before": 1, "after": 0},
+    {"timestamp_ms": 207007, "player": "flyuh", "ability": "ZERO/point", "before": 1, "after": 0},
+    {"timestamp_ms": 210010, "player": "crashies", "ability": "Recon Bolt", "before": 1, "after": 0},
+    {"timestamp_ms": 213013, "player": "kaajak", "ability": "BLINDSIDE", "before": 1, "after": 0},
+    {"timestamp_ms": 229997, "player": "baddyG", "ability": "Dark Cover", "before": 2, "after": 1},
+    {"timestamp_ms": 243010, "player": "baddyG", "ability": "Dark Cover", "before": 1, "after": 0},
+    {"timestamp_ms": 245012, "player": "baddyG", "ability": "Paranoia", "before": 1, "after": 0},
+    {"timestamp_ms": 245012, "player": "MONSTEERR", "ability": "TURRET", "before": 1, "after": 0},
+    {"timestamp_ms": 246013, "player": "Boaster", "ability": "Shrouded Step", "before": 1, "after": 0},
+    {"timestamp_ms": 249016, "player": "Alfajer", "ability": "Trademark", "before": 1, "after": 0},
+    {"timestamp_ms": 249016, "player": "Boaster", "ability": "Dark Cover", "before": 1, "after": 0},
+    {"timestamp_ms": 249016, "player": "flyuh", "ability": "ZERO/point", "before": 1, "after": 0},
+    {"timestamp_ms": 251985, "player": "Filu", "ability": "Refract", "before": 1, "after": 0},
+    {"timestamp_ms": 258992, "player": "Chronicle", "ability": "Arc Rose", "before": 1, "after": 0},
+    {"timestamp_ms": 264998, "player": "baddyG", "ability": "Dark Cover", "before": 1, "after": 0},
+    {"timestamp_ms": 268001, "player": "Chronicle", "ability": "Shear", "before": 1, "after": 0},
+    {"timestamp_ms": 272005, "player": "Chronicle", "ability": "Razorvine", "before": 2, "after": 1}
+  ],
+  "objective_events": [
+    {"timestamp_ms": 263597, "event": "plant", "before": "carried", "after": "planted"}
+  ],
+  "unknowns": [
+    "Every row requires human review against the source VOD before evaluation or promotion.",
+    "Zero-charge and dead-player frames abstain, so this candidate is not a complete utility ledger.",
+    "Ability placement, target, and map location require reviewed minimap geometry and are not inferred here."
+  ]
+}

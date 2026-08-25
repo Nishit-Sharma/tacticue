@@ -230,6 +230,87 @@ class AbilityReduction:
     abstentions: Tuple[AbilityAbstention, ...]
 
 
+def read_ability_charge_dots(pixels, *, side: str) -> Tuple[int, int, int]:
+    """Count source-HUD charge dots for candidate review; zero is not Ground Truth."""
+
+    if side not in {"left", "right"}:
+        raise ContractError("ability rail side must be left or right")
+    try:
+        import cv2
+        import numpy as np
+
+        image = np.asarray(pixels, dtype=np.uint8)
+        if image.ndim != 3 or image.shape[2] != 3 or min(image.shape[:2]) < 1:
+            raise ContractError("ability rail pixels must be a non-empty color image")
+        height, width = image.shape[:2]
+        maximum, minimum = image.max(axis=2), image.min(axis=2)
+        white = ((maximum > 190) & (maximum - minimum < 55)).astype(np.uint8)
+        centers = (0.20, 0.32, 0.43) if side == "left" else (0.54, 0.66, 0.78)
+        counts = []
+        for center in centers:
+            start = max(0, int((center - 0.045) * width))
+            end = min(width, int((center + 0.045) * width))
+            window = white[int(0.72 * height) :, start:end]
+            total, _labels, stats, _centroids = cv2.connectedComponentsWithStats(window)
+            counts.append(
+                int(
+                    sum(
+                        8 <= area <= 120
+                        and 2 <= component_width <= 16
+                        and 2 <= component_height <= 16
+                        and y > 1
+                        for _x, y, component_width, component_height, area in stats[
+                            1:total
+                        ]
+                    )
+                )
+            )
+        return tuple(counts)
+    except ImportError as error:
+        raise ContractError("OpenCV is required for ability charge candidates") from error
+
+
+def read_ability_slot_candidate(
+    crop: Crop, binding: IdentityBinding, rules: AbilityRuleSet
+) -> AbilitySlotReading | None:
+    """Map visible C/Q/E charge dots to a source-bound review candidate."""
+
+    try:
+        slot = int(crop.region.rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        return None
+    agent_rules = tuple(
+        rule for rule in rules.rules if rule.agent.casefold() == binding.agent.casefold()
+    )
+    if len(agent_rules) != 3:
+        return None
+    charges = read_ability_charge_dots(
+        crop.pixels, side="left" if slot < 5 else "right"
+    )
+    if not any(charges) or any(
+        count > rule.max_charges for count, rule in zip(charges, agent_rules)
+    ):
+        return None
+    abilities = tuple(
+        AbilityReading(
+            AbilityState(
+                binding.team_role,
+                binding.player,
+                binding.agent,
+                rule.ability,
+                state=f"charges:{count}",
+                available=count > 0,
+                charges=count,
+            ),
+            0.9,
+        )
+        for count, rule in zip(charges, agent_rules)
+    )
+    return AbilitySlotReading(
+        binding.player, binding.agent, LifeState.ALIVE, abilities
+    )
+
+
 def read_ability_slots(
     frame: Frame,
     layout: LayoutProfile,

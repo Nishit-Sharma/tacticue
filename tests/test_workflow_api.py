@@ -235,8 +235,12 @@ class WorkflowApiTests(unittest.TestCase):
             service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
             try:
                 choices = service.meta_windows()
-                self.assertEqual(len(choices), 1)
-                self.assertTrue(choices[0]["roster_revisions"])
+                self.assertEqual(len(choices), 2)
+                self.assertTrue(all(choice["roster_revisions"] for choice in choices))
+                self.assertEqual(
+                    {choice["competition_phase_id"] for choice in choices},
+                    {"vct-emea-2025-stage2-groups", "valorant-champions-2025"},
+                )
                 with self.assertRaisesRegex(ValueError, "exact recorded"):
                     service.submit_batch(
                         sources=[str(vod)],

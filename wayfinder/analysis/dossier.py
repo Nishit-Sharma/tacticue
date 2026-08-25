@@ -17,6 +17,7 @@ class Dossier:
     pattern_library: dict[str, object]
     round_explorer: dict[str, object]
     veto_forecast: Optional[dict[str, object]]
+    veto_trends: Tuple[dict[str, object], ...]
     unknowns: Tuple[str, ...]
 
     def to_dict(self) -> dict[str, object]:
@@ -28,6 +29,7 @@ class Dossier:
             "pattern_library": self.pattern_library,
             "round_explorer": self.round_explorer,
             "veto_forecast": self.veto_forecast,
+            "veto_trends": list(self.veto_trends),
             "unknowns": list(self.unknowns),
         }
 
@@ -41,6 +43,7 @@ def build_dossier(
     recommendations: Iterable[Recommendation],
     official_maps: Iterable[str] = (),
     veto_forecast: Optional[Any] = None,
+    veto_trends: Iterable[Any] = (),
 ) -> Dossier:
     """Build four evidence-first payloads; absent evidence stays explicitly unknown."""
 
@@ -82,6 +85,7 @@ def build_dossier(
         )
         for official_map in maps
     )
+    trend_rows = tuple(_profile_payload(row) for row in veto_trends)
     emergency = _emergency_brief(claim_rows, recommendation_rows, veto_forecast)
     pattern_claims = tuple(
         row for row in claim_rows if row.claim_type in {"tell", "tendency"}
@@ -115,6 +119,7 @@ def build_dossier(
         pattern_library,
         round_explorer,
         _veto_payload(veto_forecast),
+        trend_rows,
         tuple(unknowns),
     )
 
@@ -175,10 +180,44 @@ def _map_playbook(
         "official_map": official_map,
         "map_games": sorted({row.context.map_game_id for row in map_rounds}),
         "round_count": len(map_rounds),
+        "setups": _map_observations(map_rounds, {"setup", "setup_position"}),
+        "mid_round_pivots": [
+            {
+                "map_game_id": round_.context.map_game_id,
+                "round_number": round_.context.round_number,
+                **pivot.to_dict(),
+            }
+            for round_ in map_rounds
+            for pivot in round_.pivots
+        ],
+        "utility_usage": _map_observations(map_rounds, {"ability_use", "utility"}),
+        "site_pressure": _map_observations(
+            map_rounds, {"pressure", "pressure_commitment"}
+        ),
+        "reactions": [
+            {
+                "map_game_id": round_.context.map_game_id,
+                "round_number": round_.context.round_number,
+                **reaction.to_dict(),
+            }
+            for round_ in map_rounds
+            for reaction in round_.reactions
+        ],
         "claims": [row.to_dict() for row in map_claims],
         "ranked_counterplay": [row.to_dict() for row in map_recommendations],
         "unknowns": unknowns,
     }
+
+
+def _map_observations(
+    rounds: Sequence[TacticalRound], kinds: set[str]
+) -> list[dict[str, object]]:
+    return [
+        observation.to_dict()
+        for round_ in rounds
+        for observation in round_.observations
+        if observation.kind in kinds and observation.team_role == "target_team"
+    ]
 
 
 def _veto_payload(value: Optional[Any]) -> Optional[dict[str, object]]:
@@ -187,4 +226,11 @@ def _veto_payload(value: Optional[Any]) -> Optional[dict[str, object]]:
     payload = value.to_dict() if hasattr(value, "to_dict") else value
     if not isinstance(payload, dict):
         raise TypeError("Veto Forecast must provide a dictionary payload")
+    return payload
+
+
+def _profile_payload(value: Any) -> dict[str, object]:
+    payload = value.to_dict() if hasattr(value, "to_dict") else value
+    if not isinstance(payload, dict):
+        raise TypeError("Veto trends must provide dictionary payloads")
     return payload

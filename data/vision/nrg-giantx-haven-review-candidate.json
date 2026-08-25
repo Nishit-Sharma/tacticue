@@ -1,0 +1,35 @@
+{
+  "schema_version": "candidate-1.0",
+  "review_status": "unreviewed",
+  "ground_truth": false,
+  "source_url": "https://www.youtube.com/watch?v=7Il2nPL_dOI&t=98s",
+  "source_offset_ms": 98000,
+  "clip_duration_ms": 300000,
+  "source_sha256": "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc",
+  "frame_size": [1280, 720],
+  "layout_candidate": {
+    "competition_phase_id": "valorant-champions-2025",
+    "killfeed_roi": [0.745, 0.065, 0.25, 0.2],
+    "objective_roi": [0.46, 0.0, 0.08, 0.12]
+  },
+  "killfeed_events": [
+    {
+      "timestamp_ms": 236203,
+      "source_timestamp_ms": 334203,
+      "killer": "grubinho",
+      "victim": "s0m",
+      "confidence": 1.0
+    }
+  ],
+  "objective_samples": [
+    {"timestamp_ms": 5005, "state": "carried"},
+    {"timestamp_ms": 119987, "state": "carried", "broadcast_state": "replay"},
+    {"timestamp_ms": 229996, "state": "planted"},
+    {"timestamp_ms": 240006, "state": "planted"}
+  ],
+  "unknowns": [
+    "Every row and both normalized ROIs require human review before layout promotion.",
+    "The replay sample proves that broadcast-state gating is required before objective transitions are emitted.",
+    "This five-minute clip does not certify complete-round recall or Champions utility extraction."
+  ]
+}

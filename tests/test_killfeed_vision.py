@@ -11,6 +11,7 @@ from wayfinder.extraction.killfeed import (
     KillfeedIconRead,
     KillfeedReader,
     KillfeedTracker,
+    OCRBox,
     OCRRead,
     RosterPlayer,
     TRADE_RULE_VERSION,
@@ -111,6 +112,35 @@ class KillfeedVisionTests(unittest.TestCase):
             [("Alpha", "Charlie"), ("Bravo", "Delta")],
         )
 
+    def test_reader_pairs_one_full_roi_ocr_pass_by_row_and_side(self):
+        pixels = np.zeros((60, 120, 3), dtype=np.uint8)
+        killfeed = pixels[:, 60:]
+        killfeed[8:26, :30] = (80, 80, 210)
+        killfeed[8:26, 30:] = (160, 180, 100)
+        calls = []
+
+        def roi_ocr(_pixels, roster):
+            calls.append(tuple(player.player for player in roster))
+            return (
+                OCRBox("TEAM Alpha", 0.99, 0.20, 0.13, 0.25, 0.20),
+                OCRBox("TEAM Charlie", 0.98, 0.70, 0.13, 0.25, 0.20),
+            )
+
+        reader = KillfeedReader(
+            ocr=lambda *_args: self.fail("per-crop OCR should not run"),
+            roi_ocr=roi_ocr,
+            row_count=3,
+        )
+        sample = reader.read(
+            Frame("source", 1_000, 10, 120, 60, pixels),
+            _layout(),
+            ROSTER,
+            round_id="round-1",
+        )
+
+        self.assertEqual([row.key for row in sample.rows], [("alpha", "charlie")])
+        self.assertEqual(len(calls), 1)
+
     def test_reader_reuses_successful_rows_until_the_ocr_refresh(self):
         pixels = np.zeros((60, 120, 3), dtype=np.uint8)
         pixels[8:26, 60:90] = (80, 80, 210)
@@ -134,6 +164,31 @@ class KillfeedVisionTests(unittest.TestCase):
 
         self.assertTrue(first.rows and cached.rows and refreshed.rows)
         self.assertEqual(calls, ["killer", "victim", "killer", "victim"])
+
+    def test_reader_ignores_non_name_video_jitter_inside_a_cached_row(self):
+        pixels = np.zeros((60, 120, 3), dtype=np.uint8)
+        pixels[8:26, 60:90] = (80, 80, 210)
+        pixels[8:26, 90:] = (160, 180, 100)
+        calls = []
+
+        def ocr(_pixels, field):
+            calls.append(field)
+            return OCRRead("Alpha" if field == "killer" else "Charlie", 0.99)
+
+        reader = KillfeedReader(ocr=ocr, row_count=3, ocr_refresh_ms=500)
+        frame = Frame("source", 1_000, 10, 120, 60, pixels)
+        jittered = pixels.copy()
+        jittered[10:20, 92:98] = 255
+
+        reader.read(frame, _layout(), ROSTER, round_id="round-1")
+        reader.read(
+            replace(frame, timestamp_ms=1_100, pixels=jittered),
+            _layout(),
+            ROSTER,
+            round_id="round-1",
+        )
+
+        self.assertEqual(calls, ["killer", "victim"])
 
     def test_reader_refreshes_ocr_when_row_content_changes_inside_the_same_bounds(self):
         pixels = np.zeros((60, 120, 3), dtype=np.uint8)
@@ -329,6 +384,26 @@ class KillfeedVisionTests(unittest.TestCase):
 
         self.assertEqual(len(facts), 1)
         self.assertEqual((facts[0].timestamp_ms, facts[0].end_ms), (1_000, 5_201))
+
+    def test_tracker_bounds_repeated_frame_evidence(self):
+        reader = KillfeedReader(
+            ocr=lambda _pixels, field: OCRRead(
+                "Alpha" if field == "killer" else "Charlie", 0.99
+            ),
+            row_presence=lambda _pixels: 1.0,
+            row_count=1,
+        )
+        sample = reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1")
+        tracker = KillfeedTracker()
+
+        for index in range(40):
+            row = replace(sample.rows[0], evidence=(f"frame:{index}",))
+            tracker.observe(replace(sample, timestamp_ms=1_000 + index, rows=(row,)))
+
+        evidence = tracker.flush()[0].evidence
+        self.assertLessEqual(len(evidence), 16)
+        self.assertIn("frame:0", evidence)
+        self.assertIn("frame:39", evidence)
 
     def test_tracker_starts_a_new_fact_when_the_same_pair_returns_after_a_long_gap(self):
         reader = KillfeedReader(

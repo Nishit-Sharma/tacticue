@@ -11,6 +11,7 @@ from wayfinder.extraction.objective import (
     ObjectiveReader,
     ObjectiveTracker,
     SiteRead,
+    read_objective_indicator_candidate,
 )
 from wayfinder.extraction.observations import ObjectiveEvent, TeamRole
 from wayfinder.rounds import SpikeState
@@ -56,6 +57,25 @@ def _sample(state, timestamp_ms, *, terminal=None, player="Alpha", site=None):
 
 
 class ObjectiveVisionTests(unittest.TestCase):
+    def test_candidate_indicator_separates_white_round_timer_from_red_spike_timer(self):
+        carried = np.zeros((152, 212, 3), dtype=np.uint8)
+        carried[10:55, 75:135] = 255
+        planted = carried.copy()
+        planted[10:55, 75:135] = (0, 0, 255)
+        planted_rgb = carried.copy()
+        planted_rgb[10:55, 75:135] = (255, 0, 0)
+
+        self.assertEqual(
+            read_objective_indicator_candidate(carried).state, SpikeState.CARRIED
+        )
+        self.assertEqual(
+            read_objective_indicator_candidate(planted).state, SpikeState.PLANTED
+        )
+        self.assertEqual(
+            read_objective_indicator_candidate(planted_rgb).state,
+            SpikeState.PLANTED,
+        )
+
     def test_missing_template_adapter_is_unreadable_not_an_event(self):
         sample = ObjectiveReader().read(
             _frame(500), _layout(), ROSTER, round_id="round-1"

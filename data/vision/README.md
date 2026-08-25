@@ -80,3 +80,13 @@ the source VOD, crop, layout registry, Patch Window, reviewer/time, and calibrat
 state/threshold hashes. Every referenced file must exist in the local cache and
 match its digest, and runtime must match the reviewed Patch Window; there is no
 production network fallback.
+
+`read_ability_charge_dots` and `read_objective_indicator_candidate` are cheap
+source-HUD candidate readers for the reviewed EMEA layout. They seed utility
+charge transitions and the carried-to-planted timer transition, but they are
+not production adapters: human-reviewed, source-bound ability and objective
+labels must pass the existing evaluation and runtime-manifest gates first.
+`five-minute-ability-objective-review-candidate.json` records the resulting
+Round 3 utility transitions and plant timestamp for fast human review.
+`nrg-giantx-haven-review-candidate.json` records the separate Champions-layout
+ROIs and cross-broadcast killfeed/objective candidates without promoting them.

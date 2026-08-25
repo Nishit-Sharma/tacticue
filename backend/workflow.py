@@ -514,6 +514,7 @@ class LocalWorkflowService:
             "pattern_library": {"claims": [], "unknowns": ["No reviewed patterns available"]},
             "round_explorer": {"rounds": [], "unknowns": ["No reviewed rounds available"]},
             "veto_forecast": None,
+            "veto_trends": [],
             "unknowns": ["Analysis is incomplete or awaiting critical review"],
             "partial": True,
         }
@@ -1817,6 +1818,7 @@ class LocalWorkflowService:
             "pattern_library": {"claims": [], "unknowns": ["Deep analysis is still running"]},
             "round_explorer": {"rounds": [], "unknowns": ["No reviewed Rounds are ready"]},
             "veto_forecast": None,
+            "veto_trends": [],
             "unknowns": ["Progressive dossier; later Series continue indexing"],
             "source_index_progress": dict(index_progress),
         }
@@ -1955,6 +1957,7 @@ class LocalWorkflowService:
             recommendations=recommendations,
             official_maps=tuple(dict.fromkeys(official_maps)),
             veto_forecast=veto,
+            veto_trends=self.recorded_context.team_map_profiles(meta_window_id),
         ).to_dict()
         for playbook in payload["map_playbooks"]:
             game_ids = [

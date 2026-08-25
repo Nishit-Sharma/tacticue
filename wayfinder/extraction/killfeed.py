@@ -4,6 +4,7 @@ import hashlib
 import re
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
+from functools import lru_cache
 from typing import Any, Callable, Iterable
 
 from .contract import ContractError, CoverageState, Frame
@@ -18,7 +19,7 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.5"
+KILLFEED_RULE_VERSION = "killfeed-row@1.6"
 KILLFEED_POST_OUTCOME_GRACE_MS = 100
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
@@ -30,6 +31,27 @@ _ADAPTER_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
 class OCRRead:
     text: str
     confidence: float
+
+
+@dataclass(frozen=True)
+class OCRBox:
+    text: str
+    confidence: float
+    x: float
+    y: float
+    width: float
+    height: float
+
+    def __post_init__(self) -> None:
+        _probability("killfeed OCR confidence", self.confidence)
+        if not self.text.strip():
+            raise ContractError("killfeed OCR text is required")
+        if any(not isinstance(value, (int, float)) for value in (self.x, self.y, self.width, self.height)):
+            raise ContractError("killfeed OCR box must be numeric")
+        if self.x < 0 or self.y < 0 or self.width <= 0 or self.height <= 0:
+            raise ContractError("killfeed OCR box must be positive")
+        if self.x + self.width > 1 or self.y + self.height > 1:
+            raise ContractError("killfeed OCR box must be normalized")
 
 
 @dataclass(frozen=True)
@@ -97,6 +119,8 @@ class KillfeedReader:
         self,
         *,
         ocr: Callable[[Any, str], OCRRead] | None = None,
+        roi_ocr: Callable[[Any, tuple[RosterPlayer, ...]], tuple[OCRBox, ...] | None]
+        | None = None,
         row_presence: Callable[[Any], float] | None = None,
         icons: Callable[[Any], KillfeedIconRead | None] | None = None,
         row_count: int = 6,
@@ -118,6 +142,7 @@ class KillfeedReader:
         ):
             _probability(f"killfeed {name}", value)
         self._ocr = ocr or _tesseract_ocr
+        self._roi_ocr = roi_ocr or (_apple_vision_ocr if ocr is None else None)
         self._presence = row_presence or _structural_presence
         self._icons = icons or (lambda _pixels: None)
         self.row_count = row_count
@@ -129,6 +154,7 @@ class KillfeedReader:
         self._cache_key: tuple[object, ...] | None = None
         self._cache_timestamp_ms: int | None = None
         self._cache_rows: tuple[KillfeedRow, ...] = ()
+        self._cache_signatures: tuple[bytes, ...] = ()
 
     def read(
         self,
@@ -147,6 +173,7 @@ class KillfeedReader:
             raise ContractError("killfeed round is required")
         if coverage != CoverageState.VISIBLE or layout is None:
             self._cache_key, self._cache_timestamp_ms, self._cache_rows = None, None, ()
+            self._cache_signatures = ()
             return KillfeedSample(
                 frame.source_id,
                 frame.timestamp_ms,
@@ -161,6 +188,7 @@ class KillfeedReader:
             pixels = crop_region(frame, layout, "killfeed").pixels
         except ContractError:
             self._cache_key, self._cache_timestamp_ms, self._cache_rows = None, None, ()
+            self._cache_signatures = ()
             return KillfeedSample(
                 frame.source_id,
                 frame.timestamp_ms,
@@ -176,12 +204,13 @@ class KillfeedReader:
             round_id,
             layout.layout_id,
             layout.layout_version,
-            bounds,
-            tuple(_row_fingerprint(row) for row in crops) if bounds else (),
+            len(bounds),
         )
+        signatures = tuple(_row_name_signature(row) for row in crops) if bounds else ()
         if (
             bounds
             and cache_key == self._cache_key
+            and _similar_name_signatures(signatures, self._cache_signatures)
             and self._cache_rows
             and self._cache_timestamp_ms is not None
             and frame.timestamp_ms - self._cache_timestamp_ms < self.ocr_refresh_ms
@@ -195,15 +224,20 @@ class KillfeedReader:
                 layout.layout_version,
                 self._cache_rows,
             )
-        rows = []
-        for row_pixels in crops:
-            row = self._read_row(row_pixels, players)
-            if row is not None:
-                rows.append(row)
+        roi_reads = self._roi_ocr(pixels, players) if bounds and self._roi_ocr else None
+        if roi_reads is None:
+            rows = [
+                row
+                for row_pixels in crops
+                if (row := self._read_row(row_pixels, players)) is not None
+            ]
+        else:
+            rows = self._read_roi_rows(crops, bounds, roi_reads, players, pixels.shape[0])
         unique = {row.key: row for row in rows}
         self._cache_key = cache_key if bounds else None
         self._cache_timestamp_ms = frame.timestamp_ms if bounds else None
         self._cache_rows = tuple(unique.values()) if bounds else ()
+        self._cache_signatures = signatures
         return KillfeedSample(
             frame.source_id,
             frame.timestamp_ms,
@@ -270,6 +304,61 @@ class KillfeedReader:
             ),
             tuple(dict.fromkeys(evidence)),
         )
+
+    def _read_roi_rows(
+        self,
+        crops: tuple[Any, ...],
+        bounds: tuple[tuple[int, int], ...],
+        reads: tuple[OCRBox, ...],
+        roster: tuple[RosterPlayer, ...],
+        roi_height: int,
+    ) -> list[KillfeedRow]:
+        rows = []
+        for pixels, (start, end) in zip(crops, bounds):
+            matching = tuple(
+                read
+                for read in reads
+                if start <= (read.y + read.height / 2) * roi_height < end
+            )
+            killer = _box_player(
+                (read for read in matching if read.x + read.width / 2 < 0.55), roster
+            )
+            victim = _box_player(
+                (read for read in matching if read.x + read.width / 2 >= 0.55), roster
+            )
+            if killer is None or victim is None or killer[1] == victim[1]:
+                continue
+            presence = float(self._presence(pixels))
+            if presence < self.min_presence:
+                continue
+            killer_read, killer_player = killer
+            victim_read, victim_player = victim
+            icon = self._icons(
+                pixels[:, int(pixels.shape[1] * 0.35) : max(1, int(pixels.shape[1] * 0.65))]
+            )
+            if icon is not None and not _valid_icon(icon):
+                continue
+            rows.append(
+                KillfeedRow(
+                    killer_player,
+                    victim_player,
+                    icon,
+                    self._assists(icon, roster, killer_player, victim_player),
+                    min(
+                        presence,
+                        killer_read.confidence,
+                        victim_read.confidence,
+                        icon.confidence if icon else 1.0,
+                    ),
+                    (
+                        f"crop-sha256:{_pixel_hash(pixels)}",
+                        f"ocr-raw:killer:{killer_read.text}",
+                        f"ocr-raw:victim:{victim_read.text}",
+                        "ocr-crop:full-roi",
+                    ),
+                )
+            )
+        return rows
 
     def _read_player(
         self,
@@ -393,12 +482,16 @@ class KillfeedTracker:
                 if not allow_new_rows:
                     continue
                 self._active[row.key] = _ActiveRow(
-                    row, sample.timestamp_ms, sample.timestamp_ms, list(row.evidence), row.confidence
+                    row,
+                    sample.timestamp_ms,
+                    sample.timestamp_ms,
+                    _bounded_evidence(row.evidence),
+                    row.confidence,
                 )
             else:
                 active.last_ms = sample.timestamp_ms
                 active.confidence = min(active.confidence, row.confidence)
-                active.evidence.extend(row.evidence)
+                active.evidence = _bounded_evidence(active.evidence, row.evidence)
         return tuple(emitted)
 
     def flush(self) -> tuple[DetectedFact, ...]:
@@ -436,7 +529,7 @@ class KillfeedTracker:
             active.first_ms,
             ObservationKind.KILL,
             value,
-            DetectorVersion("killfeed-roi", "1.2"),
+            DetectorVersion("killfeed-roi", "1.3"),
             active.confidence,
             "killfeed",
             evidence=tuple(dict.fromkeys(active.evidence)),
@@ -539,6 +632,22 @@ def resolve_roster_player(
     return ranked[0][1] if ranked[0][0] - runner_up >= margin else None
 
 
+def _box_player(
+    reads: Iterable[OCRBox], roster: tuple[RosterPlayer, ...]
+) -> tuple[OCRBox, RosterPlayer] | None:
+    matches = []
+    for read in reads:
+        players = {
+            player
+            for token in (read.text, *read.text.split())
+            if (player := resolve_roster_player(token, roster)) is not None
+        }
+        if len(players) == 1:
+            matches.append((read, players.pop()))
+    unique = {player.player.casefold() for _, player in matches}
+    return max(matches, key=lambda row: row[0].confidence) if len(unique) == 1 else None
+
+
 def _validated_roster(roster: Iterable[RosterPlayer]) -> tuple[RosterPlayer, ...]:
     players = tuple(roster)
     if not players or not all(isinstance(row, RosterPlayer) for row in players):
@@ -594,13 +703,41 @@ def _pixel_hash(pixels: Any) -> str:
     return hashlib.sha256(pixels.tobytes()).hexdigest()
 
 
-def _row_fingerprint(pixels: Any) -> bytes:
+def _row_name_signature(pixels: Any) -> bytes:
     import cv2
     import numpy as np
 
-    gray = np.asarray(pixels, dtype=np.uint16).sum(axis=2) // 3
-    reduced = cv2.resize(gray.astype(np.uint8), (64, 8), interpolation=cv2.INTER_AREA)
-    return hashlib.sha256((reduced // 16).tobytes()).digest()[:8]
+    image = np.asarray(pixels, dtype=np.uint8)
+    width = image.shape[1]
+    names = np.concatenate(
+        (image[:, int(width * 0.12) : int(width * 0.58)], image[:, int(width * 0.67) : int(width * 0.98)]),
+        axis=1,
+    )
+    maximum, minimum = names.max(axis=2), names.min(axis=2)
+    white = ((maximum > 150) & (maximum - minimum < 75)).astype(np.uint8)
+    reduced = cv2.resize(white, (96, 12), interpolation=cv2.INTER_AREA) > 0.20
+    return np.packbits(reduced).tobytes()
+
+
+def _similar_name_signatures(
+    current: tuple[bytes, ...], previous: tuple[bytes, ...], *, max_change: float = 0.10
+) -> bool:
+    if not current or len(current) != len(previous):
+        return False
+    changed = sum(
+        bin(left ^ right).count("1")
+        for one, two in zip(current, previous)
+        for left, right in zip(one, two)
+    )
+    return changed / (len(current) * len(current[0]) * 8) <= max_change
+
+
+def _bounded_evidence(*groups: Iterable[str], limit: int = 16) -> list[str]:
+    evidence = list(dict.fromkeys(item for group in groups for item in group))
+    if len(evidence) <= limit:
+        return evidence
+    keep = limit // 2
+    return evidence[:keep] + evidence[-(limit - keep) :]
 
 
 def _team_color_masks(pixels: Any):
@@ -692,3 +829,76 @@ def _tesseract_ocr(pixels: Any, _field: str) -> OCRRead:
         return OCRRead(text, confidence)
     except _ADAPTER_ERRORS:
         return OCRRead("", 0.0)
+
+
+@lru_cache(maxsize=1)
+def _apple_vision_modules() -> tuple[object, ...] | None:
+    try:
+        from Foundation import NSData
+        from Quartz import CIImage
+        from Vision import (
+            VNImageRequestHandler,
+            VNRecognizeTextRequest,
+            VNRequestTextRecognitionLevelAccurate,
+        )
+    except ImportError:
+        return None
+    return (
+        NSData,
+        CIImage,
+        VNImageRequestHandler,
+        VNRecognizeTextRequest,
+        VNRequestTextRecognitionLevelAccurate,
+    )
+
+
+def _apple_vision_ocr(
+    pixels: Any, roster: tuple[RosterPlayer, ...]
+) -> tuple[OCRBox, ...] | None:
+    """Read the complete killfeed in one native macOS Vision request."""
+
+    modules = _apple_vision_modules()
+    if modules is None:
+        return None
+    NSData, CIImage, VNImageRequestHandler, VNRecognizeTextRequest, accurate = modules
+    try:
+        import cv2
+
+        encoded = cv2.imencode(".png", pixels)[1].tobytes()
+        image = CIImage.imageWithData_(NSData.dataWithBytes_length_(encoded, len(encoded)))
+        request = VNRecognizeTextRequest.alloc().init()
+        request.setRecognitionLevel_(accurate)
+        request.setUsesLanguageCorrection_(False)
+        request.setRecognitionLanguages_(["en-US"])
+        request.setCustomWords_([player.player for player in roster])
+        request.setMinimumTextHeight_(0.025)
+        handler = VNImageRequestHandler.alloc().initWithCIImage_options_(image, None)
+        succeeded, error = handler.performRequests_error_([request], None)
+        if not succeeded or error is not None:
+            return ()
+        reads = []
+        for observation in request.results() or ():
+            candidates = observation.topCandidates_(1)
+            if not candidates:
+                continue
+            candidate = candidates[0]
+            box = observation.boundingBox()
+            x = min(1.0, max(0.0, float(box.origin.x)))
+            y = min(1.0, max(0.0, float(1 - box.origin.y - box.size.height)))
+            width = min(1.0 - x, max(0.0, float(box.size.width)))
+            height = min(1.0 - y, max(0.0, float(box.size.height)))
+            if width <= 0 or height <= 0:
+                continue
+            reads.append(
+                OCRBox(
+                    str(candidate.string()),
+                    float(candidate.confidence()),
+                    x,
+                    y,
+                    width,
+                    height,
+                )
+            )
+        return tuple(reads)
+    except Exception:
+        return ()

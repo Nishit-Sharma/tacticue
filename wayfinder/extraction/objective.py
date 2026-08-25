@@ -29,6 +29,53 @@ class ObjectiveIndicator:
     evidence: tuple[str, ...] = ()
 
 
+def read_objective_indicator_candidate(pixels: Any) -> ObjectiveIndicator | None:
+    """Read the VCT timer color for review candidates; it is not a promoted adapter."""
+
+    try:
+        import cv2
+        import numpy as np
+
+        image = np.asarray(pixels, dtype=np.uint8)
+        if image.ndim != 3 or image.shape[2] != 3 or min(image.shape[:2]) < 1:
+            raise ContractError("objective pixels must be a non-empty color image")
+        height, width = image.shape[:2]
+        timer = image[: max(1, int(height * 0.45)), int(width * 0.25) : int(width * 0.75)]
+        hsv = tuple(
+            cv2.split(cv2.cvtColor(timer, conversion))
+            for conversion in (cv2.COLOR_BGR2HSV, cv2.COLOR_RGB2HSV)
+        )
+        red_fraction = max(
+            float(
+                (
+                    ((hue < 10) | (hue > 160))
+                    & (saturation > 120)
+                    & (value > 120)
+                ).mean()
+            )
+            for hue, saturation, value in hsv
+        )
+        white_fraction = max(
+            float(((saturation < 55) & (value > 190)).mean())
+            for _hue, saturation, value in hsv
+        )
+        if red_fraction >= 0.01:
+            return ObjectiveIndicator(
+                SpikeState.PLANTED,
+                min(0.99, 0.9 + red_fraction),
+                evidence=(f"candidate:red-timer:{red_fraction:.4f}",),
+            )
+        if white_fraction >= 0.01:
+            return ObjectiveIndicator(
+                SpikeState.CARRIED,
+                min(0.99, 0.9 + white_fraction),
+                evidence=(f"candidate:white-timer:{white_fraction:.4f}",),
+            )
+        return None
+    except ImportError as error:
+        raise ContractError("OpenCV is required for objective candidates") from error
+
+
 @dataclass(frozen=True)
 class SiteRead:
     site: str
