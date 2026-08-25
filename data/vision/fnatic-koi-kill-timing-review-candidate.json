@@ -1,0 +1,50 @@
+{
+  "schema_version": "candidate-1.0",
+  "review_status": "pending_human_review",
+  "source_sha256": "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64",
+  "companion_sha256": "a307611503be4a72b129feca386fe214f5d4d1917acef6f886b21f5c245cb295",
+  "method": {
+    "name": "native-frame independent roster OCR refinement",
+    "sampling_interval_ms": 33,
+    "production_sampling_interval_ms": 100,
+    "decoded_frame_count": 650,
+    "decode_backend": "ffmpeg-videotoolbox-corevideo",
+    "identity_source": "existing user-certified killfeed identities",
+    "timestamp_definition": "first native decoded frame where both roster names are independently readable"
+  },
+  "events": [
+    {"id": "kill-r1-alfajer-filu", "round_number": 1, "current_ms": 13900, "proposed_ms": 13981},
+    {"id": "kill-r1-alfajer-flyuh", "round_number": 1, "current_ms": 41100, "proposed_ms": 41041},
+    {"id": "kill-r1-alfajer-baddyg", "round_number": 1, "current_ms": 45500, "proposed_ms": 45345},
+    {"id": "kill-r1-chronicle-monsteerr", "round_number": 1, "current_ms": 63000, "proposed_ms": 62930},
+    {"id": "kill-r1-alfajer-natank", "round_number": 1, "current_ms": 63100, "proposed_ms": 63096},
+    {"id": "kill-r2-chronicle-natank", "round_number": 2, "current_ms": 119500, "proposed_ms": 119019},
+    {"id": "kill-r2-baddyg-chronicle", "round_number": 2, "current_ms": 120500, "proposed_ms": 120254},
+    {"id": "kill-r2-kaajak-filu", "round_number": 2, "current_ms": 121100, "proposed_ms": 121121},
+    {"id": "kill-r2-flyuh-kaajak", "round_number": 2, "current_ms": 121400, "proposed_ms": 121455},
+    {"id": "kill-r2-alfajer-flyuh", "round_number": 2, "current_ms": 121500, "proposed_ms": 121522},
+    {"id": "kill-r2-alfajer-monsteerr", "round_number": 2, "current_ms": 122400, "proposed_ms": 122456},
+    {"id": "kill-r3-monsteerr-chronicle", "round_number": 3, "current_ms": 246500, "proposed_ms": 246046},
+    {"id": "kill-r3-filu-crashies", "round_number": 3, "current_ms": 248600, "proposed_ms": 248649},
+    {"id": "kill-r3-filu-alfajer", "round_number": 3, "current_ms": 252100, "proposed_ms": 252052},
+    {"id": "kill-r3-boaster-flyuh", "round_number": 3, "current_ms": 262700, "proposed_ms": 263096},
+    {"id": "kill-r3-kaajak-filu", "round_number": 3, "current_ms": 263200, "proposed_ms": 263664},
+    {"id": "kill-r3-boaster-baddyg", "round_number": 3, "current_ms": 275700, "proposed_ms": 275709},
+    {"id": "kill-r3-natank-boaster", "round_number": 3, "current_ms": 286900, "proposed_ms": 286920},
+    {"id": "kill-r3-kaajak-monsteerr", "round_number": 3, "current_ms": 302100, "proposed_ms": 302069}
+  ],
+  "diagnostic_result_if_accepted": {
+    "truth_count": 19,
+    "prediction_count": 19,
+    "precision": 1.0,
+    "recall": 1.0,
+    "max_timing_error_ms": 67,
+    "mean_timing_error_ms": 41.94736842105263,
+    "timing_gate_ms": 100,
+    "status": "would_pass_after_human_acceptance"
+  },
+  "unknowns": [
+    "These timing refinements are not Ground Truth until the reviewer accepts them.",
+    "Kill identities and Round ownership are unchanged."
+  ]
+}

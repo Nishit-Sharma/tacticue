@@ -19,7 +19,7 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.6"
+KILLFEED_RULE_VERSION = "killfeed-row@1.7"
 KILLFEED_POST_OUTCOME_GRACE_MS = 100
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
@@ -92,6 +92,13 @@ class KillfeedRow:
     assists: tuple[str, ...] | None
     confidence: float
     evidence: tuple[str, ...]
+    first_seen_ms: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.first_seen_ms is not None and (
+            type(self.first_seen_ms) is not int or self.first_seen_ms < 0
+        ):
+            raise ContractError("killfeed row first-seen time must be non-negative")
 
     @property
     def key(self) -> tuple[object, ...]:
@@ -155,6 +162,9 @@ class KillfeedReader:
         self._cache_timestamp_ms: int | None = None
         self._cache_rows: tuple[KillfeedRow, ...] = ()
         self._cache_signatures: tuple[bytes, ...] = ()
+        self._known_context: tuple[object, ...] | None = None
+        self._known_keys: set[tuple[object, ...]] = set()
+        self._pending_structure_ms: int | None = None
 
     def read(
         self,
@@ -174,6 +184,7 @@ class KillfeedReader:
         if coverage != CoverageState.VISIBLE or layout is None:
             self._cache_key, self._cache_timestamp_ms, self._cache_rows = None, None, ()
             self._cache_signatures = ()
+            self._known_context, self._known_keys, self._pending_structure_ms = None, set(), None
             return KillfeedSample(
                 frame.source_id,
                 frame.timestamp_ms,
@@ -189,6 +200,7 @@ class KillfeedReader:
         except ContractError:
             self._cache_key, self._cache_timestamp_ms, self._cache_rows = None, None, ()
             self._cache_signatures = ()
+            self._known_context, self._known_keys, self._pending_structure_ms = None, set(), None
             return KillfeedSample(
                 frame.source_id,
                 frame.timestamp_ms,
@@ -206,7 +218,19 @@ class KillfeedReader:
             layout.layout_version,
             len(bounds),
         )
+        context = cache_key[:-1]
         signatures = tuple(_row_name_signature(row) for row in crops) if bounds else ()
+        if context != self._known_context:
+            self._known_context, self._known_keys, self._pending_structure_ms = context, set(), None
+        elif self._cache_timestamp_ms is not None and (
+            cache_key != self._cache_key
+            or (
+                signatures
+                and self._cache_signatures
+                and not _similar_name_signatures(signatures, self._cache_signatures)
+            )
+        ):
+            self._pending_structure_ms = frame.timestamp_ms
         if (
             bounds
             and cache_key == self._cache_key
@@ -234,6 +258,28 @@ class KillfeedReader:
         else:
             rows = self._read_roi_rows(crops, bounds, roi_reads, players, pixels.shape[0])
         unique = {row.key: row for row in rows}
+        new_keys = unique.keys() - self._known_keys
+        if new_keys:
+            onset = (
+                self._pending_structure_ms
+                if self._pending_structure_ms is not None
+                and frame.timestamp_ms - self._pending_structure_ms <= self.ocr_refresh_ms
+                else frame.timestamp_ms
+            )
+            unique = {
+                key: replace(
+                    row,
+                    first_seen_ms=onset,
+                    evidence=tuple(
+                        dict.fromkeys((*row.evidence, f"structural-onset:{onset}"))
+                    ),
+                )
+                if key in new_keys
+                else row
+                for key, row in unique.items()
+            }
+            self._known_keys.update(new_keys)
+            self._pending_structure_ms = None
         self._cache_key = cache_key if bounds else None
         self._cache_timestamp_ms = frame.timestamp_ms if bounds else None
         self._cache_rows = tuple(unique.values()) if bounds else ()
@@ -481,9 +527,17 @@ class KillfeedTracker:
             if active is None:
                 if not allow_new_rows:
                     continue
+                if row.first_seen_ms is not None and row.first_seen_ms > sample.timestamp_ms:
+                    raise ContractError("killfeed row first-seen time cannot be in the future")
+                first_ms = (
+                    row.first_seen_ms
+                    if row.first_seen_ms is not None
+                    and sample.timestamp_ms - row.first_seen_ms <= self.max_gap_ms
+                    else sample.timestamp_ms
+                )
                 self._active[row.key] = _ActiveRow(
                     row,
-                    sample.timestamp_ms,
+                    first_ms,
                     sample.timestamp_ms,
                     _bounded_evidence(row.evidence),
                     row.confidence,

@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from dataclasses import replace
@@ -111,7 +112,7 @@ class VisionWorkflowTests(unittest.TestCase):
         self.assertEqual(state.completion.value, "truncated")
         observations = prepare_observations(payload)
         self.assertEqual(payload["observation_sampling_interval_ms"], 100)
-        self.assertEqual(len(observations), 19)
+        self.assertEqual(len(observations), 22)
         self.assertEqual(
             {
                 round_number: sum(
@@ -119,7 +120,7 @@ class VisionWorkflowTests(unittest.TestCase):
                 )
                 for round_number in (1, 2, 3)
             },
-            {1: 5, 2: 6, 3: 8},
+            {1: 5, 2: 6, 3: 11},
         )
         self.assertEqual(
             [
@@ -152,6 +153,10 @@ class VisionWorkflowTests(unittest.TestCase):
             ],
             ["Filu>crashies", "Filu>Alfajer"],
         )
+        self.assertEqual(
+            [row.value for row in observations if row.kind in {"ability_use", "spike_plant"}],
+            ["Chronicle:Arc Rose", "kaajak:GATECRASH", "planted"],
+        )
 
     def test_nrg_companion_owns_the_two_user_approved_rounds(self):
         source_sha256 = "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc"
@@ -176,6 +181,26 @@ class VisionWorkflowTests(unittest.TestCase):
                 (1, 0, 17_200, 110_000, 119_000),
                 (2, 137_000, 146_800, 249_716, 259_000),
             ],
+        )
+
+    def test_kill_timing_candidate_is_bound_to_all_reviewed_kills(self):
+        root = Path(__file__).resolve().parents[1]
+        companion_path = root / "data/vision/five-minute-reviewed-companion.json"
+        companion = json.loads(companion_path.read_text(encoding="utf-8"))
+        candidate = json.loads(
+            (root / "data/vision/fnatic-koi-kill-timing-review-candidate.json")
+            .read_text(encoding="utf-8")
+        )
+
+        self.assertEqual(candidate["companion_sha256"], file_sha256(companion_path))
+        self.assertEqual(
+            {row["id"] for row in candidate["events"]},
+            {row["id"] for row in companion["observations"] if row["kind"] == "kill"},
+        )
+        self.assertEqual(candidate["diagnostic_result_if_accepted"]["truth_count"], 19)
+        self.assertLessEqual(
+            candidate["diagnostic_result_if_accepted"]["max_timing_error_ms"],
+            candidate["diagnostic_result_if_accepted"]["timing_gate_ms"],
         )
 
     def test_round_review_sampling_is_bounded_and_never_compressed_away(self):

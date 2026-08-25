@@ -130,6 +130,7 @@ hardware gate.
 ## Tools
 
 - `tools/ground_truth.py` validates or manages Ground Truth packages.
+- `tools/corpus.py` validates the hash-bound external complete-map and full-broadcast corpus.
 - `tools/dev.py` starts the complete local application.
 - `tools/verify.py` runs local release checks and writes a machine-readable report.
 - `tools/benchmark.py` measures representative end-to-end and cache budgets without treating synthetic samples as hardware evidence.
@@ -174,6 +175,11 @@ The M5 report records first-call/repeat selective-sample decode throughput,
 latency, memory, host/runtime identity, provider, and artifact fields. A true
 cold/warm-cache comparison stays gated because the command does not control the
 OS cache.
+Sparse VideoToolbox requests seek across gaps longer than two seconds and stop
+after the requested frame count, so a broadcast sample does not decode through
+the rest of the source. `data/vision/minimap-runtime-review.json` records the
+hash-bound minimap checkpoint/Core ML candidate and its real M5 Pro parity while
+keeping quality promotion and `full_core_vision` gated.
 CPU FP32 and Core ML FP16 remain gated until reviewed TorchScript and ML Program
 artifacts plus explicit metadata hashes and a source-bound reviewed side-rail ROI
 are supplied with `--cpu-artifact`, `--cpu-metadata`,

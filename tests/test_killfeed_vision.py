@@ -215,6 +215,45 @@ class KillfeedVisionTests(unittest.TestCase):
         self.assertEqual(first.rows[0].key, ("alpha", "charlie"))
         self.assertEqual(changed.rows[0].key, ("bravo", "delta"))
 
+    def test_reader_carries_structural_onset_into_a_later_roster_read(self):
+        pixels = np.zeros((60, 120, 3), dtype=np.uint8)
+        pixels[8:26, 60:90] = (80, 80, 210)
+        pixels[8:26, 90:] = (160, 180, 100)
+        changed_pixels = pixels.copy()
+        changed_pixels[10:20, 66:78] = 255
+        phase = 0
+
+        def roi_ocr(_pixels, _roster):
+            if phase == 1:
+                return ()
+            killer, victim = (("Alpha", "Charlie") if phase == 0 else ("Bravo", "Delta"))
+            return (
+                OCRBox(killer, 0.99, 0.20, 0.13, 0.25, 0.20),
+                OCRBox(victim, 0.99, 0.70, 0.13, 0.25, 0.20),
+            )
+
+        reader = KillfeedReader(roi_ocr=roi_ocr, row_count=3, ocr_refresh_ms=500)
+        frame = Frame("source", 1_000, 10, 120, 60, pixels)
+        reader.read(frame, _layout(), ROSTER, round_id="round-1")
+        phase = 1
+        pending = reader.read(
+            replace(frame, timestamp_ms=1_100, pixels=changed_pixels),
+            _layout(),
+            ROSTER,
+            round_id="round-1",
+        )
+        phase = 2
+        resolved = reader.read(
+            replace(frame, timestamp_ms=1_200, pixels=changed_pixels),
+            _layout(),
+            ROSTER,
+            round_id="round-1",
+        )
+
+        self.assertEqual(pending.rows, ())
+        self.assertEqual(resolved.rows[0].key, ("bravo", "delta"))
+        self.assertEqual(resolved.rows[0].first_seen_ms, 1_100)
+
     def test_reader_binds_unique_roster_names_and_only_explicit_icons(self):
         def ocr(_pixels, field):
             return OCRRead("Alpha" if field == "killer" else "Charlie", 0.99)

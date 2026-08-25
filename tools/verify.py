@@ -19,6 +19,7 @@ def main() -> int:
     checks = (
         ("python_tests", [sys.executable, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-v"], ROOT),
         ("ground_truth", [sys.executable, "tools/ground_truth.py", "validate"], ROOT),
+        ("vod_corpus", [sys.executable, "tools/corpus.py"], ROOT),
         ("website_tests", ["npm", "test"], ROOT / "website"),
         ("website_eslint", ["npx", "eslint", "src/app/layout.js", "src/app/upload/page.js", "src/app/review/page.js", "src/app/dossier/[team]/page.js", "src/app/api/workflow"], ROOT / "website"),
         ("website_build", ["npm", "run", "build"], ROOT / "website"),
@@ -43,8 +44,8 @@ def main() -> int:
         "status": "passed" if all(row["status"] == "passed" for row in results) else "failed",
         "checks": results,
         "external_gates": {
-            "m5_real_corpus": "Run tools/benchmark.py with both representative source environment variables set.",
-            "coreml_hardware": "Requires a reviewed checkpoint, exported ML Program, and real M5 Pro measurement.",
+            "m5_real_corpus": "Source acquisition and sparse-decode measurements exist; complete reviewed companions are still required for end-to-end budgets.",
+            "coreml_hardware": "The minimap candidate has M5 Pro parity and timing evidence; reviewed minimap quality and training lineage are still gated.",
             "nvidia_hardware": "Requires CUDA, TensorRT, NVDEC, and ONNX parity on target NVIDIA hardware.",
         },
     }

@@ -20,6 +20,7 @@ _POS_FRAMES = 1
 _FRAME_WIDTH = 3
 _FRAME_HEIGHT = 4
 _FPS = 5
+_VIDEOTOOLBOX_MAX_LINEAR_GAP_MS = 2_000
 
 
 class _VisitorError(Exception):
@@ -399,6 +400,19 @@ def _ffmpeg_select_expression(indices: Sequence[int]) -> str:
     return "+".join(clauses)
 
 
+def _seek_groups(indices: Sequence[int], fps: float) -> tuple[tuple[int, ...], ...]:
+    """Keep dense samples in one decode, but seek over long broadcast gaps."""
+
+    max_gap = max(1, round(fps * _VIDEOTOOLBOX_MAX_LINEAR_GAP_MS / 1_000))
+    groups: list[list[int]] = []
+    for index in indices:
+        if not groups or index - groups[-1][-1] > max_gap:
+            groups.append([index])
+        else:
+            groups[-1].append(index)
+    return tuple(tuple(group) for group in groups)
+
+
 def _visit_videotoolbox(
     source: str | Path,
     plan: DecodePlan,
@@ -428,75 +442,81 @@ def _visit_videotoolbox(
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise ContractError("ffmpeg is required for VideoToolbox decode")
-    first_index = indices[0]
-    selector = _ffmpeg_select_expression(
-        tuple(index - first_index for index in indices)
-    )
-    command = (
-        ffmpeg,
-        "-v",
-        "error",
-        "-hwaccel",
-        "videotoolbox",
-        "-hwaccel_output_format",
-        "videotoolbox_vld",
-        "-ss",
-        f"{first_index / fps:.9f}",
-        "-i",
-        str(source),
-        "-vf",
-        f"select='{selector}',hwdownload,format=nv12,format=rgb24",
-        "-fps_mode",
-        "passthrough",
-        "-f",
-        "rawvideo",
-        "-pix_fmt",
-        "rgb24",
-        "pipe:1",
-    )
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    if process.stdout is None or process.stderr is None:
-        process.kill()
-        raise ContractError("ffmpeg pipes were not created")
     frame_size = width * height * 3
-    frames_read = copies = 0
-    try:
-        for frame_index in indices:
-            pixels = _read_exact(process.stdout, frame_size)
-            if pixels is None:
-                break
-            frame = Frame(
-                source_id=source_id or str(source),
-                timestamp_ms=round(frame_index * 1_000 / fps),
-                frame_index=frame_index,
-                width=width,
-                height=height,
-                pixels=pixels,
-                pixel_format="rgb24",
-                copy_count=1,
-            )
-            visitor(frame)
-            frames_read += 1
-            copies += frame.copy_count
-    except BaseException:
-        process.kill()
+    frames_read = copies = seeks = 0
+    for group in _seek_groups(indices, fps):
+        first_index = group[0]
+        selector = _ffmpeg_select_expression(
+            tuple(index - first_index for index in group)
+        )
+        command = (
+            ffmpeg,
+            "-v",
+            "error",
+            "-hwaccel",
+            "videotoolbox",
+            "-hwaccel_output_format",
+            "videotoolbox_vld",
+            "-ss",
+            f"{first_index / fps:.9f}",
+            "-i",
+            str(source),
+            "-vf",
+            f"select='{selector}',hwdownload,format=nv12,format=rgb24",
+            "-fps_mode",
+            "passthrough",
+            "-frames:v",
+            str(len(group)),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "rgb24",
+            "pipe:1",
+        )
+        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        if process.stdout is None or process.stderr is None:
+            process.kill()
+            raise ContractError("ffmpeg pipes were not created")
+        group_read = 0
+        try:
+            for frame_index in group:
+                pixels = _read_exact(process.stdout, frame_size)
+                if pixels is None:
+                    break
+                frame = Frame(
+                    source_id=source_id or str(source),
+                    timestamp_ms=round(frame_index * 1_000 / fps),
+                    frame_index=frame_index,
+                    width=width,
+                    height=height,
+                    pixels=pixels,
+                    pixel_format="rgb24",
+                    copy_count=1,
+                )
+                visitor(frame)
+                frames_read += 1
+                group_read += 1
+                copies += frame.copy_count
+        except BaseException:
+            process.kill()
+            process.stdout.close()
+            process.stderr.close()
+            process.wait()
+            raise
+        stderr = process.stderr.read().decode("utf-8", errors="replace").strip()
         process.stdout.close()
         process.stderr.close()
-        process.wait()
-        raise
-    stderr = process.stderr.read().decode("utf-8", errors="replace").strip()
-    process.stdout.close()
-    process.stderr.close()
-    returncode = process.wait()
-    if returncode or frames_read != len(indices):
-        raise ContractError(
-            stderr
-            or f"VideoToolbox returned {frames_read} of {len(indices)} planned frames"
-        )
+        returncode = process.wait()
+        if returncode or group_read != len(group):
+            raise ContractError(
+                stderr
+                or f"VideoToolbox returned {group_read} of {len(group)} planned frames"
+            )
+        seeks += int(first_index > 0)
     return (
         DecodeStats(
             planned_frames=len(indices),
-            seeks=int(first_index > 0),
+            seeks=seeks,
             frames_read=frames_read,
             copies=copies,
             backend="ffmpeg-videotoolbox-corevideo",

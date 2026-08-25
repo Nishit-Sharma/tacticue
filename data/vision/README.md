@@ -13,6 +13,11 @@ train/validation/test split. `unreviewed` candidates are not Ground Truth.
 Raw VODs, generated crop bytes, and model checkpoints stay ignored. Commit only
 reviewed annotations, compact approved crops, hashes, schemas, and model cards.
 
+`vod-corpus.json` binds two complete maps and one full broadcast in the external
+VOD corpus to exact hashes and media metadata. It proves source acquisition and
+coverage, not reviewed event truth. Validate local bytes with
+`python3 tools/corpus.py --media-root /absolute/wayfinder-vod-corpus`.
+
 `assets.json` pins the eight agents in the checked-in MKOI/FNATIC VOD and their
 32 icon-bearing abilities to exact candidate bytes. Riot's 1.23 GB Public
 Content Catalog remains the preferred source but has no selective-file endpoint,
@@ -73,6 +78,11 @@ held-out evidence remain explicit `gated` results. Each
 specialized lane model requires two reviewed test layouts and resolutions plus
 every agent and ability declared by that lane's model card. `full_core_vision`
 remains an aggregate release flag and cannot be promoted by one model card.
+`fnatic-koi-kill-timing-review-candidate.json` records a 33 ms native-frame
+timestamp audit without changing Ground Truth. `minimap-runtime-review.json`
+records the supplied YOLO checkpoint, raw 54-class ML Program, CPU/Core ML
+parity, and M5 timings; missing reviewed minimap labels and training lineage keep
+that candidate out of production.
 
 Production objective templates are reviewed Broadcast VOD crops, not downloaded
 game/wiki icons. Each runtime entry binds a separate reviewed record containing

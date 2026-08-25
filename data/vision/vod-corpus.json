@@ -1,0 +1,80 @@
+{
+  "schema_version": "1.0",
+  "review_status": "source_acquisition_only",
+  "requirements": {
+    "required_kinds": ["complete_map", "full_broadcast"],
+    "min_teams": 4,
+    "min_maps": 6,
+    "min_layouts": 2,
+    "min_resolutions": 3,
+    "min_patch_windows": 2
+  },
+  "sources": [
+    {
+      "id": "vct-emea-2025-stage2-koi-fnatic-ascent-map1-1080p",
+      "kind": "complete_map",
+      "relative_path": "full-maps/MKOI-vs-FNATIC-Ascent-1080p.mp4",
+      "source_url": "https://www.youtube.com/watch?v=IuxNn1UMqiI",
+      "provider": "official-vct-youtube",
+      "sha256": "9542b6e75ad52c81812a2a8d860b1b3ef9fbd61cec14e972b4b94c2b587134b6",
+      "size_bytes": 1769696149,
+      "duration_ms": 2831874,
+      "video": {
+        "width": 1920,
+        "height": 1080,
+        "fps": "42435500/1415931",
+        "codec": "vp9"
+      },
+      "teams": ["koi", "fnatic"],
+      "maps": ["Ascent"],
+      "layout_id": "vct-emea-2025-stage2-mapfeed",
+      "patch_window_id": "vct-emea-2025-stage2",
+      "competition_phase_id": "vct-emea-2025-stage2-groups",
+      "review_status": "acquired_unreviewed"
+    },
+    {
+      "id": "valorant-champions-2025-nrg-giantx-haven-map2-720p",
+      "kind": "complete_map",
+      "relative_path": "full-maps/NRG-vs-GIANTX-Haven-720p.mp4",
+      "source_url": "https://www.youtube.com/watch?v=7Il2nPL_dOI",
+      "provider": "official-vct-youtube",
+      "sha256": "50c3a6d56f7d93cd5055a7fca13c78a1877808597658bc1d3122880aa20e4ede",
+      "size_bytes": 353708067,
+      "duration_ms": 2099814,
+      "video": {
+        "width": 1280,
+        "height": 720,
+        "fps": "30000/1001",
+        "codec": "av1"
+      },
+      "teams": ["nrg", "giantx"],
+      "maps": ["Haven"],
+      "layout_id": "vct-champions-2025-mapfeed",
+      "patch_window_id": "valorant-champions-2025",
+      "competition_phase_id": "valorant-champions-2025-groups",
+      "review_status": "acquired_unreviewed"
+    },
+    {
+      "id": "valorant-champions-2025-nrg-fnatic-grand-final-360p",
+      "kind": "full_broadcast",
+      "relative_path": "full-broadcasts/NRG-vs-FNATIC-Champions-2025-GF-360p.mp4",
+      "source_url": "https://www.youtube.com/watch?v=HkJuEcNu_8E",
+      "provider": "official-vct-youtube",
+      "sha256": "f896079bbe1debb14574fc0f35d1a1d0c80eead07f7d51aeb0470903e08cee3d",
+      "size_bytes": 1818614549,
+      "duration_ms": 28440034,
+      "video": {
+        "width": 640,
+        "height": 360,
+        "fps": "71029000/2370001",
+        "codec": "vp9"
+      },
+      "teams": ["nrg", "fnatic"],
+      "maps": ["Corrode", "Lotus", "Abyss", "Ascent", "Sunset"],
+      "layout_id": "vct-champions-2025-mapfeed",
+      "patch_window_id": "valorant-champions-2025",
+      "competition_phase_id": "valorant-champions-2025-playoffs",
+      "review_status": "acquired_unreviewed"
+    }
+  ]
+}

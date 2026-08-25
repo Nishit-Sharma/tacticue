@@ -548,6 +548,47 @@
       "attributes": {"killer": "kaajak", "killer_role": "target_team", "victim": "MONSTEERR", "victim_role": "opponent"},
       "evidence_ids": ["human-certified:additional-candidate-review", "decoded-frame:first-full@302100"],
       "reviewed": true
+    },
+    {
+      "id": "ability-r3-chronicle-arc-rose",
+      "series_key": "vct-emea-2025-stage2-koi-fnatic",
+      "ordinal": 1,
+      "round_number": 3,
+      "timestamp_ms": 179000,
+      "kind": "ability_use",
+      "value": "Chronicle:Arc Rose",
+      "player": "Chronicle",
+      "team_role": "target_team",
+      "attributes": {"agent": "Vyse", "ability": "Arc Rose"},
+      "evidence_ids": ["human-certified:ability-correction@179000"],
+      "reviewed": true
+    },
+    {
+      "id": "ability-r3-kaajak-gatecrash",
+      "series_key": "vct-emea-2025-stage2-koi-fnatic",
+      "ordinal": 1,
+      "round_number": 3,
+      "timestamp_ms": 239000,
+      "kind": "ability_use",
+      "value": "kaajak:GATECRASH",
+      "player": "kaajak",
+      "team_role": "target_team",
+      "attributes": {"agent": "Yoru", "ability": "GATECRASH"},
+      "evidence_ids": ["human-certified:ability-correction@239000"],
+      "reviewed": true
+    },
+    {
+      "id": "objective-r3-spike-plant",
+      "series_key": "vct-emea-2025-stage2-koi-fnatic",
+      "ordinal": 1,
+      "round_number": 3,
+      "timestamp_ms": 278000,
+      "kind": "spike_plant",
+      "value": "planted",
+      "team_role": "target_team",
+      "attributes": {"objective": "spike", "state": "planted"},
+      "evidence_ids": ["human-certified:spike-plant@278000"],
+      "reviewed": true
     }
   ],
   "unknowns": [
@@ -555,6 +596,7 @@
     "The source ends after Round 3 and is intentionally a partial or truncated Map Game.",
     "Kill labels are user-certified; timestamps are the first fully readable decoded killfeed frame sampled at 100 ms.",
     "The reviewed evaluation scope contains 19 user-certified live-feed kills after a complete live-interval rescan.",
-    "Ability labels, objective templates, complete source kill truth, and held-out promotion evidence are not supplied by this companion."
+    "The two ability uses and spike plant are user-corrected reviewed events; placement, target, and exact map location remain unknown.",
+    "Complete source truth and held-out promotion evidence are not supplied by this companion."
   ]
 }

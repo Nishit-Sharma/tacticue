@@ -26,6 +26,7 @@ from wayfinder.extraction import (
 from wayfinder.extraction.automatic_broadcast import AutomaticCandidateStream
 from wayfinder.extraction.decode import (
     _ffmpeg_select_expression,
+    _seek_groups,
     probe_readable_end_ms,
     visit_selective,
 )
@@ -125,6 +126,12 @@ class ExtractionContractTests(unittest.TestCase):
             "between(n\\,0\\,600)*not(mod(n-0\\,6))",
         )
         self.assertLess(len(expression), len("+".join(f"eq(n\\,{value})" for value in indices)))
+
+    def test_sparse_videotoolbox_samples_seek_over_long_broadcast_gaps(self):
+        self.assertEqual(
+            _seek_groups((0, 30, 90_000, 90_030), 30.0),
+            ((0, 30), (90_000, 90_030)),
+        )
 
     @mock.patch("wayfinder.extraction.decode.shutil.which", return_value="/usr/bin/ffprobe")
     @mock.patch("wayfinder.extraction.decode.subprocess.run", return_value=ProbeResult())
