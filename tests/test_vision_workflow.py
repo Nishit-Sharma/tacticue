@@ -153,6 +153,31 @@ class VisionWorkflowTests(unittest.TestCase):
             ["Filu>crashies", "Filu>Alfajer"],
         )
 
+    def test_nrg_companion_owns_the_two_user_approved_rounds(self):
+        source_sha256 = "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc"
+        payload = load_companion_file(
+            Path(__file__).resolve().parents[1]
+            / "data/vision/nrg-giantx-haven-reviewed-companion.json",
+            source_sha256,
+        )
+        state = reconstruct_game_state(
+            extract_broadcast_intervals(
+                [row.broadcast for row in index_samples(payload)], end_ms=payload["end_ms"]
+            ),
+            round_signals(payload),
+        )
+
+        self.assertEqual(
+            [
+                (row.number, row.start_ms, row.live_start_ms, row.resolution_ms, row.end_ms)
+                for row in state.ready_rounds
+            ],
+            [
+                (1, 0, 17_200, 110_000, 119_000),
+                (2, 137_000, 146_800, 249_716, 259_000),
+            ],
+        )
+
     def test_round_review_sampling_is_bounded_and_never_compressed_away(self):
         source_sha256 = "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64"
         timestamps = review_timestamps(0, 312_020)

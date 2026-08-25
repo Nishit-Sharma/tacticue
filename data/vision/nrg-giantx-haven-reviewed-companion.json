@@ -1,0 +1,179 @@
+{
+  "contract_version": "1.0",
+  "review_status": "reviewed",
+  "reviewer": "Nishit-Sharma",
+  "reviewed_at": "2026-08-25T00:00:00-04:00",
+  "source_sha256": "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc",
+  "end_ms": 300033,
+  "observation_sampling_interval_ms": 100,
+  "target_team": "NRG",
+  "metadata": {
+    "aliases": {},
+    "series": []
+  },
+  "index_samples": [
+    {
+      "timestamp_ms": 0,
+      "official_map": "Haven",
+      "identity_confidence": 1.0,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["human-certified:round-1-setup@0"],
+      "hud": {
+        "overlay_present": true,
+        "confidence": 1.0,
+        "evidence": ["human-certified:live-observer-feed@0"]
+      }
+    },
+    {
+      "timestamp_ms": 1000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["human-certified:round-1-setup@1000"],
+      "hud": {
+        "overlay_present": true,
+        "confidence": 1.0,
+        "evidence": ["human-certified:live-observer-feed@1000"]
+      }
+    },
+    {
+      "timestamp_ms": 119000,
+      "confidence": 1.0,
+      "observer_feed": false,
+      "replay_bug": true,
+      "evidence": ["human-certified:round-1-replay@119000"],
+      "hud": {
+        "overlay_present": true,
+        "confidence": 1.0,
+        "evidence": ["human-certified:replay-overlay@119000"]
+      }
+    },
+    {
+      "timestamp_ms": 120000,
+      "confidence": 1.0,
+      "observer_feed": false,
+      "replay_bug": true,
+      "evidence": ["human-certified:round-1-replay@120000"],
+      "hud": {
+        "overlay_present": true,
+        "confidence": 1.0,
+        "evidence": ["human-certified:replay-overlay@120000"]
+      }
+    },
+    {
+      "timestamp_ms": 137000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["human-certified:round-2-setup@137000"],
+      "hud": {
+        "overlay_present": true,
+        "confidence": 1.0,
+        "evidence": ["human-certified:live-observer-feed@137000"]
+      }
+    },
+    {
+      "timestamp_ms": 138000,
+      "confidence": 1.0,
+      "observer_feed": true,
+      "replay_bug": false,
+      "evidence": ["human-certified:round-2-setup@138000"],
+      "hud": {
+        "overlay_present": true,
+        "confidence": 1.0,
+        "evidence": ["human-certified:live-observer-feed@138000"]
+      }
+    },
+    {
+      "timestamp_ms": 259000,
+      "confidence": 1.0,
+      "observer_feed": false,
+      "replay_bug": false,
+      "desk_layout": true,
+      "evidence": ["human-certified:round-2-end@259000"],
+      "hud": {
+        "overlay_present": false,
+        "confidence": 1.0,
+        "evidence": ["human-certified:desk-transition@259000"]
+      }
+    },
+    {
+      "timestamp_ms": 260000,
+      "confidence": 1.0,
+      "observer_feed": false,
+      "replay_bug": false,
+      "desk_layout": true,
+      "evidence": ["human-certified:post-round-desk@260000"],
+      "hud": {
+        "overlay_present": false,
+        "confidence": 1.0,
+        "evidence": ["human-certified:desk-layout@260000"]
+      }
+    }
+  ],
+  "round_signals": [
+    {
+      "timestamp_ms": 0,
+      "kind": "setup",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 1,
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["human-certified:round-1-setup@0"]
+    },
+    {
+      "timestamp_ms": 17200,
+      "kind": "live_start",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 1,
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["human-certified:round-1-live-start@17200"]
+    },
+    {
+      "timestamp_ms": 110000,
+      "kind": "round_outcome",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 1,
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["human-certified:round-1-resolution@110000"]
+    },
+    {
+      "timestamp_ms": 137000,
+      "kind": "setup",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 2,
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["human-certified:round-2-setup@137000"]
+    },
+    {
+      "timestamp_ms": 146800,
+      "kind": "live_start",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 2,
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["human-certified:round-2-live-start@146800"]
+    },
+    {
+      "timestamp_ms": 249716,
+      "kind": "round_outcome",
+      "source_id": "human-reviewed:Nishit-Sharma",
+      "round_number": 2,
+      "spike_state": "detonated",
+      "reviewed": true,
+      "confidence": 1.0,
+      "evidence": ["human-certified:round-2-resolution@249716"]
+    }
+  ],
+  "observations": [],
+  "unknowns": [
+    "Only the two approved Rounds are reviewed; this is not complete Map Game Ground Truth.",
+    "Round scores, sides, and winners remain unreviewed.",
+    "Killfeed, plant, and spike-detonation labels are applied separately through append-only corrections."
+  ]
+}
