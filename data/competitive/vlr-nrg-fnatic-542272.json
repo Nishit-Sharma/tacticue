@@ -1,0 +1,151 @@
+{
+  "capture": {
+    "provider": "vlr",
+    "upstream_lineage": "Riot API via VLR",
+    "source_url": "https://www.vlr.gg/542272/nrg-vs-fnatic-valorant-champions-2025-gf/?tab=overview",
+    "retrieved_at": "2026-08-28T00:41:32Z",
+    "schema_version": "recorded-v1"
+  },
+  "match": {
+    "id": "542272",
+    "series_key": "valorant-champions-2025-nrg-fnatic-final",
+    "best_of": 5,
+    "event": {
+      "name": "Valorant Champions 2025",
+      "patch": {
+        "id": "champions-2025-patch-11.05",
+        "name": "VALORANT 11.05",
+        "start": "2025-09-12T00:00:00Z",
+        "end": "2025-10-06T00:00:00Z"
+      },
+      "phase": {
+        "id": "valorant-champions-2025",
+        "name": "Valorant Champions 2025",
+        "start": "2025-09-12T00:00:00Z",
+        "end": "2025-10-06T00:00:00Z"
+      }
+    },
+    "teams": [
+      {
+        "id": "nrg",
+        "team_key": "nrg",
+        "name": "NRG",
+        "players": [
+          {"handle": "brawk"},
+          {"handle": "mada"},
+          {"handle": "s0m"},
+          {"handle": "Ethan"},
+          {"handle": "skuba"}
+        ]
+      },
+      {
+        "id": "2593",
+        "team_key": "fnatic",
+        "name": "FNATIC",
+        "aliases": ["FNC"],
+        "players": [
+          {"handle": "Boaster"},
+          {"handle": "crashies"},
+          {"handle": "kaajak"},
+          {"handle": "Alfajer"},
+          {"handle": "Chronicle"}
+        ]
+      }
+    ],
+    "maps": [
+      {
+        "id": "233478",
+        "ordinal": 1,
+        "map": "Corrode",
+        "picked_by": "nrg",
+        "duration": "40:34",
+        "score": {"nrg": 13, "fnatic": 3},
+        "compositions": {
+          "nrg": {"brawk": "Sova", "mada": "Waylay", "Ethan": "Kayo", "s0m": "Omen", "skuba": "Viper"},
+          "fnatic": {"kaajak": "Yoru", "crashies": "Fade", "Chronicle": "Viper", "Boaster": "Astra", "Alfajer": "Vyse"}
+        },
+        "vod": {
+          "provider": "VALORANT Champions Tour",
+          "url": "https://youtu.be/WPm6FMkZ3Qo?t=132",
+          "gameplay_offset_ms": 132000
+        }
+      },
+      {
+        "id": "233479",
+        "ordinal": 2,
+        "map": "Lotus",
+        "picked_by": "fnatic",
+        "duration": "44:48",
+        "score": {"nrg": 13, "fnatic": 6},
+        "compositions": {
+          "nrg": {"mada": "Raze", "skuba": "Viper", "brawk": "Vyse", "Ethan": "Fade", "s0m": "Omen"},
+          "fnatic": {"kaajak": "Raze", "Chronicle": "Viper", "Alfajer": "Killjoy", "Boaster": "Omen", "crashies": "Fade"}
+        },
+        "vod": {
+          "provider": "VALORANT Champions Tour",
+          "url": "https://youtu.be/mprs8anB6mQ?t=128",
+          "gameplay_offset_ms": 128000
+        }
+      },
+      {
+        "id": "233480",
+        "ordinal": 3,
+        "map": "Abyss",
+        "picked_by": "nrg",
+        "duration": "1:03:33",
+        "score": {"nrg": 13, "fnatic": 15},
+        "compositions": {
+          "nrg": {"skuba": "Vyse", "brawk": "Sova", "Ethan": "Omen", "mada": "Yoru", "s0m": "Harbor"},
+          "fnatic": {"crashies": "Sova", "kaajak": "Waylay", "Chronicle": "Breach", "Alfajer": "Cypher", "Boaster": "Astra"}
+        },
+        "vod": {
+          "provider": "VALORANT Champions Tour",
+          "url": "https://youtu.be/vuSp2mbOaGQ?t=136",
+          "gameplay_offset_ms": 136000
+        }
+      },
+      {
+        "id": "233481",
+        "ordinal": 4,
+        "map": "Ascent",
+        "picked_by": "fnatic",
+        "duration": "52:47",
+        "score": {"nrg": 8, "fnatic": 13},
+        "compositions": {
+          "nrg": {"brawk": "Sova", "s0m": "Omen", "Ethan": "Kayo", "skuba": "Vyse", "mada": "Jett"},
+          "fnatic": {"Alfajer": "Sage", "kaajak": "Yoru", "crashies": "Sova", "Chronicle": "Vyse", "Boaster": "Omen"}
+        },
+        "vod": {
+          "provider": "VALORANT Champions Tour",
+          "url": "https://youtu.be/NvegnTMDSkQ?t=128",
+          "gameplay_offset_ms": 128000
+        }
+      },
+      {
+        "id": "233482",
+        "ordinal": 5,
+        "map": "Sunset",
+        "duration": "42:18",
+        "score": {"nrg": 13, "fnatic": 5},
+        "compositions": {
+          "nrg": {"Ethan": "Breach", "skuba": "Cypher", "brawk": "Sova", "s0m": "Omen", "mada": "Neon"},
+          "fnatic": {"kaajak": "Yoru", "Alfajer": "Neon", "Chronicle": "Cypher", "crashies": "Fade", "Boaster": "Omen"}
+        },
+        "vod": {
+          "provider": "VALORANT Champions Tour",
+          "url": "https://youtu.be/ax9WdIO7wtg?si=AX4j8Za8wG2rvrTE&t=135",
+          "gameplay_offset_ms": 135000
+        }
+      }
+    ],
+    "vetoes": [
+      {"order": 1, "team": "nrg", "action": "ban", "map": "Haven"},
+      {"order": 2, "team": "nrg", "action": "ban", "map": "Bind"},
+      {"order": 3, "team": "nrg", "action": "pick", "map": "Corrode"},
+      {"order": 4, "team": "fnatic", "action": "pick", "map": "Lotus"},
+      {"order": 5, "team": "nrg", "action": "pick", "map": "Abyss"},
+      {"order": 6, "team": "fnatic", "action": "pick", "map": "Ascent"},
+      {"order": 7, "team": "automatic", "action": "pick", "map": "Sunset"}
+    ]
+  }
+}

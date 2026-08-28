@@ -65,6 +65,9 @@ class SourceBinding:
     provider_game_id: str
     source_url: str
     hud_player_order: Tuple[str, ...] | None = None
+    start_ms: int | None = None
+    end_ms: int | None = None
+    segment_review_status: str | None = None
 
     def __post_init__(self) -> None:
         if not all(
@@ -84,6 +87,24 @@ class SourceBinding:
             or self.map_ordinal < 1
         ):
             raise ValueError("source binding map ordinal must be positive")
+        if (self.start_ms is None) != (self.end_ms is None) or (
+            self.start_ms is not None
+            and (
+                isinstance(self.start_ms, bool)
+                or isinstance(self.end_ms, bool)
+                or not isinstance(self.start_ms, int)
+                or not isinstance(self.end_ms, int)
+                or self.start_ms < 0
+                or self.end_ms <= self.start_ms
+            )
+        ):
+            raise ValueError("source segment binding must have an ordered millisecond range")
+        if (
+            self.start_ms is not None
+            and self.segment_review_status
+            not in {"unreviewed_candidate", "human_reviewed"}
+        ) or (self.start_ms is None and self.segment_review_status is not None):
+            raise ValueError("source segment binding must declare its review status")
         if self.hud_player_order is not None and (
             not isinstance(self.hud_player_order, tuple)
             or len(self.hud_player_order) != 10
@@ -98,11 +119,25 @@ class SourceBinding:
     @property
     def evidence(self) -> Tuple[str, ...]:
         return (
-            "recorded_source_binding",
+            (
+                "recorded_source_segment"
+                if self.start_ms is not None
+                else "recorded_source_binding"
+            ),
             f"provider:{self.provider}",
             f"provider_match_id:{self.provider_match_id}",
             f"provider_game_id:{self.provider_game_id}",
             f"source_url:{self.source_url}",
+            *(
+                (f"source_range_ms:{self.start_ms}:{self.end_ms}",)
+                if self.start_ms is not None
+                else ()
+            ),
+            *(
+                (f"segment_review_status:{self.segment_review_status}",)
+                if self.segment_review_status is not None
+                else ()
+            ),
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -116,6 +151,10 @@ class SourceBinding:
         }
         if self.hud_player_order is not None:
             value["hud_player_order"] = list(self.hud_player_order)
+        if self.start_ms is not None:
+            value["start_ms"] = self.start_ms
+            value["end_ms"] = self.end_ms
+            value["segment_review_status"] = self.segment_review_status
         return value
 
 
@@ -126,6 +165,16 @@ class MetadataCatalog:
     aliases: Mapping[str, Tuple[str, ...]]
     series: Tuple[SeriesMetadata, ...]
     source_binding: SourceBinding | None = None
+    source_segments: Tuple[SourceBinding, ...] = ()
+
+    def __post_init__(self) -> None:
+        if self.source_binding is not None and self.source_binding.start_ms is not None:
+            raise ContractError("single-map source binding cannot contain a source range")
+        previous_end = -1
+        for binding in self.source_segments:
+            if binding.start_ms is None or binding.start_ms < previous_end:
+                raise ContractError("source segment bindings must be ranged and non-overlapping")
+            previous_end = binding.end_ms or previous_end
 
     @classmethod
     def from_competitive_context(cls, context: CompetitiveContext) -> "MetadataCatalog":
@@ -195,6 +244,7 @@ class MetadataCatalog:
             "source_binding": (
                 self.source_binding.to_dict() if self.source_binding is not None else None
             ),
+            "source_segments": [row.to_dict() for row in self.source_segments],
         }
 
 
@@ -329,6 +379,16 @@ def build_broadcast_index(
     target_key = metadata.resolve_team(target_team)
     if target_key is None:
         raise ContractError("Target Team must resolve uniquely against competitive metadata")
+    if metadata.source_segments:
+        return _build_source_segment_index(
+            samples,
+            source_key=source_key,
+            end_ms=end_ms,
+            metadata=metadata,
+            target_key=target_key,
+            on_ready=on_ready,
+            on_progress=on_progress,
+        )
     consumed: deque[IndexSample] = deque()
     sample_count = 0
 
@@ -415,6 +475,80 @@ def build_broadcast_index(
     )
 
 
+def _build_source_segment_index(
+    samples: Iterable[IndexSample],
+    *,
+    source_key: str,
+    end_ms: int,
+    metadata: MetadataCatalog,
+    target_key: str,
+    on_ready: ReadyCallback | None,
+    on_progress: ProgressCallback | None,
+) -> BroadcastIndex:
+    bindings = deque(metadata.source_segments)
+    if bindings[-1].end_ms is None or bindings[-1].end_ms > end_ms:
+        raise ContractError("source segment binding exceeds the source duration")
+    sample_count = 0
+    intervals: list[BroadcastInterval] = []
+    map_games: list[MapGameCandidate] = []
+    selected_count = 0
+
+    def broadcasts():
+        nonlocal sample_count
+        for row in samples:
+            sample_count += 1
+            yield row.broadcast
+
+    for interval in iter_broadcast_intervals(broadcasts(), end_ms=end_ms):
+        intervals.append(interval)
+        while bindings and bindings[0].end_ms <= interval.end_ms:
+            binding = bindings.popleft()
+            series = next(row for row in metadata.series if row.key == binding.series_key)
+            has_live_evidence = any(
+                row.state == BroadcastState.LIVE_OBSERVER_FEED
+                and row.start_ms < binding.end_ms
+                and row.end_ms > binding.start_ms
+                for row in intervals
+            )
+            selected = target_key in series.teams and has_live_evidence
+            candidate = MapGameCandidate(
+                start_ms=binding.start_ms,
+                end_ms=binding.end_ms,
+                series_key=series.key,
+                ordinal=binding.map_ordinal,
+                official_map=series.maps[binding.map_ordinal - 1],
+                team_keys=tuple(sorted(series.teams)),
+                observed_team_names=(),
+                confidence=1.0 if has_live_evidence else 0.0,
+                terminal_map_end=False,
+                selected_for_deep_analysis=selected,
+                deep_queue_key=(
+                    f"deep:{source_key}:{binding.start_ms}:{binding.end_ms}:"
+                    f"{series.key}:{binding.map_ordinal}"
+                    if selected
+                    else None
+                ),
+                ambiguities=(
+                    () if has_live_evidence else ("source_segment_live_evidence_unavailable",)
+                ),
+                identity_evidence=binding.evidence,
+            )
+            map_games.append(candidate)
+            if selected and on_ready is not None:
+                on_ready(candidate)
+            selected_count += selected
+        if on_progress is not None:
+            on_progress(interval.end_ms, end_ms, len(map_games), selected_count)
+
+    return BroadcastIndex(
+        source_key=source_key,
+        target_team=target_key,
+        sample_count=sample_count,
+        intervals=tuple(intervals),
+        map_games=tuple(map_games),
+    )
+
+
 def _resolve_candidate(
     *,
     source_key: str,
@@ -476,13 +610,13 @@ def _resolve_candidate(
             if teams and set(teams) != set(bound_teams):
                 ambiguities.append("source_binding_team_conflict")
                 binding_conflict = True
-            elif not teams:
+            else:
                 teams = bound_teams
                 team_confidence = 1.0
             if official_map is not None and _identity(official_map) != _identity(bound_map):
                 ambiguities.append("source_binding_map_conflict")
                 binding_conflict = True
-            elif official_map is None:
+            else:
                 official_map = bound_map
                 map_confidence = 1.0
             identity_evidence = binding.evidence

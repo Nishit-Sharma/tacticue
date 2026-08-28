@@ -60,8 +60,52 @@ class RecordedContext:
             for row in self.windows
         ]
 
-    def source_binding(self, source_sha256: str) -> SourceBinding | None:
-        return self._source_bindings.get(source_sha256)
+    def source_binding(
+        self,
+        source_sha256: str,
+        series_key: str | None = None,
+        map_ordinal: int | None = None,
+    ) -> SourceBinding | None:
+        stored = self._source_bindings.get(source_sha256, ())
+        rows = (stored,) if isinstance(stored, SourceBinding) else stored
+        if series_key is not None and map_ordinal is not None:
+            rows = tuple(
+                row
+                for row in rows
+                if row.series_key == series_key and row.map_ordinal == map_ordinal
+            )
+        return rows[0] if len(rows) == 1 else None
+
+    def source_segments(self, source_sha256: str) -> tuple[SourceBinding, ...]:
+        stored = self._source_bindings.get(source_sha256, ())
+        rows = (stored,) if isinstance(stored, SourceBinding) else stored
+        return tuple(
+            row
+            for row in rows
+            if row.start_ms is not None
+        )
+
+    def source_window(self, source_sha256: str) -> MetaWindow | None:
+        stored = self._source_bindings.get(source_sha256, ())
+        rows = (stored,) if isinstance(stored, SourceBinding) else stored
+        series_keys = {row.series_key for row in rows}
+        if len(series_keys) != 1:
+            return None
+        series_key = next(iter(series_keys))
+        values = {
+            fact.field: str(fact.value)
+            for fact in self.context.facts
+            if fact.entity_type == "series"
+            and fact.entity_key == series_key
+            and fact.field in {"patch_window_id", "competition_phase_id"}
+        }
+        matches = [
+            row
+            for row in self.windows
+            if row.patch_window_id == values.get("patch_window_id")
+            and row.competition_phase_id == values.get("competition_phase_id")
+        ]
+        return matches[0] if len(matches) == 1 else None
 
     def map_game_context(
         self, series_key: str | None, map_ordinal: int | None
@@ -133,9 +177,9 @@ def default_recorded_context(root: Path) -> RecordedContext:
 
 def _source_bindings(
     paths: Iterable[Path | str], metadata: MetadataCatalog
-) -> dict[str, SourceBinding]:
+) -> dict[str, tuple[SourceBinding, ...]]:
     known_series = {row.key: row for row in metadata.series}
-    bindings: dict[str, SourceBinding] = {}
+    bindings: dict[str, list[SourceBinding]] = {}
     for path in paths:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
         if payload.get("schema_version") != "1.0":
@@ -161,15 +205,28 @@ def _source_bindings(
                     if isinstance(row.get("hud_player_order"), list)
                     else None
                 ),
+                start_ms=row.get("start_ms"),
+                end_ms=row.get("end_ms"),
+                segment_review_status=row.get("segment_review_status"),
             )
             series = known_series.get(binding.series_key)
             if series is None or binding.map_ordinal > len(series.maps):
                 raise ValueError("recorded source binding references an unknown Map Game")
-            previous = bindings.get(source_sha256)
-            if previous is not None and previous != binding:
-                raise ValueError("one source SHA-256 cannot bind to competing Map Games")
-            bindings[source_sha256] = binding
-    return bindings
+            rows_for_source = bindings.setdefault(source_sha256, [])
+            if binding not in rows_for_source:
+                rows_for_source.append(binding)
+    resolved = {}
+    for source_sha256, rows in bindings.items():
+        rows.sort(key=lambda row: row.start_ms if row.start_ms is not None else -1)
+        if len(rows) > 1 and any(row.start_ms is None for row in rows):
+            raise ValueError("one source SHA-256 cannot bind to competing Map Games")
+        if any(
+            current.start_ms < previous.end_ms
+            for previous, current in zip(rows, rows[1:])
+        ):
+            raise ValueError("source segment bindings must not overlap")
+        resolved[source_sha256] = tuple(rows)
+    return resolved
 
 
 def _meta_windows(context: CompetitiveContext) -> tuple[MetaWindow, ...]:

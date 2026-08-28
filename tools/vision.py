@@ -685,17 +685,21 @@ def run_real_vod(
             if not windows:
                 raise ValueError("no exact recorded Meta Window is available")
             if meta_window_id is None:
-                team_windows = [
-                    row
-                    for row in windows
-                    if any(
-                        str(revision[0]).casefold() == target_team.casefold()
-                        for revision in row["roster_revisions"]
-                    )
-                ]
-                if len(team_windows) != 1:
-                    raise ValueError("select one exact recorded Meta Window")
-                meta_window_id = str(team_windows[0]["id"])
+                source_window = service.recorded_context.source_window(source_digest)
+                if source_window is not None:
+                    meta_window_id = source_window.id
+                else:
+                    team_windows = [
+                        row
+                        for row in windows
+                        if any(
+                            str(revision[0]).casefold() == target_team.casefold()
+                            for revision in row["roster_revisions"]
+                        )
+                    ]
+                    if len(team_windows) != 1:
+                        raise ValueError("select one exact recorded Meta Window")
+                    meta_window_id = str(team_windows[0]["id"])
             submitted = service.submit_batch(
                 sources=[str(source)],
                 target_team=target_team,
@@ -773,22 +777,7 @@ def run_real_vod(
                 for row in samples
                 if row.payload_json.get("type") == "vision_coverage"
             )
-            vision_stage = next(
-                (
-                    row
-                    for row in reversed(stages)
-                    if row.stage_key == "vision_detections"
-                    and row.status == "completed"
-                    and not row.stale
-                ),
-                None,
-            )
-            stage_coverage = (
-                vision_stage.input_json.get("coverage", ()) if vision_stage else ()
-            )
-            coverage = tuple(
-                dict(row) for row in stage_coverage if isinstance(row, Mapping)
-            ) or persisted_coverage
+            coverage = _stage_coverage_for_games(stages, game_ids) or persisted_coverage
             review_items = [
                 item
                 for game_id in game_ids
@@ -898,6 +887,19 @@ def run_real_vod(
             return report
         finally:
             store.close()
+
+
+def _stage_coverage_for_games(stages, game_ids) -> tuple[dict[str, object], ...]:
+    return tuple(
+        dict(coverage)
+        for stage in stages
+        if stage.map_game_id in game_ids
+        and stage.stage_key == "vision_detections"
+        and stage.status == "completed"
+        and not stage.stale
+        for coverage in stage.input_json.get("coverage", ())
+        if isinstance(coverage, Mapping)
+    )
 
 
 def _reviewed_kill_evaluation(

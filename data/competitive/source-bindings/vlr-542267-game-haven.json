@@ -21,6 +21,27 @@
         "mada"
       ],
       "source_url": "https://www.vlr.gg/542267/nrg-vs-giantx-valorant-champions-2025-ubqf/?tab=overview"
+    },
+    {
+      "source_sha256": "50c3a6d56f7d93cd5055a7fca13c78a1877808597658bc1d3122880aa20e4ede",
+      "series_key": "valorant-champions-2025-nrg-giantx",
+      "map_ordinal": 1,
+      "provider": "vlr",
+      "provider_match_id": "542267",
+      "provider_game_id": "haven",
+      "hud_player_order": [
+        "grubinho",
+        "ara",
+        "Cloud",
+        "Flickless",
+        "westside",
+        "skuba",
+        "brawk",
+        "Ethan",
+        "s0m",
+        "mada"
+      ],
+      "source_url": "https://www.vlr.gg/542267/nrg-vs-giantx-valorant-champions-2025-ubqf/?tab=overview"
     }
   ]
 }

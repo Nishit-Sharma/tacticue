@@ -69,7 +69,7 @@ template/OCR/transition evidence; runtime availability alone is not a result.
 isolated temporary store and emits the `real-vod-report.schema.json` contract.
 It applies a correction only when an explicit SHA-256 validates a human-reviewed,
 source- and companion-bound decision selecting one actual persisted vision item.
-The checked-in five-minute companion contains 19 user-certified killfeed events
+The checked-in five-minute companion contains 21 user-certified killfeed events
 from its three reviewed Rounds,
 and its source-bound decision accepts one actual detection to exercise selective
 recomputation. The report measures this incomplete source scope without treating
@@ -78,8 +78,8 @@ held-out evidence remain explicit `gated` results. Each
 specialized lane model requires two reviewed test layouts and resolutions plus
 every agent and ability declared by that lane's model card. `full_core_vision`
 remains an aggregate release flag and cannot be promoted by one model card.
-`fnatic-koi-kill-timing-review-candidate.json` records a 33 ms native-frame
-timestamp audit without changing Ground Truth. `minimap-runtime-review.json`
+`fnatic-koi-kill-timing-review-candidate.json` records the accepted 33 ms
+native-frame timing audit for those 21 kills. `minimap-runtime-review.json`
 records the supplied YOLO checkpoint, raw 54-class ML Program, CPU/Core ML
 parity, and M5 timings; missing reviewed minimap labels and training lineage keep
 that candidate out of production.

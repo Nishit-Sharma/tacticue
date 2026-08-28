@@ -161,8 +161,10 @@ class LocalWorkflowService:
         window = " ".join(meta_window_id.split())
         if not team or not window:
             raise ValueError("Target Team and Meta Window are required")
-        if len(team) > 128 or len(window) > 128:
-            raise ValueError("Target Team and Meta Window must be 128 characters or fewer")
+        if len(team) > 128:
+            raise ValueError("Target Team must be 128 characters or fewer")
+        if len(window) > 256:
+            raise ValueError("Meta Window must be 256 characters or fewer")
         self.recorded_context.resolve_window(window)
 
         batch_id = str(uuid.uuid4())
@@ -1715,6 +1717,7 @@ class LocalWorkflowService:
             aliases=aliases,
             series=tuple(series.values()),
             source_binding=self.recorded_context.source_binding(source_sha256),
+            source_segments=self.recorded_context.source_segments(source_sha256),
         )
 
     def _round_contexts(

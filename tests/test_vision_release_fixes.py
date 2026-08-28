@@ -26,6 +26,7 @@ from wayfinder.extraction.contract import CoverageState, Frame
 from wayfinder.domain import MapGame
 from sqlalchemy import select
 from wayfinder.store import WayfinderStore
+from wayfinder.recorded_context import default_recorded_context
 
 
 class ProductionVisionConstructionTests(unittest.TestCase):
@@ -385,6 +386,11 @@ class RealVODReviewDecisionTests(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
+            meta_window_id = next(
+                row["id"]
+                for row in default_recorded_context(Path(__file__).resolve().parents[1]).choices()
+                if row["competition_phase_id"] == "vct-emea-2025-stage2-groups"
+            )
 
             def reviewed_scenario(service, game_ids):
                 with service.store.session() as session:
@@ -440,6 +446,7 @@ class RealVODReviewDecisionTests(unittest.TestCase):
             report = run_real_vod(
                 source,
                 target_team="Fnatic",
+                meta_window_id=meta_window_id,
                 reviewed_companion=companion,
                 review_decision=decision,
                 review_decision_sha256=sha256(decision.read_bytes()).hexdigest(),
@@ -461,6 +468,7 @@ class RealVODReviewDecisionTests(unittest.TestCase):
                 run_real_vod(
                     source,
                     target_team="Fnatic",
+                    meta_window_id=meta_window_id,
                     reviewed_companion=companion,
                     review_decision=decision,
                     review_decision_sha256=sha256(decision.read_bytes()).hexdigest(),

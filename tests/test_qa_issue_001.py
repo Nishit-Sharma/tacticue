@@ -3,13 +3,39 @@ from pathlib import Path
 
 from wayfinder.extraction.automatic_broadcast import AutomaticCandidateStream
 from wayfinder.extraction.decode import DecodePlan
-from wayfinder.indexer import MetadataCatalog
+from wayfinder.indexer import MetadataCatalog, SeriesMetadata, SourceBinding
 
 
 # Regression: ISSUE-001 — automatic sampling planned one frame past the real VOD tail
 # Found by /qa on 2026-08-23
 # Report: .gstack/qa-reports/qa-report-wayfinder-local-2026-08-23.md
 class AutomaticBroadcastTailRegressionTests(unittest.TestCase):
+    def test_exact_source_segments_skip_non_map_broadcast_ranges(self):
+        stream = AutomaticCandidateStream(
+            Path("fixture.mp4"),
+            source_sha256="a" * 64,
+            duration_ms=60_000,
+            metadata=MetadataCatalog(
+                aliases={"fnatic": ("fnatic",), "nrg": ("nrg",)},
+                series=(SeriesMetadata("final", ("fnatic", "nrg"), ("Ascent",)),),
+                source_segments=(
+                    SourceBinding(
+                        "final",
+                        1,
+                        "vlr",
+                        "match-1",
+                        "game-1",
+                        "https://vlr.gg/1",
+                        start_ms=10_000,
+                        end_ms=20_000,
+                        segment_review_status="unreviewed_candidate",
+                    ),
+                ),
+            ),
+        )
+
+        self.assertEqual(stream.timestamps, tuple(range(10_000, 20_000, 1_000)))
+
     def test_sampling_stays_inside_the_last_complete_interval(self):
         stream = AutomaticCandidateStream(
             Path("fixture.mp4"),

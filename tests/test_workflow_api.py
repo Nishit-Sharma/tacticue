@@ -270,6 +270,24 @@ class WorkflowApiTests(unittest.TestCase):
                     {choice["competition_phase_id"] for choice in choices},
                     {"vct-emea-2025-stage2-groups", "valorant-champions-2025"},
                 )
+                champions = next(
+                    choice["id"]
+                    for choice in choices
+                    if choice["competition_phase_id"] == "valorant-champions-2025"
+                )
+                self.assertGreater(len(champions), 128)
+                submitted = service.submit_batch(
+                    sources=[str(vod)],
+                    target_team="NRG",
+                    meta_window_id=champions,
+                )
+                self.assertEqual(submitted["meta_window_id"], champions)
+                with self.assertRaisesRegex(ValueError, "256 characters"):
+                    service.submit_batch(
+                        sources=[str(vod)],
+                        target_team="NRG",
+                        meta_window_id="x" * 257,
+                    )
                 with self.assertRaisesRegex(ValueError, "exact recorded"):
                     service.submit_batch(
                         sources=[str(vod)],

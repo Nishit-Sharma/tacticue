@@ -509,7 +509,9 @@ def extract_candidate(
     root = Path(__file__).resolve().parents[2]
     provenance_value = provenance(root, source_sha256, adapters)
     window = recorded_context.resolve_window(meta_window_id)
-    source_binding = recorded_context.source_binding(source_sha256)
+    source_binding = recorded_context.source_binding(
+        source_sha256, candidate.series_key, candidate.ordinal
+    )
     roster_rows, default_bindings = roster(
         recorded_context.map_game_context(candidate.series_key, candidate.ordinal),
         recorded_context.metadata.resolve_team(target_team),

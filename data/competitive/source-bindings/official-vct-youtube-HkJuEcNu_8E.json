@@ -1,0 +1,65 @@
+{
+  "schema_version": "1.0",
+  "bindings": [
+    {
+      "source_sha256": "f896079bbe1debb14574fc0f35d1a1d0c80eead07f7d51aeb0470903e08cee3d",
+      "series_key": "valorant-champions-2025-nrg-fnatic-final",
+      "map_ordinal": 1,
+      "provider": "official-vct-youtube",
+      "provider_match_id": "HkJuEcNu_8E",
+      "provider_game_id": "map-1",
+      "source_url": "https://www.youtube.com/watch?v=HkJuEcNu_8E",
+      "start_ms": 5040000,
+      "end_ms": 7440000,
+      "segment_review_status": "unreviewed_candidate"
+    },
+    {
+      "source_sha256": "f896079bbe1debb14574fc0f35d1a1d0c80eead07f7d51aeb0470903e08cee3d",
+      "series_key": "valorant-champions-2025-nrg-fnatic-final",
+      "map_ordinal": 2,
+      "provider": "official-vct-youtube",
+      "provider_match_id": "HkJuEcNu_8E",
+      "provider_game_id": "map-2",
+      "source_url": "https://www.youtube.com/watch?v=HkJuEcNu_8E",
+      "start_ms": 7950000,
+      "end_ms": 10590000,
+      "segment_review_status": "unreviewed_candidate"
+    },
+    {
+      "source_sha256": "f896079bbe1debb14574fc0f35d1a1d0c80eead07f7d51aeb0470903e08cee3d",
+      "series_key": "valorant-champions-2025-nrg-fnatic-final",
+      "map_ordinal": 3,
+      "provider": "official-vct-youtube",
+      "provider_match_id": "HkJuEcNu_8E",
+      "provider_game_id": "map-3",
+      "source_url": "https://www.youtube.com/watch?v=HkJuEcNu_8E",
+      "start_ms": 10800000,
+      "end_ms": 13950000,
+      "segment_review_status": "unreviewed_candidate"
+    },
+    {
+      "source_sha256": "f896079bbe1debb14574fc0f35d1a1d0c80eead07f7d51aeb0470903e08cee3d",
+      "series_key": "valorant-champions-2025-nrg-fnatic-final",
+      "map_ordinal": 4,
+      "provider": "official-vct-youtube",
+      "provider_match_id": "HkJuEcNu_8E",
+      "provider_game_id": "map-4",
+      "source_url": "https://www.youtube.com/watch?v=HkJuEcNu_8E",
+      "start_ms": 14490000,
+      "end_ms": 18450000,
+      "segment_review_status": "unreviewed_candidate"
+    },
+    {
+      "source_sha256": "f896079bbe1debb14574fc0f35d1a1d0c80eead07f7d51aeb0470903e08cee3d",
+      "series_key": "valorant-champions-2025-nrg-fnatic-final",
+      "map_ordinal": 5,
+      "provider": "official-vct-youtube",
+      "provider_match_id": "HkJuEcNu_8E",
+      "provider_game_id": "map-5",
+      "source_url": "https://www.youtube.com/watch?v=HkJuEcNu_8E",
+      "start_ms": 18840000,
+      "end_ms": 25860000,
+      "segment_review_status": "unreviewed_candidate"
+    }
+  ]
+}

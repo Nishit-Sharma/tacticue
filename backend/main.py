@@ -99,7 +99,7 @@ class AnalysisOut(BaseModel):
 class BatchSubmit(BaseModel):
     sources: list[str] = Field(min_length=1, max_length=100)
     target_team: str = Field(min_length=1, max_length=128)
-    meta_window_id: str = Field(min_length=1, max_length=128)
+    meta_window_id: str = Field(min_length=1, max_length=256)
 
 
 class CorrectionSubmit(BaseModel):

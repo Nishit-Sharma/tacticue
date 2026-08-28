@@ -28,6 +28,8 @@ _CONTEXT_OCR = "--psm 6 --oem 3"
 _TEXT_EDGE_DENSITY = (0.002, 0.16)
 _TEXT_FOREGROUND_DENSITY = (0.002, 0.35)
 _TEXT_CONTRAST_MIN = 0.035
+# ponytail: 128 sparse samples per exact map; raise if reviewed live-feed recall regresses.
+_SOURCE_SEGMENT_MAX_SAMPLES = 128
 
 OCRFunction = Callable[[np.ndarray, str], str]
 
@@ -55,12 +57,31 @@ class AutomaticCandidateStream:
     ):
         if duration_ms < 1:
             raise ValueError("video duration must be positive")
-        step_ms = max(1_000, math.ceil(duration_ms / max_samples))
         self.source = source
         self.source_sha256 = source_sha256
-        self.timestamps = tuple(
-            DecodeInterval(0, max(0, duration_ms - step_ms), step_ms).timestamps()
-        )
+        if metadata.source_segments:
+            per_segment = min(
+                _SOURCE_SEGMENT_MAX_SAMPLES,
+                max(2, max_samples // len(metadata.source_segments)),
+            )
+            timestamps = []
+            for segment in metadata.source_segments:
+                step_ms = max(
+                    1_000, math.ceil((segment.end_ms - segment.start_ms) / per_segment)
+                )
+                timestamps.extend(
+                    DecodeInterval(
+                        segment.start_ms,
+                        max(segment.start_ms, segment.end_ms - step_ms),
+                        step_ms,
+                    ).timestamps()
+                )
+            self.timestamps = tuple(timestamps)
+        else:
+            step_ms = max(1_000, math.ceil(duration_ms / max_samples))
+            self.timestamps = tuple(
+                DecodeInterval(0, max(0, duration_ms - step_ms), step_ms).timestamps()
+            )
         self.chunk_size = min(chunk_size, max(8, len(self.timestamps) // 4))
         self.detector = BroadcastCandidateDetector(metadata, ocr=ocr)
         self.summary: dict[str, object] = {

@@ -27,6 +27,8 @@ from wayfinder.rounds import RoundSignal, RoundSignalKind
 ROOT = Path(__file__).parents[1]
 SOURCE_SHA256 = "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64"
 NRG_SOURCE_SHA256 = "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc"
+NRG_FULL_MAP_SHA256 = "50c3a6d56f7d93cd5055a7fca13c78a1877808597658bc1d3122880aa20e4ede"
+NRG_FNC_BROADCAST_SHA256 = "f896079bbe1debb14574fc0f35d1a1d0c80eead07f7d51aeb0470903e08cee3d"
 
 
 # Regression: ISSUE-005 — structural HUD fallback mislabeled KOI as GiantX
@@ -164,6 +166,10 @@ class CompetitiveIdentityBindingRegressionTests(unittest.TestCase):
         )
         self.assertEqual(context.metadata.resolve_team("FNC"), "fnatic")
         self.assertEqual(context.metadata.resolve_team("MKOI"), "koi")
+        self.assertEqual(
+            context.source_window(SOURCE_SHA256).competition_phase_id,
+            "vct-emea-2025-stage2-groups",
+        )
         game = context.map_game_context(binding.series_key, binding.map_ordinal)
         self.assertEqual(game["official_map"], "Ascent")
         self.assertEqual(game["scores"], {"fnatic": 13, "koi": 7})
@@ -206,6 +212,7 @@ class CompetitiveIdentityBindingRegressionTests(unittest.TestCase):
         )
 
         nrg_binding = context.source_binding(NRG_SOURCE_SHA256)
+        self.assertEqual(nrg_binding, context.source_binding(NRG_FULL_MAP_SHA256))
         self.assertEqual(
             nrg_binding.hud_player_order,
             (
@@ -220,6 +227,31 @@ class CompetitiveIdentityBindingRegressionTests(unittest.TestCase):
                 "s0m",
                 "mada",
             ),
+        )
+        broadcast_segments = context.source_segments(NRG_FNC_BROADCAST_SHA256)
+        self.assertEqual(
+            [(row.map_ordinal, row.start_ms, row.end_ms) for row in broadcast_segments],
+            [
+                (1, 5_040_000, 7_440_000),
+                (2, 7_950_000, 10_590_000),
+                (3, 10_800_000, 13_950_000),
+                (4, 14_490_000, 18_450_000),
+                (5, 18_840_000, 25_860_000),
+            ],
+        )
+        self.assertTrue(
+            all(
+                row.segment_review_status == "unreviewed_candidate"
+                for row in broadcast_segments
+            )
+        )
+        self.assertEqual(
+            context.source_binding(
+                NRG_FNC_BROADCAST_SHA256,
+                "valorant-champions-2025-nrg-fnatic-final",
+                5,
+            ),
+            broadcast_segments[-1],
         )
 
     def test_extract_candidate_uses_exact_source_hud_order_and_rejects_mismatch(self):

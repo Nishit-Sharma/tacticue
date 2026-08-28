@@ -15,6 +15,7 @@ from tools.vision import (
     _apply_reviewed_labels,
     _load_reviewed_labels,
     _reviewed_kill_evaluation,
+    _stage_coverage_for_games,
     acquire_assets,
     promotion_corpus_coverage,
     promotion_eligibility,
@@ -38,6 +39,32 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class ReleaseToolTests(unittest.TestCase):
+    def test_real_vod_coverage_aggregates_every_map_game(self):
+        stages = [
+            SimpleNamespace(
+                map_game_id=game_id,
+                stage_key="vision_detections",
+                status="completed",
+                stale=False,
+                input_json={"coverage": ({"map_game_id": game_id},)},
+            )
+            for game_id in (1, 2)
+        ]
+        stages.append(
+            SimpleNamespace(
+                map_game_id=3,
+                stage_key="vision_detections",
+                status="completed",
+                stale=False,
+                input_json={"coverage": ({"map_game_id": 3},)},
+            )
+        )
+
+        self.assertEqual(
+            _stage_coverage_for_games(stages, [1, 2]),
+            ({"map_game_id": 1}, {"map_game_id": 2}),
+        )
+
     def test_reviewed_round_labels_are_hash_source_and_semantics_bound(self):
         candidate = ROOT / "data/vision/nrg-giantx-haven-review-candidate.json"
         digest = sha256(candidate.read_bytes()).hexdigest()

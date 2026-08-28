@@ -91,6 +91,23 @@ class CompetitiveContextTests(unittest.TestCase):
         self.assertEqual(profiles[("nrg", "Sunset")].avoidance, 1.0)
         self.assertEqual(profiles[("nrg", "Abyss")].opportunities, 1)
 
+    def test_recorded_champions_final_preserves_all_five_map_games(self):
+        context = default_recorded_context(Path(__file__).parents[1])
+
+        games = [
+            context.map_game_context(
+                "valorant-champions-2025-nrg-fnatic-final", ordinal
+            )
+            for ordinal in range(1, 6)
+        ]
+
+        self.assertEqual(
+            [game["official_map"] for game in games],
+            ["Corrode", "Lotus", "Abyss", "Ascent", "Sunset"],
+        )
+        self.assertEqual(games[2]["scores"], {"fnatic": 15, "nrg": 13})
+        self.assertEqual(games[4]["compositions"]["nrg"]["mada"], "Neon")
+
     def test_map_profiles_do_not_cross_meta_windows(self):
         context = default_recorded_context(Path(__file__).parents[1])
         emea = context.choices()[0]["id"]
