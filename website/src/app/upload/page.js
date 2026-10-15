@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import React from "react";
 import { isWorkflowBatch } from "@/lib/schema";
 
@@ -49,17 +50,30 @@ function SourceProgress({ row }) {
   );
 }
 
-export default function UploadPage() {
+function UploadWorkflow() {
+  const router = useRouter();
+  const batchId = useSearchParams().get("batch");
   const [sources, setSources] = React.useState("");
   const [targetTeam, setTargetTeam] = React.useState("");
   const [metaWindow, setMetaWindow] = React.useState("");
   const [metaWindows, setMetaWindows] = React.useState([]);
-  const [batch, setBatch] = React.useState(null);
+  const [batchState, setBatch] = React.useState(null);
+  const batch = batchState?.id === batchId ? batchState : null;
+  const [progressError, setProgressError] = React.useState("");
+  const [retryKey, setRetryKey] = React.useState(0);
   const [submitting, setSubmitting] = React.useState(false);
   const [error, setError] = React.useState("");
   const sourceRef = React.useRef(null);
   const teamRef = React.useRef(null);
   const windowRef = React.useRef(null);
+  const focusSources = React.useRef(false);
+
+  React.useEffect(() => {
+    if (!batchId && focusSources.current) {
+      sourceRef.current?.focus();
+      focusSources.current = false;
+    }
+  }, [batchId]);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -74,26 +88,43 @@ export default function UploadPage() {
   }, []);
 
   React.useEffect(() => {
-    if (!batch?.id || TERMINAL.has(batch.status)) return undefined;
+    if (!batchId) return undefined;
     let cancelled = false;
+    let timer;
+    let controller;
     async function refresh() {
+      let keepPolling = true;
+      controller = new AbortController();
+      const timeout = window.setTimeout(() => controller.abort(), 15000);
       try {
-        const response = await fetch(`/api/workflow/batches/${encodeURIComponent(batch.id)}`, { cache: "no-store" });
+        const response = await fetch(`/api/workflow/batches/${encodeURIComponent(batchId)}`, {
+          cache: "no-store",
+          signal: controller.signal,
+        });
         const payload = await response.json();
+        if (response.status === 404) keepPolling = false;
         if (!response.ok) throw new Error(payload.detail || "Unable to refresh batch progress");
-        if (!isWorkflowBatch(payload)) throw new Error("The local analyzer returned invalid batch progress");
-        if (!cancelled) setBatch(payload);
+        if (!isWorkflowBatch(payload) || payload.id !== batchId) throw new Error("The local analyzer returned invalid batch progress");
+        keepPolling = !TERMINAL.has(payload.status);
+        if (!cancelled) {
+          setBatch(payload);
+          setProgressError("");
+        }
       } catch (caught) {
-        if (!cancelled) setError(caught.message);
+        if (!cancelled) setProgressError(caught.name === "AbortError" ? "The progress request timed out. Retrying the local analyzer." : caught.message);
+      } finally {
+        window.clearTimeout(timeout);
+        if (!cancelled && keepPolling) timer = window.setTimeout(refresh, 1500);
       }
     }
-    const timer = window.setInterval(refresh, 1500);
+    setProgressError("");
     refresh();
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
+      controller?.abort();
     };
-  }, [batch?.id, batch?.status]);
+  }, [batchId, retryKey]);
 
   async function submit(event) {
     event.preventDefault();
@@ -126,6 +157,7 @@ export default function UploadPage() {
       if (!response.ok) throw new Error(payload.detail || "Unable to start the batch");
       if (!isWorkflowBatch(payload)) throw new Error("The local analyzer returned an invalid batch response");
       setBatch(payload);
+      router.push(`/upload?batch=${encodeURIComponent(payload.id)}`, { scroll: false });
     } catch (caught) {
       setError(caught.message);
     } finally {
@@ -136,10 +168,13 @@ export default function UploadPage() {
   function reset() {
     setBatch(null);
     setError("");
-    window.requestAnimationFrame(() => sourceRef.current?.focus());
+    setProgressError("");
+    focusSources.current = true;
+    router.push("/upload", { scroll: false });
   }
 
   const availableGames = Array.isArray(batch?.map_games) ? batch.map_games : [];
+  const batchWindow = metaWindows.find((row) => row.id === batch?.meta_window_id);
   const dossierHref = `/dossier/${encodeURIComponent(batch?.target_team || targetTeam)}?meta_window_id=${encodeURIComponent(batch?.meta_window_id || metaWindow)}`;
 
   return (
@@ -150,10 +185,10 @@ export default function UploadPage() {
           <h1>Build an opponent batch</h1>
           <p>Add a Broadcast VOD containing one or more Map Games. Wayfinder acquires every source locally and exposes each Map Game as soon as it becomes available.</p>
         </div>
-        {batch ? <button type="button" className="secondary-button" onClick={reset}>Start another batch</button> : null}
+        {batchId ? <button type="button" className="secondary-button" onClick={reset}>Start another batch</button> : null}
       </header>
 
-      {!batch ? (
+      {!batchId ? (
         <form className="workflow-grid" onSubmit={submit} noValidate>
           <section className="panel" aria-labelledby="source-heading">
             <div className="panel-header"><h2 id="source-heading">Sources</h2></div>
@@ -223,6 +258,19 @@ export default function UploadPage() {
             </div>
           </aside>
         </form>
+      ) : !batch ? (
+        <section className="panel" aria-labelledby="reopen-heading">
+          <div className="panel-header"><h2 id="reopen-heading">Reopen batch</h2></div>
+          <div className="panel-body stack">
+            {progressError ? (
+              <>
+                <div role="alert" className="alert" data-tone="error">{progressError}</div>
+                <button type="button" className="secondary-button" onClick={() => setRetryKey((value) => value + 1)}>Retry connection</button>
+              </>
+            ) : <p role="status">Loading saved batch progress…</p>}
+            <p className="muted">This link opens a batch saved by your local analyzer. Reopening it does not submit the sources again.</p>
+          </div>
+        </section>
       ) : (
         <div className="workflow-grid">
           <section className="panel" aria-labelledby="progress-heading">
@@ -232,6 +280,7 @@ export default function UploadPage() {
               <span className="mono">{batch.progress}%</span>
             </div>
             <div className="panel-body stack">
+              <p className="muted">Keep this page’s address to reopen the batch. You can reload or leave while the local analyzer continues.</p>
               <div className="progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={batch.progress}>
                 <span style={{ width: `${batch.progress}%` }} />
               </div>
@@ -239,7 +288,13 @@ export default function UploadPage() {
                 {(batch.sources || []).map((row) => <SourceProgress key={row.index} row={row} />)}
               </div>
               {batch.status === "partial" ? <div className="alert" data-tone="warning">Some sources failed. Available Map Games and dossiers remain usable.</div> : null}
-              {batch.error || error ? <div role="alert" className="alert" data-tone="error">{batch.error || error}</div> : null}
+              {batch.error ? <div role="alert" className="alert" data-tone="error">{batch.error}</div> : null}
+              {progressError ? (
+                <div className="stack">
+                  <div role="alert" className="alert" data-tone="warning">Progress connection interrupted. Showing the last received update. {progressError}</div>
+                  <button type="button" className="secondary-button" onClick={() => setRetryKey((value) => value + 1)}>Retry connection</button>
+                </div>
+              ) : null}
               <div role="status" aria-live="polite" className="muted">
                 {batch.status === "processing" ? `Processing ${batch.sources.length} sources. ${availableGames.length} Map Games available.` : `Batch ${batch.status}. ${availableGames.length} Map Games available.`}
               </div>
@@ -255,7 +310,7 @@ export default function UploadPage() {
               </div>
               <div>
                 <div className="section-label">Meta Window</div>
-                <strong>{batch.meta_window_id}</strong>
+                <strong>{batchWindow ? `${batchWindow.patch_window_id} × ${batchWindow.competition_phase_id}` : batch.meta_window_id}</strong>
               </div>
               {availableGames.length ? (
                 <ul className="plain-list">
@@ -269,7 +324,7 @@ export default function UploadPage() {
                   ))}
                 </ul>
               ) : (
-                <div className="empty-state">No Map Games yet. This list updates while the batch runs.</div>
+                <div className="empty-state">{TERMINAL.has(batch.status) ? "No Map Games were indexed. Expand each source to check its status and errors." : "No Map Games yet. This list updates while the batch runs."}</div>
               )}
               <Link href={dossierHref} className="primary-button">Open dossier</Link>
               {availableGames.some((game) => !game.ready) ? <Link href="/review" className="secondary-button">Review ambiguities</Link> : null}
@@ -278,5 +333,13 @@ export default function UploadPage() {
         </div>
       )}
     </main>
+  );
+}
+
+export default function UploadPage() {
+  return (
+    <React.Suspense fallback={<main id="main-content" className="workflow-page"><p role="status">Loading ingest…</p></main>}>
+      <UploadWorkflow />
+    </React.Suspense>
   );
 }

@@ -181,7 +181,7 @@ def workflow_meta_windows():
 @app.get("/workflow/batches/{batch_id}")
 def get_batch(batch_id: str):
     try:
-        return workflow.batch(batch_id)
+        return workflow.batch(batch_id, include_results=False)
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
 

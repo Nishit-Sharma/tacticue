@@ -41,6 +41,13 @@ not part of the local runtime.
 
 Open [http://localhost:3000/upload](http://localhost:3000/upload). Add one local path or supported YouTube/Twitch URL per line, choose the Target Team and one exact Meta Window recorded from the checked-in VLR and rib.gg provider snapshots, then submit. The page reports every source/stage independently and exposes associated Map Games without waiting for the rest of a long broadcast. Free text is not accepted as proof of an exact Patch Window x Competition Phase.
 
+Submitting opens `/upload?batch=<batch-id>`. Keep that address to reopen the saved
+batch after a reload or navigation. Reopening reads its existing state without
+resubmitting sources. Progress requests run one at a time, recover after a local
+connection interruption, and stop when the batch finishes. An unavailable batch
+has inline retry and start-over controls. The progress API retains source stages,
+errors and Map Game readiness while omitting full source analysis results.
+
 Local data defaults to:
 
 - `data/wayfinder.sqlite3`

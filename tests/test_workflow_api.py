@@ -360,6 +360,17 @@ class WorkflowApiTests(unittest.TestCase):
                 self.assertEqual(progressive["map_games"][0]["official_map"], "Ascent")
                 self.assertTrue(progressive["map_games"][0]["ready"])
 
+                progress = service.batch(batch_id, include_results=False)
+                self.assertEqual(progress["map_games"], progressive["map_games"])
+                self.assertEqual(progress["status"], "partial")
+                self.assertEqual(progress["progress"], 100)
+                for compact, detailed in zip(progress["sources"], progressive["sources"]):
+                    self.assertNotIn("result", compact)
+                    self.assertEqual(
+                        compact,
+                        {key: value for key, value in detailed.items() if key != "result"},
+                    )
+
                 dossier = service.dossier(
                     target_team="Fnatic", meta_window_id=window
                 )

@@ -426,7 +426,7 @@ class LocalWorkflowService:
             # JobRunner has already recorded the actionable error for polling clients.
             return
 
-    def batch(self, batch_id: str) -> dict[str, Any]:
+    def batch(self, batch_id: str, *, include_results: bool = True) -> dict[str, Any]:
         job_key = self._batch_key(batch_id)
         runs = self.store.stage_runs_for_job(job_key)
         batch_run = next((run for run in runs if run.stage_key == "batch"), None)
@@ -437,7 +437,10 @@ class LocalWorkflowService:
             (run for run in runs if run.stage_key.startswith("source:")),
             key=lambda run: int(run.stage_key.split(":", 1)[1]),
         )
-        sources = [self._source_payload(batch_id, run) for run in source_runs]
+        sources = [
+            self._source_payload(batch_id, run, include_result=include_results)
+            for run in source_runs
+        ]
         failed = sum(row["status"] == "failed" for row in sources)
         completed = sum(row["status"] == "completed" for row in sources)
         terminal = completed + failed
@@ -2069,7 +2072,9 @@ class LocalWorkflowService:
         payload["unknowns"] = list(dict.fromkeys(payload["unknowns"] + unknowns))
         return payload
 
-    def _source_payload(self, batch_id: str, run: StageRun) -> dict[str, Any]:
+    def _source_payload(
+        self, batch_id: str, run: StageRun, *, include_result: bool = True
+    ) -> dict[str, Any]:
         index = int(run.stage_key.split(":", 1)[1])
         source = str(run.input_json.get("source", ""))
         inner_runs = {
@@ -2137,7 +2142,7 @@ class LocalWorkflowService:
                 100 * sum(row["status"] == "completed" for row in stages) / len(stages)
             ),
             "stages": stages,
-            "result": result,
+            **({"result": result} if include_result else {}),
             "error": run.error,
         }
 
