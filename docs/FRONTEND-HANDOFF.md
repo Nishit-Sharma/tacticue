@@ -3,8 +3,9 @@
 ## Goal and source
 
 Continue the local professional Valorant analyzer, preserving its accepted workflow,
-evidence boundaries, and user changes. This slice makes a running batch reopenable
-after reload/navigation and keeps progress polling small and recoverable.
+evidence boundaries, and user changes. The continuation makes batches reopenable after reload/navigation, keeps progress
+polling small and recoverable, verifies a supported local runtime, bulk-loads
+readiness, and validates the existing native killfeed path on reviewed media.
 
 Baseline is `codex/wayfinder-v1` at `6ed02aa78a208e2e9e7df8c49e8b05e00b34666d`.
 The original repository is `/Users/sharm1/Downloads/projects/valorant-vod-analyzer`.
@@ -55,6 +56,18 @@ keyboard focus restoration. Do not add gallery-page composition or decoration.
 - Verified: progress retains separate successful/failed source outcomes, shows the
   recorded patch/phase label, and uses a useful terminal empty state. Full source
   analyses are absent from the live HTTP progress response.
+- Verified: Python 3.12.14 with one pinned OpenCV provider and no broken
+  requirements. Production Tesseract calls have finite deadlines; native and
+  Tesseract failures preserve unreadable coverage. Successful empty native ROI
+  reads avoid crop fallback even when team-color bands are absent.
+- Verified: bulk readiness preserves the same 24-map synthetic payload and review
+  items while reducing the readiness endpoint from 577 to 7 SELECTs. This is a
+  query-count check, not a real-media latency benchmark. Missing maps and damaged
+  correction histories still block dossiers.
+- Verified: the exact 312.020-second partial source completes ingest, extraction,
+  recorded review, correction, recomputation and dossier in a fresh store. All
+  21 reviewed kills match, with no extras or misses; timing error is 67 ms maximum
+  and 38 ms mean. Reviewed-source integrity counts are zero.
 - Verified baseline: Python suite, Ground Truth validator, manifest validator,
   website tests and focused ESLint pass. The exact external corpus's three media
   files match their hashes, sizes and probed metadata.
@@ -75,9 +88,20 @@ keyboard focus restoration. Do not add gallery-page composition or decoration.
 
 Evidence root: `/Users/sharm1/Documents/Codex/2026-10-15/task-9/evidence`.
 
-- `final-python-tests.log`: 247 tests, four explicit optional-runtime/hardware
-  skips, exit 0. Existing runtime is Python 3.9.6. README requires 3.11+;
-  Python 3.12.14 exists but does not have the project dependencies installed.
+- `python312-suite-native-routing.log`: 256 tests, four explicit runtime/hardware
+  skips, exit 0, Python 3.12.14. `pip check` passes and the environment has one
+  OpenCV provider, pinned to 4.10.0.84. The original `final-python-tests.log`
+  retains the first slice's historical 247-test Python 3.9 result.
+- `real-vod-python312-native-routing.json` and `real-vod-acceptance-result.json`:
+  fresh exact-source quality evidence at implementation commit `640e9d9`.
+  Execution finished in 176.235 seconds with every workflow step passed.
+  Overall status remains `gated` and CLI exit is 1 by design because held-out and
+  complete-source truth remain unavailable. No capability flag was promoted.
+- `real-vod-python312-supervision.json` and the corresponding trace log retain
+  the earlier 180-second timeout. Its completed index and partial artifacts are
+  preserved in the task workspace. The final run left no observed live children.
+- `bulk-readiness-equivalence.json`, `bulk-api-smoke.json`, and
+  `independent-review-continuation.json`: query counts, API behavior and reviews.
 - `final-website-tests.log`: six tests passed, including cancellation/deadline
   regressions. `final-eslint.log` is clean. `offline-build.log` compiles and
   prerenders all routes using cached local font test inputs.
@@ -91,9 +115,11 @@ Evidence root: `/Users/sharm1/Documents/Codex/2026-10-15/task-9/evidence`.
 - `guidance-sha256.json` and `final-verification.json`: guidance identities,
   check results and precise open gates.
 
-Independent review found one P2 in the proxy's missing upstream cancellation;
-it is fixed, regression-tested and independently rechecked. No material findings
-remain. The original backend/frontend test servers and temporary browser tab
+Independent reviews found and verified repairs to proxy cancellation, the
+supported Python range, unreadable OCR coverage, the remaining dossier readiness
+loop and its damaged-history fallback. Native ROI routing also has independent
+Standards/Spec review and the completed real-source validation. No material
+findings remain. The original backend/frontend test servers and temporary browser tab
 are stopped. No deployment, model promotion or security-setting change occurred.
 
 ## Open gates and next permitted work
@@ -103,15 +129,16 @@ review, which cited the instruction against bypassing denials. Retry that exact
 operation only with materially new user approval. The npm advisory audit remains
 network-blocked and has no fresh result.
 
-The exact five-minute real-VOD rerun was interrupted with exit 130 after several
-minutes to release the shared Mac. Its traceback identifies the OpenCV/Tesseract
-killfeed path; no final report was produced and no new precision/recall or M5
-performance is claimed. The timing-review candidate is not a compatible
-`--review-labels` artifact; use the checked-in companion plus hash-bound kill
-review decision for this source. Keep the historical 21-kill result labeled as
-prior evidence until a rerun finishes.
+The exact-source rerun is complete against the existing human-reviewed companion
+and hash-bound kill decision. Precision and recall are 1.0 for those 21 events;
+this does not assert complete-source truth, full Map Game quality, held-out
+promotion, agent/ability coverage or M5/Core ML/NVIDIA release performance. Its
+176.235-second execution used a fresh SQLite/artifact store; OS and framework
+caches were not controlled. No speedup or representative hardware claim is made.
+The timing-review candidate remains a different contract from `--review-labels`.
 
-Next steps are to provision the documented supported Python runtime, confirm
-native Vision/decoder availability without changing security settings, and
-sequence the exact-VOD rerun on the shared host. Continue the existing corpus
-review and extraction roadmap; preserve partial-source and full-core-vision gates.
+Continue the actual deferred roadmap: inspect benchmark stage-execution semantics
+before changing warm runs (they already create a new batch), enforce manifest-owned
+budgets, add the selected static/CI lanes, and obtain independent reviewed corpus
+coverage for the remaining vision/accelerator gates. Keep existing truth, user
+changes, and denied network actions intact.

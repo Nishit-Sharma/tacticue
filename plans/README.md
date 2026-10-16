@@ -59,6 +59,9 @@ checkpoint, and NVIDIA hardware are explicit external gates.
 - Root and optional ONNX/NVIDIA requirements inherit the pinned backend runtime.
   Python 3.12 is verified with one OpenCV provider. Killfeed OCR failures record
   unreadable coverage and both production Tesseract paths use finite deadlines.
+- Native empty-ROI routing is verified on the existing 312-second reviewed source:
+  all 21 kills match, with no extras or misses and at most 67 ms timing error.
+  Complete-source truth, held-out promotion and full-core vision remain gated.
 
 ## Deferred but credible backlog
 
