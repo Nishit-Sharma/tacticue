@@ -100,6 +100,9 @@ two-second deadline. A timed-out read contributes no recognized text or kill
 fact. Killfeed timeouts record unreadable coverage, so a row that persists across
 the gap cannot be counted again as a new kill. A timeout does not manufacture a
 Round or stop the other sources in a batch.
+Native killfeed OCR failures also record unreadable coverage. A successful native
+read with no text avoids per-crop OCR, including frames without localized team
+color bands; unavailable native OCR and unlocalized text retain the crop fallback.
 
 ## Local API
 

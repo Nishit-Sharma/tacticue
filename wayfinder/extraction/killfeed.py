@@ -19,7 +19,7 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.9"
+KILLFEED_RULE_VERSION = "killfeed-row@1.10"
 KILLFEED_POST_OUTCOME_GRACE_MS = 2_000
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
@@ -253,8 +253,8 @@ class KillfeedReader:
                 self._cache_rows,
             )
         try:
-            roi_reads = self._roi_ocr(pixels, players) if bounds and self._roi_ocr else None
-            if roi_reads is None:
+            roi_reads = self._roi_ocr(pixels, players) if self._roi_ocr else None
+            if roi_reads is None or (not bounds and roi_reads):
                 rows = [
                     row
                     for row_pixels in crops
@@ -931,6 +931,8 @@ def _apple_vision_ocr(
 
         encoded = cv2.imencode(".png", pixels)[1].tobytes()
         image = CIImage.imageWithData_(NSData.dataWithBytes_length_(encoded, len(encoded)))
+        if image is None:
+            raise ValueError("native OCR image could not be created")
         request = VNRecognizeTextRequest.alloc().init()
         request.setRecognitionLevel_(accurate)
         request.setUsesLanguageCorrection_(False)
@@ -940,7 +942,7 @@ def _apple_vision_ocr(
         handler = VNImageRequestHandler.alloc().initWithCIImage_options_(image, None)
         succeeded, error = handler.performRequests_error_([request], None)
         if not succeeded or error is not None:
-            return ()
+            raise RuntimeError("native OCR request could not complete")
         reads = []
         for observation in request.results() or ():
             candidates = observation.topCandidates_(1)
@@ -965,5 +967,5 @@ def _apple_vision_ocr(
                 )
             )
         return tuple(reads)
-    except Exception:
-        return ()
+    except Exception as error:
+        raise _UnreadableOCR("native killfeed OCR could not complete") from error

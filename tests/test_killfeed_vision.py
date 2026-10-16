@@ -16,6 +16,7 @@ from wayfinder.extraction.killfeed import (
     OCRRead,
     RosterPlayer,
     TRADE_RULE_VERSION,
+    _apple_vision_ocr,
     _structural_presence,
     _tesseract_ocr,
     add_trade_candidates,
@@ -189,6 +190,54 @@ class KillfeedVisionTests(unittest.TestCase):
 
         self.assertEqual([row.key for row in sample.rows], [("alpha", "charlie")])
         self.assertEqual(len(calls), 1)
+
+    def test_successful_empty_roi_read_does_not_spawn_crop_ocr_without_color_bands(self):
+        reader = KillfeedReader(
+            ocr=lambda *_args: self.fail("a successful empty ROI read needs no crop OCR"),
+            roi_ocr=lambda *_args: (),
+            row_presence=lambda _pixels: 1.0,
+            row_count=1,
+        )
+        sample = reader.read(_frame(1000), _layout(), ROSTER, round_id="round-1")
+        self.assertEqual(sample.coverage, CoverageState.VISIBLE)
+        self.assertEqual(sample.rows, ())
+
+    def test_unlocalized_text_or_unavailable_roi_ocr_keeps_the_crop_fallback(self):
+        for roi_result in (None, (OCRBox("Alpha", 0.99, 0.1, 0.1, 0.2, 0.2),)):
+            with self.subTest(roi_result=roi_result):
+                reader = KillfeedReader(
+                    ocr=lambda _pixels, field: OCRRead("Alpha" if field == "killer" else "Charlie", 0.99),
+                    roi_ocr=lambda *_args: roi_result,
+                    row_presence=lambda _pixels: 1.0,
+                    row_count=1,
+                )
+                sample = reader.read(_frame(1000), _layout(), ROSTER, round_id="round-1")
+                self.assertEqual([row.key for row in sample.rows], [("alpha", "charlie")])
+
+    def test_native_framework_failure_is_unreadable_instead_of_an_empty_read(self):
+        for failure in ((False, "framework unavailable"), RuntimeError("framework failed")):
+            with self.subTest(failure=failure):
+                request_type = mock.Mock()
+                request_type.alloc.return_value.init.return_value.results.return_value = ()
+                handler_type = mock.Mock()
+                perform = handler_type.alloc.return_value.initWithCIImage_options_.return_value.performRequests_error_
+                if isinstance(failure, Exception):
+                    perform.side_effect = failure
+                else:
+                    perform.return_value = failure
+                modules = (mock.Mock(), mock.Mock(), handler_type, request_type, 1)
+                reader = KillfeedReader(
+                    ocr=lambda *_args: self.fail("native framework failure must remain explicit"),
+                    roi_ocr=_apple_vision_ocr,
+                    row_count=1,
+                )
+                frame = _frame(1000)
+                frame.pixels[:, 60:90] = (80, 80, 210)
+                frame.pixels[:, 90:] = (160, 180, 100)
+                with mock.patch("wayfinder.extraction.killfeed._apple_vision_modules", return_value=modules):
+                    sample = reader.read(frame, _layout(), ROSTER, round_id="round-1")
+                self.assertEqual(sample.coverage, CoverageState.UNREADABLE)
+                self.assertEqual(sample.rows, ())
 
     def test_reader_reuses_successful_rows_until_the_ocr_refresh(self):
         pixels = np.zeros((60, 120, 3), dtype=np.uint8)
