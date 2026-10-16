@@ -48,18 +48,26 @@ checkpoint, and NVIDIA hardware are explicit external gates.
 | Stream decoded frames | Performance | Avoids retaining about 760 MiB per 128-frame 1080p chunk | M | MED | `wayfinder/extraction/automatic_broadcast.py:58-74`, `wayfinder/extraction/decode.py:349-388` | Plan 005 |
 | Reject false structural slates | Correctness | Prevents ordinary colorful frames or HUD loss from ending a Map Game | M | MED | `wayfinder/extraction/automatic_broadcast.py:95-119,188-194`, `tests/test_end_to_end.py:57-85` | Plan 005 |
 
+## Continuation deliveries (2026-10-16)
+
+- Public batch progress omits full source analyses and resumes from a saved batch
+  URL, with bounded, cancelable requests and connection recovery.
+- Review lists, progress Map Games, and dossier readiness share bulk reads. The
+  24-map synthetic equivalence fixture preserves readiness and review items while
+  reducing the readiness endpoint's SELECT count from 577 to 7. This is a query
+  count check, not a real-media latency benchmark.
+- Root and optional ONNX/NVIDIA requirements inherit the pinned backend runtime.
+  Python 3.12 is verified with one OpenCV provider. Killfeed OCR failures record
+  unreadable coverage and both production Tesseract paths use finite deadlines.
+
 ## Deferred but credible backlog
 
 - Fix benchmark warm-run semantics and enforce manifest-owned budgets
   (`tools/benchmark.py:35,170-176`).
-- Stop sending full source analyses in the 1.5-second progress payload
-  (`backend/workflow.py:155,1132-1167`; `website/src/app/upload/page.js:76`).
-- Bulk-load Map Game readiness instead of repeating multi-query reads
-  (`wayfinder/review.py:79-233`; `backend/main.py:113-120`).
 - Add FastAPI request contracts, analyst-workflow UI smoke coverage, one CI
   workflow, full-tree ESLint/JavaScript checking, and a pinned Python static lane.
-- Make Core ML, ONNX, and NVIDIA optional requirement sets inherit the verified
-  pinned runtime and document their platform-specific installs.
+- Complete platform-specific ONNX/NVIDIA install validation; inheritance of the
+  pinned baseline alone does not establish accelerator compatibility or quality.
 - Mark the original implementation map as historical after the new Wayfinder
   tickets are appended; its baseline/current-code sections no longer describe
   the implemented branch.

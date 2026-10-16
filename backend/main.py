@@ -156,11 +156,10 @@ def apply_correction(payload: CorrectionSubmit):
 @app.get("/review/map-games")
 def list_map_game_readiness():
     service = ReviewService(store)
-    with store.session() as session:
-        map_game_ids = list(session.scalars(select(MapGame.id).order_by(MapGame.id)))
+    readiness = service.readiness_many()
     return {
-        "ready_map_game_ids": service.ready_map_games(),
-        "map_games": [service.readiness(map_game_id).to_dict() for map_game_id in map_game_ids],
+        "ready_map_game_ids": [row.map_game_id for row in readiness if row.ready],
+        "map_games": [row.to_dict() for row in readiness],
     }
 
 @app.post("/workflow/batches", status_code=202)

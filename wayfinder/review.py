@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections import defaultdict
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Iterable, Mapping
 
 from sqlalchemy import select
+from sqlalchemy.orm import joinedload, selectinload
 
 from .artifacts import is_sha256
 
@@ -99,35 +101,10 @@ class ReviewService:
         self, *, map_game_id: int | None = None, include_resolved: bool = False
     ) -> list[ReviewItem]:
         with self.store.session() as session:
-            query = select(MapGame).order_by(MapGame.id)
-            if map_game_id is not None:
-                query = query.where(MapGame.id == map_game_id)
-            map_games = list(session.scalars(query))
-            if map_game_id is not None and not map_games:
-                raise ValueError(f"map game {map_game_id} does not exist")
-            corrections = list(
-                session.scalars(
-                    select(GroundTruthCorrection).order_by(GroundTruthCorrection.id)
-                )
+            games, runs, corrections = _review_scope(
+                session, [map_game_id] if map_game_id is not None else None
             )
-            resolved = {
-                correction.review_item_key: correction.id
-                for correction in effective_correction_leaves(corrections)
-                if correction.review_item_key is not None
-            }
-            items: list[ReviewItem] = []
-            for game in map_games:
-                items.extend(_metadata_items(game.id, None, game.metadata_json, resolved))
-                for round_obj in sorted(game.rounds, key=lambda row: row.number):
-                    items.extend(
-                        _metadata_items(
-                            game.id,
-                            round_obj.id,
-                            round_obj.metadata_json,
-                            resolved,
-                        )
-                    )
-                items.extend(_vision_items(session, game.id, resolved))
+            items = _review_items(session, games, runs, corrections)
             return [item for item in items if include_resolved or not item.resolved]
 
     def apply_correction(
@@ -238,45 +215,109 @@ class ReviewService:
         }
 
     def readiness(self, map_game_id: int) -> MapGameReadiness:
-        items = self.review_items(map_game_id=map_game_id)
-        blocking = tuple(item.key for item in items if item.critical)
+        return self.readiness_many([map_game_id])[0]
+
+    def readiness_many(
+        self, map_game_ids: Iterable[int] | None = None
+    ) -> list[MapGameReadiness]:
         with self.store.session() as session:
-            game = session.get(MapGame, map_game_id)
-            if game is None:
-                raise ValueError(f"map game {map_game_id} does not exist")
-            runs = list(
-                session.scalars(
-                    select(StageRun)
-                    .where(StageRun.map_game_id == map_game_id)
-                    .order_by(StageRun.id)
-                )
-            )
-            latest = {run.stage_key: run for run in runs}
-            required = {
-                key
-                for correction in session.scalars(
-                    select(GroundTruthCorrection).where(
-                        GroundTruthCorrection.map_game_id == map_game_id
-                    )
-                )
-                for key in correction.stale_stage_keys
-            }
-            stale = tuple(
-                sorted(
-                    key
-                    for key in required
-                    if key not in latest
-                    or latest[key].stale
-                    or latest[key].status != "completed"
-                )
-            )
-            ready = game.completed and not blocking and not stale
-        return MapGameReadiness(map_game_id, ready, blocking, stale)
+            games, runs, corrections = _review_scope(session, map_game_ids)
+            if not games:
+                return []
+            blocking = defaultdict(list)
+            for item in _review_items(session, games, runs, corrections):
+                if item.critical and not item.resolved:
+                    blocking[item.map_game_id].append(item.key)
+            latest = defaultdict(dict)
+            for run in runs:
+                latest[run.map_game_id][run.stage_key] = run
+            required = defaultdict(set)
+            for correction in corrections:
+                required[correction.map_game_id].update(correction.stale_stage_keys)
+            result = []
+            for game in games:
+                stages = latest[game.id]
+                stale = tuple(sorted(
+                    key for key in required[game.id]
+                    if key not in stages or stages[key].stale or stages[key].status != "completed"
+                ))
+                keys = tuple(blocking[game.id])
+                result.append(MapGameReadiness(
+                    game.id, game.completed and not keys and not stale, keys, stale
+                ))
+            return result
 
     def ready_map_games(self) -> list[int]:
-        with self.store.session() as session:
-            ids = list(session.scalars(select(MapGame.id).order_by(MapGame.id)))
-        return [map_game_id for map_game_id in ids if self.readiness(map_game_id).ready]
+        return [row.map_game_id for row in self.readiness_many() if row.ready]
+
+
+def _review_scope(
+    session: Any, map_game_ids: Iterable[int] | None
+) -> tuple[list[MapGame], list[StageRun], list[GroundTruthCorrection]]:
+    ids = set(map_game_ids) if map_game_ids is not None else None
+    query = select(MapGame).options(selectinload(MapGame.rounds)).order_by(MapGame.id)
+    if ids is not None:
+        query = query.where(MapGame.id.in_(ids))
+    games = list(session.scalars(query))
+    if ids is not None:
+        missing = ids - {game.id for game in games}
+        if missing:
+            raise ValueError(f"map game {min(missing)} does not exist")
+    game_ids = [game.id for game in games]
+    runs = list(session.scalars(
+        select(StageRun).where(StageRun.map_game_id.in_(game_ids)).order_by(StageRun.id)
+    )) if game_ids else []
+    # Supersession is evaluated over the complete append-only correction history.
+    corrections = list(session.scalars(
+        select(GroundTruthCorrection).order_by(GroundTruthCorrection.id)
+    )) if game_ids else []
+    return games, runs, corrections
+
+
+def _review_items(
+    session: Any,
+    games: list[MapGame],
+    runs: list[StageRun],
+    corrections: list[GroundTruthCorrection],
+) -> list[ReviewItem]:
+    if not games:
+        return []
+    resolved = {
+        correction.review_item_key: correction.id
+        for correction in effective_correction_leaves(corrections)
+        if correction.review_item_key is not None
+    }
+    active_vision = {
+        run.map_game_id: run
+        for run in runs
+        if run.stage_key == "vision_detections" and run.status == "completed" and not run.stale
+    }
+    detections = defaultdict(list)
+    rows = session.execute(
+        select(Detection, Round.map_game_id)
+        .join(RawSample, Detection.raw_sample_id == RawSample.id)
+        .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
+        .join(Round, StateInterval.round_id == Round.id)
+        .where(Round.map_game_id.in_([game.id for game in games]))
+        .options(
+            joinedload(Detection.raw_sample).joinedload(RawSample.state_interval),
+            joinedload(Detection.raw_sample).joinedload(RawSample.artifact),
+            selectinload(Detection.observations),
+        )
+        .order_by(Detection.id)
+    )
+    for detection, game_id in rows:
+        detections[game_id].append(detection)
+    artifact_sha256 = set(session.scalars(select(Artifact.sha256)))
+    items = []
+    for game in games:
+        items.extend(_metadata_items(game.id, None, game.metadata_json, resolved))
+        for round_obj in sorted(game.rounds, key=lambda row: row.number):
+            items.extend(_metadata_items(game.id, round_obj.id, round_obj.metadata_json, resolved))
+        items.extend(_vision_items(
+            game.id, resolved, active_vision.get(game.id), detections[game.id], artifact_sha256
+        ))
+    return items
 
 
 def _metadata_items(
@@ -355,48 +396,18 @@ def _mapping_rows(value: Any) -> tuple[dict[str, Any], ...]:
 
 
 def _vision_items(
-    session: Any, map_game_id: int, resolved: Mapping[str | None, int]
+    map_game_id: int,
+    resolved: Mapping[str | None, int],
+    latest_run: StageRun | None,
+    detections: list[Detection],
+    artifact_sha256: set[str],
 ) -> list[ReviewItem]:
-    latest_run = session.scalar(
-        select(StageRun)
-        .where(
-            StageRun.map_game_id == map_game_id,
-            StageRun.stage_key == "vision_detections",
-            StageRun.status == "completed",
-            StageRun.stale.is_(False),
-        )
-        .order_by(StageRun.id.desc())
-        .limit(1)
-    )
     active_provenance = dict(latest_run.input_json) if latest_run else None
-    samples = list(
-        session.scalars(
-            select(RawSample)
-            .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
-            .join(Round, StateInterval.round_id == Round.id)
-            .where(Round.map_game_id == map_game_id)
-            .order_by(RawSample.id)
-        )
-    )
     if active_provenance is not None:
-        samples = [
-            row
-            for row in samples
-            if row.payload_json.get("provenance") == active_provenance
+        detections = [
+            row for row in detections
+            if row.raw_sample.payload_json.get("provenance") == active_provenance
         ]
-    sample_ids = {row.id for row in samples}
-    detections = list(
-        session.scalars(
-            select(Detection)
-            .join(RawSample, Detection.raw_sample_id == RawSample.id)
-            .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
-            .join(Round, StateInterval.round_id == Round.id)
-            .where(Round.map_game_id == map_game_id)
-            .order_by(Detection.id)
-        )
-    )
-    detections = [row for row in detections if row.raw_sample_id in sample_ids]
-    artifact_sha256 = set(session.scalars(select(Artifact.sha256)))
     items = [
         ReviewItem(
             _item_key(

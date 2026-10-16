@@ -8,7 +8,7 @@ import numpy as np
 
 from backend.workflow import LocalWorkflowService
 from wayfinder.artifacts import ArtifactStore
-from wayfinder.domain import MapGame, Segment, Series, Source
+from wayfinder.domain import GroundTruthCorrection, MapGame, Segment, Series, Source
 from wayfinder.store import WayfinderStore
 
 
@@ -469,7 +469,7 @@ class WorkflowApiTests(unittest.TestCase):
                 complete_payload["map_playbooks"] = [
                     {
                         "official_map": "Ascent",
-                        "map_games": [str(game_id)],
+                        "map_games": [str(game_id), "999"],
                         "round_count": 0,
                         "setups": [],
                         "mid_round_pivots": [],
@@ -503,7 +503,24 @@ class WorkflowApiTests(unittest.TestCase):
                     target_team="Fnatic", meta_window_id=window
                 )
                 self.assertTrue(blocked["partial"])
-                self.assertEqual(blocked["blocking_map_game_ids"], [game_id])
+                self.assertEqual(blocked["blocking_map_game_ids"], [game_id, 999])
+
+                # A damaged persisted history must keep the dossier blocked.
+                with store.session() as session:
+                    parent = GroundTruthCorrection(
+                        map_game_id=game_id, target_type="map_games", target_id=game_id,
+                        replacement_json={}, reason="fixture", reviewer="reviewer",
+                    )
+                    session.add(parent)
+                    session.flush()
+                    session.add(GroundTruthCorrection(
+                        map_game_id=game_id, target_type="map_games", target_id=999,
+                        supersedes_id=parent.id, replacement_json={},
+                        reason="corrupted cross-scope fixture", reviewer="reviewer",
+                    ))
+                damaged = service.dossier(target_team="Fnatic", meta_window_id=window)
+                self.assertTrue(damaged["partial"])
+                self.assertEqual(damaged["blocking_map_game_ids"], [game_id, 999])
             finally:
                 store.close()
 

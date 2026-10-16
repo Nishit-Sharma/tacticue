@@ -494,15 +494,22 @@ class LocalWorkflowService:
             if _valid_dossier_payload(
                 payload, target_team, meta_window_id
             ) and self._dossier_evidence_resolves(payload):
-                review = ReviewService(self.store)
-                blocked = []
-                for map_game_id in _dossier_map_game_ids(payload):
-                    try:
-                        ready = review.readiness(map_game_id).ready
-                    except ValueError:
-                        ready = False
-                    if not ready:
-                        blocked.append(map_game_id)
+                map_game_ids = _dossier_map_game_ids(payload)
+                with self.store.session() as session:
+                    existing_ids = list(session.scalars(
+                        select(MapGame.id).where(MapGame.id.in_(map_game_ids))
+                    )) if map_game_ids else []
+                try:
+                    readiness = {
+                        row.map_game_id: row.ready
+                        for row in ReviewService(self.store).readiness_many(existing_ids)
+                    }
+                except ValueError:
+                    readiness = {}
+                blocked = [
+                    map_game_id for map_game_id in map_game_ids
+                    if not readiness.get(map_game_id, False)
+                ]
                 if blocked:
                     unknowns = list(payload["unknowns"])
                     unknowns.append(
@@ -2202,10 +2209,12 @@ class LocalWorkflowService:
                 if game.series.target_team.casefold() == target_team.casefold()
                 and game.metadata_json.get("meta_window_id") == meta_window_id
             ]
-        review = ReviewService(self.store)
+        readiness = {
+            result.map_game_id: result
+            for result in ReviewService(self.store).readiness_many(row["id"] for row in rows)
+        }
         for row in rows:
-            readiness = review.readiness(row["id"])
-            row.update(readiness.to_dict())
+            row.update(readiness[row["id"]].to_dict())
         return rows
 
     def _artifact_json(self, artifact_id: int | None) -> Any:
