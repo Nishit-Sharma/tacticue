@@ -90,6 +90,51 @@ class KillfeedVisionTests(unittest.TestCase):
                 OCRRead("MONSTEERR", 0.87),
             )
 
+    def test_a_stalled_tesseract_read_has_a_deadline_and_abstains(self):
+        def stalled_read(_pixels, *, timeout=0, **_kwargs):
+            self.assertGreater(timeout, 0, "OCR subprocesses need a deadline")
+            self.assertLessEqual(timeout, 5)
+            raise RuntimeError("Tesseract process timeout")
+
+        reader = KillfeedReader(
+            roi_ocr=lambda *_args: None,
+            row_presence=lambda _pixels: 1.0,
+            row_count=1,
+        )
+        with mock.patch("pytesseract.image_to_data", side_effect=stalled_read):
+            sample = reader.read(_frame(1000), _layout(), ROSTER, round_id="round-1")
+        self.assertEqual(sample.rows, ())
+        self.assertEqual(sample.coverage, CoverageState.UNREADABLE)
+
+    def test_a_timeout_gap_cannot_duplicate_a_persistent_killfeed_row(self):
+        reader = KillfeedReader(
+            roi_ocr=lambda *_args: None,
+            row_presence=lambda _pixels: 1.0,
+            row_count=1,
+        )
+        tracker = KillfeedTracker()
+
+        names = iter(("Alpha", "Charlie", "Alpha", "Charlie"))
+
+        def recognized(_pixels, **_kwargs):
+            return {"text": (next(names),), "conf": (99,)}
+
+        with mock.patch("pytesseract.image_to_data", side_effect=recognized):
+            first = reader.read(_frame(1000), _layout(), ROSTER, round_id="round-1")
+        self.assertEqual(len(first.rows), 1)
+        facts = tracker.observe(first)
+        with mock.patch("pytesseract.image_to_data", side_effect=RuntimeError("Tesseract process timeout")):
+            missing = reader.read(_frame(6100), _layout(), ROSTER, round_id="round-1")
+        facts += tracker.observe(missing)
+        with mock.patch("pytesseract.image_to_data", side_effect=recognized):
+            resumed = reader.read(_frame(6200), _layout(), ROSTER, round_id="round-1")
+        self.assertEqual(len(resumed.rows), 1)
+        facts += tracker.observe(resumed) + tracker.flush()
+
+        self.assertEqual(len(facts), 1)
+        self.assertEqual((facts[0].value.killer, facts[0].value.victim), ("Alpha", "Charlie"))
+        self.assertEqual((facts[0].timestamp_ms, facts[0].end_ms), (1000, 1001))
+
     def test_reader_localizes_complete_team_color_bands_before_ocr(self):
         pixels = np.zeros((60, 120, 3), dtype=np.uint8)
         killfeed = pixels[:, 60:]

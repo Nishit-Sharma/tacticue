@@ -11,7 +11,7 @@ Wayfinder is a local-first Valorant VOD analyzer for fast professional opponent 
 
 ## Prerequisites
 
-- Python 3.11+
+- Python 3.11 or 3.12 (3.12 verified)
 - Node.js 20+
 - `ffmpeg`, `yt-dlp`, and the `tesseract` executable needed by the source and OCR paths
 - Optional reviewed model checkpoints for detector or accelerator-specific stages
@@ -21,13 +21,20 @@ Wayfinder is a local-first Valorant VOD analyzer for fast professional opponent 
 From the repository root:
 
 ```bash
-python3 -m venv .venv
+python3.12 -m venv .venv
 source .venv/bin/activate
 pip install -r backend/requirements.txt
 cd website
 npm ci
 cd ..
 ```
+
+Use a Python 3.11 or 3.12 interpreter to create the environment; `python3.12` above is
+an example. Install from the pinned backend requirements for the default local
+runtime. The root and optional ONNX/NVIDIA requirement files inherit that same
+baseline. Only the standard OpenCV distribution is installed, so Ultralytics and
+the runtime share one pinned `cv2` provider. Do not install a headless OpenCV
+wheel alongside it in the same environment.
 
 ## Run locally
 
@@ -87,6 +94,12 @@ claim evidence.
 3. **Dossier** presents the emergency brief, map playbooks, pattern evidence, Round explorer, and Veto Forecast. Expand a claim to inspect evidence, Observations, sample/denominator, confidence, contradictions, and unknowns.
 
 The Round explorer uses live stage intervals only. Replay and replay-transition wall time is excluded, and Setup through Resolution remains visible alongside Reaction and Pivot evidence.
+
+Tesseract calls in automatic broadcast indexing and killfeed extraction have a
+two-second deadline. A timed-out read contributes no recognized text or kill
+fact. Killfeed timeouts record unreadable coverage, so a row that persists across
+the gap cannot be counted again as a new kill. A timeout does not manufacture a
+Round or stop the other sources in a batch.
 
 ## Local API
 

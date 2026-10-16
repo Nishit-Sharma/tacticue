@@ -19,12 +19,16 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.8"
+KILLFEED_RULE_VERSION = "killfeed-row@1.9"
 KILLFEED_POST_OUTCOME_GRACE_MS = 2_000
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
 _NAME_OCR = "--psm 7 --oem 3"
 _ADAPTER_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
+
+
+class _UnreadableOCR(RuntimeError):
+    """OCR could not complete, rather than completing without text."""
 
 
 @dataclass(frozen=True)
@@ -248,15 +252,20 @@ class KillfeedReader:
                 layout.layout_version,
                 self._cache_rows,
             )
-        roi_reads = self._roi_ocr(pixels, players) if bounds and self._roi_ocr else None
-        if roi_reads is None:
-            rows = [
-                row
-                for row_pixels in crops
-                if (row := self._read_row(row_pixels, players)) is not None
-            ]
-        else:
-            rows = self._read_roi_rows(crops, bounds, roi_reads, players, pixels.shape[0])
+        try:
+            roi_reads = self._roi_ocr(pixels, players) if bounds and self._roi_ocr else None
+            if roi_reads is None:
+                rows = [
+                    row
+                    for row_pixels in crops
+                    if (row := self._read_row(row_pixels, players)) is not None
+                ]
+            else:
+                rows = self._read_roi_rows(crops, bounds, roi_reads, players, pixels.shape[0])
+        except _UnreadableOCR:
+            return self.read(
+                frame, layout, players, round_id=round_id, coverage=CoverageState.UNREADABLE
+            )
         unique = {row.key: row for row in rows}
         new_keys = unique.keys() - self._known_keys
         if new_keys:
@@ -320,6 +329,8 @@ class KillfeedReader:
             if killer is None or victim is None:
                 return None
             icon = self._icons(pixels[:, int(width * 0.35) : max(1, int(width * 0.65))])
+        except _UnreadableOCR:
+            raise
         except _ADAPTER_ERRORS:
             return None
         killer_read, killer_player, killer_crop = killer
@@ -871,7 +882,7 @@ def _tesseract_ocr(pixels: Any, _field: str) -> OCRRead:
         import pytesseract
 
         result = pytesseract.image_to_data(
-            pixels, config=_NAME_OCR, output_type=pytesseract.Output.DICT
+            pixels, config=_NAME_OCR, output_type=pytesseract.Output.DICT, timeout=2.0
         )
         values = []
         for text, confidence in zip(result.get("text", ()), result.get("conf", ())):
@@ -881,8 +892,8 @@ def _tesseract_ocr(pixels: Any, _field: str) -> OCRRead:
                 values.append((text, confidence / 100, len(token)))
         text, confidence, _ = max(values, key=lambda row: (row[2], row[1]), default=("", 0.0, 0))
         return OCRRead(text, confidence)
-    except _ADAPTER_ERRORS:
-        return OCRRead("", 0.0)
+    except _ADAPTER_ERRORS as error:
+        raise _UnreadableOCR("killfeed OCR could not complete") from error
 
 
 @lru_cache(maxsize=1)

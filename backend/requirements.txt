@@ -4,7 +4,7 @@ SQLAlchemy==2.0.30
 pydantic==2.7.4
 python-dotenv==1.0.1
 yt-dlp==2024.7.9
-opencv-python-headless==4.10.0.84
+opencv-python==4.10.0.84
 ultralytics==8.2.50
 pytesseract==0.3.10
 pyobjc-core==11.1; sys_platform == "darwin"

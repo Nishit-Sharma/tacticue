@@ -253,7 +253,7 @@ def _scoreboard_from_text(text: str) -> ScoreboardInfo:
 
 
 def _tesseract(pixels: np.ndarray, config: str) -> str:
-    return pytesseract.image_to_string(pixels, config=config) or ""
+    return pytesseract.image_to_string(pixels, config=config, timeout=2.0) or ""
 
 
 def _scoreboard_crop(pixels: np.ndarray) -> np.ndarray:

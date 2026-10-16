@@ -1,5 +1,6 @@
 import json
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import cv2
@@ -114,6 +115,20 @@ def _detected(kind, timestamp_ms, *, scoreboard="", context=""):
 
 
 class BroadcastSignalTests(unittest.TestCase):
+    def test_stalled_broadcast_ocr_has_a_deadline_without_inventing_rounds(self):
+        def stalled_read(_pixels, *, timeout=0, **_kwargs):
+            self.assertGreater(timeout, 0, "OCR subprocesses need a deadline")
+            self.assertLessEqual(timeout, 5)
+            raise RuntimeError("Tesseract process timeout")
+
+        detector = BroadcastCandidateDetector(_metadata())
+        with mock.patch("pytesseract.image_to_string", side_effect=stalled_read):
+            sample = detector.detect(_frame("valid_hud", 1000), source_sha256="a" * 64)
+        self.assertGreater(detector.ocr_calls, 0)
+        self.assertIsNone(sample.broadcast.hud.timer_seconds)
+        self.assertIsNone(sample.official_map)
+        self.assertFalse(sample.broadcast.post_map_slate)
+
     def test_victory_replay_and_live_overlay_banners_are_not_terminal(self):
         cases = (
             ("victory_slate", "", "VICTORY"),
