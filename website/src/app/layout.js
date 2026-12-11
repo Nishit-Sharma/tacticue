@@ -13,7 +13,7 @@ const geistMono = Geist_Mono({
 });
 
 export const metadata = {
-  title: "Wayfinder",
+  title: "TactiCue",
   description: "Local opponent preparation for professional Valorant teams",
 };
 
@@ -24,7 +24,7 @@ export default function RootLayout({ children }) {
         <a href="#main-content" className="skip-link">Skip to content</a>
         <header className="nav">
           <div className="nav-inner">
-            <Link href="/" className="brand">Wayfinder <span>Local</span></Link>
+            <Link href="/" className="brand">TactiCue <span>Local</span></Link>
             <nav aria-label="Primary" className="nav-links">
               <Link href="/">Analyses</Link>
               <Link href="/upload">Ingest</Link>

@@ -1,6 +1,6 @@
-# Wayfinder
+# TactiCue
 
-Wayfinder is a local-first Valorant VOD analyzer for fast professional opponent preparation. It ingests Broadcast VODs containing one or more Map Games, keeps broadcast state separate from game state, stops replay and transition footage from becoming Round evidence, and exposes reviewed scouting dossiers with explicit confidence and unknowns.
+TactiCue is a local-first Valorant VOD analyzer for fast professional opponent preparation. It ingests Broadcast VODs containing one or more Map Games, keeps broadcast state separate from game state, stops replay and transition footage from becoming Round evidence, and exposes reviewed scouting dossiers with explicit confidence and unknowns.
 
 ## Architecture
 
@@ -75,7 +75,7 @@ local source may provide a compact human-reviewed override/test adapter at
 `<source-path>.wayfinder.json`. The companion must use contract `1.0`, say
 `"review_status": "reviewed"`, and contain the exact SHA-256 of the source. It can
 carry sampled broadcast/HUD signals, official Round signals, reviewed Observations,
-and reviewed veto inputs. Wayfinder validates the whole companion before persisting
+and reviewed veto inputs. TactiCue validates the whole companion before persisting
 it, then runs the same Indexer, canonical Game State, tactics, dossier, and veto paths.
 The override does not replace automatic source indexing. A missing override never
 fabricates facts: automatic Map Game indexing can complete while unsupported details
