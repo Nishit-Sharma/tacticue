@@ -8,7 +8,7 @@ polling small and recoverable, verifies a supported local runtime, bulk-loads
 readiness, and validates the existing native killfeed path on reviewed media.
 
 Baseline is `codex/wayfinder-v1` at `6ed02aa78a208e2e9e7df8c49e8b05e00b34666d`.
-The original repository is `/Users/sharm1/Downloads/projects/valorant-vod-analyzer`.
+The original repository is this one.
 Its tracked files were clean; its existing untracked `.scratch/` and `.gstack/`
 material remains untouched. Implementation and runtime data are isolated in the
 2026-10-15 task-9 workspace.
@@ -86,7 +86,7 @@ keyboard focus restoration. Do not add gallery-page composition or decoration.
 
 ## Final evidence and review
 
-Evidence root: `/Users/sharm1/Documents/Codex/2026-10-15/task-9/evidence`.
+Evidence root: a local evidence folder outside the repository (not published).
 
 - `python312-suite-native-routing.log`: 256 tests, four explicit runtime/hardware
   skips, exit 0, Python 3.12.14. `pip check` passes and the environment has one
