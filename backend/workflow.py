@@ -257,20 +257,9 @@ class LocalWorkflowService:
             existing = session.scalar(select(SourcePublication).where(
                 SourcePublication.source_id == source_id, SourcePublication.target_team == team,
                 SourcePublication.meta_window_id == meta_window_id))
-            runs = list(session.scalars(select(StageRun).where(
-                StageRun.stage_key.like("source:%"), StageRun.status == "completed"))) if existing is None else []
-        if existing is not None:
-            return
-        # Legacy completed source results are retained; incomplete legacy work is gated.
-        for run in runs:
-            inputs = run.input_json or {}
-            if str(inputs.get("target_team", "")).casefold() != team or inputs.get("meta_window_id") != meta_window_id:
-                continue
-            payload = self._artifact_json(run.output_artifact_id, verify=True)
-            if isinstance(payload, Mapping) and payload.get("source_id") == source_id:
-                self.store.set_source_publication(source_id, target_team, meta_window_id, "complete", run.output_artifact_id, str(self.artifacts.root))
-                return
-        self.store.set_source_publication(source_id, target_team, meta_window_id, "pending")
+        # A published source keeps serving its last good result while a rerun is unfinished.
+        if existing is None:
+            self.store.set_source_publication(source_id, target_team, meta_window_id, "pending")
 
     def _recover_source_analysis(self, source_id: int, source_sha256: str) -> None:
         # The source lock proves these baseline workers no longer own this source.

@@ -9,14 +9,16 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from sqlalchemy import delete, select
 
 from backend.workflow import LocalWorkflowService
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.artifacts import ArtifactStore
-from wayfinder.domain import GroundTruthCorrection, MapGame, Round, SourcePublication, StageRun
-from wayfinder.extraction.clips import ClipSpec
+from wayfinder.analysis.tactics import TacticalRound
+from wayfinder.domain import GroundTruthCorrection, SourceEvidence, SourcePublication, StageRun
+from wayfinder.extraction import vision
 from wayfinder.review import ReviewService
 from wayfinder.store import WayfinderStore
 
@@ -73,6 +75,138 @@ class RecoveryCase(unittest.TestCase):
     def correction_ids(self):
         with self.store.session() as session:
             return list(session.scalars(select(GroundTruthCorrection.id).order_by(GroundTruthCorrection.id)))
+
+
+class LegacyUpgradeTests(RecoveryCase):
+    def ingest_legacy(self):
+        """Leave the rows a pre-publication release leaves: another vision contract, no saved outcome, no bindings."""
+        provenance, to_dict = vision.provenance, TacticalRound.to_dict
+        with mock.patch.object(vision, 'provenance', lambda *args: {**provenance(*args), 'contract_hash': 'a' * 64}), \
+                mock.patch.object(TacticalRound, 'to_dict',
+                                  lambda row: {key: value for key, value in to_dict(row).items() if key != 'outcome'}):
+            result = self.run_sources(self.first)
+        self.assertEqual(result['status'], 'completed', result)
+        self.forget_publication()
+
+    def forget_publication(self):
+        with self.store.session() as session:
+            session.execute(delete(SourcePublication))
+            session.execute(delete(SourceEvidence))
+
+    def publication_statuses(self):
+        with self.store.session() as session:
+            return [row.status for row in session.scalars(select(SourcePublication))]
+
+    def test_conflicting_rerun_keeps_a_legacy_source_pending_until_one_succeeds(self):
+        self.ingest_legacy()
+        self.assertFalse(self.readiness().ready)
+        original = self.companion(self.first)
+        changed = copy.deepcopy(original)
+        changed['observations'][0]['value'] = 'different source interpretation'
+        self.companion(self.first, changed)
+        result = self.run_sources(self.first)
+        self.assertEqual(result['status'], 'partial', result)
+        self.assertIn('structural conflict', result['sources'][0]['error'])
+        self.assertEqual(self.publication_statuses(), ['pending'])
+        self.assertEqual(self.readiness().blocking_review_item_keys, ('source_publication_pending',))
+        with self.assertRaisesRegex(ValueError, 'source publication is incomplete'):
+            self.side()
+        self.assertEqual(self.correction_ids(), [])
+        self.companion(self.first, original)
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.assertEqual(self.publication_statuses(), ['complete'])
+        self.assertTrue(self.readiness().ready)
+
+    def test_failed_rerun_of_a_corrected_legacy_source_never_republishes_its_old_report(self):
+        self.ingest_legacy()
+        with self.store.session() as session:
+            session.add(GroundTruthCorrection(correction_kind='side', map_game_id=1, target_type='rounds', target_id=1,
+                replacement_json={'side': 'defense'}, reason='legacy review', reviewer='analyst',
+                stale_stage_keys=['canonical_game_state', 'tactical_claims', 'dossier']))
+        result = self.run_sources(self.first)
+        self.assertEqual(result['status'], 'partial', result)
+        self.reopen()
+        self.assertEqual(self.publication_statuses(), ['pending'])
+        self.assertFalse(self.readiness().ready)
+        self.assertEqual(self.dossier()['round_explorer']['rounds'], [])
+        self.assertEqual(self.correction_ids(), [1])
+
+    def baselines(self, stage_key='tactical_claims'):
+        with self.store.session() as session:
+            return [row.output_artifact_id for row in session.scalars(select(StageRun).where(
+                StageRun.map_game_id == 1, StageRun.stage_key == stage_key).order_by(StageRun.id))
+                if not (row.input_json or {}).get('correction_id')]
+
+    def test_correction_after_a_legacy_upgrade_recomputes_and_survives_reopen_and_rerun(self):
+        self.ingest_legacy()
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.assertEqual(len(set(self.baselines())), 2, 'the upgrade must keep the legacy baseline beside the new one')
+        self.assertEqual(len(self.baselines('vision_detections')), 2)
+        self.assertTrue(self.readiness().ready)
+        self.side()
+        for step in ('saved', 'reopened', 'rerun', 'corrected again'):
+            with self.subTest(step=step):
+                if step == 'reopened':
+                    self.reopen()
+                elif step == 'rerun':
+                    result = self.run_sources(self.first)
+                    self.assertEqual(result['status'], 'completed', result)
+                elif step == 'corrected again':
+                    self.side('attack', target_id=2)
+                self.assertTrue(self.readiness().ready)
+                dossier = self.dossier()
+                self.assertEqual([row['side'] for row in dossier['round_explorer']['rounds']], ['defense', 'attack'])
+                self.assertTrue(all(row['outcome'] for row in dossier['round_explorer']['rounds']),
+                                'the report must use the upgraded baseline, which has outcomes')
+        self.assertEqual(self.correction_ids(), [1, 2])
+
+    def drop_recorded_baselines(self):
+        """Publish the same source result as written before results recorded their baselines."""
+        with self.store.session() as session:
+            publication = session.scalar(select(SourcePublication))
+            result = self.service._artifact_json(publication.result_artifact_id)
+        result['analysis'].pop('baselines', None)
+        artifact = self.store.register_artifact(
+            self.artifacts.put_bytes(json.dumps(result, sort_keys=True).encode(), 'application/json'))
+        with self.store.session() as session:
+            session.scalar(select(SourcePublication)).result_artifact_id = artifact.id
+
+    def test_ambiguous_baseline_is_not_ready_and_refuses_the_correction_before_saving(self):
+        self.ingest_legacy()
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.drop_recorded_baselines()
+        readiness = self.readiness()
+        self.assertFalse(readiness.ready)
+        self.assertEqual(readiness.blocking_review_item_keys, ('tactical_baseline_ambiguous',))
+        with self.assertRaisesRegex(ValueError, 'ambiguous uncorrected baselines'):
+            self.side()
+        self.assertEqual(self.correction_ids(), [])
+        self.assertEqual(self.readiness().stale_stage_keys, ())
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.assertTrue(self.readiness().ready)
+        self.side()
+        self.assertTrue(self.readiness().ready)
+
+    def test_correction_saved_while_a_rerun_changes_the_baseline_keeps_its_published_baseline(self):
+        self.ingest_legacy()
+        self.store.set_source_publication(1, 'Fnatic', self.window, 'complete',
+                                          self.source_result_id(), str(self.artifacts.root))
+        publish = self.store.set_source_publication
+
+        def correct_first(*args, **options):
+            self.side()
+            publish(*args, **options)
+
+        with mock.patch.object(self.store, 'set_source_publication', side_effect=correct_first):
+            result = self.run_sources(self.first)
+        self.assertEqual(result['status'], 'failed', result)
+        self.assertIn('correction was saved', result['error'])
+        self.assertTrue(self.readiness().ready)
+        self.assertEqual(self.dossier()['round_explorer']['rounds'][0]['side'], 'defense')
+
+    def source_result_id(self):
+        with self.store.session() as session:
+            return session.scalar(select(StageRun.output_artifact_id).where(StageRun.stage_key == 'source:0'))
 
 
 class ForkedLockTests(RecoveryCase):
