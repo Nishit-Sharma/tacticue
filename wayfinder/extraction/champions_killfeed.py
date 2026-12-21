@@ -5,6 +5,9 @@ from .contract import CoverageState
 from .killfeed import KillfeedReader, KillfeedSample, OCRBox, _box_player, _UnreadableOCR
 
 
+CHAMPIONS_LAYOUT_ID = "champions-2025-nrg-giantx-clip-killfeed-720p"
+
+
 @dataclass(frozen=True)
 class ChampionsKillfeedSample(KillfeedSample):
     incomplete: bool = False
@@ -55,12 +58,16 @@ class ChampionsKillfeedReader(KillfeedReader):
                 for value in row.evidence)) if retried else row for row in rows)
         return results
 
-    def read(self, *args, **kwargs):
+    def read(self, frame, layout, roster, **kwargs):
+        if layout is not None and (
+            layout.layout_id != CHAMPIONS_LAYOUT_ID or frame.source_id not in layout.source_sha256
+        ):
+            layout = None
         if self._last_incomplete:
             self._cache_rows = ()
         self._inspected = False
         self._outside_rows = False
-        sample = super().read(*args, **kwargs)
+        sample = super().read(frame, layout, roster, **kwargs)
         if sample.coverage != CoverageState.VISIBLE:
             self._last_incomplete = False
         elif self._inspected:

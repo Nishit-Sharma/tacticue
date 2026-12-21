@@ -113,6 +113,18 @@ class ChampionsLayoutTests(unittest.TestCase):
         self.assertEqual([row['coverage'] for row in killfeed], ['unreadable'])
         self.assertIn('could not be resolved', killfeed[0]['reason'])
 
+    def test_reader_refuses_a_frame_or_layout_it_is_not_bound_to(self):
+        champions, emea = self.registry.layouts[0], self.emea_registry.layouts[0]
+        roster = (RosterPlayer('Alpha', 'target_team'), RosterPlayer('Bravo', 'opponent'))
+        for source, layout in ((EMEA, emea), ('unbound', champions), (NRG, replace(champions, layout_id='other')),
+                               (NRG, emea)):
+            with self.subTest(source=source, layout=layout.layout_id):
+                ocr = Mock(return_value=())
+                reader = ChampionsKillfeedReader(roi_ocr=ocr, row_presence=lambda _: 1.0)
+                sample = reader.read(frame(source, layout.width, layout.height), layout, roster, round_id='1')
+                self.assertEqual((sample.coverage, sample.rows), (CoverageState.UNKNOWN_LAYOUT, ()))
+                ocr.assert_not_called()
+
     def test_partial_result_is_retried_before_cache_refresh(self):
         profile = self.registry.layouts[0]
         roster = (RosterPlayer('Alpha', 'target_team'), RosterPlayer('Bravo', 'opponent'),
