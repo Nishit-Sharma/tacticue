@@ -100,6 +100,18 @@ class AggregationTests(unittest.TestCase):
                 groups,
             )
 
+    def test_sample_size_counts_rounds_and_keeps_every_evidence_id(self):
+        rounds = tuple(context(f"map-{number % 2}", number, number * 100) for number in (1, 2, 3))
+        rows = [observation(f"row-{row.round_number}", row, "A Main->B Site") for row in rounds]
+        rows.append(observation("row-3-again", rounds[2], "A Main->B Site"))
+        claim = aggregate_tendency(rows, rounds, meta_window_id="patch-a&stage-1",
+            kind="pressure_commitment", value="A Main->B Site", claim_type="tell")
+        for payload in (claim.to_dict(), rank_counterplay((claim,))[0].to_dict()):
+            with self.subTest(record=payload["record_type"]):
+                self.assertEqual((payload["sample_size"], payload["numerator"]), (3, 3))
+                self.assertEqual(set(payload["evidence_ids"]), {f"evidence-{row.id}" for row in rows})
+                self.assertEqual(set(payload["supporting_observation_ids"]), {row.id for row in rows})
+
     def test_candidate_tell_requires_distinct_rounds_and_duplicates_do_not_inflate_confidence(self):
         round_ = context("map-1", 1, 100)
         observations = (
