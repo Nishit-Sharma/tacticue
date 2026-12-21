@@ -110,7 +110,7 @@ class RecoveredCorrectionRegressionTests(unittest.TestCase):
                             replacement=replacement, reason='Reviewed event', author='analyst')
                 later = service.apply_correction(correction_kind='side', map_game_id=game, target_id=round_id,
                     replacement={'side': 'defense'}, reason='Reviewed side', author='analyst')
-                self.assertTrue(ReviewService(store).readiness(game).ready)
+                self.assertTrue(ReviewService(store, artifacts).readiness(game).ready)
                 rerun = run(); self.assertEqual(rerun['status'], 'completed', rerun['sources'][0]['error'])
                 store.close(); store = WayfinderStore(root / 'db.sqlite3'); service = LocalWorkflowService(store, artifacts)
                 dossier = service.dossier(target_team='Fnatic', meta_window_id=window)
@@ -373,7 +373,7 @@ class RecoveredCorrectionRegressionTests(unittest.TestCase):
                             if observation.get('local_id') == 'same-analyst-id']
                 self.assertEqual(len(reviewed), 2)
                 self.assertEqual(len({row['id'] for row in reviewed}), 2)
-                self.assertTrue(all(ReviewService(store).readiness(game).ready for game in games))
+                self.assertTrue(all(ReviewService(store, artifacts).readiness(game).ready for game in games))
             finally:
                 store.close()
 
