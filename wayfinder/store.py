@@ -81,6 +81,7 @@ def _close_inherited_locks() -> None:
     for handle in tuple(_LOCK_HANDLES):
         handle.close()
     _LOCK_HANDLES.clear()
+    _PROCESS_LOCKS.held = set()
 
 
 os.register_at_fork(after_in_child=_close_inherited_locks)
@@ -136,19 +137,18 @@ class WayfinderStore:
         lock_dir = self.database_path.parent / (self.database_path.name + ".locks")
         lock_dir.mkdir(parents=True, exist_ok=True)
         lock_path = lock_dir / (hashlib.sha256(f"{kind}:{key}".encode()).hexdigest() + ".lock")
-        held = getattr(_PROCESS_LOCKS, "held", set()) if getattr(_PROCESS_LOCKS, "pid", None) == os.getpid() else set()
-        _PROCESS_LOCKS.pid = os.getpid()
-        if lock_path in held:
+        if lock_path in getattr(_PROCESS_LOCKS, "held", ()):
             yield
             return
         with lock_path.open("a+b") as handle:
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
             _LOCK_HANDLES.add(handle)
             try:
-                _PROCESS_LOCKS.held = held | {lock_path}
+                _PROCESS_LOCKS.held = {*getattr(_PROCESS_LOCKS, "held", ()), lock_path}
                 yield
             finally:
-                _PROCESS_LOCKS.held = held
+                # A forked child unwinding this frame owns only what it acquired itself.
+                _PROCESS_LOCKS.held = _PROCESS_LOCKS.held - {lock_path}
                 _LOCK_HANDLES.discard(handle)
                 if not handle.closed:
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
