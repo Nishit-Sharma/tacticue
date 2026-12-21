@@ -5,6 +5,7 @@ import json
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from statistics import median
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -14,6 +15,10 @@ from .decode import probe_duration_ms
 
 
 CLIP_SPEC_VERSION = "1.0"
+# Containers round audio and video to different packet sizes, so a file can end up to one
+# audio packet (46 ms at 22.05 kHz) after its last video frame.
+_EDGE_SLACK_MS = 50
+_MAX_FRAME_GAP_MS = 250
 
 
 @dataclass(frozen=True)
@@ -157,7 +162,7 @@ def regenerate_clip(
         runner(command, check=True)
         if not output.is_file():
             raise RuntimeError("ffmpeg completed without producing a clip")
-        _decoded_frame_times_ms(output)
+        _require_video_coverage(_decoded_frame_times_ms(output), spec.end_ms - spec.start_ms)
         return store.put_file(output, "video/mp4")
 
 
@@ -177,3 +182,15 @@ def _decoded_frame_times_ms(path: Path) -> list[float]:
     if probe.returncode or not times:
         raise ContractError("encoded evidence clip has no decodable video frames")
     return times
+
+
+def _require_video_coverage(times_ms: Sequence[float], duration_ms: int) -> None:
+    """Refuse a span the source shows no picture for, such as audio outlasting video."""
+
+    gaps = [right - left for left, right in zip(times_ms, times_ms[1:])]
+    if (
+        not gaps
+        or max(gaps) > _MAX_FRAME_GAP_MS
+        or max(times_ms[0], duration_ms - times_ms[-1]) > median(gaps) + _EDGE_SLACK_MS
+    ):
+        raise ContractError("source video does not cover the requested clip interval")

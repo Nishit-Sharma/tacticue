@@ -214,6 +214,35 @@ class ObservationExtractionTests(unittest.TestCase):
                              str(store.resolve(reference))), capture_output=True, text=True, check=True).stdout.split()
                         self.assertEqual("audio" in streams, audio)
 
+    def test_clip_requires_video_across_the_whole_claimed_span(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tail, hole = root / "tail.mp4", root / "hole.mp4"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=64x64:r=10:d=4",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=7", "-c:v", "libx264",
+                "-c:a", "aac", "-y", str(tail),
+            ], check=True)
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=64x64:r=10:d=7",
+                "-vf", "select='not(between(t,2,3.5))'", "-fps_mode", "passthrough",
+                "-c:v", "libx264", "-y", str(hole),
+            ], check=True)
+            store = ArtifactStore(root / "artifacts")
+            for source, start_ms, end_ms, covered in (
+                (tail, 2000, 6800, False), (tail, 2000, 4200, False), (tail, 2000, 4000, True),
+                (hole, 1000, 5000, False), (hole, 1000, 2500, False), (hole, 3000, 5000, False),
+                (hole, 4000, 6000, True),
+            ):
+                with self.subTest(source=source.name, start_ms=start_ms, end_ms=end_ms):
+                    spec = ClipSpec("fixture", hashlib.sha256(source.read_bytes()).hexdigest(), start_ms, end_ms)
+                    if covered:
+                        self.assertEqual(len(self._clip_frames(store, regenerate_clip(spec, source, store))),
+                                         (end_ms - start_ms) // 100)
+                    else:
+                        with self.assertRaisesRegex(ContractError, "video does not cover"):
+                            regenerate_clip(spec, source, store)
+
     def test_clip_rejects_audio_only_tail(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
