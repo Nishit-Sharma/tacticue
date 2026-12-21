@@ -19,7 +19,15 @@ from backend.workflow import LocalWorkflowService
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.analysis.tactics import TacticalRound
-from wayfinder.domain import GroundTruthCorrection, SourceEvidence, SourcePublication, StageRun
+from wayfinder.domain import (
+    Detection,
+    GroundTruthCorrection,
+    RawSample,
+    SourceEvidence,
+    SourcePublication,
+    StageRun,
+    StateInterval,
+)
 from wayfinder.extraction import vision
 from wayfinder.extraction.clips import ClipSpec
 from wayfinder.review import ReviewService
@@ -423,6 +431,29 @@ class CorrectionEvidenceTests(RecoveryCase):
         self.assertNotIn(unbound, self.dossier()['unknowns'])
         self.side(correction_kind='round', **self.EARLY_START)
         self.assertIn(unbound, self.dossier()['unknowns'])
+
+    def test_altered_clip_of_an_accepted_detection_blocks_readiness_but_a_rejected_one_does_not(self):
+        clip = self.clip()
+        with self.store.session() as session:
+            interval = session.scalar(select(StateInterval).where(StateInterval.round_id == 1))
+            detection = Detection(raw_sample=RawSample(state_interval=interval, timestamp_ms=2500,
+                                  payload_json={'clip_sha256': clip.sha256}), detector_key='fixture@1',
+                                  label='utility', output_json={}, detector_confidence=0.9)
+            session.add(detection)
+            session.flush()
+            detection_id = detection.id
+        path = self.artifacts.resolve(clip)
+        original = path.read_bytes()
+        accepted = self.side(correction_kind='detection', target_id=detection_id, replacement={'decision': 'accept'})
+        self.assertTrue(self.readiness().ready)
+        path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+        self.assertEqual(self.readiness().blocking_review_item_keys, ('correction_evidence_unverified',))
+        path.write_bytes(original)
+        self.assertTrue(self.readiness().ready)
+        self.side(correction_kind='detection', target_id=detection_id, replacement={'decision': 'reject'},
+                  supersedes_id=accepted['id'])
+        path.unlink()
+        self.assertTrue(self.readiness().ready)
 
     def test_altered_evidence_blocks_every_readiness_path_until_it_is_restored(self):
         clip = self.clip()
