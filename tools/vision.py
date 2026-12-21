@@ -920,6 +920,7 @@ def run_real_vod(
                     coverage=detector_coverage if detector_stage_ok else (),
                     map_game_count=len(game_ids),
                     selected_map=tuple(selected_maps[0]) if len(selected_maps) == 1 else None,
+                    round_windows=round_windows,
                     sampling_interval_ms=companion_payload.get(
                         "observation_sampling_interval_ms", 1_000
                     ),
@@ -1013,50 +1014,55 @@ def _reviewed_label_kill_evaluation(predictions, labels, *, companion, coverage,
         if kill and kill.round_number in reviewed and (kill.series_key, kill.ordinal) == selected_map)
     if companion_kills - Counter(map(reviewed_kill, truth)):
         return gated("reviewed companion and label kill truth conflict", len(scoped))
-    scoped_coverage = []
-    visible_rounds = set()
-    for row in coverage:
-        if row.get("lane") != "killfeed":
-            continue
-        start, end = row.get("timestamp_ms"), row.get("end_ms")
-        if type(start) is not int or type(end) is not int or end <= start:
-            return gated("killfeed coverage has no usable interval", len(scoped))
-        for number in reviewed:
-            for left, right in round_windows[number]:
-                if start < right and end > left:
-                    scoped_coverage.append({**row, "timestamp_ms": max(start, left), "end_ms": min(end, right)})
-                    if row.get("coverage") == "visible":
-                        visible_rounds.add(number)
-    if visible_rounds != reviewed:
-        return gated("killfeed coverage is unavailable for one or more reviewed Rounds")
-    if type(sampling_interval_ms) is not int or sampling_interval_ms < 1:
-        return gated("killfeed sampling interval is unavailable")
-    for number in reviewed:
-        for left, right in round_windows[number]:
-            cursor = left
-            pieces = sorted((max(left, row["timestamp_ms"]), min(right, row["end_ms"]))
-                for row in scoped_coverage if row.get("coverage") == "visible"
-                and row["timestamp_ms"] < right and row["end_ms"] > left)
-            for start, stop in pieces:
-                if start - cursor > sampling_interval_ms:
-                    return gated("killfeed sampled coverage has gaps within a reviewed Round")
-                cursor = max(cursor, stop)
-            if right - cursor > sampling_interval_ms:
-                return gated("killfeed sampled coverage has gaps within a reviewed Round")
+    scoped_coverage, problem = _live_killfeed_coverage(coverage, round_windows, reviewed, sampling_interval_ms)
+    if problem:
+        return gated(problem)
     coverage_available = True
     if not truth:
         return gated("reviewed scope has zero kills; recall is undefined and coverage is not a complete-source assertion", len(scoped))
     quality, critical = _reviewed_kill_evaluation(scoped, truth, coverage=scoped_coverage,
-        selected_map=selected_map, map_game_count=map_game_count, sampling_interval_ms=sampling_interval_ms)
-    if quality.get("status") == "gated" and any(row.get("coverage") not in {"visible", "non_live", "replay"} for row in scoped_coverage):
-        quality.pop("prediction_count", None)
+        selected_map=selected_map, map_game_count=map_game_count, sampling_interval_ms=sampling_interval_ms,
+        round_windows=round_windows)
     if "scope" in quality:
         quality["scope"] = "sampled killfeed in explicitly reviewed Rounds from the exact source; full-map completeness is unknown"
     return quality, critical
 
 
+def _live_killfeed_coverage(coverage, round_windows, numbers, sampling_interval_ms):
+    """Return killfeed coverage inside the live windows of these Rounds, and why it cannot be measured, if so."""
+
+    if type(sampling_interval_ms) is not int or sampling_interval_ms < 1:
+        return [], "killfeed sampling interval is unavailable"
+    rows = [row for row in coverage if row.get("lane") == "killfeed"]
+    if any(type(row.get("timestamp_ms")) is not int or type(row.get("end_ms")) is not int
+           or row["end_ms"] <= row["timestamp_ms"] for row in rows):
+        return [], "killfeed coverage has no usable interval"
+    scoped = []
+    for number in sorted(numbers):
+        if not round_windows.get(number):
+            return [], "live Round windows are unavailable for a measured Round"
+        for left, right in round_windows[number]:
+            pieces = sorted(
+                ({**row, "timestamp_ms": max(left, row["timestamp_ms"]), "end_ms": min(right, row["end_ms"])}
+                 for row in rows if row["timestamp_ms"] < right and row["end_ms"] > left),
+                key=lambda row: (row["timestamp_ms"], row["end_ms"]))
+            if any(row.get("coverage") != "visible" for row in pieces):
+                return [], "killfeed was unreadable, in replay or not live during part of a measured Round"
+            if not pieces:
+                return [], "killfeed coverage is unavailable for part of a measured Round"
+            cursor = left
+            for row in pieces:
+                if row["timestamp_ms"] - cursor > sampling_interval_ms:
+                    break
+                cursor = max(cursor, row["end_ms"])
+            if right - cursor > sampling_interval_ms:
+                return [], "killfeed sampled coverage has gaps within a measured Round"
+            scoped.extend(pieces)
+    return scoped, None
+
+
 def _reviewed_kill_evaluation(
-    predictions, observations, *, coverage, selected_map, map_game_count=1, sampling_interval_ms=1_000
+    predictions, observations, *, coverage, selected_map, round_windows, map_game_count=1, sampling_interval_ms=1_000
 ):
     predictions, observations = tuple(predictions), tuple(observations)
     killfeed_coverage = [row for row in coverage if row.get("lane") == "killfeed"]
@@ -1079,14 +1085,17 @@ def _reviewed_kill_evaluation(
     truth = [kill for kill in map(reviewed_kill, observations) if kill]
     times = [kill.timestamp_ms for kill in truth]
     times += [row.get("start_ms") for row in predictions if row.get("code") == "kill"]
+    measured_rounds = {kill.round_number for kill in truth} | {
+        row["round_number"] for row in predictions
+        if row.get("code") == "kill" and isinstance(row.get("round_number"), int)}
     if (map_game_count != 1 or not selected_map or not selected_map[0]
             or any((kill.series_key, kill.ordinal) != selected_map for kill in truth)
             or not live_coverage or len(visible) != len(live_coverage)
-            or not all(covered(timestamp) for timestamp in times)):
+            or not all(covered(timestamp) for timestamp in times)
+            or _live_killfeed_coverage(coverage, round_windows, measured_rounds, sampling_interval_ms)[1]):
         return (
             {"status": "gated", "reason": "killfeed coverage or single-map ownership is insufficient to evaluate reviewed events",
-             "truth_count": len(truth),
-             "prediction_count": sum(row.get("code") == "kill" for row in predictions)},
+             "truth_count": len(truth)},
             {"status": "gated", "replay_leakage": None, "cross_round_duplicates": None,
              "wrong_player_critical_events": None, "requirement": "all counts must be zero on reviewed truth"},
         )

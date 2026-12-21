@@ -125,6 +125,56 @@ class ReviewedLabelEvaluationTests(unittest.TestCase):
                 self.assertNotIn('true_positive', quality)
                 self.assertNotIn('false_negative', quality)
 
+    def assertWithheld(self, quality, truth_count):
+        self.assertEqual(quality['status'], 'gated')
+        self.assertEqual(quality['truth_count'], truth_count)
+        for field in ('prediction_count', 'true_positive', 'false_positive', 'false_negative',
+                      'precision', 'recall', 'f1'):
+            self.assertNotIn(field, quality)
+
+    def test_any_interruption_inside_a_live_window_withholds_counts_and_scores(self):
+        zero, one = label([], rounds=('1',)), label([kill(timestamp=500)], rounds=('1',))
+        for state in ('unreadable', 'replay', 'non_live', 'unknown_layout'):
+            interruption = {'lane': 'killfeed', 'coverage': state, 'timestamp_ms': 1000, 'end_ms': 1001}
+            # The second case hides the interruption under a visible row that spans it.
+            for seen in (visible(1, 0, 901), visible(1, 0, 1001)):
+                with self.subTest(state=state, seen=seen['end_ms']):
+                    settings = {'coverage': [seen, interruption], 'round_windows': {1: [(0, 1001)]}}
+                    self.assertWithheld(evaluate([], zero, **settings)[0], 0)
+                    self.assertWithheld(evaluate([prediction(timestamp=500)], one, **settings)[0], 1)
+
+    def test_interruption_outside_the_live_windows_does_not_withhold_the_score(self):
+        after = {'lane': 'killfeed', 'coverage': 'replay', 'timestamp_ms': 1500, 'end_ms': 1501}
+        quality, _ = evaluate([prediction()], label([kill()], rounds=('1',)), coverage=[visible(1), after])
+        self.assertEqual(quality['f1'], 1.0)
+
+    def test_every_live_piece_needs_a_visible_sample(self):
+        windows = {1: [(0, 1500), (2000, 2080)]}
+        zero, one = label([], rounds=('1',)), label([kill()], rounds=('1',))
+        for extra, measured in (([], False), ([visible(1, 2000, 2001)], True)):
+            with self.subTest(measured=measured):
+                settings = {'coverage': [visible(1), *extra], 'round_windows': windows}
+                empty, scored = evaluate([], zero, **settings)[0], evaluate([prediction()], one, **settings)[0]
+                if measured:
+                    self.assertEqual((empty['prediction_count'], scored['f1']), (0, 1.0))
+                else:
+                    self.assertWithheld(empty, 0)
+                    self.assertWithheld(scored, 1)
+
+    def test_companion_only_scoring_applies_the_same_coverage_rule(self):
+        truth = [{'kind': 'kill', 'series_key': 'series', 'ordinal': 1, 'round_number': 1, 'timestamp_ms': 500,
+                  'attributes': {'killer': 'Alpha', 'victim': 'Bravo'}}]
+        replay = {'lane': 'killfeed', 'coverage': 'replay', 'timestamp_ms': 1000, 'end_ms': 1001}
+        def score(coverage, windows):
+            return _reviewed_kill_evaluation([prediction(timestamp=500)], truth, coverage=coverage,
+                selected_map=('series', 1), sampling_interval_ms=100, round_windows=windows)[0]
+        self.assertEqual(score([visible(1)], {1: [(0, 1500)]})['f1'], 1.0)
+        for coverage, windows in (([visible(1), replay], {1: [(0, 1500)]}),
+                                  ([visible(1)], {1: [(0, 1500), (2000, 2080)]}),
+                                  ([visible(1, 0, 900)], {1: [(0, 1500)]}), ([visible(1)], {}), ([], {1: [(0, 1500)]})):
+            with self.subTest(coverage=coverage, windows=windows):
+                self.assertWithheld(score(coverage, windows), 1)
+
     def test_wrong_map_or_ambiguous_round_scope_gates(self):
         labels = label([kill()], rounds=('1',))
         for changes in ({'selected_map': ('series', 2)}, {'map_game_count': 2}):
@@ -227,7 +277,8 @@ class ReviewedLabelEvaluationTests(unittest.TestCase):
     def test_companion_only_scoring_reads_every_accepted_form(self):
         def score(companion):
             return _reviewed_kill_evaluation([prediction(1, 32900, 'brawk', 'ara')], companion['observations'],
-                coverage=[visible(1, 0, 119000)], selected_map=NRG_MAP, sampling_interval_ms=100)[0]
+                coverage=[visible(1, 0, 119000)], selected_map=NRG_MAP, sampling_interval_ms=100,
+                round_windows={1: [(0, 119000)]})[0]
         for name, form in KILL_FORMS.items():
             with self.subTest(form=name):
                 quality = score(loaded_companion(**form))
