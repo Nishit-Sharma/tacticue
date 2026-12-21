@@ -92,8 +92,9 @@ from wayfinder.reviewed_manifest import (
 )
 from wayfinder.review import (
     ReviewService,
-    _clip_is_live,
+    _clip_certifies,
     _effective_interval_rows,
+    _round_clip_bounds,
     published_baselines,
     report_scope_games,
     source_is_published,
@@ -767,6 +768,7 @@ class LocalWorkflowService:
                 corrections = list(session.scalars(select(GroundTruthCorrection).where(
                     GroundTruthCorrection.map_game_id == game.id).order_by(GroundTruthCorrection.id))) if game else []
                 owned = [row for row in game.rounds if effective_replacement(corrections, target_type="rounds", target_id=row.id).get("number", row.number) == round_.get("round_number")] if game else []
+                bounds = _round_clip_bounds(game.rounds, corrections, owned[0]) if len(owned) == 1 else None
                 rows = list(round_.get("observations", []))
                 if isinstance(round_.get("outcome"), Mapping):
                     rows.append(round_["outcome"])
@@ -777,9 +779,8 @@ class LocalWorkflowService:
                             SourceEvidence.source_id == game.series.segment.source_id,
                             SourceEvidence.source_sha256 == game.series.segment.source.content_sha256,
                             Artifact.sha256 == sha))) if game else []
-                        if len(owned) != 1 or type(timestamp) is not int or not any(
-                                binding.start_ms <= timestamp < binding.end_ms and
-                                _clip_is_live(binding.start_ms, binding.end_ms, owned[0].id, intervals) for binding in bindings):
+                        if bounds is None or type(timestamp) is not int or not any(
+                                _clip_certifies(binding, timestamp, owned[0].id, bounds, intervals) for binding in bindings):
                             return True
         return False
 

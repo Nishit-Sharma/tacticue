@@ -19,6 +19,7 @@ from wayfinder.artifacts import ArtifactStore
 from wayfinder.analysis.tactics import TacticalRound
 from wayfinder.domain import GroundTruthCorrection, SourceEvidence, SourcePublication, StageRun
 from wayfinder.extraction import vision
+from wayfinder.extraction.clips import ClipSpec
 from wayfinder.review import ReviewService
 from wayfinder.store import WayfinderStore
 
@@ -357,6 +358,69 @@ class CombinedReportTests(RecoveryCase):
         self.assertFalse(self.readiness(2).ready)
         self.assertEqual(self.run_sources(third)['status'], 'completed')
         self.assertEqual({row['map_game_id'] for row in self.dossier()['round_explorer']['rounds']}, {'1', '2', '3'})
+
+
+class CorrectionEvidenceTests(RecoveryCase):
+    EARLY_START = {'target_id': 1, 'replacement': {'setup_start_ms': 2400, 'live_start_ms': 2450}}
+    NEXT_ROUND = {'target_id': 2, 'replacement': {'setup_start_ms': 2900, 'live_start_ms': 6200}}
+
+    def setUp(self):
+        super().setUp()
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.sha = hashlib.sha256(self.first.read_bytes()).hexdigest()
+
+    def clip(self, start=2300, end=3000):
+        return self.service._materialize_evidence_clip(ClipSpec('1', self.sha, start, end), self.first)
+
+    def observe(self, clip, **options):
+        return self.side(correction_kind='round_observations', replacement={'observations': [{
+            'id': 'reviewed-event', 'timestamp_ms': 2500, 'kind': 'pressure', 'value': 'A Main',
+            'team_role': 'target_team', 'evidence_ids': [clip.sha256],
+            'attributes': {'source_sha256': self.sha}}]}, **options)
+
+    def shows_event(self):
+        return 'reviewed-event' in json.dumps(self.dossier())
+
+    def boundary_first(self, boundary, inside):
+        self.side(correction_kind='round', **boundary)
+        with self.assertRaisesRegex(ValueError, 'not bound to this source and live Round'):
+            self.observe(self.clip())
+        self.assertEqual(self.correction_ids(), [1])
+        self.observe(self.clip(*inside))
+        self.assertTrue(self.shows_event())
+        self.assertTrue(self.readiness().ready)
+
+    def event_first(self, boundary, inside):
+        saved = self.observe(self.clip())
+        self.assertTrue(self.shows_event())
+        with self.assertRaisesRegex(ValueError, 'not bound to this source and live Round'):
+            self.side(correction_kind='round', **boundary)
+        self.reopen()
+        self.assertFalse(self.shows_event())
+        self.assertFalse(self.readiness().ready)
+        self.assertEqual(self.correction_ids(), [1, 2])
+        self.observe(self.clip(*inside), supersedes_id=saved['id'])
+        self.assertTrue(self.shows_event())
+        self.assertTrue(self.readiness().ready)
+
+    def test_boundary_then_event_refuses_a_clip_from_before_the_round(self):
+        self.boundary_first(self.EARLY_START, (2450, 3000))
+
+    def test_boundary_then_event_refuses_a_clip_running_into_the_next_round(self):
+        self.boundary_first(self.NEXT_ROUND, (2300, 2900))
+
+    def test_event_then_boundary_withholds_a_clip_from_before_the_round(self):
+        self.event_first(self.EARLY_START, (2450, 3000))
+
+    def test_event_then_boundary_withholds_a_clip_running_into_the_next_round(self):
+        self.event_first(self.NEXT_ROUND, (2300, 2900))
+
+    def test_companion_evidence_outside_a_corrected_round_is_reported_unverified(self):
+        unbound = 'Some historical round or outcome evidence has no verified source binding'
+        self.side()
+        self.assertNotIn(unbound, self.dossier()['unknowns'])
+        self.side(correction_kind='round', **self.EARLY_START)
+        self.assertIn(unbound, self.dossier()['unknowns'])
 
 
 class ForkedLockTests(RecoveryCase):

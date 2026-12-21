@@ -869,21 +869,12 @@ def _validate_values(
             rounds = list(session.scalars(select(Round).where(Round.map_game_id == game.id)))
             corrections = list(session.scalars(select(GroundTruthCorrection).where(
                 GroundTruthCorrection.map_game_id == game.id).order_by(GroundTruthCorrection.id)))
-            starts = {}
-            for round_ in rounds:
-                value = effective_replacement(corrections, target_type="rounds", target_id=round_.id)
-                starts[round_.id] = value.get("setup_start_ms", round_.setup_start_ms)
-            round_start = starts[target.round_id]
+            round_start, round_end = _effective_round_span(rounds, corrections, target.round)
             if not _is_non_negative_int(round_start):
                 raise ValueError("corrected interval requires known Round bounds")
-            round_end = (target.round.metadata_json or {}).get("end_ms")
-            if round_end is not None and (not _is_non_negative_int(round_end) or round_end <= round_start):
+            declared_end = (target.round.metadata_json or {}).get("end_ms")
+            if declared_end is not None and (not _is_non_negative_int(declared_end) or declared_end <= round_start):
                 raise ValueError("corrected interval requires valid Round bounds")
-            later_starts = [value for key, value in starts.items()
-                            if key != target.round_id and _is_non_negative_int(value) and value > round_start]
-            if later_starts:
-                next_start = min(later_starts)
-                round_end = min(round_end, next_start) if round_end is not None else next_start
             if round_end is None:
                 # shortcut: no known final Round end, upgrade when reviewed bounds exist.
                 round_end = target.end_ms
@@ -1010,6 +1001,8 @@ def _validate_round_observations(
         "end_ms", target.metadata_json.get("end_ms", target.resolution_ms)
     )
     intervals = _effective_interval_rows(session, game.series.segment_id)
+    clip_bounds = _round_clip_bounds(game.rounds, list(session.scalars(select(GroundTruthCorrection).where(
+        GroundTruthCorrection.map_game_id == game.id).order_by(GroundTruthCorrection.id))), target)
     source_sha256 = game.series.segment.source.content_sha256
     evidence_ids = {
         evidence_id
@@ -1077,8 +1070,8 @@ def _validate_round_observations(
             raise ValueError("round observation is outside effective live Round evidence")
         for evidence_id in evidence:
             artifact = artifacts[evidence_id]
-            matched = artifact.media_type == "video/mp4" and any(binding.artifact_id == artifact.id and binding.start_ms <= timestamp_ms < binding.end_ms
-                          and _clip_is_live(binding.start_ms, binding.end_ms, target.id, intervals) for binding in bindings)
+            matched = artifact.media_type == "video/mp4" and any(binding.artifact_id == artifact.id
+                and _clip_certifies(binding, timestamp_ms, target.id, clip_bounds, intervals) for binding in bindings)
             if not matched:
                 raise ValueError("evidence is not bound to this source and live Round interval")
             try:
@@ -1180,6 +1173,37 @@ def _validate_reviewed_label_provenance(session: Any, game: MapGame, target: Rou
             raise ValueError("label events do not match the correction")
     except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         raise ValueError("complete reviewed killfeed label provenance is invalid") from error
+
+
+def _effective_round_span(rounds: Iterable[Round], corrections: list[GroundTruthCorrection], round_: Round) -> tuple[Any, Any]:
+    """Corrected setup start and the end of a Round, which the next corrected setup may bring forward."""
+    starts = {row.id: effective_replacement(corrections, target_type="rounds", target_id=row.id).get(
+        "setup_start_ms", row.setup_start_ms) for row in rounds}
+    start, end = starts[round_.id], (round_.metadata_json or {}).get("end_ms")
+    later = [value for value in starts.values()
+             if _is_non_negative_int(start) and _is_non_negative_int(value) and value > start]
+    return start, min([*later, *([end] if _is_non_negative_int(end) else [])], default=end)
+
+
+def _round_clip_bounds(rounds: Iterable[Round], corrections: list[GroundTruthCorrection],
+                       round_: Round) -> tuple[int | None, int | None]:
+    """Footage a clip must stay inside to certify this Round; None where the Round has no known bound."""
+    start, end = _effective_round_span(rounds, corrections, round_)
+    effective = effective_replacement(corrections, target_type="rounds", target_id=round_.id)
+    if start is None:
+        start = effective.get("live_start_ms", round_.live_start_ms)
+    if not _is_non_negative_int((round_.metadata_json or {}).get("end_ms")):
+        resolution = effective.get("resolution_ms", round_.resolution_ms)
+        end = min((value for value in (end, resolution) if _is_non_negative_int(value)), default=None)
+    return start, end
+
+
+def _clip_certifies(binding: SourceEvidence, timestamp_ms: int, round_id: int,
+                    bounds: tuple[int | None, int | None], intervals: list[dict[str, Any]]) -> bool:
+    start, end = bounds
+    return ((start is None or binding.start_ms >= start) and (end is None or binding.end_ms <= end)
+            and binding.start_ms <= timestamp_ms < binding.end_ms
+            and _clip_is_live(binding.start_ms, binding.end_ms, round_id, intervals))
 
 
 def _clip_is_live(start: int, end: int, round_id: int, intervals: list[dict[str, Any]]) -> bool:
