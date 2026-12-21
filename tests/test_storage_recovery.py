@@ -209,6 +209,156 @@ class LegacyUpgradeTests(RecoveryCase):
             return session.scalar(select(StageRun.output_artifact_id).where(StageRun.stage_key == 'source:0'))
 
 
+DYING_WORKER = r"""
+import os, sys
+from pathlib import Path
+from backend.workflow import LocalWorkflowService
+from wayfinder.artifacts import ArtifactStore
+from wayfinder.store import WayfinderStore
+root, action = Path(sys.argv[1]), sys.argv[2]
+store = WayfinderStore(root / 'db.sqlite3')
+service = LocalWorkflowService(store, ArtifactStore(root / 'artifacts'))
+complete = store.complete_stage_run
+def die_while_publishing(stage_id, *args, **options):
+    run = store.stage_run(stage_id)
+    final = run.job_key == 'map-game:1' and run.stage_key == 'dossier' and run.idempotency_key.endswith(':baseline:0')
+    if final if action == 'publish' else (run.input_json or {}).get('correction_id'):
+        os._exit(71)
+    return complete(stage_id, *args, **options)
+store.complete_stage_run = die_while_publishing
+if action == 'publish':
+    batch = service.submit_batch(sources=[str(root / 'first.mp4')], target_team='Fnatic',
+                                 meta_window_id=service.meta_windows()[0]['id'])
+    (root / 'batch').write_text(batch['id'])
+    service.run_batch(batch['id'])
+else:
+    service.apply_correction(correction_kind='side', map_game_id=1, target_id=1, replacement={'side': 'defense'},
+                             reason='Reviewed', author='analyst')
+"""
+
+
+class DeadPublisherTests(RecoveryCase):
+    def die(self, action):
+        process = subprocess.run([sys.executable, '-B', '-c', DYING_WORKER, str(self.root), action],
+                                 capture_output=True, text=True, timeout=120)
+        self.assertEqual(process.returncode, 71, process.stderr)
+
+    def recover(self):
+        batch_id = (self.root / 'batch').read_text()
+        self.service.prepare_batch_recovery(batch_id)
+        self.service.run_batch(batch_id)
+        return self.service.batch(batch_id)
+
+    def assert_published(self, result):
+        self.assertEqual((result['status'], result['error']), ('completed', None))
+        self.assertTrue(self.readiness().ready)
+        self.assertEqual(len(self.dossier()['round_explorer']['rounds']), 2)
+
+    def test_recovery_then_a_fresh_batch_complete_after_death_on_the_final_dossier(self):
+        self.die('publish')
+        self.assertFalse(self.readiness().ready)
+        self.assert_published(self.recover())
+        self.assert_published(self.run_sources(self.first))
+
+    def test_a_fresh_batch_then_recovery_complete_after_death_on_the_final_dossier(self):
+        self.die('publish')
+        self.assert_published(self.run_sources(self.first))
+        self.assert_published(self.recover())
+        with self.store.session() as session:
+            self.assertEqual(list(session.scalars(select(StageRun.id).where(StageRun.status == 'running'))), [])
+
+    def test_resubmitted_correction_completes_after_death_during_its_recomputation(self):
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.die('correct')
+        self.assertEqual(self.correction_ids(), [1])
+        self.assertFalse(self.readiness().ready)
+        self.side()
+        self.assertEqual(self.correction_ids(), [1])
+        self.assertTrue(self.readiness().ready)
+        self.assertEqual(self.dossier()['round_explorer']['rounds'][0]['side'], 'defense')
+
+    def test_a_live_publisher_from_another_batch_keeps_its_stage(self):
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        with self.store.session() as session:
+            final = session.scalar(select(StageRun).where(StageRun.idempotency_key.endswith(':baseline:0'),
+                                                          StageRun.stage_key == 'dossier'))
+            key, final_id = final.idempotency_key, final.id
+            final.status, final.output_artifact_id = 'pending', None
+        publishing, release, results = threading.Event(), threading.Event(), {}
+        other = WayfinderStore(self.root / 'db.sqlite3')
+        complete = self.store.complete_stage_run
+
+        def pause(stage_id, *args, **options):
+            if stage_id == final_id:
+                publishing.set()
+                release.wait(60)
+            return complete(stage_id, *args, **options)
+
+        def run(name, service):
+            batch = service.submit_batch(sources=[str(self.first)], target_team='Fnatic', meta_window_id=self.window)
+            service.run_batch(batch['id'])
+            results[name] = service.batch(batch['id'])
+
+        threads = [threading.Thread(target=run, args=('live', self.service)),
+                   threading.Thread(target=run, args=('waiting', LocalWorkflowService(other, self.artifacts)))]
+        try:
+            with mock.patch.object(self.store, 'complete_stage_run', side_effect=pause):
+                threads[0].start()
+                self.assertTrue(publishing.wait(60))
+                claimed = other.stage_run(final_id).updated_at_ms
+                threads[1].start()
+                threads[1].join(8)
+                self.assertTrue(threads[1].is_alive(), results)
+                self.assertEqual((other.stage_run(final_id).status, other.stage_run(final_id).updated_at_ms),
+                                 ('running', claimed))
+                release.set()
+                for thread in threads:
+                    thread.join(60)
+            self.assertEqual({name: (row['status'], row['error']) for name, row in results.items()},
+                             {'live': ('completed', None), 'waiting': ('completed', None)})
+            self.assertEqual(other.stage_run(final_id).idempotency_key, key)
+        finally:
+            release.set()
+            other.close()
+
+
+class CombinedReportTests(RecoveryCase):
+    def test_adding_a_recording_to_a_corrected_window_keeps_one_report_for_both(self):
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.side()
+        second = self.source('second.mp4', broadcast_text=True)
+        self.assertEqual(self.run_sources(second)['status'], 'completed')
+        for step in ('added', 'reopened', 'added again'):
+            with self.subTest(step=step):
+                if step == 'reopened':
+                    self.reopen()
+                elif step == 'added again':
+                    self.assertEqual(self.run_sources(second)['status'], 'completed')
+                self.assertTrue(self.readiness(1).ready and self.readiness(2).ready)
+                rounds = self.dossier()['round_explorer']['rounds']
+                self.assertEqual([(row['map_game_id'], row['side']) for row in rounds],
+                                 [('1', 'defense'), ('1', 'attack'), ('2', 'attack'), ('2', 'attack')])
+        self.assertEqual(self.correction_ids(), [1])
+
+    def test_an_unfinished_recording_does_not_take_the_report_of_the_others_down(self):
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.side()
+        third = self.source('third.mp4', terminal=False)
+        with third.open('ab') as stream:
+            stream.write(b'third-source')
+        self.companion(third, _reviewed_manifest(hashlib.sha256(third.read_bytes()).hexdigest()))
+        with mock.patch.object(self.service, '_extract_candidate_vision', side_effect=RuntimeError('decoder died')):
+            self.assertEqual(self.run_sources(third)['status'], 'partial')
+        second = self.source('second.mp4', broadcast_text=True)
+        self.assertEqual(self.run_sources(second)['status'], 'completed')
+        dossier = self.dossier()
+        self.assertEqual({row['map_game_id'] for row in dossier['round_explorer']['rounds']}, {'1', '3'})
+        self.assertIn('Source analysis is incomplete; not all Map Games are published', dossier['unknowns'])
+        self.assertFalse(self.readiness(2).ready)
+        self.assertEqual(self.run_sources(third)['status'], 'completed')
+        self.assertEqual({row['map_game_id'] for row in self.dossier()['round_explorer']['rounds']}, {'1', '2', '3'})
+
+
 class ForkedLockTests(RecoveryCase):
     def in_child(self, probe):
         """Run probe in a forked child while this process keeps its locks; return the child's answer."""

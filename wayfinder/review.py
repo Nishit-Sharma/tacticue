@@ -198,7 +198,7 @@ class ReviewService:
             corrections = list(session.scalars(select(GroundTruthCorrection).where(
                 GroundTruthCorrection.map_game_id == map_game_id).order_by(GroundTruthCorrection.id)))
             # Recomputation reads every corrected Map Game in the report, so none may be ambiguous.
-            for scoped in _report_scope_games(session, game.series.target_team, game.metadata_json.get("meta_window_id")):
+            for scoped in report_scope_games(session, game.series.target_team, game.metadata_json.get("meta_window_id")):
                 if scoped.id == game.id or session.scalar(select(GroundTruthCorrection.id).where(
                         GroundTruthCorrection.map_game_id == scoped.id).limit(1)) is not None:
                     tactical_baseline(session, scoped)
@@ -356,12 +356,25 @@ def published_baselines(session: Any, game: MapGame) -> dict[str, int]:
     return dict(recorded) if isinstance(recorded, Mapping) else {}
 
 
-def tactical_baseline(session: Any, game: MapGame, runs: Iterable[StageRun] | None = None) -> StageRun | None:
-    """The one uncorrected tactical stage that corrections to this Map Game are recomputed from."""
+def source_is_published(session: Any, game: MapGame) -> bool:
+    status = session.scalar(select(SourcePublication.status).where(
+        SourcePublication.source_id == game.series.segment.source_id,
+        SourcePublication.target_team == game.series.target_team.casefold(),
+        SourcePublication.meta_window_id == game.metadata_json.get("meta_window_id")))
+    # Rows without a manifest identity were not made by the workflow and have no publication to wait for.
+    return status == "complete" or (status is None and game.metadata_json.get("signal_manifest_artifact_id") is None)
+
+
+def tactical_baseline_runs(session: Any, game: MapGame, runs: Iterable[StageRun] | None = None) -> list[StageRun]:
     if runs is None:
         runs = session.scalars(select(StageRun).where(StageRun.map_game_id == game.id).order_by(StageRun.id))
-    rows = [run for run in runs if run.stage_key in {"tactical_claims", "tactical_baseline"}
+    return [run for run in runs if run.stage_key in {"tactical_claims", "tactical_baseline"}
             and run.status == "completed" and "correction_id" not in (run.input_json or {})]
+
+
+def tactical_baseline(session: Any, game: MapGame, runs: Iterable[StageRun] | None = None) -> StageRun | None:
+    """The one uncorrected tactical stage that corrections to this Map Game are recomputed from."""
+    rows = tactical_baseline_runs(session, game, runs)
     if len({run.output_artifact_id for run in rows}) > 1:
         published = published_baselines(session, game).get("tactical")
         rows = [run for run in rows if run.id == published]
@@ -370,7 +383,7 @@ def tactical_baseline(session: Any, game: MapGame, runs: Iterable[StageRun] | No
     return rows[-1] if rows else None
 
 
-def _report_scope_games(session: Any, target_team: str, meta_window_id: Any) -> list[MapGame]:
+def report_scope_games(session: Any, target_team: str, meta_window_id: Any) -> list[MapGame]:
     return [game for game in session.scalars(select(MapGame).order_by(MapGame.id))
             if game.series.target_team.casefold() == target_team.casefold()
             and game.metadata_json.get("meta_window_id") == meta_window_id]

@@ -22,7 +22,13 @@ from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.corrections import effective_replacement
 from wayfinder.domain import GroundTruthCorrection, MapGame, Round, StageRun, StateInterval
 from wayfinder.jobs import JobRunner
-from wayfinder.review import ReviewService, tactical_baseline
+from wayfinder.review import (
+    ReviewService,
+    report_scope_games,
+    source_is_published,
+    tactical_baseline,
+    tactical_baseline_runs,
+)
 from wayfinder.store import WayfinderStore
 
 
@@ -38,18 +44,33 @@ def recompute_correction(
     """Rebuild the report from corrected state. baselines names the stages of a rerun not yet published."""
     if correction.map_game_id is None:
         return
-    game_id = correction.map_game_id
     with store.session() as session:
-        affected = session.get(MapGame, game_id)
+        affected = session.get(MapGame, correction.map_game_id)
         if affected is None:
-            raise ValueError(f"map game {game_id} does not exist")
+            raise ValueError(f"map game {correction.map_game_id} does not exist")
         target_team = affected.series.target_team
         meta_window_id = str(affected.metadata_json.get("meta_window_id", ""))
+    with store.report_lock(target_team, meta_window_id):
+        _recompute_locked(store, artifacts, runner, correction, veto_trends, baselines or {},
+                          target_team, meta_window_id)
+
+
+def _recompute_locked(
+    store: WayfinderStore,
+    artifacts: ArtifactStore,
+    runner: JobRunner,
+    correction: GroundTruthCorrection,
+    veto_trends: tuple[Any, ...],
+    baselines: Mapping[int, Mapping[str, int]],
+    target_team: str,
+    meta_window_id: str,
+) -> None:
+    game_id = correction.map_game_id
+    with store.session() as session:
         games = [
-            row
-            for row in session.scalars(select(MapGame).order_by(MapGame.id))
-            if row.series.target_team.casefold() == target_team.casefold()
-            and row.metadata_json.get("meta_window_id") == meta_window_id
+            row for row in report_scope_games(session, target_team, meta_window_id)
+            # Unfinished analysis has nothing to report yet; its own batch rebuilds this report.
+            if row.id == game_id or source_is_published(session, row) or tactical_baseline_runs(session, row)
         ]
         identities = [(row.series.segment.source_id, row.series.external_id, row.ordinal) for row in games]
         if len(identities) != len(set(identities)):
@@ -98,7 +119,7 @@ def recompute_correction(
     }
 
     for game in games:
-        unpublished = (baselines or {}).get(game.id, {}).get("tactical")
+        unpublished = baselines.get(game.id, {}).get("tactical")
         stored_rounds = _source_stage_payload(
             store, artifacts, game.id, "tactical_claims",
             baseline_run_id=None if corrections_by_game[game.id] else unpublished,
@@ -255,6 +276,7 @@ def recompute_correction(
             ),
             map_game_id=game_id,
             input_json={"correction_id": correction.id},
+            recover_abandoned=True,
             operation=lambda value=reference: _guarded_reference(
                 store, [row.id for row in games], correction_watermark, value
             ),
@@ -271,6 +293,7 @@ def recompute_correction(
             "correction_id": correction.id,
         },
         map_game_id=game_id,
+        recover_abandoned=True,
         operation=lambda: _guarded_reference(
             store, [row.id for row in games], correction_watermark, dossier_reference
         ),
@@ -536,10 +559,7 @@ def _source_stage_payload(
             except ValueError:
                 if store.corrections_for_map_game(map_game_id):
                     raise
-                run = session.scalar(select(StageRun).where(
-                    StageRun.map_game_id == map_game_id, StageRun.status == "completed",
-                    StageRun.stage_key.in_(("tactical_claims", "tactical_baseline")),
-                ).order_by(StageRun.id.desc()).limit(1))
+                run = tactical_baseline_runs(session, session.get(MapGame, map_game_id))[-1]
     return _artifact_json(store, artifacts, run.output_artifact_id) if run else None
 
 

@@ -229,32 +229,6 @@ class LocalWorkflowService:
             raise ValueError("Batch not found")
         if batch_run.status not in {"pending", "running"}:
             return 0
-        source_ids = {
-            source_id
-            for run in runs
-            if run.stage_key.startswith("source:")
-            for source_id in (self._source_payload(batch_id, run).get("source_id"),)
-            if isinstance(source_id, int)
-        }
-        map_game_ids: list[int] = []
-        if source_ids:
-            with self.store.session() as session:
-                games = list(
-                    session.scalars(
-                        select(MapGame)
-                        .join(Series, MapGame.series_id == Series.id)
-                        .join(Segment, Series.segment_id == Segment.id)
-                        .where(Segment.source_id.in_(source_ids))
-                    )
-                )
-                map_game_ids = [
-                    game.id
-                    for game in games
-                    if game.series.target_team.casefold()
-                    == str(batch_run.input_json.get("target_team", "")).casefold()
-                    and game.metadata_json.get("meta_window_id")
-                    == batch_run.input_json.get("meta_window_id")
-                ]
         return self.store.reset_running_stage_runs(job_key)
 
     def _begin_source_publication(self, source_id: int, target_team: str, meta_window_id: str) -> None:
@@ -400,25 +374,27 @@ class LocalWorkflowService:
                     baseline_watermark = self._correction_watermark(map_game_id)
                     if baseline_watermark:
                         continue
-                    self.runner.run_stage(
-                        job_key=f"map-game:{map_game_id}",
-                        stage_key="dossier",
-                        idempotency_key=(
-                            f"map-game:{map_game_id}:dossier:"
-                            f"{dossier_result.artifact.sha256}:baseline:{baseline_watermark}"
-                        ),
-                        map_game_id=map_game_id,
-                        input_json={
-                            "target_team": batch["target_team"],
-                            "meta_window_id": batch["meta_window_id"],
-                        },
-                        operation=lambda artifact=dossier_result.artifact: ArtifactReference(
-                            artifact.sha256,
-                            artifact.relative_path,
-                            artifact.size_bytes,
-                            artifact.media_type,
-                        ),
-                    )
+                    with self.store.report_lock(batch["target_team"], batch["meta_window_id"]):
+                        self.runner.run_stage(
+                            job_key=f"map-game:{map_game_id}",
+                            stage_key="dossier",
+                            idempotency_key=(
+                                f"map-game:{map_game_id}:dossier:"
+                                f"{dossier_result.artifact.sha256}:baseline:{baseline_watermark}"
+                            ),
+                            map_game_id=map_game_id,
+                            input_json={
+                                "target_team": batch["target_team"],
+                                "meta_window_id": batch["meta_window_id"],
+                            },
+                            recover_abandoned=True,
+                            operation=lambda artifact=dossier_result.artifact: ArtifactReference(
+                                artifact.sha256,
+                                artifact.relative_path,
+                                artifact.size_bytes,
+                                artifact.media_type,
+                            ),
+                        )
             baselines = {game_id: stages for _, _, source_baselines in publications
                          for game_id, stages in source_baselines.items()}
             if map_game_ids:

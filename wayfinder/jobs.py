@@ -49,7 +49,15 @@ class JobRunner:
         operation: Callable[[], ArtifactReference],
         input_json: Optional[dict] = None,
         map_game_id: Optional[int] = None,
+        recover_abandoned: bool = False,
     ) -> StageResult:
+        """Run or resume one stage.
+
+        Pass recover_abandoned only while holding the process lock that every writer of this stage holds:
+        a stage still marked running then belongs to a dead worker.
+        """
+        if recover_abandoned:
+            self.store.reset_abandoned_stage(stage_key, idempotency_key)
         stage, _created = self.store.get_or_create_stage_run(
             job_key=job_key,
             stage_key=stage_key,

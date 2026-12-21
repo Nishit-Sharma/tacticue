@@ -168,14 +168,22 @@ class WayfinderStore:
                 set_={"status": status, "result_artifact_id": result_artifact_id, "artifact_root": artifact_root}))
 
     def reset_abandoned_acquisition(self, acquire_key: str, probe_key: str) -> None:
+        self.reset_abandoned_stage("source_acquire", acquire_key)
+        self.reset_abandoned_stage("source_probe", probe_key)
+
+    def reset_abandoned_stage(self, stage_key: str, idempotency_key: str) -> None:
+        """Free a dead worker's stage. The caller must hold the process lock every writer of this stage holds."""
         with self.session() as session:
-            for stage_key, key in (("source_acquire", acquire_key), ("source_probe", probe_key)):
-                rows = session.scalars(select(StageRun).where(StageRun.stage_key == stage_key,
-                    StageRun.idempotency_key == key, StageRun.status == "running"))
-                for row in rows:
-                    session.execute(update(StageRun).where(StageRun.id == row.id,
-                        StageRun.status == "running", StageRun.updated_at_ms == row.updated_at_ms).values(
-                            status="pending", error=None, updated_at_ms=max(now_ms(), row.updated_at_ms + 1)))
+            row = session.scalar(select(StageRun).where(StageRun.stage_key == stage_key,
+                StageRun.idempotency_key == idempotency_key, StageRun.status == "running"))
+            if row is not None:
+                session.execute(update(StageRun).where(StageRun.id == row.id,
+                    StageRun.status == "running", StageRun.updated_at_ms == row.updated_at_ms).values(
+                        status="pending", error=None, updated_at_ms=max(now_ms(), row.updated_at_ms + 1)))
+
+    def report_lock(self, target_team: str, meta_window_id: str):
+        """Exclusive right to publish the per-map and corrected reports of one team and Meta Window."""
+        return self.process_lock("report", json.dumps([target_team.casefold(), meta_window_id]))
 
     def register_artifact(self, reference: ArtifactReference) -> Artifact:
         with self.session() as session:
