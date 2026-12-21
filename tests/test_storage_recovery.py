@@ -336,8 +336,8 @@ class CombinedReportTests(RecoveryCase):
                     self.assertEqual(self.run_sources(second)['status'], 'completed')
                 self.assertTrue(self.readiness(1).ready and self.readiness(2).ready)
                 rounds = self.dossier()['round_explorer']['rounds']
-                self.assertEqual([(row['map_game_id'], row['side']) for row in rounds],
-                                 [('1', 'defense'), ('1', 'attack'), ('2', 'attack'), ('2', 'attack')])
+                self.assertEqual(sorted((row['map_game_id'], row['round_number'], row['side']) for row in rounds),
+                                 [('1', 1, 'defense'), ('1', 2, 'attack'), ('2', 1, 'attack'), ('2', 2, 'attack')])
         self.assertEqual(self.correction_ids(), [1])
 
     def test_an_unfinished_recording_does_not_take_the_report_of_the_others_down(self):

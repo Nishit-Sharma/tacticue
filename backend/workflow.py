@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from copy import deepcopy
 from dataclasses import asdict, replace
@@ -94,6 +95,8 @@ from wayfinder.review import (
     _clip_is_live,
     _effective_interval_rows,
     published_baselines,
+    report_scope_games,
+    source_is_published,
     tactical_baseline,
 )
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
@@ -102,6 +105,7 @@ from wayfinder.rounds import CompletionStatus, MapGameState
 from wayfinder.store import WayfinderStore
 
 
+logger = logging.getLogger(__name__)
 _EVIDENCE_MEDIA_TYPES = {
     "image/jpeg",
     "image/png",
@@ -257,6 +261,25 @@ class LocalWorkflowService:
                 if source_owned or baseline_owned:
                     session.execute(update(StageRun).where(StageRun.id == run.id, StageRun.status == "running", StageRun.updated_at_ms == run.updated_at_ms).values(
                         status="pending", error=None, updated_at_ms=max(now_ms(), run.updated_at_ms + 1)))
+
+    def _refresh_corrected_report(self, batch: Mapping[str, Any], map_game_ids: Iterable[int],
+                                  baselines: Mapping[int, Mapping[str, int]]) -> None:
+        """Extend the report of a window corrected on an earlier recording to the ones just analyzed."""
+        with self.store.session() as session:
+            published = [game.id for game in report_scope_games(session, batch["target_team"], batch["meta_window_id"])
+                         if game.id not in map_game_ids and source_is_published(session, game)]
+            latest = session.scalar(select(GroundTruthCorrection).where(
+                GroundTruthCorrection.map_game_id.in_([*published, *map_game_ids])
+            ).order_by(GroundTruthCorrection.id.desc()).limit(1))
+        if latest is None or latest.map_game_id not in published:
+            return
+        try:
+            recompute_correction(store=self.store, artifacts=self.artifacts, runner=self.runner, correction=latest,
+                                 veto_trends=self.recorded_context.team_map_profiles(batch["meta_window_id"]),
+                                 baselines=baselines)
+        except Exception as error:
+            # The earlier recording is at fault, so the new one still publishes and the shared report stays withheld.
+            logger.warning("report for corrected Map Game %s was not refreshed: %s", latest.map_game_id, error)
 
     def run_batch(self, batch_id: str) -> None:
         with self.store.process_lock("batch", batch_id):
@@ -418,6 +441,7 @@ class LocalWorkflowService:
                         ),
                         baselines=baselines,
                     )
+                self._refresh_corrected_report(batch, map_game_ids, baselines)
             superseded = []
             for source_id, artifact_id, source_baselines in publications:
                 try:
