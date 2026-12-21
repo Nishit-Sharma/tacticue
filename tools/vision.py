@@ -43,6 +43,7 @@ from wayfinder.extraction import (
     write_annotations,
 )
 from wayfinder.extraction.decode import visit_selective
+from wayfinder.reviewed_manifest import reviewed_kill
 from wayfinder.vision_release import (
     FIXED_ROI_ABILITY_TASK,
     split_lineage,
@@ -1007,13 +1008,10 @@ def _reviewed_label_kill_evaluation(predictions, labels, *, companion, coverage,
     truth = [{"kind": "kill", "series_key": selected_map[0], "ordinal": selected_map[1],
               "round_number": int(row["round_id"]), "timestamp_ms": row["timestamp_ms"],
               "attributes": {"killer": row["killer"], "victim": row["victim"]}} for row in kills]
-    def identity(row):
-        attrs = row.get("attributes", {})
-        return (row.get("round_number"), row.get("timestamp_ms"), str(attrs.get("killer", "")).casefold(), str(attrs.get("victim", "")).casefold())
-    companion_truth = [row for row in (companion or {}).get("observations", ())
-        if row.get("kind") == "kill" and row.get("round_number") in reviewed
-        and (row.get("series_key"), row.get("ordinal")) == selected_map]
-    if companion_truth and Counter(map(identity, companion_truth)) - Counter(map(identity, truth)):
+    companion_kills = Counter(
+        kill for kill in map(reviewed_kill, (companion or {}).get("observations", ()))
+        if kill and kill.round_number in reviewed and (kill.series_key, kill.ordinal) == selected_map)
+    if companion_kills - Counter(map(reviewed_kill, truth)):
         return gated("reviewed companion and label kill truth conflict", len(scoped))
     scoped_coverage = []
     visible_rounds = set()
@@ -1078,31 +1076,30 @@ def _reviewed_kill_evaluation(
             row["timestamp_ms"] <= timestamp < row["end_ms"]
             for row in visible
         )
-    truth = [row for row in observations if row.get("kind") == "kill"]
-    times = [row.get("timestamp_ms") for row in truth]
+    truth = [kill for kill in map(reviewed_kill, observations) if kill]
+    times = [kill.timestamp_ms for kill in truth]
     times += [row.get("start_ms") for row in predictions if row.get("code") == "kill"]
     if (map_game_count != 1 or not selected_map or not selected_map[0]
-            or any((row.get("series_key"), row.get("ordinal")) != selected_map for row in truth)
+            or any((kill.series_key, kill.ordinal) != selected_map for kill in truth)
             or not live_coverage or len(visible) != len(live_coverage)
             or not all(covered(timestamp) for timestamp in times)):
         return (
             {"status": "gated", "reason": "killfeed coverage or single-map ownership is insufficient to evaluate reviewed events",
-             "truth_count": sum(row.get("kind") == "kill" for row in observations),
+             "truth_count": len(truth),
              "prediction_count": sum(row.get("code") == "kill" for row in predictions)},
             {"status": "gated", "replay_leakage": None, "cross_round_duplicates": None,
              "wrong_player_critical_events": None, "requirement": "all counts must be zero on reviewed truth"},
         )
-    truth_by_key = {}
-    for row in observations:
-        if row.get("kind") != "kill":
-            continue
-        attributes = row.get("attributes", {})
-        key = (
-            row.get("round_number"),
-            str(attributes.get("killer", "")).casefold(),
-            str(attributes.get("victim", "")).casefold(),
+    if any(kill.killer is None or kill.victim is None for kill in truth):
+        return (
+            {"status": "gated", "reason": "a reviewed kill does not name one killer and one victim",
+             "truth_count": len(truth)},
+            {"status": "gated", "replay_leakage": None, "cross_round_duplicates": None,
+             "wrong_player_critical_events": None, "requirement": "all counts must be zero on reviewed truth"},
         )
-        truth_by_key.setdefault(key, []).append(row["timestamp_ms"])
+    truth_by_key = {}
+    for kill in truth:
+        truth_by_key.setdefault((kill.round_number, kill.killer, kill.victim), []).append(kill.timestamp_ms)
 
     if not truth_by_key:
         return (
@@ -1131,8 +1128,8 @@ def _reviewed_kill_evaluation(
             continue
         key = (
             round_number,
-            str(value.get("killer", "")).casefold(),
-            str(value.get("victim", "")).casefold(),
+            str(value.get("killer", "")).strip().casefold(),
+            str(value.get("victim", "")).strip().casefold(),
         )
         prediction_by_key.setdefault(key, []).append(row["start_ms"])
 

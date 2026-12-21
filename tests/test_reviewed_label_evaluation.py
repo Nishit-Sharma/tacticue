@@ -1,7 +1,38 @@
 """Synthetic denominator and source-scope checks for reviewed killfeed labels."""
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
-from tools.vision import _reviewed_label_kill_evaluation
+from tools.vision import _reviewed_kill_evaluation, _reviewed_label_kill_evaluation
+from wayfinder.reviewed_manifest import load_companion_file
+
+DATA = Path(__file__).resolve().parents[1] / 'data' / 'vision'
+NRG_MAP = ('valorant-champions-2025-nrg-giantx', 1)
+FLAT = {'killer': 'brawk', 'victim': 'ara'}
+# Ways the loader accepts the same reviewed kill, as row overrides.
+KILL_FORMS = {
+    'plain': {'kind': 'kill', 'attributes': FLAT},
+    'padded kind': {'kind': 'kill ', 'attributes': FLAT},
+    'padded series': {'series_key': f' {NRG_MAP[0]} ', 'attributes': FLAT},
+    'padded player': {'attributes': {'killer': ' brawk ', 'victim': 'ara'}},
+    'nested value': {'attributes': {'vision_value': FLAT}},
+    'combat flat': {'kind': 'combat', 'attributes': {'vision_kind': 'kill', **FLAT}},
+    'combat nested': {'kind': 'combat', 'attributes': {'vision_kind': 'kill', 'vision_value': FLAT}},
+    'padded combat': {'kind': ' combat', 'attributes': {'vision_kind': ' kill', 'vision_value': FLAT}},
+}
+
+
+def loaded_companion(**overrides):
+    """The reviewed NRG companion plus one kill, through the real loader."""
+    payload = json.loads((DATA / 'nrg-giantx-haven-reviewed-companion.json').read_text())
+    payload['observations'] = [{'id': 'added', 'reviewed': True, 'evidence_ids': ['reviewed-frame'],
+        'series_key': NRG_MAP[0], 'ordinal': 1, 'round_number': 1, 'timestamp_ms': 32900,
+        'kind': 'kill', 'value': 'kill', **overrides}]
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / 'companion.json'
+        path.write_text(json.dumps(payload))
+        return load_companion_file(path, payload['source_sha256'])
 
 
 def label(kills=(), rounds=('1', '2'), ordinal=1):
@@ -161,6 +192,49 @@ class ReviewedLabelEvaluationTests(unittest.TestCase):
         self.assertEqual(quality['status'], 'gated')
         self.assertIn('conflict', quality.get('reason', '').lower())
         self.assertNotIn('true_positive', quality)
+
+    def _score_nrg_labels(self, companion):
+        labels = json.loads((DATA / 'nrg-giantx-haven-review-candidate.json').read_text())
+        predictions = [prediction(int(row['round_id']), row['timestamp_ms'], row['killer'], row['victim'])
+                       for row in labels['killfeed_events']]
+        return _reviewed_label_kill_evaluation(predictions, labels, companion=companion,
+            coverage=[visible(1, 0, 119000), visible(2, 137000, 260000)],
+            selected_map=NRG_MAP, sampling_interval_ms=100,
+            round_windows={1: [(0, 119000)], 2: [(137000, 260000)]})[0]
+
+    def test_conflicting_companion_kill_blocks_the_score_in_every_accepted_form(self):
+        for name, form in KILL_FORMS.items():
+            with self.subTest(form=name):
+                quality = self._score_nrg_labels(loaded_companion(**form))
+                self.assertIn('conflict', quality['reason'])
+                self.assertNotIn('f1', quality)
+
+    def test_agreeing_companion_kill_keeps_the_score_in_every_accepted_form(self):
+        def agree(value):
+            return ({key: agree(item) for key, item in value.items()} if isinstance(value, dict)
+                    else 'Cloud' if value == 'ara' else value)
+        for name, form in KILL_FORMS.items():
+            with self.subTest(form=name):
+                self.assertEqual(self._score_nrg_labels(loaded_companion(**agree(form))).get('f1'), 1.0)
+
+    def test_companion_kill_without_two_clear_players_is_a_conflict(self):
+        for attributes in ({}, {'killer': 'brawk'}, {'killer': 'brawk', 'victim': 'Cloud', 'vision_value': FLAT}):
+            with self.subTest(attributes=attributes):
+                quality = self._score_nrg_labels(loaded_companion(attributes=attributes))
+                self.assertIn('conflict', quality['reason'])
+                self.assertNotIn('f1', quality)
+
+    def test_companion_only_scoring_reads_every_accepted_form(self):
+        def score(companion):
+            return _reviewed_kill_evaluation([prediction(1, 32900, 'brawk', 'ara')], companion['observations'],
+                coverage=[visible(1, 0, 119000)], selected_map=NRG_MAP, sampling_interval_ms=100)[0]
+        for name, form in KILL_FORMS.items():
+            with self.subTest(form=name):
+                quality = score(loaded_companion(**form))
+                self.assertEqual((quality.get('truth_count'), quality.get('f1')), (1, 1.0))
+        unclear = score(loaded_companion(attributes={'killer': 'brawk'}))
+        self.assertEqual(unclear['status'], 'gated')
+        self.assertNotIn('f1', unclear)
 
     def test_matching_partial_companion_facts_do_not_claim_complete_truth(self):
         companion = {'source_sha256': 'a' * 64, 'observations': [
