@@ -155,8 +155,12 @@ class WayfinderStore:
 
     def set_source_publication(self, source_id: int, target_team: str, meta_window_id: str,
                                status: str, result_artifact_id: int | None = None,
-                               artifact_root: str | None = None) -> None:
+                               artifact_root: str | None = None,
+                               validate: Optional[Callable[[Session], None]] = None) -> None:
         with self.session() as session:
+            if validate is not None:
+                session.execute(text("BEGIN IMMEDIATE"))
+                validate(session)
             session.execute(sqlite_insert(SourcePublication).values(
                 source_id=source_id, target_team=target_team.casefold(), meta_window_id=meta_window_id,
                 status=status, result_artifact_id=result_artifact_id, artifact_root=artifact_root,

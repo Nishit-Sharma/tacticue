@@ -89,7 +89,13 @@ from wayfinder.reviewed_manifest import (
     validate_media_bounds,
     validate_observation_windows,
 )
-from wayfinder.review import ReviewService, _clip_is_live, _effective_interval_rows
+from wayfinder.review import (
+    ReviewService,
+    _clip_is_live,
+    _effective_interval_rows,
+    published_baselines,
+    tactical_baseline,
+)
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.recompute import recompute_correction
 from wayfinder.rounds import CompletionStatus, MapGameState
@@ -341,7 +347,8 @@ class LocalWorkflowService:
                     if not isinstance(payload, dict) or type(payload.get("source_id")) is not int or not isinstance(payload.get("analysis"), dict):
                         raise RuntimeError("saved source result is unavailable or altered")
                     analyzed_sources.append(payload)
-                    publications.append((payload["source_id"], result.artifact.id))
+                    publications.append((payload["source_id"], result.artifact.id, {
+                        int(game_id): stages for game_id, stages in payload["analysis"].get("baselines", {}).items()}))
                     outcomes.append({"index": index, "artifact_id": result.artifact.id})
                 except Exception as error:  # One bad VOD must not stop a bulk batch.
                     outcomes.append({"index": index, "error": str(error)})
@@ -412,6 +419,8 @@ class LocalWorkflowService:
                             artifact.media_type,
                         ),
                     )
+            baselines = {game_id: stages for _, _, source_baselines in publications
+                         for game_id, stages in source_baselines.items()}
             if map_game_ids:
                 with self.store.session() as session:
                     corrections = list(
@@ -431,10 +440,19 @@ class LocalWorkflowService:
                         veto_trends=self.recorded_context.team_map_profiles(
                             batch["meta_window_id"]
                         ),
+                        baselines=baselines,
                     )
-            for source_id, artifact_id in publications:
-                self.store.set_source_publication(source_id, batch["target_team"],
-                                                  batch["meta_window_id"], "complete", artifact_id, str(self.artifacts.root))
+            superseded = []
+            for source_id, artifact_id, source_baselines in publications:
+                try:
+                    self.store.set_source_publication(
+                        source_id, batch["target_team"], batch["meta_window_id"], "complete", artifact_id,
+                        str(self.artifacts.root),
+                        validate=lambda session, value=source_baselines: _refuse_changed_corrected_baseline(session, value))
+                except ValueError as error:
+                    superseded.append(str(error))
+            if superseded:
+                raise RuntimeError("; ".join(superseded))
             return self.artifacts.put_bytes(
                 json.dumps(
                     {
@@ -869,8 +887,10 @@ class LocalWorkflowService:
         job_key = f"map-game:{map_game_id}"
         detection_key = f"vision-detections:{source_sha256}:{map_game_id}:{stable_digest(detection_input)}"
         corrections = self.store.corrections_for_map_game(map_game_id)
+        published = self._published_baselines(map_game_id)
         if corrections:
-            detections = [row for row in self.store.stage_runs_for_job(job_key) if row.stage_key == "vision_detections"]
+            detections = [row for row in self.store.stage_runs_for_job(job_key) if row.stage_key == "vision_detections"
+                          and row.id == published.get("vision_detections", row.id)]
             if len({row.idempotency_key for row in detections}) != 1 or not any(
                 row.idempotency_key == detection_key and row.status == "completed" and not row.stale for row in detections
             ):
@@ -902,7 +922,9 @@ class LocalWorkflowService:
             )
 
         observation_key = f"vision-observations:{source_sha256}:{map_game_id}:{stable_digest(observation_input)}"
-        runs = self.store.stage_runs_for_job(job_key)
+        runs = [row for row in self.store.stage_runs_for_job(job_key)
+                if (row.input_json or {}).get("correction_id") or row.stage_key != "vision_observations"
+                or not corrections or row.id == published.get("vision_observations", row.id)]
         baseline = next((row for row in runs if row.idempotency_key == observation_key), None)
         if corrections and baseline is None:
             raise RuntimeError("changed vision observations require correction-aware reanalysis")
@@ -930,11 +952,13 @@ class LocalWorkflowService:
                 map_game_id=map_game_id, input_json=observation_input, operation=persist_observations,
             )
             observation_artifact = observation_stage.artifact
+            baseline = observation_stage.run
         if self._correction_watermark(map_game_id) != (corrections[-1].id if corrections else 0):
             raise RuntimeError("correction changed while vision observations were being prepared")
         return {
             "vision_detections_artifact_id": detection_stage.artifact.id,
             "vision_observations_artifact_id": observation_artifact.id,
+            "baselines": {"vision_detections": detection_stage.run.id, "vision_observations": baseline.id},
             "fact_count": len(result.facts),
             "observation_count": len(result.observations),
             "coverage_count": len(result.coverage),
@@ -1406,21 +1430,21 @@ class LocalWorkflowService:
             else None,
         )
         vision_observations = []
+        baselines: dict[int, dict[str, int]] = {}
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
-            vision_observations.extend(
-                self._extract_candidate_vision(
-                    candidate=candidate,
-                    game_state=state,
-                    game_id=game_id,
-                    contexts=contexts,
-                    source_path=source_path,
-                    source_sha256=source_sha256,
-                    readable_end_ms=readable_end_ms,
-                    target_team=target_team,
-                    meta_window_id=meta_window_id,
-                )
+            candidate_observations, baselines[game_id] = self._extract_candidate_vision(
+                candidate=candidate,
+                game_state=state,
+                game_id=game_id,
+                contexts=contexts,
+                source_path=source_path,
+                source_sha256=source_sha256,
+                readable_end_ms=readable_end_ms,
+                target_team=target_team,
+                meta_window_id=meta_window_id,
             )
+            vision_observations.extend(candidate_observations)
         game_state_artifact_ids = []
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
@@ -1466,6 +1490,11 @@ class LocalWorkflowService:
                     self.runner.run_stage(job_key=f"map-game:{game_id}", stage_key="tactical_baseline",
                         idempotency_key=f"map-game:{game_id}:tactical-baseline:{hashlib.sha256(encoded).hexdigest()}",
                         map_game_id=game_id, operation=lambda value=encoded: self.artifacts.put_bytes(value, "application/json"))
+                with self.store.session() as session:
+                    game = session.get(MapGame, game_id)
+                    corrected = tactical_baseline(session, game)
+                    baselines[game_id] = published_baselines(session, game) or {
+                        **baselines[game_id], "tactical": corrected.id}
                 continue
             owned_observations = [
                 row.to_dict() for row in observations if int(row.context.map_game_id) == game_id
@@ -1475,7 +1504,7 @@ class LocalWorkflowService:
                 ("tactical_claims", owned_rounds),
             ):
                 encoded = json.dumps(payload, sort_keys=True).encode()
-                self.runner.run_stage(
+                stage = self.runner.run_stage(
                     job_key=f"map-game:{game_id}",
                     stage_key=stage_key,
                     idempotency_key=(
@@ -1485,8 +1514,11 @@ class LocalWorkflowService:
                     map_game_id=game_id,
                     operation=lambda value=encoded: self.artifacts.put_bytes(value, "application/json"),
                 )
+                if stage_key == "tactical_claims":
+                    baselines[game_id]["tactical"] = stage.run.id
         return {
             "review_status": manifest["review_status"],
+            "baselines": {str(game_id): stages for game_id, stages in baselines.items()},
             "unknowns": list(dict.fromkeys([*manifest.get("unknowns", []), *(revision or {}).get("unknowns", [])])),
             "manifest_artifact_id": manifest_result.artifact.id,
             "companion_revision_artifact_id": revision_artifact_id,
@@ -1521,7 +1553,7 @@ class LocalWorkflowService:
         readable_end_ms: int,
         target_team: str,
         meta_window_id: str,
-    ) -> tuple[AnalysisObservation, ...]:
+    ) -> tuple[tuple[AnalysisObservation, ...], dict[str, int]]:
         result = extract_vision_candidate(
             source_path=source_path,
             source_sha256=source_sha256,
@@ -1560,10 +1592,10 @@ class LocalWorkflowService:
                     for fact in result.facts
                 ),
             )
-        self.persist_vision_result(game_id, result)
+        persisted = self.persist_vision_result(game_id, result)
         return self._vision_analysis_observations(
             game_id, result.observations, contexts, clip_by_observation
-        )
+        ), persisted["baselines"]
 
     def _materialize_vision_crops(
         self, result: VisionExtractionResult, source_path: Path
@@ -1969,6 +2001,10 @@ class LocalWorkflowService:
 
     def _has_corrections(self, map_game_id: int) -> bool:
         return self._correction_watermark(map_game_id) > 0
+
+    def _published_baselines(self, map_game_id: int) -> dict[str, int]:
+        with self.store.session() as session:
+            return published_baselines(session, session.get(MapGame, map_game_id))
 
     def _correction_watermark(self, map_game_id: int) -> int:
         with self.store.session() as session:
@@ -2592,6 +2628,15 @@ class LocalWorkflowService:
             [source, target_team.casefold(), meta_window_id], separators=(",", ":")
         )
         return f"source-analysis:{_digest(scope)}"
+
+
+def _refuse_changed_corrected_baseline(session: Any, baselines: Mapping[int, Mapping[str, int]]) -> None:
+    for game_id, stages in baselines.items():
+        published = published_baselines(session, session.get(MapGame, game_id))
+        if published and published != stages and session.scalar(select(GroundTruthCorrection.id).where(
+                GroundTruthCorrection.map_game_id == game_id).limit(1)) is not None:
+            raise ValueError(f"a correction was saved for Map Game {game_id} while its source was reanalyzed; "
+                             "the previously published analysis is kept")
 
 
 def _digest(value: str) -> str:

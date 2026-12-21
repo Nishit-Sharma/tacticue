@@ -22,7 +22,7 @@ from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.corrections import effective_replacement
 from wayfinder.domain import GroundTruthCorrection, MapGame, Round, StageRun, StateInterval
 from wayfinder.jobs import JobRunner
-from wayfinder.review import ReviewService
+from wayfinder.review import ReviewService, tactical_baseline
 from wayfinder.store import WayfinderStore
 
 
@@ -33,7 +33,9 @@ def recompute_correction(
     runner: JobRunner,
     correction: GroundTruthCorrection,
     veto_trends: tuple[Any, ...] = (),
+    baselines: Mapping[int, Mapping[str, int]] | None = None,
 ) -> None:
+    """Rebuild the report from corrected state. baselines names the stages of a rerun not yet published."""
     if correction.map_game_id is None:
         return
     game_id = correction.map_game_id
@@ -96,8 +98,10 @@ def recompute_correction(
     }
 
     for game in games:
+        unpublished = (baselines or {}).get(game.id, {}).get("tactical")
         stored_rounds = _source_stage_payload(
-            store, artifacts, game.id, "tactical_claims"
+            store, artifacts, game.id, "tactical_claims",
+            baseline_run_id=None if corrections_by_game[game.id] else unpublished,
         )
         if not isinstance(stored_rounds, list):
             if game.id == game_id or round_models[game.id]:
@@ -518,24 +522,24 @@ def _observation_is_live(
 
 
 def _source_stage_payload(
-    store: WayfinderStore, artifacts: ArtifactStore, map_game_id: int, stage_key: str
+    store: WayfinderStore, artifacts: ArtifactStore, map_game_id: int, stage_key: str,
+    *, baseline_run_id: int | None = None,
 ) -> Any:
+    if stage_key != "tactical_claims":
+        raise ValueError(f"{stage_key} has no recomputable baseline")
     with store.session() as session:
-        runs = list(
-            session.scalars(
-                select(StageRun)
-                .where(
-                    StageRun.map_game_id == map_game_id,
-                    StageRun.stage_key.in_((stage_key, "tactical_baseline")) if stage_key == "tactical_claims" else StageRun.stage_key == stage_key,
-                    StageRun.status == "completed",
-                )
-                .order_by(StageRun.id.desc())
-            )
-        )
-    baselines = [row for row in runs if "correction_id" not in (row.input_json or {})]
-    if store.corrections_for_map_game(map_game_id) and len({row.output_artifact_id for row in baselines}) > 1:
-        raise ValueError("ambiguous uncorrected baselines require review before recomputation")
-    run = baselines[0] if baselines else None
+        if baseline_run_id is not None:
+            run = session.get(StageRun, baseline_run_id)
+        else:
+            try:
+                run = tactical_baseline(session, session.get(MapGame, map_game_id))
+            except ValueError:
+                if store.corrections_for_map_game(map_game_id):
+                    raise
+                run = session.scalar(select(StageRun).where(
+                    StageRun.map_game_id == map_game_id, StageRun.status == "completed",
+                    StageRun.stage_key.in_(("tactical_claims", "tactical_baseline")),
+                ).order_by(StageRun.id.desc()).limit(1))
     return _artifact_json(store, artifacts, run.output_artifact_id) if run else None
 
 

@@ -197,6 +197,11 @@ class ReviewService:
             _validate_scope(session, game, target_type, target)
             corrections = list(session.scalars(select(GroundTruthCorrection).where(
                 GroundTruthCorrection.map_game_id == map_game_id).order_by(GroundTruthCorrection.id)))
+            # Recomputation reads every corrected Map Game in the report, so none may be ambiguous.
+            for scoped in _report_scope_games(session, game.series.target_team, game.metadata_json.get("meta_window_id")):
+                if scoped.id == game.id or session.scalar(select(GroundTruthCorrection.id).where(
+                        GroundTruthCorrection.map_game_id == scoped.id).limit(1)) is not None:
+                    tactical_baseline(session, scoped)
             if (correction_kind == "round_observations" and any(
                     isinstance(row, Mapping) and row.get("kind") == "spike_plant" and row.get("team_role") == "unknown"
                     for row in replacement_json.get("observations", []))
@@ -279,20 +284,16 @@ class ReviewService:
             known = set()
             for publication in session.scalars(select(SourcePublication)):
                 known.add((publication.source_id, publication.target_team, publication.meta_window_id))
-                valid = publication.status == "complete" and publication.artifact_root and publication.result_artifact_id
-                artifact = session.get(Artifact, publication.result_artifact_id) if valid else None
-                try:
-                    root = Path(publication.artifact_root).resolve() if publication.artifact_root else None
-                    path = (root / artifact.relative_path).resolve() if root and artifact else None
-                    valid = bool(path and root in path.parents and path.is_file() and path.stat().st_size == artifact.size_bytes and file_sha256(path) == artifact.sha256)
-                except (OSError, ValueError):
-                    valid = False
-                if not valid:
+                if _published_result(session, publication) is None:
                     pending.add((publication.source_id, publication.target_team, publication.meta_window_id))
             for game in games:
                 scope = (game.series.segment.source_id, game.series.target_team.casefold(), game.metadata_json.get("meta_window_id"))
                 if scope in pending or (game.metadata_json.get("signal_manifest_artifact_id") is not None and scope not in known):
                     blocking[game.id].append("source_publication_pending")
+                try:
+                    tactical_baseline(session, game, [run for run in runs if run.map_game_id == game.id])
+                except ValueError:
+                    blocking[game.id].append("tactical_baseline_ambiguous")
             for item in _review_items(session, games, runs, corrections):
                 if item.critical and not item.resolved:
                     blocking[item.map_game_id].append(item.key)
@@ -322,6 +323,57 @@ class ReviewService:
 
     def ready_map_games(self) -> list[int]:
         return [row.map_game_id for row in self.readiness_many() if row.ready]
+
+
+def _published_result(session: Any, publication: SourcePublication) -> bytes | None:
+    """Verified bytes of a complete publication's source result, or None when it cannot be trusted."""
+    if publication.status != "complete" or not publication.artifact_root or not publication.result_artifact_id:
+        return None
+    artifact = session.get(Artifact, publication.result_artifact_id)
+    if artifact is None:
+        return None
+    try:
+        root = Path(publication.artifact_root).resolve()
+        path = (root / artifact.relative_path).resolve()
+        content = path.read_bytes() if root in path.parents else b""
+    except OSError:
+        return None
+    verified = len(content) == artifact.size_bytes and hashlib.sha256(content).hexdigest() == artifact.sha256
+    return content if verified else None
+
+
+def published_baselines(session: Any, game: MapGame) -> dict[str, int]:
+    """Stage runs the published source result was built from; empty when it recorded none for this Map Game."""
+    publication = session.scalar(select(SourcePublication).where(
+        SourcePublication.source_id == game.series.segment.source_id,
+        SourcePublication.target_team == game.series.target_team.casefold(),
+        SourcePublication.meta_window_id == game.metadata_json.get("meta_window_id")))
+    content = _published_result(session, publication) if publication is not None else None
+    try:
+        recorded = json.loads(content)["analysis"]["baselines"][str(game.id)] if content else {}
+    except (KeyError, TypeError, ValueError):
+        return {}
+    return dict(recorded) if isinstance(recorded, Mapping) else {}
+
+
+def tactical_baseline(session: Any, game: MapGame, runs: Iterable[StageRun] | None = None) -> StageRun | None:
+    """The one uncorrected tactical stage that corrections to this Map Game are recomputed from."""
+    if runs is None:
+        runs = session.scalars(select(StageRun).where(StageRun.map_game_id == game.id).order_by(StageRun.id))
+    rows = [run for run in runs if run.stage_key in {"tactical_claims", "tactical_baseline"}
+            and run.status == "completed" and "correction_id" not in (run.input_json or {})]
+    if len({run.output_artifact_id for run in rows}) > 1:
+        published = published_baselines(session, game).get("tactical")
+        rows = [run for run in rows if run.id == published]
+        if not rows:
+            raise ValueError("ambiguous uncorrected baselines require review before recomputation")
+    return rows[-1] if rows else None
+
+
+def _report_scope_games(session: Any, target_team: str, meta_window_id: Any) -> list[MapGame]:
+    return [game for game in session.scalars(select(MapGame).order_by(MapGame.id))
+            if game.series.target_team.casefold() == target_team.casefold()
+            and game.metadata_json.get("meta_window_id") == meta_window_id]
 
 
 def _review_scope(
