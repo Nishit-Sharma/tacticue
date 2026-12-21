@@ -633,9 +633,11 @@ def run_real_vod(
     from wayfinder.domain import (
         Detection,
         GroundTruthCorrection,
+        MapGame,
         Observation,
         RawSample,
         Round,
+        Series,
         StageRun,
         StateInterval,
     )
@@ -711,6 +713,24 @@ def run_real_vod(
                 target_team=target_team, meta_window_id=meta_window_id
             )
             game_ids = [int(row["id"]) for row in batch.get("map_games", ())]
+            # Snapshot detector output before any reviewed labels can affect corrections.
+            with store.session() as session:
+                detector_stages = list(session.scalars(select(StageRun).where(
+                    StageRun.map_game_id.in_(game_ids)).order_by(StageRun.id))) if game_ids else []
+                detector_rounds = list(session.scalars(select(Round).where(Round.map_game_id.in_(game_ids)))) if game_ids else []
+                detector_games = list(session.scalars(select(MapGame).where(MapGame.id.in_(game_ids)))) if game_ids else []
+                round_numbers_before = {row.id: row.number for row in detector_rounds}
+                game_ordinals_before = {row.id: row.ordinal for row in detector_games}
+                round_windows = {}
+                if len(game_ids) == 1:
+                    for interval in session.scalars(select(StateInterval).where(StateInterval.round_id.in_(round_numbers_before))):
+                        if interval.broadcast_state == "live_observer_feed":
+                            round_windows.setdefault(round_numbers_before[interval.round_id], []).append((interval.start_ms, interval.end_ms))
+            detector_items = [item for game_id in game_ids for item in
+                ReviewService(store).review_items(map_game_id=game_id, include_resolved=True)]
+            detector_coverage = _stage_coverage_for_games(detector_stages, game_ids)
+            detector_stage_ok = all(any(row.map_game_id == game_id and row.stage_key == "vision_detections"
+                and row.status == "completed" and not row.stale for row in detector_stages) for game_id in game_ids) and bool(game_ids)
             if _reviewed_scenario is not None:
                 _reviewed_scenario(service, game_ids)
             applied_labels = (
@@ -772,12 +792,21 @@ def run_real_vod(
                         )
                     ).all()
                 ) if game_ids else {}
+                selected_maps = list(session.execute(
+                    select(Series.external_id, MapGame.ordinal)
+                    .join(MapGame, MapGame.series_id == Series.id)
+                    .where(MapGame.id.in_(game_ids))
+                )) if game_ids else []
             persisted_coverage = tuple(
                 row.payload_json
                 for row in samples
                 if row.payload_json.get("type") == "vision_coverage"
             )
-            coverage = _stage_coverage_for_games(stages, game_ids) or persisted_coverage
+            has_vision_stage = any(
+                row.map_game_id in game_ids and row.stage_key == "vision_detections" and not row.stale
+                for row in stages
+            )
+            coverage = _stage_coverage_for_games(stages, game_ids) if has_vision_stage else persisted_coverage
             review_items = [
                 item
                 for game_id in game_ids
@@ -843,9 +872,9 @@ def run_real_vod(
             report["meta_window_id"] = meta_window_id
             report["reviewed_labels"] = applied_labels
             report["map_game_count"] = len(game_ids)
-            game_ordinals = {game_id: index for index, game_id in enumerate(game_ids, 1)}
+            game_ordinals = game_ordinals_before
             predictions = []
-            for item in review_items:
+            for item in detector_items:
                 if item.kind != "vision_detection" or not item.competing_facts:
                     continue
                 first_fact = item.competing_facts[0]
@@ -856,7 +885,7 @@ def run_real_vod(
                     continue
                 predictions.append({
                     "map_game_ordinal": game_ordinals[item.map_game_id],
-                    "round_number": round_numbers.get(item.round_id),
+                    "round_number": round_numbers_before.get(item.round_id),
                     "code": item.code,
                     "start_ms": item.start_ms,
                     "end_ms": item.end_ms,
@@ -872,10 +901,24 @@ def run_real_vod(
                     ),
                 })
             report["predictions"] = predictions
-            if companion_payload is not None:
+            if labels is not None:
+                quality, critical_integrity = _reviewed_label_kill_evaluation(
+                    predictions, labels, companion=companion_payload, coverage=detector_coverage if detector_stage_ok else (),
+                    selected_map=tuple(selected_maps[0]) if len(selected_maps) == 1 else None,
+                    map_game_count=len(game_ids), round_windows=round_windows,
+                    sampling_interval_ms=companion_payload.get("observation_sampling_interval_ms", 1_000) if companion_payload else 1_000,
+                )
+                report["quality"] = quality
+                report["critical_integrity"] = critical_integrity
+                if quality["status"] == "failed":
+                    report["status"] = "failed"
+            elif companion_payload is not None:
                 quality, critical_integrity = _reviewed_kill_evaluation(
                     predictions,
                     companion_payload.get("observations", ()),
+                    coverage=detector_coverage if detector_stage_ok else (),
+                    map_game_count=len(game_ids),
+                    selected_map=tuple(selected_maps[0]) if len(selected_maps) == 1 else None,
                     sampling_interval_ms=companion_payload.get(
                         "observation_sampling_interval_ms", 1_000
                     ),
@@ -890,21 +933,165 @@ def run_real_vod(
 
 
 def _stage_coverage_for_games(stages, game_ids) -> tuple[dict[str, object], ...]:
+    latest = {}
+    for stage in stages:
+        if stage.map_game_id in game_ids and stage.stage_key == "vision_detections" and not stage.stale:
+            latest[stage.map_game_id] = stage
     return tuple(
         dict(coverage)
-        for stage in stages
-        if stage.map_game_id in game_ids
-        and stage.stage_key == "vision_detections"
-        and stage.status == "completed"
-        and not stage.stale
+        for stage in latest.values()
+        if stage.status == "completed"
         for coverage in stage.input_json.get("coverage", ())
         if isinstance(coverage, Mapping)
     )
 
 
+def _reviewed_label_kill_evaluation(predictions, labels, *, companion, coverage, selected_map,
+                                    round_windows, map_game_count=1, sampling_interval_ms=1_000):
+    """Compare only detector output in the explicitly reviewed, live Round scope."""
+    predictions = tuple(predictions)
+    kills = labels.get("killfeed_events", ())
+    scope = labels.get("reviewed_round_scope", {})
+    ids = scope.get("round_ids", ()) if isinstance(scope, Mapping) else ()
+    critical = {"status": "gated", "replay_leakage": None, "cross_round_duplicates": None,
+                "wrong_player_critical_events": None, "requirement": "all counts must be zero on reviewed truth"}
+    coverage_available = False
+
+    def gated(reason, count=None, *, truth_known=True):
+        result = {"status": "gated", "reason": reason}
+        if truth_known and isinstance(kills, (list, tuple)):
+            result["truth_count"] = len(kills)
+        if count is not None and coverage_available:
+            result["prediction_count"] = count
+        return result, critical
+
+    if (not isinstance(ids, list) or not ids or scope.get("review_status") != "human_reviewed"
+            or scope.get("round_count") != len(ids) or any(not isinstance(x, str) or not x.isascii() or not x.isdigit()
+            or x != str(int(x)) or int(x) < 1 for x in ids) or len(ids) != len(set(ids))):
+        return gated("reviewed Round scope is invalid", truth_known=False)
+    if companion and companion.get("source_sha256") != labels.get("source_sha256"):
+        return gated("reviewed companion and label sources do not match", truth_known=False)
+    reviewed = {int(row) for row in ids}
+    scoped = [row for row in predictions if row.get("code") == "kill" and row.get("round_number") in reviewed]
+    if (map_game_count != 1 or not selected_map or not selected_map[0] or
+            labels.get("map_game_ordinal") != selected_map[1] or
+            any(row.get("code") == "kill" and type(row.get("round_number")) is not int for row in predictions) or
+            any(row.get("map_game_ordinal") != selected_map[1] for row in scoped) or
+            any(not round_windows.get(number) for number in reviewed)):
+        return gated("reviewed Round or single-map ownership is unavailable", len(scoped))
+    windows = sorted((left, right, number) for number, intervals in round_windows.items() for left, right in intervals)
+    for i, (left, right, number) in enumerate(windows):
+        for next_left, _next_right, next_number in windows[i + 1:]:
+            if next_left >= right:
+                break
+            if number != next_number and (number in reviewed or next_number in reviewed):
+                return gated("live Round windows have ambiguous ownership", len(scoped))
+    if (not isinstance(kills, (list, tuple)) or any(not isinstance(row, Mapping) or row.get("round_id") not in ids
+            or type(row.get("timestamp_ms")) is not int or not isinstance(row.get("killer"), str)
+            or not isinstance(row.get("victim"), str) or row.get("review_status") != "human_reviewed" for row in kills)):
+        return gated("reviewed kill rows are invalid", len(scoped), truth_known=False)
+    counts = scope.get("killfeed_event_counts")
+    if (not isinstance(counts, Mapping) or set(counts) != set(ids)
+            or any(type(value) is not int or value < 0 for value in counts.values())
+            or Counter(row["round_id"] for row in kills) != Counter({key: value for key, value in counts.items() if value})):
+        return gated("reviewed kill counts do not match the declared scope", len(scoped), truth_known=False)
+    if any(not any(left <= row["timestamp_ms"] < right for left, right in round_windows[int(row["round_id"])]) for row in kills) or any(
+            type(row.get("start_ms")) is not int or not any(left <= row["start_ms"] < right
+            for left, right in round_windows[row["round_number"]]) for row in scoped):
+        return gated("reviewed event or prediction is outside its owning live Round", len(scoped))
+    for number, timestamp in [(int(row["round_id"]), row["timestamp_ms"]) for row in kills] + [
+            (row["round_number"], row["start_ms"]) for row in scoped]:
+        owners = {owner for owner, windows in round_windows.items() if any(left <= timestamp < right for left, right in windows)}
+        if owners != {number}:
+            return gated("reviewed event or prediction has ambiguous Round ownership", len(scoped))
+    truth = [{"kind": "kill", "series_key": selected_map[0], "ordinal": selected_map[1],
+              "round_number": int(row["round_id"]), "timestamp_ms": row["timestamp_ms"],
+              "attributes": {"killer": row["killer"], "victim": row["victim"]}} for row in kills]
+    def identity(row):
+        attrs = row.get("attributes", {})
+        return (row.get("round_number"), row.get("timestamp_ms"), str(attrs.get("killer", "")).casefold(), str(attrs.get("victim", "")).casefold())
+    companion_truth = [row for row in (companion or {}).get("observations", ())
+        if row.get("kind") == "kill" and row.get("round_number") in reviewed
+        and (row.get("series_key"), row.get("ordinal")) == selected_map]
+    if companion_truth and Counter(map(identity, companion_truth)) - Counter(map(identity, truth)):
+        return gated("reviewed companion and label kill truth conflict", len(scoped))
+    scoped_coverage = []
+    visible_rounds = set()
+    for row in coverage:
+        if row.get("lane") != "killfeed":
+            continue
+        start, end = row.get("timestamp_ms"), row.get("end_ms")
+        if type(start) is not int or type(end) is not int or end <= start:
+            return gated("killfeed coverage has no usable interval", len(scoped))
+        for number in reviewed:
+            for left, right in round_windows[number]:
+                if start < right and end > left:
+                    scoped_coverage.append({**row, "timestamp_ms": max(start, left), "end_ms": min(end, right)})
+                    if row.get("coverage") == "visible":
+                        visible_rounds.add(number)
+    if visible_rounds != reviewed:
+        return gated("killfeed coverage is unavailable for one or more reviewed Rounds")
+    if type(sampling_interval_ms) is not int or sampling_interval_ms < 1:
+        return gated("killfeed sampling interval is unavailable")
+    for number in reviewed:
+        for left, right in round_windows[number]:
+            cursor = left
+            pieces = sorted((max(left, row["timestamp_ms"]), min(right, row["end_ms"]))
+                for row in scoped_coverage if row.get("coverage") == "visible"
+                and row["timestamp_ms"] < right and row["end_ms"] > left)
+            for start, stop in pieces:
+                if start - cursor > sampling_interval_ms:
+                    return gated("killfeed sampled coverage has gaps within a reviewed Round")
+                cursor = max(cursor, stop)
+            if right - cursor > sampling_interval_ms:
+                return gated("killfeed sampled coverage has gaps within a reviewed Round")
+    coverage_available = True
+    if not truth:
+        return gated("reviewed scope has zero kills; recall is undefined and coverage is not a complete-source assertion", len(scoped))
+    quality, critical = _reviewed_kill_evaluation(scoped, truth, coverage=scoped_coverage,
+        selected_map=selected_map, map_game_count=map_game_count, sampling_interval_ms=sampling_interval_ms)
+    if quality.get("status") == "gated" and any(row.get("coverage") not in {"visible", "non_live", "replay"} for row in scoped_coverage):
+        quality.pop("prediction_count", None)
+    if "scope" in quality:
+        quality["scope"] = "sampled killfeed in explicitly reviewed Rounds from the exact source; full-map completeness is unknown"
+    return quality, critical
+
+
 def _reviewed_kill_evaluation(
-    predictions, observations, *, sampling_interval_ms=1_000
+    predictions, observations, *, coverage, selected_map, map_game_count=1, sampling_interval_ms=1_000
 ):
+    predictions, observations = tuple(predictions), tuple(observations)
+    killfeed_coverage = [row for row in coverage if row.get("lane") == "killfeed"]
+    live_coverage = [row for row in killfeed_coverage if row.get("coverage") not in {"non_live", "replay"}]
+    visible = [row for row in live_coverage if row.get("coverage") == "visible"
+               and isinstance(row.get("timestamp_ms"), int) and isinstance(row.get("end_ms"), int)
+               and row["end_ms"] > row["timestamp_ms"]]
+    def covered(timestamp):
+        if not isinstance(timestamp, int) or any(
+            row.get("coverage") in {"non_live", "replay"}
+            and isinstance(row.get("timestamp_ms"), int) and isinstance(row.get("end_ms"), int)
+            and row["timestamp_ms"] <= timestamp < row["end_ms"]
+            for row in killfeed_coverage
+        ):
+            return False
+        return any(
+            row["timestamp_ms"] <= timestamp < row["end_ms"]
+            for row in visible
+        )
+    truth = [row for row in observations if row.get("kind") == "kill"]
+    times = [row.get("timestamp_ms") for row in truth]
+    times += [row.get("start_ms") for row in predictions if row.get("code") == "kill"]
+    if (map_game_count != 1 or not selected_map or not selected_map[0]
+            or any((row.get("series_key"), row.get("ordinal")) != selected_map for row in truth)
+            or not live_coverage or len(visible) != len(live_coverage)
+            or not all(covered(timestamp) for timestamp in times)):
+        return (
+            {"status": "gated", "reason": "killfeed coverage or single-map ownership is insufficient to evaluate reviewed events",
+             "truth_count": sum(row.get("kind") == "kill" for row in observations),
+             "prediction_count": sum(row.get("code") == "kill" for row in predictions)},
+            {"status": "gated", "replay_leakage": None, "cross_round_duplicates": None,
+             "wrong_player_critical_events": None, "requirement": "all counts must be zero on reviewed truth"},
+        )
     truth_by_key = {}
     for row in observations:
         if row.get("kind") != "kill":
@@ -954,26 +1141,33 @@ def _reviewed_kill_evaluation(
     for key in truth_by_key.keys() | prediction_by_key.keys():
         truth_times = sorted(truth_by_key.get(key, ()))
         prediction_times = sorted(prediction_by_key.get(key, ()))
-        matched = min(len(truth_times), len(prediction_times))
-        true_positive += matched
-        timing_errors.extend(
-            abs(expected - actual)
-            for expected, actual in zip(truth_times[:matched], prediction_times[:matched])
-        )
+        i = j = 0
+        while i < len(truth_times) and j < len(prediction_times):
+            delta = prediction_times[j] - truth_times[i]
+            if abs(delta) <= sampling_interval_ms:
+                true_positive += 1
+                timing_errors.append(abs(delta))
+                i += 1
+                j += 1
+            elif delta < 0:
+                j += 1
+            else:
+                i += 1
 
     truth_count = sum(map(len, truth_by_key.values()))
     prediction_count = sum(map(len, prediction_by_key.values())) + invalid_round_count
     false_positive = prediction_count - true_positive
     false_negative = truth_count - true_positive
-    precision = true_positive / prediction_count if prediction_count else 0.0
+    precision = true_positive / prediction_count if prediction_count else None
     recall = true_positive / truth_count
-    f1 = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    f1 = (2 * precision * recall / (precision + recall) if precision + recall else 0.0) if precision is not None else None
     gates = VISION_GATES["kill"]
-    max_timing_error = max(timing_errors, default=0)
+    max_timing_error = max(timing_errors) if timing_errors else None
     timing_gate_ms = sampling_interval_ms
     passed = (
-        precision >= gates["precision"]
+        precision is not None and precision >= gates["precision"]
         and recall >= gates["recall"]
+        and max_timing_error is not None
         and max_timing_error <= timing_gate_ms
     )
     quality = {
@@ -996,20 +1190,18 @@ def _reviewed_kill_evaluation(
         "f1": f1,
         "gates": dict(gates),
         "timing": {
-            "status": "passed" if max_timing_error <= timing_gate_ms else "failed",
+            "status": "gated" if max_timing_error is None else "passed" if max_timing_error <= timing_gate_ms else "failed",
             "max_error_ms": max_timing_error,
-            "mean_error_ms": sum(timing_errors) / len(timing_errors) if timing_errors else 0.0,
+            "mean_error_ms": sum(timing_errors) / len(timing_errors) if timing_errors else None,
             "gate_ms": timing_gate_ms,
         },
     }
     critical_integrity = {
-        "status": "passed" if not false_positive and not invalid_round_count else "gated",
+        "status": "gated",
         "scope": "round-owned predictions compared with reviewed companion killfeed events",
-        "replay_leakage": 0 if not invalid_round_count else None,
-        "cross_round_duplicates": (
-            0 if not false_positive and not invalid_round_count else None
-        ),
-        "wrong_player_critical_events": 0 if not false_positive else None,
+        "replay_leakage": None,
+        "cross_round_duplicates": None,
+        "wrong_player_critical_events": None,
         "requirement": "all counts must be zero on reviewed truth",
     }
     return quality, critical_integrity
@@ -1180,6 +1372,7 @@ def _load_reviewed_labels(
     scope = value.get("reviewed_round_scope")
     kills = value.get("killfeed_events")
     spike_deaths = value.get("spike_detonation_deaths")
+    objectives = value.get("objective_events", [])
     round_ids = scope.get("round_ids") if isinstance(scope, Mapping) else None
     event_counts = (
         scope.get("killfeed_event_counts") if isinstance(scope, Mapping) else None
@@ -1196,7 +1389,7 @@ def _load_reviewed_labels(
         or scope.get("review_status") != "human_reviewed"
         or not isinstance(round_ids, list)
         or not round_ids
-        or any(not isinstance(row, str) or not row.isdigit() for row in round_ids)
+        or any(not isinstance(row, str) or not row.isdigit() or row != str(int(row)) or int(row) < 1 for row in round_ids)
         or len(round_ids) != len(set(round_ids))
         or scope.get("round_count") != len(set(round_ids))
         or not isinstance(event_counts, Mapping)
@@ -1207,7 +1400,8 @@ def _load_reviewed_labels(
         )
         or not isinstance(kills, list)
         or not isinstance(spike_deaths, list)
-        or any(not isinstance(row, Mapping) for row in (*kills, *spike_deaths))
+        or not isinstance(objectives, list)
+        or any(not isinstance(row, Mapping) for row in (*kills, *spike_deaths, *objectives))
         or Counter(row.get("round_id") for row in kills)
         != Counter({round_id: count for round_id, count in event_counts.items() if count})
         or any(
@@ -1244,17 +1438,53 @@ def _load_reviewed_labels(
                 for field in ("start_ms", "end_ms", "source_start_ms", "source_end_ms")
             )
             or row["end_ms"] <= row["start_ms"]
+            or row["source_end_ms"] <= row["source_start_ms"]
+            or not isinstance(row.get("tactical_interpretation"), str)
+            or not row["tactical_interpretation"].strip()
             for row in spike_deaths
         )
+        or any(row.get("round_id") not in round_ids or type(row.get("timestamp_ms")) is not int
+            or row["timestamp_ms"] < 0 or type(row.get("source_timestamp_ms")) is not int
+            or row["source_timestamp_ms"] < 0 or ("source_offset_ms" in value and (
+                type(value["source_offset_ms"]) is not int or value["source_offset_ms"] < 0
+                or row["source_timestamp_ms"] != row["timestamp_ms"] + value["source_offset_ms"])) for row in objectives
+            if row.get("event") == "plant" and row.get("review_status") == "human_reviewed")
     ):
         raise ValueError("reviewed labels are not source-bound human-reviewed rows")
-    return {**value, "reviewed_labels_sha256": expected_sha256}
+    return {**value, "reviewed_labels_sha256": expected_sha256, "_reviewed_labels_path": str(path)}
+
+
+def _possible_reviewed_baseline_plant(row):
+    if not isinstance(row, Mapping) or row.get("reviewed") is not True:
+        return False
+    attrs = row.get("attributes") if isinstance(row.get("attributes"), Mapping) else {}
+    kind = str(row.get("kind", "")).casefold()
+    if kind == "spike_plant":
+        return True
+    if kind != "objective" and str(attrs.get("vision_kind", "")).casefold() != "objective":
+        return False
+    value = attrs.get("vision_value") if isinstance(attrs.get("vision_value"), Mapping) else {}
+    event = str(value.get("event", "")).casefold()
+    state = str(value.get("spike_state", "")).casefold()
+    text = str(row.get("value", "")).casefold()
+    if state in {"plant", "planted", "spike_plant", "spike_planted"} or text in {"plant", "planted", "spike_plant", "spike_planted"}:
+        return True
+    return event not in {"defuse", "detonation", "terminal", "pickup", "drop", "carrier"}
 
 
 def _apply_reviewed_labels(service, game_ids, labels):
     from sqlalchemy import select
 
     from wayfinder.domain import MapGame, Round
+    from wayfinder.review import _effective_interval_rows, _timestamp_is_live
+
+    label_path = labels.get("_reviewed_labels_path")
+    if not isinstance(label_path, str):
+        raise ValueError("reviewed label provenance is unavailable")
+    label_artifact = service.artifacts.put_file(Path(label_path), "application/vnd.wayfinder.reviewed-labels+json")
+    if label_artifact.sha256 != labels.get("reviewed_labels_sha256"):
+        raise ValueError("reviewed label file changed after validation")
+    service.store.register_artifact(label_artifact)
 
     ordinal = labels["map_game_ordinal"]
     if ordinal > len(game_ids):
@@ -1275,6 +1505,7 @@ def _apply_reviewed_labels(service, game_ids, labels):
             )
         }
         source_id = game.series.segment.source_id
+        intervals = _effective_interval_rows(session, game.series.segment_id)
         context = game.metadata_json.get("competitive_context", {})
         compositions = context.get("compositions", {}) if isinstance(context, Mapping) else {}
         target_players = {
@@ -1308,6 +1539,29 @@ def _apply_reviewed_labels(service, game_ids, labels):
     }
     if not labeled_rounds or any(number not in rounds for number in labeled_rounds):
         raise ValueError("reviewed labels require reviewed official Round ownership")
+    plants = [row for row in labels.get("objective_events", [])
+              if row.get("event") == "plant" and row.get("review_status") == "human_reviewed"]
+    if plants:
+        from backend.recompute import _source_stage_payload
+        baseline = _source_stage_payload(service.store, service.artifacts, game_id, "tactical_claims")
+        if baseline is None and game.metadata_json.get("signal_manifest_artifact_id") is not None:
+            raise ValueError("reviewed plant requires an intact tactical baseline")
+        if baseline is not None and not isinstance(baseline, list):
+            raise ValueError("reviewed plant requires an intact tactical baseline")
+        for plant in plants:
+            for stored in baseline or []:
+                if not isinstance(stored, Mapping) or stored.get("round_number") != int(plant["round_id"]):
+                    continue
+                for prior in stored.get("observations", []):
+                    if _possible_reviewed_baseline_plant(prior):
+                        if prior.get("timestamp_ms") == plant["timestamp_ms"]:
+                            raise ValueError("reviewed plant already exists in this Round baseline; reconcile evidence")
+                        raise ValueError("reviewed plant conflicts with another plant in this Round baseline")
+        from wayfinder.review import _has_objective_vision_corrections
+        with service.store.session() as session:
+            if _has_objective_vision_corrections(session, service.store.corrections_for_map_game(game_id),
+                    round_ids={rounds[int(row["round_id"])]["id"] for row in plants}):
+                raise ValueError("reviewed plant needs manual reconciliation with existing vision corrections")
     source_path = service._source_artifact_path(labels["source_sha256"])
 
     def clip_evidence(round_number, timestamp_ms):
@@ -1319,6 +1573,19 @@ def _apply_reviewed_labels(service, game_ids, labels):
             or not start_ms <= timestamp_ms < end_ms
         ):
             raise ValueError("reviewed label is outside its owning Round")
+        if not _timestamp_is_live(timestamp_ms, bounds["id"], intervals):
+            raise ValueError("reviewed label is outside effective live Round evidence")
+        live = next(row for row in intervals if row["round_id"] == bounds["id"]
+                    and row["broadcast_state"] == "live_observer_feed"
+                    and row["start_ms"] <= timestamp_ms < row["end_ms"])
+        start_ms, end_ms = max(start_ms, live["start_ms"]), min(end_ms, live["end_ms"])
+        for row in intervals:
+            if row["broadcast_state"] not in {"replay", "replay_transition"}:
+                continue
+            if row["end_ms"] <= timestamp_ms:
+                start_ms = max(start_ms, row["end_ms"])
+            elif row["start_ms"] > timestamp_ms:
+                end_ms = min(end_ms, row["start_ms"])
         spec = evidence_clip(
             source_id=str(source_id),
             source_sha256=labels["source_sha256"],
@@ -1380,21 +1647,43 @@ def _apply_reviewed_labels(service, game_ids, labels):
                     "reviewed_scope_complete_round_killfeed": True,
                 },
             })
-    corrections = [
-        service.apply_correction(
-            correction_kind="round_observations",
-            map_game_id=game_id,
-            target_id=rounds[number]["id"],
-            replacement={
-                "observations": observations,
-                "reviewed_scope_complete_round_killfeed": True,
-                "reviewed_labels_sha256": labels["reviewed_labels_sha256"],
-            },
-            reason="Apply the approved two-Round killfeed and spike-detonation labels.",
-            author=str(labels["reviewer"]),
-        )
-        for number, observations in sorted(grouped.items())
-    ]
+    for row in plants:
+        round_number, timestamp_ms = int(row["round_id"]), row["timestamp_ms"]
+        grouped[round_number].append({
+            "id": f"reviewed:{prefix}:r{round_number}:plant:{timestamp_ms}",
+            "timestamp_ms": timestamp_ms, "kind": "spike_plant", "value": "planted",
+            "team_role": "unknown", "evidence_ids": [clip_evidence(round_number, timestamp_ms)],
+            "attributes": {"source_sha256": labels["source_sha256"], "reviewed_label_objective": "plant",
+                           "reviewed_labels_sha256": labels["reviewed_labels_sha256"],
+                           "source_timestamp_ms": row["source_timestamp_ms"]},
+        })
+    from wayfinder.corrections import effective_correction_leaves
+
+    leaves = effective_correction_leaves(service.store.corrections_for_map_game(game_id))
+    operations = []
+    for number, observations in sorted(grouped.items()):
+        replacement = {"observations": observations, "reviewed_scope_complete_round_killfeed": True,
+                       "reviewed_labels_sha256": labels["reviewed_labels_sha256"]}
+        existing = [row for row in leaves if row.target_type == "rounds" and row.target_id == rounds[number]["id"]
+                    and row.correction_kind == "round_observations"]
+        if len(existing) > 1:
+            raise ValueError("existing reviewed Round corrections require manual reconciliation")
+        prior = existing[0] if existing else None
+        reason = "Apply the approved two-Round killfeed and spike-detonation labels."
+        supersedes_id = None
+        if prior is not None:
+            old = prior.replacement_json
+            without_plants = {**replacement, "observations": [row for row in observations if row["kind"] != "spike_plant"]}
+            if prior.review_item_key is not None or prior.reviewer != str(labels["reviewer"]) or old not in (replacement, without_plants):
+                raise ValueError("existing reviewed Round observations require manual reconciliation")
+            if old == replacement:
+                reason, supersedes_id = prior.reason, prior.supersedes_id
+            else:
+                reason, supersedes_id = "Add source-reviewed plant to the existing Round labels.", prior.id
+        operations.append({"correction_kind": "round_observations", "map_game_id": game_id,
+            "target_id": rounds[number]["id"], "replacement": replacement, "reason": reason,
+            "author": str(labels["reviewer"]), "supersedes_id": supersedes_id})
+    corrections = [service.apply_correction(**operation) for operation in operations]
     return {
         "status": "applied",
         "map_game_id": game_id,

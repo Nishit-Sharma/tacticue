@@ -1,0 +1,216 @@
+"""Synthetic denominator and source-scope checks for reviewed killfeed labels."""
+import unittest
+
+from tools.vision import _reviewed_label_kill_evaluation
+
+
+def label(kills=(), rounds=('1', '2'), ordinal=1):
+    return {
+        'source_sha256': 'a' * 64,
+        'map_game_ordinal': ordinal,
+        'reviewed_round_scope': {
+            'review_status': 'human_reviewed',
+            'round_ids': list(rounds),
+            'round_count': len(rounds),
+            'killfeed_event_counts': {r: sum(row['round_id'] == r for row in kills) for r in rounds},
+        },
+        'killfeed_events': list(kills),
+    }
+
+
+def kill(round_id='1', timestamp=1000, killer='Alpha', victim='Bravo'):
+    return {'round_id': round_id, 'timestamp_ms': timestamp, 'source_timestamp_ms': timestamp + 98_000,
+            'killer': killer, 'victim': victim, 'review_status': 'human_reviewed',
+            'evidence': 'crop-sha256:' + 'd' * 64}
+
+
+def prediction(round_number=1, timestamp=1050, killer='alpha', victim='BRAVO'):
+    return {'code': 'kill', 'map_game_ordinal': 1, 'round_number': round_number, 'start_ms': timestamp,
+            'output': {'value': {'killer': killer, 'victim': victim}}}
+
+
+def visible(round_number, start=None, end=None):
+    start = (0 if round_number == 1 else 1500) if start is None else start
+    end = (1500 if round_number == 1 else 10000) if end is None else end
+    return {'lane': 'killfeed', 'coverage': 'visible',
+            'timestamp_ms': start, 'end_ms': end}
+
+
+def evaluate(predictions, labels, *, companion=None, coverage=None, selected_map=('series', 1), map_game_count=1,
+             round_windows=None):
+    if companion is None:
+        companion = {'source_sha256': 'a' * 64, 'observations': []}
+    if coverage is None:
+        coverage = [visible(1), visible(2)]
+    if round_windows is None:
+        round_windows = {1: [(0, 1500)], 2: [(1500, 10000)]}
+    return _reviewed_label_kill_evaluation(predictions, labels, companion=companion, coverage=coverage,
+        selected_map=selected_map, map_game_count=map_game_count, sampling_interval_ms=100,
+        round_windows=round_windows)
+
+
+class ReviewedLabelEvaluationTests(unittest.TestCase):
+    def test_only_reviewed_round_predictions_enter_denominator(self):
+        labels = label([kill(), kill('2', 2000, 'Charlie', 'Delta')])
+        predictions = [prediction(), prediction(2, 2050, 'charlie', 'delta'),
+                       prediction(3, 3000, 'extra', 'player')]
+        quality, integrity = evaluate(predictions, labels)
+        self.assertEqual((quality['truth_count'], quality['prediction_count']), (2, 2))
+        self.assertEqual((quality['true_positive'], quality['false_positive'], quality['false_negative']), (2, 0, 0))
+        self.assertEqual(integrity['status'], 'gated')
+        self.assertIsNone(integrity['wrong_player_critical_events'])
+
+    def test_matching_uses_clip_time_not_parent_source_time(self):
+        quality, _ = evaluate([prediction(timestamp=1050)], label([kill()]), coverage=[visible(1), visible(2)])
+        self.assertEqual(quality['true_positive'], 1)
+        self.assertEqual(quality['timing']['max_error_ms'], 50)
+
+    def test_unreadable_or_missing_coverage_is_not_a_miss(self):
+        labels = label([kill()], rounds=('1',))
+        for coverage in ([], [{'lane': 'killfeed', 'coverage': 'unreadable', 'round_number': 1,
+                               'timestamp_ms': 0, 'end_ms': 2000}],
+                         [visible(1), {'lane': 'killfeed', 'coverage': 'replay', 'round_number': 1,
+                                       'timestamp_ms': 900, 'end_ms': 1200}]):
+            with self.subTest(coverage=coverage):
+                quality, _ = evaluate([], labels, coverage=coverage)
+                self.assertEqual(quality['status'], 'gated')
+                self.assertNotIn('false_negative', quality)
+
+    def test_missing_entire_reviewed_zero_round_is_unavailable(self):
+        labels = label([], rounds=('1', '2'))
+        quality, _ = evaluate([], labels, coverage=[visible(1)])
+        self.assertEqual(quality['status'], 'gated')
+        self.assertEqual(quality['truth_count'], 0)
+        self.assertNotIn('prediction_count', quality)
+        self.assertNotIn('false_positive', quality)
+
+    def test_sparse_and_gapped_sampling_does_not_certify_round(self):
+        labels = label([kill(timestamp=500)], rounds=('1',))
+        cases = ([visible(1, 500, 501)], [visible(1, 0, 900), visible(1, 1100, 1500)])
+        for coverage in cases:
+            with self.subTest(coverage=coverage):
+                quality, _ = evaluate([prediction(timestamp=500)], labels, coverage=coverage)
+                self.assertEqual(quality['status'], 'gated')
+                self.assertNotIn('true_positive', quality)
+                self.assertNotIn('false_negative', quality)
+
+    def test_wrong_map_or_ambiguous_round_scope_gates(self):
+        labels = label([kill()], rounds=('1',))
+        for changes in ({'selected_map': ('series', 2)}, {'map_game_count': 2}):
+            with self.subTest(changes=changes):
+                quality, _ = evaluate([prediction()], labels, **changes)
+                self.assertEqual(quality['status'], 'gated')
+                self.assertNotIn('true_positive', quality)
+        ambiguous = label([kill()], rounds=('1', '01'))
+        quality, _ = evaluate([prediction()], ambiguous)
+        self.assertEqual(quality['status'], 'gated')
+        self.assertNotIn('true_positive', quality)
+
+    def test_unknown_prediction_owner_does_not_disappear(self):
+        labels = label([kill()], rounds=('1',))
+        quality, _ = evaluate([prediction(round_number=None)], labels, coverage=[visible(1)])
+        self.assertEqual(quality['status'], 'gated')
+        self.assertNotIn('false_positive', quality)
+
+    def test_wrong_map_prediction_and_outside_live_window_gate(self):
+        labels = label([kill()], rounds=('1',))
+        wrong_map = prediction()
+        wrong_map['map_game_ordinal'] = 2
+        unknown_map = prediction()
+        del unknown_map['map_game_ordinal']
+        for suspect in (wrong_map, unknown_map, prediction(timestamp=1500)):
+            with self.subTest(prediction=suspect):
+                quality, _ = evaluate([suspect], labels, coverage=[visible(1)])
+                self.assertEqual(quality['status'], 'gated')
+                self.assertNotIn('false_positive', quality)
+
+    def test_missing_or_wrong_round_window_is_unknown(self):
+        labels = label([kill()], rounds=('1',))
+        for windows in ({}, {1: [(2000, 3000)]}):
+            quality, _ = evaluate([prediction()], labels, coverage=[visible(1)], round_windows=windows)
+            self.assertEqual(quality['status'], 'gated')
+            self.assertNotIn('true_positive', quality)
+
+    def test_coverage_in_another_reviewed_round_cannot_certify_wrong_owner(self):
+        # Round 1's timestamp belongs only to Round 2 even though both are reviewed.
+        labels = label([kill(timestamp=2000)])
+        quality, _ = evaluate([prediction(timestamp=2050)], labels)
+        self.assertEqual(quality['status'], 'gated')
+        self.assertNotIn('true_positive', quality)
+
+    def test_overlapping_round_ownership_is_not_silently_chosen(self):
+        labels = label([kill()])
+        quality, _ = evaluate([prediction()], labels,
+                              round_windows={1: [(0, 1500)], 2: [(900, 10000)]})
+        self.assertEqual(quality['status'], 'gated')
+        self.assertNotIn('true_positive', quality)
+
+    def test_overlapping_negative_window_does_not_certify_complete_round(self):
+        quality, _ = evaluate([prediction(timestamp=550)], label([kill(timestamp=500)]),
+            round_windows={1: [(0, 1500)], 2: [(900, 10000)]},
+            coverage=[visible(1, 0, 10000)])
+        self.assertEqual(quality['status'], 'gated')
+        self.assertNotIn('true_positive', quality)
+
+    def test_contradictory_companion_truth_is_conflict(self):
+        companion = {'source_sha256': 'a' * 64, 'observations': [
+            {'kind': 'kill', 'series_key': 'series', 'ordinal': 1, 'round_number': 1,
+             'timestamp_ms': 1000, 'attributes': {'killer': 'Alpha', 'victim': 'Other'}}]}
+        quality, _ = evaluate([prediction()], label([kill()], rounds=('1',)), companion=companion,
+                              coverage=[visible(1)])
+        self.assertEqual(quality['status'], 'gated')
+        self.assertIn('conflict', quality.get('reason', '').lower())
+        self.assertNotIn('true_positive', quality)
+
+    def test_matching_partial_companion_facts_do_not_claim_complete_truth(self):
+        companion = {'source_sha256': 'a' * 64, 'observations': [
+            {'kind': 'kill', 'series_key': 'series', 'ordinal': 1, 'round_number': 1,
+             'timestamp_ms': 1000, 'attributes': {'killer': 'Alpha', 'victim': 'Bravo'}}]}
+        labels = label([kill(), kill('1', 1300, 'Charlie', 'Delta')], rounds=('1',))
+        quality, _ = evaluate([prediction(), prediction(timestamp=1320, killer='Charlie', victim='Delta')],
+                              labels, companion=companion, coverage=[visible(1)])
+        self.assertEqual((quality['truth_count'], quality['true_positive']), (2, 2))
+
+    def test_companion_observations_from_another_map_are_outside_scope(self):
+        companion = {'source_sha256': 'a' * 64, 'observations': [
+            {'kind': 'kill', 'series_key': 'other', 'ordinal': 2, 'round_number': 1,
+             'timestamp_ms': 1000, 'attributes': {'killer': 'Unrelated', 'victim': 'Other'}}]}
+        quality, _ = evaluate([prediction()], label([kill()], rounds=('1',)),
+                              companion=companion, coverage=[visible(1)])
+        self.assertEqual((quality['truth_count'], quality['true_positive']), (1, 1))
+
+    def test_labels_and_companion_must_name_same_source(self):
+        companion = {'source_sha256': 'b' * 64, 'observations': []}
+        quality, _ = evaluate([prediction()], label([kill()], rounds=('1',)), companion=companion,
+                              coverage=[visible(1)])
+        self.assertEqual(quality['status'], 'gated')
+        self.assertNotIn('true_positive', quality)
+
+    def test_explicit_reviewed_zero_is_not_missing_truth(self):
+        quality, _ = evaluate([], label([], rounds=('1',)), coverage=[visible(1)])
+        self.assertEqual(quality['status'], 'gated')
+        self.assertEqual(quality['truth_count'], 0)
+        self.assertEqual(quality['prediction_count'], 0)
+        self.assertIsNone(quality.get('recall'))
+        self.assertIsNone(quality.get('precision'))
+        unavailable, _ = evaluate([], label([], rounds=('1',)), coverage=[])
+        self.assertEqual(unavailable['status'], 'gated')
+        self.assertEqual(unavailable['truth_count'], 0)
+        self.assertNotIn('prediction_count', unavailable)
+        unknown, _ = evaluate([], {}, coverage=[visible(1)])
+        self.assertEqual(unknown['status'], 'gated')
+        self.assertNotIn('truth_count', unknown)
+
+    def test_matching_is_one_to_one_and_wrong_player_is_unmatched(self):
+        labels = label([kill()], rounds=('1',))
+        predictions = [prediction(timestamp=1010), prediction(timestamp=1020),
+                       prediction(timestamp=1030, victim='Wrong')]
+        quality, integrity = evaluate(predictions, labels, coverage=[visible(1)])
+        self.assertEqual((quality['truth_count'], quality['prediction_count']), (1, 3))
+        self.assertEqual((quality['true_positive'], quality['false_positive'], quality['false_negative']), (1, 2, 0))
+        self.assertIsNone(integrity['cross_round_duplicates'])
+        self.assertIsNone(integrity['wrong_player_critical_events'])
+
+
+if __name__ == '__main__':
+    unittest.main()

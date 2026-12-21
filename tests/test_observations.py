@@ -1,11 +1,15 @@
 import hashlib
 import json
+import subprocess
 import tempfile
 import unittest
+import unittest.mock
 from datetime import date
 from pathlib import Path
 
 from wayfinder.artifacts import ArtifactStore
+from wayfinder.extraction.clips import ClipSpec
+from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction import (
     BroadcastInterval,
     BroadcastState,
@@ -127,6 +131,64 @@ def _fact(row, source_id):
 
 
 class ObservationExtractionTests(unittest.TestCase):
+    def test_regenerated_clip_excludes_frames_before_requested_interval(self):
+        import cv2
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "source.mp4"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=64x64:r=10:d=5",
+                "-f", "lavfi", "-i", "color=blue:s=64x64:r=10:d=2",
+                "-f", "lavfi", "-i", "color=green:s=64x64:r=10:d=3", "-filter_complex",
+                "[0:v][1:v][2:v]concat=n=3:v=1:a=0", "-c:v", "libx264", "-g", "1000",
+                "-sc_threshold", "0", "-y", str(source),
+            ], check=True)
+            store = ArtifactStore(root / "artifacts")
+            spec = ClipSpec("fixture", hashlib.sha256(source.read_bytes()).hexdigest(), 5000, 7000)
+            reference = regenerate_clip(spec, source, store)
+            self.assertEqual(reference.media_type, "video/mp4")
+            legacy = root / "legacy.mkv"
+            subprocess.run(["ffmpeg", "-v", "error", "-ss", "5", "-i", str(source), "-t", "2", "-c", "copy", "-y", str(legacy)], check=True)
+            self.assertNotEqual(reference.sha256, hashlib.sha256(legacy.read_bytes()).hexdigest())
+            capture = cv2.VideoCapture(str(store.resolve(reference)))
+            frames = []
+            try:
+                while True:
+                    ok, frame = capture.read()
+                    if not ok:
+                        break
+                    frames.append(frame[32, 32].tolist())
+            finally:
+                capture.release()
+            self.assertEqual(len(frames), 20)
+            self.assertTrue(all(blue > 200 and red < 40 for blue, _green, red in frames))
+            with self.assertRaises(ContractError):
+                regenerate_clip(ClipSpec("fixture", spec.source_sha256, 9000, 11000), source, store)
+            with self.assertRaises(ContractError):
+                ClipSpec("fixture", spec.source_sha256, 2000, 2000)
+            with self.assertRaises(subprocess.CalledProcessError):
+                regenerate_clip(spec, source, store, ffmpeg="false")
+
+    def test_clip_rejects_audio_only_tail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "short-video.mp4"
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=64x64:r=10:d=1",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=5", "-c:v", "libx264",
+                "-c:a", "aac", "-y", str(source),
+            ], check=True)
+            store = ArtifactStore(root / "artifacts")
+            spec = ClipSpec("fixture", hashlib.sha256(source.read_bytes()).hexdigest(), 3000, 4000)
+            with self.assertRaisesRegex(ContractError, "no decodable video"):
+                regenerate_clip(spec, source, store)
+            def empty_output(command, check):
+                Path(command[-1]).touch()
+            with self.assertRaisesRegex(ContractError, "no decodable video"):
+                regenerate_clip(spec, source, store, runner=empty_output)
+            self.assertEqual(list(store.root.iterdir()), [])
+
     def setUp(self):
         self.fixture = json.loads(FIXTURE.read_text(encoding="utf-8"))
         revision = OfficialMapRegistry(REGISTRY).resolve(
@@ -297,7 +359,7 @@ class ObservationExtractionTests(unittest.TestCase):
             with unittest.mock.patch(
                 "wayfinder.extraction.clips.file_sha256",
                 side_effect=AssertionError("verified source should not be rehashed"),
-            ):
+            ), unittest.mock.patch("wayfinder.extraction.clips.probe_duration_ms", return_value=spec.end_ms), unittest.mock.patch("wayfinder.extraction.clips.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="1\n")):
                 clip_reference = regenerate_clip(
                     spec,
                     source,

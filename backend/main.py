@@ -1,13 +1,14 @@
 import asyncio
 import logging
 import os
+import re
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Any, List, Optional
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
@@ -214,18 +215,49 @@ def workflow_dossier(target_team: str, meta_window_id: str):
 
 
 @app.get("/workflow/evidence/{sha256}")
-def workflow_evidence(sha256: str):
+def workflow_evidence(sha256: str, request: Request):
     try:
         path, media_type = workflow.evidence_artifact(sha256)
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+    headers = {
+        "Cache-Control": "private, max-age=31536000, immutable",
+        "X-Content-Type-Options": "nosniff",
+        "Accept-Ranges": "bytes",
+    }
+    requested = request.headers.get("range")
+    if requested:
+        size = path.stat().st_size
+        match = re.fullmatch(r"bytes=(\d*)-(\d*)", requested)
+        if not match or not size or not any(match.groups()) or any(len(part) > 20 for part in match.groups()):
+            return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+        first, last = match.groups()
+        if first:
+            start, end = int(first), min(int(last) if last else size - 1, size - 1)
+        else:
+            count = int(last)
+            start, end = max(0, size - count), size - 1
+        if start >= size or end < start or (not first and not int(last)):
+            return Response(status_code=416, headers={**headers, "Content-Range": f"bytes */{size}"})
+
+        def chunks():
+            remaining = end - start + 1
+            with path.open("rb") as stream:
+                stream.seek(start)
+                while remaining:
+                    data = stream.read(min(64 * 1024, remaining))
+                    if not data:
+                        break
+                    remaining -= len(data)
+                    yield data
+
+        return StreamingResponse(chunks(), status_code=206, media_type=media_type, headers={
+            **headers, "Content-Range": f"bytes {start}-{end}/{size}", "Content-Length": str(end - start + 1),
+        })
     return FileResponse(
         path,
         media_type=media_type,
-        headers={
-            "Cache-Control": "private, max-age=31536000, immutable",
-            "X-Content-Type-Options": "nosniff",
-        },
+        headers=headers,
     )
 
 @app.get("/analyses", response_model=List[AnalysisOut])

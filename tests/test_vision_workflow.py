@@ -26,7 +26,8 @@ from wayfinder.domain import (
 )
 from wayfinder.extraction.clips import ClipSpec
 from wayfinder.extraction.broadcast_signals import extract_broadcast_intervals
-from wayfinder.extraction.contract import Frame
+from wayfinder.extraction.contract import CoverageState, Frame
+from wayfinder.extraction.killfeed import KillfeedSample
 from wayfinder.extraction.layouts import load_layout_registry
 from wayfinder.extraction.observations import (
     AbilityUse,
@@ -240,6 +241,13 @@ class VisionWorkflowTests(unittest.TestCase):
 
         self.assertEqual(values[:3], (2_000, 2_100, 2_200))
 
+    def test_coverage_compression_preserves_gaps_and_ownership(self):
+        def row(time, scope):
+            return {"timestamp_ms": time, "end_ms": time + 1, "lane": "killfeed", "coverage": "visible", "reason": "sampled", "_scope": scope}
+        rows = compress_coverage((row(1000, "a"), row(1101, "a"), row(1201, "b"), row(1401, "b"), row(100000, "b")))
+        self.assertEqual([(item["timestamp_ms"], item["end_ms"]) for item in rows], [(1000, 1102), (1201, 1202), (1401, 1402), (100000, 100001)])
+        self.assertTrue(all("_scope" not in item for item in rows))
+
     def test_missing_reviewed_lane_assets_emit_coverage_without_fabricating_facts(self):
         source_sha256 = "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64"
         provenance = {
@@ -274,6 +282,17 @@ class VisionWorkflowTests(unittest.TestCase):
             [(row["lane"], row["coverage"]) for row in result.coverage],
             [("killfeed", "unreadable"), ("objective", "unreadable"), ("side_rail", "unreadable")],
         )
+        reader = SimpleNamespace(read=lambda frame, layout, roster, round_id: KillfeedSample(
+            frame.source_id, frame.timestamp_ms, round_id, CoverageState.UNREADABLE,
+            layout.layout_id, layout.layout_version, ()))
+        result = extract_visual_facts(
+            [Frame(source_sha256, 5_000, 150, 1920, 1080, None)],
+            context=ObservationContext(source_sha256, source_sha256, "1", "Ascent", "ascent-2025-01", "Fnatic", "MKOI"),
+            game_state=_game_state(), roster=(), layout_registry=load_layout_registry(),
+            provenance=provenance, killfeed_reader=reader,
+        )
+        kill = next(row for row in result.coverage if row["lane"] == "killfeed")
+        self.assertEqual((kill["coverage"], kill["reason"]), ("unreadable", "killfeed ROI or OCR unreadable"))
 
     def test_versioned_result_persists_once_through_existing_fact_tables(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -484,7 +503,7 @@ class VisionWorkflowTests(unittest.TestCase):
                 "side_rail_temporal",
                 end_ms=2_000,
                 layout_id="vct-emea-2025-stage2-mapfeed-1080p",
-                layout_version="1.0",
+                layout_version="1.2",
                 region="side_rail:0",
             )
             result = VisionExtractionResult(
@@ -495,7 +514,7 @@ class VisionWorkflowTests(unittest.TestCase):
                     "source_sha256": source_sha256,
                     "contract_version": "1.0",
                     "contract_hash": "c" * 64,
-                    "layout_registry_hash": "d" * 64,
+                    "layout_registry_hash": file_sha256(Path(__file__).resolve().parents[1] / "data/vision/layouts.json"),
                     "detector_hashes": {},
                     "template_hashes": {},
                     "model_hashes": {},
@@ -557,7 +576,7 @@ class VisionWorkflowTests(unittest.TestCase):
                     "source_sha256": source_sha256,
                     "contract_version": "1.0",
                     "contract_hash": "c" * 64,
-                    "layout_registry_hash": "d" * 64,
+                    "layout_registry_hash": file_sha256(Path(__file__).resolve().parents[1] / "data/vision/layouts.json"),
                     "detector_hashes": {},
                     "template_hashes": {},
                     "model_hashes": {},

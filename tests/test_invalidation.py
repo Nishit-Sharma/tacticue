@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 from sqlalchemy import select
 
-from backend.recompute import _source_stage_payload
+from backend.recompute import _context, _source_stage_payload
 from backend.workflow import LocalWorkflowService
 from wayfinder.analysis import (
     AnalysisObservation,
@@ -16,10 +16,12 @@ from wayfinder.analysis import (
     derive_tactical_claims,
     rank_counterplay,
 )
-from wayfinder.artifacts import ArtifactStore
+from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.corrections import effective_replacement
 from wayfinder.domain import (
+    Artifact,
     Detection,
+    GroundTruthCorrection,
     Inference,
     MapGame,
     Observation,
@@ -38,6 +40,20 @@ from wayfinder.store import WayfinderStore
 
 
 class SelectiveInvalidationTests(unittest.TestCase):
+    def test_recomputed_outcomes_do_not_borrow_observation_evidence(self):
+        game = {"id": 1, "official_map": "Ascent", "target_team": "Fnatic", "opponent": "GIANTX"}
+        round_ = {"number": 1, "winner": "Fnatic", "resolution_ms": 9000}
+        stored = {"end_ms": 9000, "observations": [{"evidence_ids": ["pressure"]}],
+                  "outcome": {"id": "outcome:1:1", "value": "won", "timestamp_ms": 9000, "evidence_ids": ["outcome"]}}
+        def context(data=round_, original=stored, **kwargs):
+            return _context(original, data, game=game, target_team="Fnatic", meta_window_id="window", **kwargs)
+        self.assertEqual(context().evidence_ids, ("outcome",))
+        self.assertEqual(context(outcome_changed=True).evidence_ids, ())
+        self.assertEqual(context(original={"end_ms": 9000, "observations": stored["observations"]}).evidence_ids, ())
+        self.assertIsNone(context(data={**round_, "winner": "third team"}).won)
+        self.assertIsNone(context(data={**round_, "winner": "FNC"}).won)
+        self.assertFalse(context(data={**round_, "winner": "giantx"}).won)
+
     def test_recompute_uses_newest_uncorrected_baseline(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -77,6 +93,11 @@ class SelectiveInvalidationTests(unittest.TestCase):
                 ),
                 {"version": "new"},
             )
+            with store.session() as session:
+                session.add(GroundTruthCorrection(map_game_id=game_id, target_type="map_games", target_id=game_id,
+                    correction_kind="identity", replacement_json={}, reason="reviewed", reviewer="analyst"))
+            with self.assertRaisesRegex(ValueError, "ambiguous uncorrected baselines"):
+                _source_stage_payload(store, artifacts, game_id, "tactical_claims")
             store.close()
 
     def test_effective_replacement_merges_chains_and_fails_closed(self):
@@ -161,9 +182,14 @@ class SelectiveInvalidationTests(unittest.TestCase):
             meta_window_id = service.meta_windows()[0]["id"]
             evidence = []
             for name in ("affected", "unrelated"):
-                reference = artifacts.put_bytes(name.encode(), "image/jpeg")
+                reference = artifacts.put_bytes(name.encode(), "video/mp4")
                 store.register_artifact(reference)
                 evidence.append(reference.sha256)
+            outcome_evidence = []
+            for name in ("outcome-affected", "outcome-unrelated"):
+                reference = artifacts.put_bytes(name.encode(), "image/jpeg")
+                store.register_artifact(reference)
+                outcome_evidence.append(reference.sha256)
 
             with store.session() as session:
                 source = Source(
@@ -188,6 +214,7 @@ class SelectiveInvalidationTests(unittest.TestCase):
                         setup_start_ms=offset,
                         live_start_ms=offset + 1_000,
                         resolution_ms=offset + 9_000,
+                        winner="Fnatic",
                         metadata_json={"side": "attack"},
                     )
                     for game, offset in zip(games, (0, 20_000))
@@ -209,6 +236,34 @@ class SelectiveInvalidationTests(unittest.TestCase):
                 round_ids = [row.id for row in rounds]
                 interval_ids = [row.id for row in intervals]
 
+            # Synthetic provenance fixtures; these bytes are not real video.
+            for sha, offset in zip(evidence, (0, 20_000)):
+                with store.session() as session:
+                    artifact = session.scalar(select(Artifact).where(Artifact.sha256 == sha))
+                    reference = ArtifactReference(artifact.sha256, artifact.relative_path, artifact.size_bytes, artifact.media_type)
+                store._record_source_clip(reference, source_sha256="c" * 64, start_ms=offset + 3_000, end_ms=offset + 5_000)
+            # Synthetic label documents exercise provenance validation, not real match review.
+            label_base = {
+                "schema_version": "candidate-1.1", "source_sha256": "c" * 64,
+                "map_game_ordinal": 1, "reviewer": "fixture analyst",
+                "reviewed_round_scope": {"review_status": "human_reviewed", "round_count": 1, "round_ids": ["1"],
+                                         "killfeed_event_counts": {"1": 1}},
+                "killfeed_events": [{"round_id": "1", "timestamp_ms": 3500, "source_timestamp_ms": 3500,
+                                     "evidence": "crop-sha256:" + "d" * 64, "killer": "Alfajer",
+                                     "victim": "Cloud", "review_status": "human_reviewed"}],
+                "spike_detonation_deaths": [{"round_id": "1", "start_ms": 4000, "end_ms": 4100,
+                                             "source_start_ms": 4000, "source_end_ms": 4100,
+                                             "tactical_interpretation": "fixture", "players": ["Cloud"],
+                                             "cause": "spike_detonation", "ordinary_kills": False,
+                                             "review_status": "human_reviewed"}],
+            }
+            labeled_ref = artifacts.put_bytes(json.dumps(label_base).encode(), "application/vnd.wayfinder.reviewed-labels+json")
+            store.register_artifact(labeled_ref)
+            empty_labels = {**label_base, "reviewed_round_scope": {**label_base["reviewed_round_scope"],
+                            "killfeed_event_counts": {"1": 0}}, "killfeed_events": [], "spike_detonation_deaths": []}
+            empty_ref = artifacts.put_bytes(json.dumps(empty_labels).encode(), "application/vnd.wayfinder.reviewed-labels+json")
+            store.register_artifact(empty_ref)
+
             contexts = [
                 RoundContext(
                     meta_window_id=meta_window_id,
@@ -219,10 +274,11 @@ class SelectiveInvalidationTests(unittest.TestCase):
                     target_team="Fnatic",
                     opponent="GIANTX",
                     side="attack",
+                    won=True,
                     evidence_ids=(evidence_id,),
                 )
                 for game_id, official_map, offset, evidence_id in zip(
-                    game_ids, ("Ascent", "Haven"), (0, 20_000), evidence
+                    game_ids, ("Ascent", "Haven"), (0, 20_000), outcome_evidence
                 )
             ]
             observations = [
@@ -372,7 +428,7 @@ class SelectiveInvalidationTests(unittest.TestCase):
                         },
                     ],
                     "reviewed_scope_complete_round_killfeed": True,
-                    "reviewed_labels_sha256": "d" * 64,
+                    "reviewed_labels_sha256": labeled_ref.sha256,
                 },
                 reason="Reviewed the killfeed and spike detonation.",
                 author="analyst@example.com",
@@ -380,6 +436,8 @@ class SelectiveInvalidationTests(unittest.TestCase):
             labeled = service.dossier(
                 target_team="Fnatic", meta_window_id=meta_window_id
             )
+            labeled_rounds = {row["map_game_id"]: row for row in labeled["round_explorer"]["rounds"]}
+            self.assertEqual(labeled_rounds[str(game_ids[0])]["outcome"]["evidence_ids"], [outcome_evidence[0]])
             ascent = next(
                 row for row in labeled["map_playbooks"] if row["official_map"] == "Ascent"
             )
@@ -396,7 +454,7 @@ class SelectiveInvalidationTests(unittest.TestCase):
                 replacement={
                     "observations": [],
                     "reviewed_scope_complete_round_killfeed": True,
-                    "reviewed_labels_sha256": "d" * 64,
+                    "reviewed_labels_sha256": empty_ref.sha256,
                 },
                 reason="Reviewed the Round and confirmed no killfeed events.",
                 author="analyst@example.com",
@@ -424,6 +482,9 @@ class SelectiveInvalidationTests(unittest.TestCase):
             corrected = service.dossier(
                 target_team="Fnatic", meta_window_id=meta_window_id
             )
+            corrected_rounds = {row["map_game_id"]: row for row in corrected["round_explorer"]["rounds"]}
+            self.assertIsNone(corrected_rounds[str(game_ids[0])]["outcome"])
+            self.assertEqual(corrected_rounds[str(game_ids[1])]["outcome"]["evidence_ids"], [outcome_evidence[1]])
             encoded = json.dumps(corrected)
             self.assertNotIn("affected-pressure", encoded)
             self.assertIn("unrelated-pressure", encoded)
@@ -630,7 +691,7 @@ class SelectiveInvalidationTests(unittest.TestCase):
             item = service.review_items(map_game_id=affected_id)[0]
             self.assertEqual(item.target_id, replay_id, item.to_dict())
             self.assertEqual(item.correction_kind, "live_replay", item.to_dict())
-            service.apply_correction(
+            correction = service.apply_correction(
                 correction_kind="live_replay",
                 map_game_id=affected_id,
                 target_id=replay_id,
@@ -662,6 +723,7 @@ class SelectiveInvalidationTests(unittest.TestCase):
                     job_key=f"map-game:{affected_id}",
                     stage_key=stage,
                     idempotency_key=f"map-game:{affected_id}:{stage}:v2",
+                    input_json={"correction_id": correction.id},
                 )
                 store.complete_stage_run(run.id, artifact.id)
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -84,7 +85,8 @@ def load_companion_file(path: str | Path, source_sha256: str) -> dict[str, Any]:
     metadata_catalog(payload, str(payload.get("target_team", "")))
     index_samples(payload)
     round_signals(payload)
-    prepare_observations(payload)
+    observations = prepare_observations(payload)
+    reviewed_tactical_coverage(payload, observations)
     _strings(payload.get("unknowns", []), "Companion unknowns")
     return payload
 
@@ -281,6 +283,74 @@ def prepare_observations(
         )
         seen.add(observation_id)
     return tuple(rows)
+
+
+def reviewed_tactical_coverage(payload, observations, windows=None):
+    """Validate human-reviewed interval coverage; absence means unknown."""
+    records = payload.get("tactical_coverage", [])
+    if not isinstance(records, list) or len(records) > 100_000:
+        raise ContractError("tactical_coverage must be a bounded array")
+    observations_by_scope = {}
+    for observation in observations:
+        scope = (*observation.round_key, observation.kind, observation.team_role)
+        observations_by_scope.setdefault(scope, []).append((observation.timestamp_ms, observation.local_id))
+    for rows in observations_by_scope.values():
+        rows.sort()
+    live_windows = {}
+    for key, spans in (windows or {}).items():
+        merged = []
+        for start, end in sorted(spans):
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        live_windows[key] = (tuple(start for start, _ in merged), merged)
+    result = []
+    intervals = {}
+    observation_checks = []
+    for record in records:
+        if not isinstance(record, Mapping) or record.get("reviewed") is not True or record.get("status") != "complete":
+            raise ContractError("tactical coverage must be explicitly reviewed and complete")
+        key = (_required_text(record.get("series_key"), "Coverage series_key"),
+               _positive_integer(record.get("ordinal"), "Coverage ordinal"),
+               _positive_integer(record.get("round_number"), "Coverage round_number"))
+        kind = _required_text(record.get("kind"), "Coverage kind")
+        if record.get("series_key") != key[0] or record.get("kind") != kind:
+            raise ContractError("Coverage series_key and kind must not have surrounding whitespace")
+        if kind not in {"ability_use", "commitment", "direction_change", "execute", "mid_round", "objective",
+                        "opening", "player_centered_pattern", "pivot", "pressure", "pressure_commitment",
+                        "reaction", "resolution", "setup", "setup_position", "spike_plant", "utility"}:
+            raise ContractError("Coverage kind is not supported by tactical aggregation")
+        role = record.get("team_role")
+        if role not in ("target_team", "opponent"):
+            raise ContractError("Coverage team_role must be target_team or opponent")
+        start = _non_negative_integer(record.get("start_ms"), "Coverage start_ms")
+        end = _non_negative_integer(record.get("end_ms"), "Coverage end_ms")
+        if end <= start or end > payload["end_ms"]:
+            raise ContractError("Coverage interval must be within the companion")
+        ids = _strings(record.get("observation_ids"), "Coverage observation_ids")
+        references = _strings(record.get("review_references"), "Coverage review_references")
+        if not references or len(ids) != len(set(ids)):
+            raise ContractError("Coverage requires review references and unique observation IDs")
+        scope = (*key, kind, role)
+        intervals.setdefault(scope, []).append((start, end))
+        observation_checks.append((scope, start, end, ids))
+        if windows is not None:
+            starts, spans = live_windows.get(key, ((), ()))
+            index = bisect_right(starts, start) - 1
+            if index < 0 or end > spans[index][1]:
+                raise ContractError("Coverage interval must be within continuous live canonical Round footage")
+        result.append(dict(record))
+    for spans in intervals.values():
+        spans.sort()
+        if any(left[1] > right[0] for left, right in zip(spans, spans[1:])):
+            raise ContractError("Coverage intervals for the same scope cannot overlap")
+    for scope, start, end, ids in observation_checks:
+        rows = observations_by_scope.get(scope, [])
+        expected = {item[1] for item in rows[bisect_left(rows, (start, "")):bisect_left(rows, (end, ""))]}
+        if set(ids) != expected:
+            raise ContractError("Coverage observation IDs must match the reviewed observations in scope")
+    return result
 
 
 def reviewed_observations(

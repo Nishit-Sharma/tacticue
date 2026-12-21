@@ -4,6 +4,20 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Mapping, Optional, Sequence, Tuple
 
 
+def round_won(winner: Optional[str], target: str, opponent: str) -> Optional[bool]:
+    if not isinstance(winner, str) or not winner.strip():
+        return None
+    name = winner.strip().casefold()
+    target_name, opponent_name = target.strip().casefold(), opponent.strip().casefold()
+    if not target_name or not opponent_name or target_name == opponent_name or opponent_name == "unknown":
+        return None
+    if name == target_name:
+        return True
+    if name == opponent_name:
+        return False
+    return None
+
+
 @dataclass(frozen=True, order=True)
 class RoundRef:
     map_game_id: str
@@ -91,8 +105,15 @@ class AnalysisObservation:
             raise ValueError("observations require identity, kind, value, and evidence")
         if self.timestamp_ms < 0:
             raise ValueError("observation timestamps must be non-negative")
-        if self.team_role not in {"target_team", "opponent"}:
-            raise ValueError("team_role must be target_team or opponent")
+        if self.team_role not in {"target_team", "opponent"} and not (
+            self.team_role == "unknown" and self.kind == "spike_plant"
+            and self.player is None and self.location is None
+            and self.attributes.get("cause") != "spike_detonation"
+            and self.attributes.get("ordinary_kill") is not False
+            and self.attributes.get("vision_kind") != "kill"
+            and not isinstance(self.attributes.get("vision_value"), Mapping)
+        ):
+            raise ValueError("team_role must identify a team, except for a neutral spike plant")
         if any(not item for item in self.evidence_ids):
             raise ValueError("evidence identifiers must be non-empty")
 
@@ -326,22 +347,20 @@ def aggregate_tendency(
     denominator = len(opportunities)
     status = "inference"
     if claim_type == "tell":
-        if numerator >= 3 and len(support_map_games) >= 2:
-            status = "confirmed_tell"
-        elif len(support) >= 2:
-            status = "candidate_tell"
-        else:
-            status = "insufficient_evidence"
+        # Confirmation requires a completeness contract that tactical inputs do not yet provide.
+        status = "candidate_tell" if numerator >= 2 else "insufficient_evidence"
     recency_weight = _recency_weight(support, scoped_rounds)
     confidence = _confidence(
         numerator=numerator,
         denominator=denominator,
-        observations=len(support),
+        observations=numerator,
         independent_map_games=len(support_map_games),
         contradictory_rounds=len(contradiction_rounds),
         recency_weight=recency_weight,
     )
     unknowns = []
+    if kind != "round_outcome":
+        unknowns.append("Tactical coverage is unverified; the scoped-round ratio is not a verified occurrence rate")
     if numerator < 3:
         unknowns.append("fewer than three supporting Rounds")
     if len(support_map_games) < 2:
@@ -430,9 +449,9 @@ def _recency_weight(
     newest = max(row.observed_at_ms for row in rounds)
     if newest == oldest:
         return 1.0
-    normalized = [
-        (row.context.observed_at_ms - oldest) / (newest - oldest) for row in support
-    ]
+    references = {row.round_ref for row in support}
+    contexts = {row.ref: row for row in rounds if row.ref in references}
+    normalized = [(row.observed_at_ms - oldest) / (newest - oldest) for row in contexts.values()]
     return round(0.5 + 0.5 * (sum(normalized) / len(normalized)), 6)
 
 

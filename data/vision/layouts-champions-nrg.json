@@ -1,0 +1,15 @@
+{
+  "schema_version": "1.0",
+  "layouts": [
+    {
+      "layout_id": "champions-2025-nrg-giantx-clip-killfeed-720p",
+      "layout_version": "candidate-1.0",
+      "package_id": "source-bound-champions-nrg-giantx",
+      "source_only": true,
+      "width": 1280,
+      "height": 720,
+      "source_sha256": ["2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc"],
+      "regions": {"killfeed": [0.745, 0.065, 0.25, 0.2]}
+    }
+  ]
+}

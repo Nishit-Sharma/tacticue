@@ -147,9 +147,9 @@
         "true_positive": { "$ref": "#/$defs/count" },
         "false_positive": { "$ref": "#/$defs/count" },
         "false_negative": { "$ref": "#/$defs/count" },
-        "precision": { "$ref": "#/$defs/ratio" },
+        "precision": { "anyOf": [{ "$ref": "#/$defs/ratio" }, { "type": "null" }] },
         "recall": { "$ref": "#/$defs/ratio" },
-        "f1": { "$ref": "#/$defs/ratio" },
+        "f1": { "anyOf": [{ "$ref": "#/$defs/ratio" }, { "type": "null" }] },
         "gates": {
           "type": "object", "additionalProperties": false,
           "required": ["precision", "recall"],
@@ -162,9 +162,9 @@
           "type": "object", "additionalProperties": false,
           "required": ["status", "max_error_ms", "mean_error_ms", "gate_ms"],
           "properties": {
-            "status": { "enum": ["passed", "failed"] },
-            "max_error_ms": { "type": "integer", "minimum": 0 },
-            "mean_error_ms": { "type": "number", "minimum": 0 },
+            "status": { "enum": ["passed", "failed", "gated"] },
+            "max_error_ms": { "type": ["integer", "null"], "minimum": 0 },
+            "mean_error_ms": { "type": ["number", "null"], "minimum": 0 },
             "gate_ms": { "type": "integer", "minimum": 1 }
           }
         }

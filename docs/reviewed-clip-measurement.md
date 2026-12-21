@@ -1,0 +1,7 @@
+# Reviewed partial-clip measurement
+
+`tools/vision.py real-vod` can compare a source-hash-verified reviewed label file with the detector's pre-correction snapshot. It uses clip-local timestamps and the stated complete reviewed killfeed Rounds; predictions in other Rounds are outside the denominator. It checks unique map and Round ownership, companion conflicts, and sampled visible killfeed coverage over the scoped live windows before computing matched and unmatched counts. Missing, unreadable, interrupted, or ambiguous coverage gates measurement. A reviewed zero remains a human assertion; if the lane is unavailable, it is not a measured zero predictions. Matching is one-to-one. The scope is sampled coverage, not verification of every frame or the rest of the map.
+
+The `real-vod` command currently applies reviewed labels to source-bound evidence before emitting its report. A label-import failure can prevent an otherwise possible standalone comparison; independent evaluation without import is not yet a supported CLI workflow. `held_out_promotion`, replay leakage, cross-Round duplicate and wrong-player integrity remain gated without independent reviewed evidence. Neither a different source nor a human-reviewed subset alone establishes that it was an untouched held-out split.
+
+A truncated Map Game can expose its corrected, evidence-linked reviewed Rounds in a partial dossier when correction stages are current and there are no critical review blockers. Truncation does not make the map ready or authorize tactical frequency and counterplay claims.

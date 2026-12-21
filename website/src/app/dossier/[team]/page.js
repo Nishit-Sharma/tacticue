@@ -21,6 +21,53 @@ function duration(value) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
+function roundKey(row) {
+  return JSON.stringify([String(row?.map_game_id), row?.round_number]);
+}
+
+function roundAnchorId(row) {
+  return `round-${Array.from(roundKey(row), (char) => char.codePointAt(0).toString(16)).join("-")}`;
+}
+
+const ReviewedRounds = React.createContext(new Set());
+
+function openRoundCard(id) {
+  const card = document.getElementById(id);
+  if (!(card instanceof HTMLDetailsElement)) return false;
+  card.open = true;
+  card.querySelector("summary")?.focus();
+  return true;
+}
+
+function SupportingRounds({ rows }) {
+  const reviewed = React.useContext(ReviewedRounds);
+  if (!list(rows).length) return <div className="muted">No supporting Round is linked</div>;
+  return (
+    <ul className="evidence-list">
+      {list(rows).map((row) => {
+        const label = `${row.map_game_id} · Round ${row.round_number}`;
+        const id = roundAnchorId(row);
+        return (
+          <li key={roundKey(row)} className="mono">
+            {reviewed.has(roundKey(row)) ? (
+              <a
+                href={`#${id}`}
+                onClick={(event) => {
+                  if (!openRoundCard(id)) return;
+                  event.preventDefault();
+                  window.history.pushState(null, "", `#${id}`);
+                }}
+              >
+                Open {label} in Round explorer
+              </a>
+            ) : <>{label} <span className="muted">· not in Round explorer; round outcome and evidence unavailable</span></>}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}
+
 function EvidenceList({ values, empty = "None recorded" }) {
   return list(values).length ? <ul className="evidence-list">{values.map((value, index) => {
     const label = typeof value === "string" ? value : JSON.stringify(value);
@@ -50,7 +97,7 @@ function EvidenceDetails({ claim }) {
       </section>
       <section>
         <h4>Supporting rounds</h4>
-        <EvidenceList values={list(claim.supporting_rounds).map((row) => `${row.map_game_id} · Round ${row.round_number}`)} empty="No supporting Round is linked" />
+        <SupportingRounds rows={claim.supporting_rounds} />
       </section>
       <section>
         <h4>Contradictions</h4>
@@ -208,17 +255,42 @@ function PatternLibrary({ library }) {
   );
 }
 
+function roundOutcome(outcome) {
+  return outcome && typeof outcome === "object" && ["won", "lost"].includes(outcome.value) ? outcome : null;
+}
+
+function OutcomeBadge({ outcome }) {
+  if (!outcome) return <span className="status-badge" data-status="unknown">Outcome unknown</span>;
+  return <span className="status-badge" data-status={outcome.value === "won" ? "ready" : undefined}>Round {outcome.value}</span>;
+}
+
+function RoundOutcome({ outcome }) {
+  return (
+    <section>
+      <h4>Outcome</h4>
+      {outcome ? (
+        <>
+          <p>Round {outcome.value} <span className="muted">at {duration(outcome.timestamp_ms)}</span></p>
+          <EvidenceList values={list(outcome.evidence_ids)} empty="No outcome evidence is linked" />
+        </>
+      ) : <div className="muted">No reviewed round outcome</div>}
+    </section>
+  );
+}
+
 function RoundCard({ round }) {
+  const outcome = roundOutcome(round.outcome);
   const stages = list(round.stages)
     .filter((stage) => !["replay", "replay_transition"].includes(stage.broadcast_state))
     .sort((a, b) => STAGE_ORDER.indexOf(a.stage) - STAGE_ORDER.indexOf(b.stage));
   const liveDuration = stages.reduce((total, stage) => total + Math.max(0, (stage.end_ms || 0) - (stage.start_ms || 0)), 0);
   return (
-    <details className="round-card">
+    <details id={roundAnchorId(round)} className="round-card" style={{ scrollMarginTop: "8rem" }}>
       <summary>
         <span className="status-line">
           <strong>{round.official_map} · Round {round.round_number}</strong>
           <span className="status-badge">{round.side || "Side unknown"}</span>
+          <OutcomeBadge outcome={outcome} />
           <span className="muted">vs {round.opponent || "unknown opponent"} · {duration(liveDuration)} live</span>
         </span>
       </summary>
@@ -229,6 +301,7 @@ function RoundCard({ round }) {
             return <div key={name} className="timeline-stage"><strong>{name.replace("_", " ")}</strong><div>{stage ? duration(stage.end_ms - stage.start_ms) : "Unknown"}</div></div>;
           })}
         </div>
+        <RoundOutcome outcome={outcome} />
         <section><h4>Observations</h4><EvidenceList values={list(round.observations).map((row) => `${duration(row.timestamp_ms)} · ${row.kind}: ${row.value}`)} empty="No reviewed Observations" /></section>
         <section><h4>Reactions</h4><EvidenceList values={list(round.reactions).map((row) => `${duration(row.elapsed_ms)} after opponent action · ${list(row.evidence_ids).join(", ") || "evidence unknown"}`)} empty="No Reaction association observed" /></section>
         <section><h4>Pivots</h4><EvidenceList values={list(round.pivots).map((row) => `${duration(row.timestamp_ms)} · ${row.from_location || "unknown"} → ${row.to_location || "unknown"} · ${list(row.evidence_ids).join(", ") || "evidence unknown"}`)} empty="No Pivot observed" /></section>
@@ -243,7 +316,7 @@ function RoundExplorer({ explorer }) {
     <section id="rounds" className="panel dossier-section" aria-labelledby="rounds-heading">
       <div className="panel-header"><div className="section-label">Replay excluded</div><h2 id="rounds-heading">Round explorer</h2></div>
       <div className="panel-body stack">
-        {list(explorer?.rounds).length ? list(explorer.rounds).map((round) => <RoundCard key={`${round.map_game_id}:${round.round_number}`} round={round} />) : <div className="empty-state">No reviewed rounds are available. Replay and transition footage is never substituted for live round evidence.</div>}
+        {list(explorer?.rounds).length ? list(explorer.rounds).map((round) => <RoundCard key={roundKey(round)} round={round} />) : <div className="empty-state">No reviewed rounds are available. Replay and transition footage is never substituted for live round evidence.</div>}
         <Unknowns values={explorer?.unknowns} />
       </div>
     </section>
@@ -326,6 +399,26 @@ export default function DossierPage() {
     return () => { cancelled = true; };
   }, [team, metaWindow]);
 
+  const reviewedRounds = React.useMemo(
+    () => new Set(list(dossier?.round_explorer?.rounds).map(roundKey)),
+    [dossier],
+  );
+
+  React.useEffect(() => {
+    if (!dossier) return undefined;
+    const openFromHash = () => {
+      const id = decodeURIComponent(window.location.hash.slice(1));
+      if (id.startsWith("round-")) openRoundCard(id);
+    };
+    openFromHash();
+    window.addEventListener("hashchange", openFromHash);
+    window.addEventListener("popstate", openFromHash);
+    return () => {
+      window.removeEventListener("hashchange", openFromHash);
+      window.removeEventListener("popstate", openFromHash);
+    };
+  }, [dossier]);
+
   const veto = dossier?.veto_forecast || dossier?.emergency_brief?.veto_forecast;
   return (
     <main id="main-content" className="workflow-page">
@@ -342,6 +435,7 @@ export default function DossierPage() {
       {loading ? <div role="status" className="panel panel-body">Loading evidence-backed dossier…</div> : null}
       {error ? <div role="alert" className="alert" data-tone="error">{error}</div> : null}
       {dossier ? (
+        <ReviewedRounds.Provider value={reviewedRounds}>
         <div className="stack">
           <nav className="surface-nav" aria-label="Dossier sections">
             <a href="#brief">Emergency brief</a><a href="#maps">Map playbooks</a><a href="#patterns">Patterns</a><a href="#rounds">Rounds</a><a href="#veto">Veto Forecast</a><a href="#veto-trends">Veto trends</a>
@@ -355,6 +449,7 @@ export default function DossierPage() {
           <VetoTrends trends={dossier.veto_trends} />
           <Unknowns values={dossier.unknowns} />
         </div>
+        </ReviewedRounds.Provider>
       ) : null}
     </main>
   );

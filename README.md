@@ -13,7 +13,7 @@ TactiCue is a local-first Valorant VOD analyzer for fast professional opponent p
 
 - Python 3.11 or 3.12 (3.12 verified)
 - Node.js 20+
-- `ffmpeg`, `yt-dlp`, and the `tesseract` executable needed by the source and OCR paths
+- `ffmpeg` with `libx264` and AAC encoders, `ffprobe`, `yt-dlp`, and the `tesseract` executable needed by the source and OCR paths
 - Optional reviewed model checkpoints for detector or accelerator-specific stages
 
 ## Install once
@@ -86,6 +86,12 @@ Confirmed claims and recommendations only display when every evidence identifier
 resolves to a persisted, content-addressed frame or clip regenerated from the hashed
 source. Arbitrary companion strings and original source files are never served as
 claim evidence.
+
+New evidence clips are re-encoded as H.264 MP4 within the requested source
+interval for browser playback. Older stored Matroska clips remain accessible,
+but their stream-copy cuts may include footage outside the requested interval
+and may not play in the browser. Reprocess the source into a fresh local data
+store to generate new clips; existing artifacts are not automatically replaced.
 
 ## Analyst workflow
 

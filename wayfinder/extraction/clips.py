@@ -10,6 +10,7 @@ from typing import Callable, Sequence
 
 from ..artifacts import ArtifactReference, ArtifactStore, file_sha256, is_sha256
 from .contract import ContractError
+from .decode import probe_duration_ms
 
 
 CLIP_SPEC_VERSION = "1.0"
@@ -100,10 +101,12 @@ def regenerate_clip(
     source_sha256 = verified_source_sha256 or file_sha256(source)
     if source_sha256 != spec.source_sha256:
         raise ContractError("clip source content does not match the recorded fingerprint")
+    if spec.end_ms > probe_duration_ms(source):
+        raise ContractError("clip interval exceeds source duration")
 
     duration_seconds = (spec.end_ms - spec.start_ms) / 1_000
     with tempfile.TemporaryDirectory() as directory:
-        output = Path(directory) / "evidence.mkv"
+        output = Path(directory) / "evidence.mp4"
         command: Sequence[str] = (
             ffmpeg,
             "-hide_banner",
@@ -116,15 +119,29 @@ def regenerate_clip(
             "-t",
             f"{duration_seconds:.3f}",
             "-map",
-            "0:v:0?",
+            "0:v:0",
             "-map",
             "0:a:0?",
-            "-c",
-            "copy",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:a",
+            "aac",
+            "-movflags",
+            "+faststart",
             "-y",
             str(output),
         )
         runner(command, check=True)
         if not output.is_file():
             raise RuntimeError("ffmpeg completed without producing a clip")
-        return store.put_file(output, "video/x-matroska")
+        probe = subprocess.run(
+            ("ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(output)),
+            capture_output=True, text=True, check=False,
+        )
+        if probe.returncode or not probe.stdout.strip().isdigit() or int(probe.stdout.strip()) < 1:
+            raise ContractError("encoded evidence clip has no decodable video frames")
+        return store.put_file(output, "video/mp4")

@@ -7,6 +7,7 @@ from wayfinder.analysis.aggregate import (
     aggregate_tendency,
     partition_observations,
 )
+from wayfinder.analysis.counterplay import rank_counterplay
 
 
 def context(game, number, observed, *, meta="patch-a&stage-1", opponent="GiantX"):
@@ -67,7 +68,8 @@ class AggregationTests(unittest.TestCase):
             claim_type="tell",
         )
 
-        self.assertEqual(claim.status, "confirmed_tell")
+        self.assertEqual(claim.status, "candidate_tell")
+        self.assertTrue(any("not a verified occurrence rate" in row for row in claim.unknowns))
         self.assertEqual((claim.numerator, claim.denominator), (3, 4))
         self.assertEqual(len(claim.supporting_rounds), 3)
         self.assertEqual(len({row.map_game_id for row in claim.supporting_rounds}), 2)
@@ -98,7 +100,7 @@ class AggregationTests(unittest.TestCase):
                 groups,
             )
 
-    def test_candidate_tell_needs_two_observations_not_a_fabricated_negative(self):
+    def test_candidate_tell_requires_distinct_rounds_and_duplicates_do_not_inflate_confidence(self):
         round_ = context("map-1", 1, 100)
         observations = (
             observation("first", round_, "A Main->B Site"),
@@ -113,9 +115,24 @@ class AggregationTests(unittest.TestCase):
             claim_type="tell",
         )
 
-        self.assertEqual(claim.status, "candidate_tell")
+        single = aggregate_tendency(observations[:1], (round_,), meta_window_id=round_.meta_window_id,
+                                    kind="pressure_commitment", value="A Main->B Site", claim_type="tell")
+        self.assertEqual(claim.status, "insufficient_evidence")
+        self.assertEqual(claim.confidence, single.confidence)
+        self.assertFalse(rank_counterplay((claim,)))
         self.assertEqual((claim.numerator, claim.denominator), (1, 1))
         self.assertIn("fewer than three supporting Rounds", claim.unknowns)
+        second_round = context("map-1", 2, 200)
+        repeated = aggregate_tendency((*observations, observation("third", second_round, "A Main->B Site")),
+                                      (round_, second_round), meta_window_id=round_.meta_window_id,
+                                      kind="pressure_commitment", value="A Main->B Site", claim_type="tell")
+        self.assertEqual(repeated.status, "candidate_tell")
+        self.assertTrue(rank_counterplay((repeated,))[0].requires_review)
+        without_duplicate = aggregate_tendency((observations[0], observation("third", second_round, "A Main->B Site")),
+                                               (round_, second_round), meta_window_id=round_.meta_window_id,
+                                               kind="pressure_commitment", value="A Main->B Site", claim_type="tell")
+        self.assertEqual(repeated.recency_weight, without_duplicate.recency_weight)
+        self.assertEqual(repeated.confidence, without_duplicate.confidence)
 
 
 if __name__ == "__main__":

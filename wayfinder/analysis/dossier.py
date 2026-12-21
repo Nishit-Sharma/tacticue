@@ -5,7 +5,7 @@ from typing import Any, Iterable, Optional, Sequence, Tuple
 
 from .aggregate import Claim
 from .counterplay import Recommendation
-from .tactics import TacticalRound
+from .tactics import TacticalRound, _outcome_claims
 
 
 @dataclass(frozen=True)
@@ -69,6 +69,10 @@ def build_dossier(
     claim_ids = {row.id for row in claim_rows}
     if any(row.inference_id not in claim_ids for row in recommendation_rows):
         raise ValueError("dossier Recommendations must link to a supplied Inference")
+    # Tactical inputs do not yet establish which rounds were fully reviewed for each kind.
+    outcomes = {row.id: row for row in _outcome_claims(tuple(row.context for row in round_rows), meta_window_id)}
+    claim_rows = tuple(row for row in claim_rows if row.claim_type in {"strength", "weakness"} and outcomes.get(row.id) == row)
+    recommendation_rows = ()
 
     maps = tuple(
         dict.fromkeys(
@@ -92,7 +96,7 @@ def build_dossier(
     )
     pattern_unknowns = []
     if not pattern_claims:
-        pattern_unknowns.append("no evidence-backed patterns in this Meta Window")
+        pattern_unknowns.append("Tactical patterns unavailable until per-kind Round coverage is reviewed")
     pattern_library = {
         "claims": [row.to_dict() for row in pattern_claims],
         "unknowns": pattern_unknowns,
@@ -100,17 +104,19 @@ def build_dossier(
     round_explorer_unknowns = []
     if not round_rows:
         round_explorer_unknowns.append("no reviewed Rounds available")
+    missing_outcomes = sum(row.context.won is None or not row.context.evidence_ids for row in round_rows)
+    if missing_outcomes:
+        round_explorer_unknowns.append(f"outcome unavailable for {missing_outcomes} Rounds")
     round_explorer = {
         "rounds": [row.to_dict() for row in round_rows],
         "unknowns": round_explorer_unknowns,
     }
     unknowns = []
+    unknowns.append("Tactical tendencies and counterplay are unavailable until per-kind Round coverage is reviewed")
     if not maps:
         unknowns.append("no Official Map evidence in this Meta Window")
     if veto_forecast is None:
         unknowns.append("Veto Forecast unavailable")
-    if not recommendation_rows:
-        unknowns.append("no repeated pattern supports counterplay")
     return Dossier(
         target_team,
         meta_window_id,
@@ -136,11 +142,10 @@ def _emergency_brief(
     for label, rows in (
         ("strengths", strengths),
         ("weaknesses", weaknesses),
-        ("tells", tells),
-        ("counterplay", recommendations),
     ):
         if not rows:
             unknowns.append(f"no evidence-backed {label}")
+    unknowns.append("Tactical tells and counterplay unavailable until per-kind Round coverage is reviewed")
     if veto_forecast is None:
         unknowns.append("Veto Forecast unavailable")
     return {
@@ -178,10 +183,7 @@ def _map_playbook(
     unknowns = []
     if not map_rounds:
         unknowns.append("no Map Games available for this Official Map")
-    if not map_claims:
-        unknowns.append("no evidence-backed map tendencies")
-    if not map_recommendations:
-        unknowns.append("no repeated map pattern supports counterplay")
+    unknowns.append("Tactical tendencies and counterplay unavailable until per-kind Round coverage is reviewed")
     return {
         "official_map": official_map,
         "map_games": sorted({row.context.map_game_id for row in map_rounds}),

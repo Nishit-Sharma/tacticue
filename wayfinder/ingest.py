@@ -76,6 +76,19 @@ class Ingestor:
         job_key: Optional[str] = None,
     ) -> IngestResult:
         kind, locator = validate_input(input_value)
+        with self.store.process_lock("acquire", f"{kind}:{locator}"):
+            acquire_key = _input_idempotency_key(kind, locator)
+            self.store.reset_abandoned_acquisition(acquire_key, f"source-probe:{_digest(locator)}")
+            return self._ingest_locked(input_value, target_team_hint=target_team_hint, job_key=job_key)
+
+    def _ingest_locked(
+        self,
+        input_value: str | Path,
+        *,
+        target_team_hint: Optional[str] = None,
+        job_key: Optional[str] = None,
+    ) -> IngestResult:
+        kind, locator = validate_input(input_value)
         hint = _clean_hint(target_team_hint)
         key = job_key or f"ingest:{_digest(locator)}"
         idempotency_key = _input_idempotency_key(kind, locator)
@@ -126,21 +139,22 @@ class Ingestor:
             input_json={"kind": kind, "locator": locator, "target_team_hint": hint},
         )
         duration_ms = _duration_ms(probe_metadata)
-        source, _created = self.store.get_or_create_source(
-            kind=kind,
-            locator=locator,
-            content_sha256=stage.artifact.sha256,
-            duration_ms=duration_ms,
-            metadata_json={
-                "artifact_relative_path": stage.artifact.relative_path,
-                "probes": (
-                    [{"locator": locator, "values": probe_metadata}]
-                    if probe_metadata
-                    else []
-                ),
-                "target_team_hints": [hint] if hint else [],
-            },
-        )
+        with self.store.process_lock("source-metadata", stage.artifact.sha256):
+            source, _created = self.store.get_or_create_source(
+                kind=kind,
+                locator=locator,
+                content_sha256=stage.artifact.sha256,
+                duration_ms=duration_ms,
+                metadata_json={
+                    "artifact_relative_path": stage.artifact.relative_path,
+                    "probes": (
+                        [{"locator": locator, "values": probe_metadata}]
+                        if probe_metadata
+                        else []
+                    ),
+                    "target_team_hints": [hint] if hint else [],
+                },
+            )
         return IngestResult(
             input_value=str(input_value),
             job_key=key,

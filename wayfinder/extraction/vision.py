@@ -26,6 +26,7 @@ from .abilities import (
 )
 from .broadcast_signals import BroadcastState
 from .contract import CONTRACT_VERSION, ContractError, CoverageState, Frame
+from .champions_killfeed import ChampionsKillfeedReader
 from .decode import DecodePlan, visit_selective
 from .killfeed import (
     KILLFEED_POST_OUTCOME_GRACE_MS,
@@ -71,6 +72,12 @@ PROVENANCE_KEYS = frozenset(
         "temporal_rule_versions",
     }
 )
+_CHAMPIONS_SOURCE = "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc"
+
+
+def _layout_path(root: Path, source_sha256: str) -> Path:
+    name = "layouts-champions-nrg.json" if source_sha256 == _CHAMPIONS_SOURCE else "layouts.json"
+    return root / "data/vision" / name
 
 
 def load_production_vision_adapters(
@@ -90,6 +97,7 @@ def load_production_vision_adapters(
         },
         "model_hashes": {},
     }
+    adapters["_builtin_killfeed_reader"] = adapters["killfeed_reader"]
     if manifest_path is None:
         if manifest_sha256 is not None or cache_root is not None:
             raise ValueError("vision runtime manifest path is required with hash/cache config")
@@ -507,6 +515,16 @@ def extract_candidate(
     adapters: Mapping[str, Any],
 ) -> VisionExtractionResult:
     root = Path(__file__).resolve().parents[2]
+    if source_sha256 == _CHAMPIONS_SOURCE:
+        reader = adapters.get("killfeed_reader")
+        if reader is not None and reader is adapters.get("_builtin_killfeed_reader"):
+            reader = ChampionsKillfeedReader()
+        if not isinstance(reader, ChampionsKillfeedReader):
+            reader = None
+        adapters = {**adapters, "killfeed_reader": reader,
+            "template_hashes": {**adapters.get("template_hashes", {}),
+                "killfeed_reader": file_sha256(root / "wayfinder/extraction/champions_killfeed.py"),
+                "killfeed_base": file_sha256(root / "wayfinder/extraction/killfeed.py")}}
     provenance_value = provenance(root, source_sha256, adapters)
     window = recorded_context.resolve_window(meta_window_id)
     source_binding = recorded_context.source_binding(
@@ -527,7 +545,7 @@ def extract_candidate(
     opponent = next((team for team in candidate.team_keys if team.casefold() != target_team.casefold()), "Unknown")
     try:
         revision = recorded_context.maps.resolve(official_map, source_date=window.start.date(), patch_window_id=window.patch_window_id)
-        registry = load_layout_registry(root / "data/vision/layouts.json")
+        registry = load_layout_registry(_layout_path(root, source_sha256))
     except (OSError, ValueError) as error:
         return unavailable(source_sha256, provenance_value, candidate.start_ms, f"reviewed layout or map revision is unavailable: {error}")
     requested = tuple(
@@ -654,7 +672,9 @@ class VisionAccumulator:
             return
         layout, round_id = match.layout, str(owner.number)
 
-        if all((self.ability_classifier, self.ability_rules, self.rail_bindings, self.patch_window_id)):
+        regions = {region.name for region in layout.regions}
+        if all((self.ability_classifier, self.ability_rules, self.rail_bindings, self.patch_window_id)) and all(
+                f"side_rail:{slot}" in regions for slot in range(10)):
             read = read_ability_slots(frame, layout, self.rail_bindings, self.ability_classifier)
             self.ability_samples.append(AbilityTimelineSample(round_id, read))
             self._cover(frame, "side_rail", read.coverage, "reviewed side-rail ROI sampled", layout)
@@ -666,7 +686,12 @@ class VisionAccumulator:
             if self.killfeed_reader
             else KillfeedSample(frame.source_id, frame.timestamp_ms, round_id, CoverageState.UNREADABLE, layout.layout_id, layout.layout_version, ())
         )
-        self._cover(frame, "killfeed", kill.coverage, "reviewed killfeed ROI sampled" if self.killfeed_reader else "roster OCR unavailable", layout)
+        reason = ("roster OCR unavailable" if not self.killfeed_reader else
+                  "one or more localized killfeed rows could not be resolved" if getattr(kill, "incomplete", False) else
+                  "killfeed ROI or OCR unreadable" if kill.coverage == CoverageState.UNREADABLE else
+                  "source-bound candidate killfeed ROI sampled" if layout.layout_version.startswith("candidate-") else
+                  "reviewed killfeed ROI sampled")
+        self._cover(frame, "killfeed", CoverageState.UNREADABLE if getattr(kill, "incomplete", False) else kill.coverage, reason, layout)
         self.facts.extend(
             self.killfeed.observe(
                 kill,
@@ -680,10 +705,13 @@ class VisionAccumulator:
 
         objective = (
             self.objective_reader.read(frame, layout, self.roster, round_id=round_id)
-            if self.objective_reader
+            if self.objective_reader and "objective" in regions
             else ObjectiveSample(frame.source_id, frame.timestamp_ms, round_id, CoverageState.UNREADABLE, layout.layout_id, layout.layout_version, None, 0.0)
         )
-        self._cover(frame, "objective", objective.coverage, "reviewed objective ROI sampled" if self.objective_reader else "reviewed objective assets unavailable", layout)
+        objective_reason = ("reviewed objective ROI sampled" if self.objective_reader and "objective" in regions else
+                            "reviewed objective region unavailable" if "objective" not in regions else
+                            "reviewed objective assets unavailable")
+        self._cover(frame, "objective", objective.coverage, objective_reason, layout)
         self.facts.extend(self.objective.observe(objective))
 
     def finish(self) -> VisionExtractionResult:
@@ -704,6 +732,11 @@ class VisionAccumulator:
             self._cover(frame, lane, state, reason)
 
     def _cover(self, frame: Frame, lane: str, state: CoverageState, reason: str, layout: Any = None) -> None:
+        owner = round_at(self.game_state, frame.timestamp_ms)
+        interval = next(((row.start_ms, row.end_ms) for row in owner.intervals
+                         if row.start_ms <= frame.timestamp_ms < row.end_ms), None) if owner else None
+        broadcast = next(((row.start_ms, row.end_ms) for row in self.game_state.broadcast_intervals
+                          if row.start_ms <= frame.timestamp_ms < row.end_ms), None)
         self.coverage.append(
             {
                 "timestamp_ms": frame.timestamp_ms,
@@ -713,6 +746,7 @@ class VisionAccumulator:
                 "reason": reason,
                 "layout_id": layout.layout_id if layout else None,
                 "layout_version": layout.layout_version if layout else None,
+                "_scope": (owner.number if owner else None, interval, broadcast),
             }
         )
 
@@ -746,7 +780,7 @@ def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any]) -> d
             "source_sha256": source_sha256,
             "contract_version": CONTRACT_VERSION,
             "contract_hash": file_sha256(root / "wayfinder/extraction/contract.py"),
-            "layout_registry_hash": file_sha256(root / "data/vision/layouts.json"),
+            "layout_registry_hash": file_sha256(_layout_path(root, source_sha256)),
             "detector_hashes": {name: file_sha256(root / f"wayfinder/extraction/{name}.py") for name in ("abilities", "killfeed", "objective", "observations")},
             "template_hashes": hashes("template_hashes"),
             "model_hashes": hashes("model_hashes"),
@@ -924,15 +958,19 @@ def compress_coverage(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any]
     for value in sorted(rows, key=lambda row: (int(row["timestamp_ms"]), str(row["lane"]))):
         row, lane = dict(value), str(value["lane"])
         previous = latest.get(lane)
-        signature = lambda item: tuple(item.get(key) for key in ("coverage", "reason", "layout_id", "layout_version"))
+        signature = lambda item: tuple(item.get(key) for key in ("coverage", "reason", "layout_id", "layout_version", "_scope"))
         if (
             previous is not None
             and not row.get("review_candidate")
             and not previous.get("review_candidate")
+            # shortcut: cadence above 120 ms stays separate, upgrade when cadence is recorded.
+            and row["timestamp_ms"] - previous["end_ms"] <= 119
             and signature(row) == signature(previous)
         ):
             previous["end_ms"] = row["end_ms"]
         else:
             compressed.append(row)
             latest[lane] = row
+    for row in compressed:
+        row.pop("_scope", None)
     return tuple(sorted(compressed, key=lambda row: (row["timestamp_ms"], row["lane"])))
