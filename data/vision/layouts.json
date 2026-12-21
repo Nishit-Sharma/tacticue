@@ -8,7 +8,8 @@
       "width": 1920,
       "height": 1080,
       "source_sha256": [
-        "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64"
+        "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64",
+        "9542b6e75ad52c81812a2a8d860b1b3ef9fbd61cec14e972b4b94c2b587134b6"
       ],
       "regions": {
         "minimap": [0.0, 0.035, 0.225, 0.355],
