@@ -488,7 +488,7 @@ class SelectiveInvalidationTests(unittest.TestCase):
             encoded = json.dumps(corrected)
             self.assertNotIn("affected-pressure", encoded)
             self.assertIn("unrelated-pressure", encoded)
-            self.assertTrue(ReviewService(store).readiness(game_ids[0]).ready)
+            self.assertTrue(ReviewService(store, artifacts).readiness(game_ids[0]).ready)
             with store.session() as session:
                 self.assertEqual(
                     session.get(StateInterval, interval_ids[0]).broadcast_state,

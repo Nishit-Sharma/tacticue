@@ -625,7 +625,7 @@ class LocalWorkflowService:
                 try:
                     readiness = {
                         row.map_game_id: row
-                        for row in ReviewService(self.store).readiness_many(existing_ids)
+                        for row in ReviewService(self.store, self.artifacts).readiness_many(existing_ids)
                     }
                 except ValueError:
                     readiness = {}
@@ -2565,7 +2565,7 @@ class LocalWorkflowService:
         try:
             readiness = {
                 result.map_game_id: result
-                for result in ReviewService(self.store).readiness_many(row["id"] for row in rows)
+                for result in ReviewService(self.store, self.artifacts).readiness_many(row["id"] for row in rows)
             }
         except ValueError:
             readiness = {}

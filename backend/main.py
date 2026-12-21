@@ -156,7 +156,7 @@ def apply_correction(payload: CorrectionSubmit):
 
 @app.get("/review/map-games")
 def list_map_game_readiness():
-    service = ReviewService(store)
+    service = ReviewService(store, artifact_store)
     readiness = service.readiness_many()
     return {
         "ready_map_game_ids": [row.map_game_id for row in readiness if row.ready],

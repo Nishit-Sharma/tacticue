@@ -114,16 +114,8 @@ class ReviewService:
     def validate_round_evidence(self, map_game_ids: Iterable[int]) -> None:
         with self.store.session() as session:
             for game in session.scalars(select(MapGame).where(MapGame.id.in_(set(map_game_ids)))):
-                corrections = list(session.scalars(select(GroundTruthCorrection).where(
-                    GroundTruthCorrection.map_game_id == game.id).order_by(GroundTruthCorrection.id)))
-                for round_ in game.rounds:
-                    replacement = effective_replacement(corrections, target_type="rounds", target_id=round_.id)
-                    if "observations" not in replacement:
-                        continue
-                    values = {key: replacement[key] for key in ("observations", "reviewed_scope_complete_round_killfeed", "reviewed_labels_sha256") if key in replacement}
-                    effective = {**round_.metadata_json, "setup_start_ms": round_.setup_start_ms,
-                                 "live_start_ms": round_.live_start_ms, "resolution_ms": round_.resolution_ms, **replacement}
-                    _validate_round_observations(session, game, round_, values, effective, self.artifacts)
+                _validate_reviewed_rounds(session, game, list(session.scalars(select(GroundTruthCorrection).where(
+                    GroundTruthCorrection.map_game_id == game.id).order_by(GroundTruthCorrection.id))), self.artifacts)
 
     def apply_correction(
         self,
@@ -294,6 +286,12 @@ class ReviewService:
                     tactical_baseline(session, game, [run for run in runs if run.map_game_id == game.id])
                 except ValueError:
                     blocking[game.id].append("tactical_baseline_ambiguous")
+                owned = [row for row in corrections if row.map_game_id == game.id]
+                try:
+                    _validate_reviewed_rounds(session, game, owned, self.artifacts)
+                    _validate_accepted_vision_clips(session, owned, self.artifacts)
+                except ValueError:
+                    blocking[game.id].append("correction_evidence_unverified")
             for item in _review_items(session, games, runs, corrections):
                 if item.critical and not item.resolved:
                     blocking[item.map_game_id].append(item.key)
@@ -323,6 +321,45 @@ class ReviewService:
 
     def ready_map_games(self) -> list[int]:
         return [row.map_game_id for row in self.readiness_many() if row.ready]
+
+
+def _validate_reviewed_rounds(session: Any, game: MapGame, corrections: list[GroundTruthCorrection],
+                              artifacts: ArtifactStore | None) -> None:
+    """Recheck the evidence of every effective reviewed observation against the corrected Map Game."""
+    if not any("observations" in row.replacement_json for row in corrections):
+        return
+    for round_ in game.rounds:
+        replacement = effective_replacement(corrections, target_type="rounds", target_id=round_.id)
+        if "observations" not in replacement:
+            continue
+        values = {key: replacement[key] for key in ("observations", "reviewed_scope_complete_round_killfeed", "reviewed_labels_sha256") if key in replacement}
+        effective = {**round_.metadata_json, "setup_start_ms": round_.setup_start_ms,
+                     "live_start_ms": round_.live_start_ms, "resolution_ms": round_.resolution_ms, **replacement}
+        _validate_round_observations(session, game, round_, values, effective, artifacts)
+
+
+def _validate_accepted_vision_clips(session: Any, corrections: list[GroundTruthCorrection],
+                                    artifacts: ArtifactStore | None) -> None:
+    for row in effective_correction_leaves(corrections):
+        if (row.correction_kind not in {"detection", "observation"}
+                or row.replacement_json.get("decision") not in {"accept", "edit"}):
+            continue
+        target = _load_target(session, row.target_type, row.target_id)
+        detection = target if row.correction_kind == "detection" else target.detection
+        clip = (detection.raw_sample.payload_json or {}).get("clip_sha256")
+        artifact = session.scalar(select(Artifact).where(Artifact.sha256 == clip)) if clip else None
+        if clip and not _artifact_is_intact(artifacts, artifact):
+            raise ValueError("accepted vision evidence failed integrity verification")
+
+
+def _artifact_is_intact(store: ArtifactStore | None, artifact: Artifact | None) -> bool:
+    if store is None or artifact is None:
+        return False
+    try:
+        path = store.resolve(ArtifactReference(artifact.sha256, artifact.relative_path, artifact.size_bytes, artifact.media_type))
+        return path.is_file() and path.stat().st_size == artifact.size_bytes and file_sha256(path) == artifact.sha256
+    except (OSError, ValueError):
+        return False
 
 
 def _published_result(session: Any, publication: SourcePublication) -> bytes | None:
@@ -1026,6 +1063,7 @@ def _validate_round_observations(
         SourceEvidence.source_sha256 == source_sha256,
         SourceEvidence.artifact_id.in_([row.id for row in artifacts.values()])))) if evidence_ids else []
     ids = []
+    intact: set[str] = set()
     for value in values:
         if not isinstance(value, Mapping) or set(value) - allowed:
             raise ValueError("round observations contain unsupported fields")
@@ -1074,13 +1112,9 @@ def _validate_round_observations(
                 and _clip_certifies(binding, timestamp_ms, target.id, clip_bounds, intervals) for binding in bindings)
             if not matched:
                 raise ValueError("evidence is not bound to this source and live Round interval")
-            try:
-                path = artifact_store.resolve(ArtifactReference(artifact.sha256, artifact.relative_path, artifact.size_bytes, artifact.media_type))
-                valid = path.is_file() and path.stat().st_size == artifact.size_bytes and file_sha256(path) == artifact.sha256
-            except (OSError, ValueError):
-                valid = False
-            if not valid:
+            if evidence_id not in intact and not _artifact_is_intact(artifact_store, artifact):
                 raise ValueError("source-bound evidence failed integrity verification")
+            intact.add(evidence_id)
         spike_death = (
             kind == "spike_detonation_death"
             or attributes.get("cause") == "spike_detonation"

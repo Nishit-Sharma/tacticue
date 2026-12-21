@@ -1,6 +1,7 @@
 """Upgrade, crash and evidence sequences that must never lose or misreport reviewed work."""
 import copy
 import hashlib
+import importlib
 import json
 import os
 import subprocess
@@ -11,6 +12,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
 from backend.workflow import LocalWorkflowService
@@ -421,6 +423,47 @@ class CorrectionEvidenceTests(RecoveryCase):
         self.assertNotIn(unbound, self.dossier()['unknowns'])
         self.side(correction_kind='round', **self.EARLY_START)
         self.assertIn(unbound, self.dossier()['unknowns'])
+
+    def test_altered_evidence_blocks_every_readiness_path_until_it_is_restored(self):
+        clip = self.clip()
+        self.observe(clip)
+        second = self.source('second.mp4', broadcast_text=True)
+        self.assertEqual(self.run_sources(second)['status'], 'completed')
+        batch = self.service.submit_batch(sources=[str(self.first), str(second)], target_team='Fnatic',
+                                          meta_window_id=self.window)
+        self.service.run_batch(batch['id'])
+        self.reopen()
+        if 'backend.main' not in sys.modules:
+            with mock.patch.dict(os.environ, {'WAYFINDER_DB_PATH': str(self.root / 'http.sqlite3'),
+                                              'WAYFINDER_ARTIFACTS_PATH': str(self.root / 'http-artifacts')}):
+                importlib.import_module('backend.main')
+        main = sys.modules['backend.main']
+
+        def paths(client):
+            maps = {row['map_game_id']: row for row in client.get('/review/map-games').json()['map_games']}
+            polled = {row['id']: row for row in client.get(f"/workflow/batches/{batch['id']}").json()['map_games']}
+            return {
+                'list': client.get('/review/map-games').json()['ready_map_game_ids'],
+                'service': ReviewService(self.store, self.artifacts).ready_map_games(),
+                'batch': [key for key, row in sorted(polled.items()) if row['ready']],
+                'reasons': [rows[1]['blocking_review_item_keys'] for rows in (maps, polled)],
+            }
+
+        every, blocked = {'list': [1, 2], 'service': [1, 2], 'batch': [1, 2], 'reasons': [[], []]}, {
+            'list': [2], 'service': [2], 'batch': [2], 'reasons': [['correction_evidence_unverified']] * 2}
+        path = self.artifacts.resolve(clip)
+        original = path.read_bytes()
+        with mock.patch.multiple(main, store=self.store, artifact_store=self.artifacts, workflow=self.service), \
+                TestClient(main.app) as client:
+            self.assertEqual(paths(client), every)
+            path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+            self.assertEqual(paths(client), blocked)
+            self.assertFalse(self.shows_event())
+            path.unlink()
+            self.assertEqual(paths(client), blocked)
+            path.write_bytes(original)
+            self.assertEqual(paths(client), every)
+            self.assertTrue(self.shows_event())
 
 
 class ForkedLockTests(RecoveryCase):
