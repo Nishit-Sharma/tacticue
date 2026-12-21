@@ -259,7 +259,7 @@ class ReleaseToolTests(unittest.TestCase):
         ]
 
         quality, critical = _reviewed_kill_evaluation(
-            predictions, observations, coverage=[{"lane": "killfeed", "coverage": "visible", "timestamp_ms": 900, "end_ms": 2100}], selected_map=("series", 1), sampling_interval_ms=100
+            predictions, observations, coverage=[{"lane": "killfeed", "coverage": "visible", "timestamp_ms": 900, "end_ms": 2100}], selected_map=("series", 1), round_windows={3: [(900, 2100)]}, sampling_interval_ms=100
         )
 
         self.assertEqual(quality["status"], "failed")
@@ -273,31 +273,33 @@ class ReleaseToolTests(unittest.TestCase):
     def test_unreadable_killfeed_is_not_measured_as_missed_kills(self):
         truth = [{"kind": "kill", "series_key": "series", "ordinal": 1, "round_number": 1, "timestamp_ms": 1000,
                   "attributes": {"killer": "A", "victim": "B"}}]
+        windows = {1: [(0, 2000)]}
         for coverage in ([], [{"lane": "killfeed", "coverage": "unreadable"}],
                          [{"lane": "killfeed", "coverage": "visible", "timestamp_ms": 0, "end_ms": 10}, {"lane": "killfeed", "coverage": "unknown_layout"}],
                          [{"lane": "killfeed", "coverage": "visible", "timestamp_ms": 10000, "end_ms": 10001}]):
-            quality, critical = _reviewed_kill_evaluation([], truth, coverage=coverage, selected_map=("series", 1))
+            quality, critical = _reviewed_kill_evaluation([], truth, coverage=coverage, selected_map=("series", 1), round_windows=windows)
             self.assertEqual(quality["status"], "gated")
             self.assertNotIn("false_negative", quality)
             self.assertEqual(critical["status"], "gated")
             self.assertIsNone(critical["replay_leakage"])
         coverage = [{"lane": "killfeed", "coverage": "visible", "timestamp_ms": 0, "end_ms": 2000}]
-        quality, critical = _reviewed_kill_evaluation([], truth, coverage=coverage, selected_map=("series", 1))
+        quality, critical = _reviewed_kill_evaluation([], truth, coverage=coverage, selected_map=("series", 1), round_windows=windows)
         self.assertEqual((quality["status"], quality["false_negative"]), ("failed", 1))
         self.assertEqual(quality["timing"]["status"], "gated")
         self.assertIsNone(quality["timing"]["max_error_ms"])
         self.assertIsNone(quality["precision"])
         self.assertEqual(critical["status"], "gated")
-        self.assertEqual(_reviewed_kill_evaluation([], truth, coverage=coverage, selected_map=("series", 1), map_game_count=2)[0]["status"], "gated")
-        self.assertEqual(_reviewed_kill_evaluation([], truth, coverage=coverage, selected_map=("other", 1))[0]["status"], "gated")
+        self.assertEqual(_reviewed_kill_evaluation([], truth, coverage=coverage, selected_map=("series", 1), round_windows=windows, map_game_count=2)[0]["status"], "gated")
+        self.assertEqual(_reviewed_kill_evaluation([], truth, coverage=coverage, selected_map=("other", 1), round_windows=windows)[0]["status"], "gated")
         replay_prediction = [{"code": "kill", "round_number": 1, "start_ms": 99000, "output": {"value": {"killer": "A", "victim": "B"}}}]
-        self.assertEqual(_reviewed_kill_evaluation(replay_prediction, truth, coverage=coverage, selected_map=("series", 1))[0]["status"], "gated")
+        self.assertEqual(_reviewed_kill_evaluation(replay_prediction, truth, coverage=coverage, selected_map=("series", 1), round_windows=windows)[0]["status"], "gated")
         replay_prediction[0]["start_ms"] = 1500
         coverage.append({"lane": "killfeed", "coverage": "replay", "timestamp_ms": 1400, "end_ms": 2000})
-        self.assertEqual(_reviewed_kill_evaluation(replay_prediction, truth, coverage=coverage, selected_map=("series", 1))[0]["status"], "gated")
+        self.assertEqual(_reviewed_kill_evaluation(replay_prediction, truth, coverage=coverage, selected_map=("series", 1), round_windows=windows)[0]["status"], "gated")
         late = [{"code": "kill", "round_number": 1, "start_ms": 5000, "output": {"value": {"killer": "A", "victim": "B"}}}]
         coverage = [{"lane": "killfeed", "coverage": "visible", "timestamp_ms": 0, "end_ms": 6000}]
-        quality, _ = _reviewed_kill_evaluation(late, truth, coverage=coverage, selected_map=("series", 1), sampling_interval_ms=100)
+        windows = {1: [(0, 6000)]}
+        quality, _ = _reviewed_kill_evaluation(late, truth, coverage=coverage, selected_map=("series", 1), round_windows=windows, sampling_interval_ms=100)
         self.assertEqual((quality["true_positive"], quality["false_positive"], quality["false_negative"]), (0, 1, 1))
 
     def test_selective_asset_acquisition_is_hash_bound_and_unreviewed(self):

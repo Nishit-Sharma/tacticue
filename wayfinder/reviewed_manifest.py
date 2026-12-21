@@ -5,7 +5,7 @@ import json
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Iterable, Mapping, NamedTuple
 
 from .analysis.aggregate import AnalysisObservation, RoundContext
 from .analysis.veto import VetoForecast, VetoRules, forecast_veto
@@ -33,6 +33,41 @@ class PreparedObservation:
     player: str | None
     team_role: str
     attributes: Mapping[str, Any]
+
+
+class ReviewedKill(NamedTuple):
+    series_key: str
+    ordinal: Any
+    round_number: Any
+    timestamp_ms: Any
+    killer: str | None
+    victim: str | None
+
+
+def reviewed_kill(row: Mapping[str, Any]) -> ReviewedKill | None:
+    """Read one ordinary kill from any form a companion may use, or None for other rows.
+
+    The loader checks trimmed values but returns the original row, so comparisons must
+    normalize here. A player that is missing, or named differently in two places, is None.
+    """
+
+    attributes = row.get("attributes")
+    attributes = attributes if isinstance(attributes, Mapping) else {}
+    nested = attributes.get("vision_value")
+    nested = nested if isinstance(nested, Mapping) else {}
+    kind = _name(row.get("kind"))
+    if kind != "kill" and (kind != "combat" or _name(attributes.get("vision_kind")) != "kill"):
+        return None
+    if (_name(attributes.get("cause", nested.get("cause"))) == "spike_detonation"
+            and attributes.get("ordinary_kill", nested.get("ordinary_kill")) is False):
+        return None
+
+    def player(field: str) -> str | None:
+        names = {_name(source[field]) for source in (attributes, nested) if field in source}
+        return next(iter(names)) if len(names) == 1 else None
+
+    return ReviewedKill(str(row.get("series_key", "")).strip(), row.get("ordinal"), row.get("round_number"),
+                        row.get("timestamp_ms"), player("killer"), player("victim"))
 
 
 def companion_path(source: str | Path) -> Path:
@@ -522,6 +557,11 @@ def _strings(value: Any, label: str) -> tuple[str, ...]:
     ):
         raise ContractError(f"{label} must be an array of non-empty strings")
     return tuple(value)
+
+
+def _name(value: Any) -> str | None:
+    text = _optional_text(value)
+    return text.casefold() if text else None
 
 
 def _optional_text(value: Any) -> str | None:

@@ -222,7 +222,7 @@ class Claim:
             "status": self.status,
             "meta_window_id": self.meta_window_id,
             "scope": self.scope.to_dict(),
-            "sample_size": len(self.supporting_observation_ids),
+            "sample_size": len(self.supporting_rounds),
             "numerator": self.numerator,
             "denominator": self.denominator,
             "rate": self.numerator / self.denominator,

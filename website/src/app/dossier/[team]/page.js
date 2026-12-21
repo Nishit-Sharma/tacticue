@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import React from "react";
 import { evidenceArtifactHref, isDossier } from "@/lib/schema";
+import { emptyPatternText, patternState, roundIdFromHash } from "./page-state";
 
 const STAGE_ORDER = ["setup", "opening", "mid_round", "commitment", "resolution"];
 
@@ -149,16 +150,16 @@ function Unknowns({ values }) {
   return list(values).length ? <div className="alert" data-tone="warning"><strong>Unknown</strong><EvidenceList values={values} /></div> : null;
 }
 
-function BriefColumn({ title, rows }) {
+function BriefColumn({ title, rows, empty = `No evidence-backed ${title.toLowerCase()} in this Meta Window.` }) {
   return (
     <section className="stack">
       <h3>{title}</h3>
-      {list(rows).length ? list(rows).map((row) => <ClaimCard key={row.id} claim={row} />) : <div className="empty-state">No evidence-backed {title.toLowerCase()} in this Meta Window.</div>}
+      {list(rows).length ? list(rows).map((row) => <ClaimCard key={row.id} claim={row} />) : <div className="empty-state">{empty}</div>}
     </section>
   );
 }
 
-function EmergencyBrief({ brief }) {
+function EmergencyBrief({ brief, patterns }) {
   return (
     <section id="brief" className="panel dossier-section" aria-labelledby="brief-heading">
       <div className="panel-header"><div className="section-label">Start here</div><h2 id="brief-heading">Emergency brief</h2></div>
@@ -167,11 +168,11 @@ function EmergencyBrief({ brief }) {
           <div className="stack">
             <BriefColumn title="Strengths" rows={brief?.strengths} />
             <BriefColumn title="Weaknesses" rows={brief?.weaknesses} />
-            <BriefColumn title="Tells" rows={brief?.tells} />
+            <BriefColumn title="Tells" rows={brief?.tells} empty={emptyPatternText(patterns, "Tells", "No evidence-backed tells in this Meta Window.")} />
           </div>
           <aside className="stack" aria-labelledby="counterplay-heading">
             <h3 id="counterplay-heading">Ranked counterplay</h3>
-            {list(brief?.ranked_counterplay).length ? list(brief.ranked_counterplay).map((row) => <RecommendationCard key={row.id} recommendation={row} />) : <div className="empty-state">No repeated pattern supports counterplay yet.</div>}
+            {list(brief?.ranked_counterplay).length ? list(brief.ranked_counterplay).map((row) => <RecommendationCard key={row.id} recommendation={row} />) : <div className="empty-state">{emptyPatternText(patterns, "Counterplay", "No repeated pattern supports counterplay yet.")}</div>}
           </aside>
         </div>
         <Unknowns values={brief?.unknowns} />
@@ -212,7 +213,7 @@ function CombatSummary({ summary }) {
   );
 }
 
-function MapPlaybooks({ playbooks }) {
+function MapPlaybooks({ playbooks, patterns }) {
   return (
     <section id="maps" className="panel dossier-section" aria-labelledby="maps-heading">
       <div className="panel-header"><div className="section-label">By Official Map</div><h2 id="maps-heading">Map playbooks</h2></div>
@@ -234,7 +235,7 @@ function MapPlaybooks({ playbooks }) {
             </div>
             {list(playbook.claims).map((row) => <ClaimCard key={row.id} claim={row} />)}
             {list(playbook.ranked_counterplay).map((row) => <RecommendationCard key={row.id} recommendation={row} />)}
-            {!list(playbook.claims).length && !list(playbook.ranked_counterplay).length ? <div className="empty-state">No reviewed tendency or counterplay is available for this map.</div> : null}
+            {!list(playbook.claims).length && !list(playbook.ranked_counterplay).length ? <div className="empty-state">{emptyPatternText(patterns, "Tendencies and counterplay for this map", "No reviewed tendency or counterplay is available for this map.")}</div> : null}
             <Unknowns values={playbook.unknowns} />
           </article>
         )) : <div className="empty-state">No Official Map playbooks are available in this Meta Window.</div>}
@@ -243,12 +244,12 @@ function MapPlaybooks({ playbooks }) {
   );
 }
 
-function PatternLibrary({ library }) {
+function PatternLibrary({ library, patterns }) {
   return (
     <section id="patterns" className="panel dossier-section" aria-labelledby="patterns-heading">
       <div className="panel-header"><div className="section-label">Evidence library</div><h2 id="patterns-heading">Patterns and tells</h2></div>
       <div className="panel-body stack">
-        {list(library?.claims).length ? list(library.claims).map((row) => <ClaimCard key={row.id} claim={row} />) : <div className="empty-state">No repeated pattern has enough evidence to display.</div>}
+        {list(library?.claims).length ? list(library.claims).map((row) => <ClaimCard key={row.id} claim={row} />) : <div className="empty-state">{emptyPatternText(patterns, "Repeated patterns", "No repeated pattern has enough evidence to display.")}</div>}
         <Unknowns values={library?.unknowns} />
       </div>
     </section>
@@ -407,8 +408,8 @@ export default function DossierPage() {
   React.useEffect(() => {
     if (!dossier) return undefined;
     const openFromHash = () => {
-      const id = decodeURIComponent(window.location.hash.slice(1));
-      if (id.startsWith("round-")) openRoundCard(id);
+      const id = roundIdFromHash(window.location.hash);
+      if (id) openRoundCard(id);
     };
     openFromHash();
     window.addEventListener("hashchange", openFromHash);
@@ -419,6 +420,7 @@ export default function DossierPage() {
     };
   }, [dossier]);
 
+  const patterns = patternState(dossier);
   const veto = dossier?.veto_forecast || dossier?.emergency_brief?.veto_forecast;
   return (
     <main id="main-content" className="workflow-page">
@@ -441,9 +443,9 @@ export default function DossierPage() {
             <a href="#brief">Emergency brief</a><a href="#maps">Map playbooks</a><a href="#patterns">Patterns</a><a href="#rounds">Rounds</a><a href="#veto">Veto Forecast</a><a href="#veto-trends">Veto trends</a>
           </nav>
           {dossier.partial ? <div className="alert" data-tone="warning">This dossier is partial. Critical review or analysis stages are still incomplete; unknowns remain explicit below.</div> : null}
-          <EmergencyBrief brief={dossier.emergency_brief} />
-          <MapPlaybooks playbooks={dossier.map_playbooks} />
-          <PatternLibrary library={dossier.pattern_library} />
+          <EmergencyBrief brief={dossier.emergency_brief} patterns={patterns} />
+          <MapPlaybooks playbooks={dossier.map_playbooks} patterns={patterns} />
+          <PatternLibrary library={dossier.pattern_library} patterns={patterns} />
           <RoundExplorer explorer={dossier.round_explorer} />
           <VetoForecast forecast={veto} />
           <VetoTrends trends={dossier.veto_trends} />

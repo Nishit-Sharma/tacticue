@@ -5,6 +5,7 @@ import json
 import subprocess
 import tempfile
 from dataclasses import dataclass
+from statistics import median
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -14,6 +15,10 @@ from .decode import probe_duration_ms
 
 
 CLIP_SPEC_VERSION = "1.0"
+# Containers round audio and video to different packet sizes, so a file can end up to one
+# audio packet (46 ms at 22.05 kHz) after its last video frame.
+_EDGE_SLACK_MS = 50
+_MAX_FRAME_GAP_MS = 250
 
 
 @dataclass(frozen=True)
@@ -104,7 +109,15 @@ def regenerate_clip(
     if spec.end_ms > probe_duration_ms(source):
         raise ContractError("clip interval exceeds source duration")
 
-    duration_seconds = (spec.end_ms - spec.start_ms) / 1_000
+    # Cut on the source's own frame times. Relative output durations and frame-rate resampling
+    # both round to whole frames, which can pull in a frame from outside the interval.
+    seconds = "round(t*1000000)/1000000"
+    start, end = f"{spec.start_ms / 1_000:.3f}", f"{spec.end_ms / 1_000:.3f}"
+    video_filter = (
+        f"select='gte({seconds},{start})*lt({seconds},{end})',"
+        f"settb=1/90000,setpts=PTS-{spec.start_ms * 90}"
+    )
+    audio_filter = f"atrim=start={start}:end={end},asetpts=PTS-{start}/TB"
     with tempfile.TemporaryDirectory() as directory:
         output = Path(directory) / "evidence.mp4"
         command: Sequence[str] = (
@@ -112,16 +125,27 @@ def regenerate_clip(
             "-hide_banner",
             "-loglevel",
             "error",
+            "-copyts",
+            "-start_at_zero",
             "-ss",
-            f"{spec.start_ms / 1_000:.3f}",
+            start,
+            # Only bounds how much is read; the filters above decide what is kept.
+            "-t",
+            f"{(spec.end_ms - spec.start_ms) / 1_000 + 1:.3f}",
             "-i",
             str(source),
-            "-t",
-            f"{duration_seconds:.3f}",
             "-map",
             "0:v:0",
             "-map",
             "0:a:0?",
+            "-vf",
+            video_filter,
+            "-af",
+            audio_filter,
+            "-fps_mode",
+            "passthrough",
+            "-enc_time_base:v",
+            "1/90000",
             "-c:v",
             "libx264",
             "-preset",
@@ -138,10 +162,35 @@ def regenerate_clip(
         runner(command, check=True)
         if not output.is_file():
             raise RuntimeError("ffmpeg completed without producing a clip")
-        probe = subprocess.run(
-            ("ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames", "-show_entries", "stream=nb_read_frames", "-of", "csv=p=0", str(output)),
-            capture_output=True, text=True, check=False,
-        )
-        if probe.returncode or not probe.stdout.strip().isdigit() or int(probe.stdout.strip()) < 1:
-            raise ContractError("encoded evidence clip has no decodable video frames")
+        _require_video_coverage(_decoded_frame_times_ms(output), spec.end_ms - spec.start_ms)
         return store.put_file(output, "video/mp4")
+
+
+def _decoded_frame_times_ms(path: Path) -> list[float]:
+    probe = subprocess.run(
+        ("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "frame=best_effort_timestamp_time", "-of", "json", str(path)),
+        capture_output=True, text=True, check=False,
+    )
+    try:
+        times = sorted(
+            float(frame["best_effort_timestamp_time"]) * 1_000
+            for frame in json.loads(probe.stdout)["frames"]
+        )
+    except (KeyError, TypeError, ValueError):
+        times = []
+    if probe.returncode or not times:
+        raise ContractError("encoded evidence clip has no decodable video frames")
+    return times
+
+
+def _require_video_coverage(times_ms: Sequence[float], duration_ms: int) -> None:
+    """Refuse a span the source shows no picture for, such as audio outlasting video."""
+
+    gaps = [right - left for left, right in zip(times_ms, times_ms[1:])]
+    if (
+        not gaps
+        or max(gaps) > _MAX_FRAME_GAP_MS
+        or max(times_ms[0], duration_ms - times_ms[-1]) > median(gaps) + _EDGE_SLACK_MS
+    ):
+        raise ContractError("source video does not cover the requested clip interval")
