@@ -1547,6 +1547,8 @@ def _apply_reviewed_labels(service, game_ids, labels):
         raise ValueError("reviewed labels require reviewed official Round ownership")
     plants = [row for row in labels.get("objective_events", [])
               if row.get("event") == "plant" and row.get("review_status") == "human_reviewed"]
+    if len({row["round_id"] for row in plants}) != len(plants):
+        raise ValueError("reviewed labels contain more than one plant in a Round; reconcile them first")
     if plants:
         from backend.recompute import _source_stage_payload
         baseline = _source_stage_payload(service.store, service.artifacts, game_id, "tactical_claims")

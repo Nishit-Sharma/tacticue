@@ -137,6 +137,19 @@ class ReviewedPlantImportTests(unittest.TestCase):
                 target_id=self.round_id, replacement=fake, reason='bad provenance', author='human analyst',
                 supersedes_id=first['id'])
 
+    def test_two_plants_in_one_round_are_rejected_before_any_correction(self):
+        for timestamp in (86000, 82000):
+            with self.subTest(timestamp=timestamp):
+                first = self.label['objective_events'][0]
+                payload = {**self.label, 'objective_events': [first, {**first, 'timestamp_ms': timestamp,
+                    'source_timestamp_ms': timestamp + 98000}]}
+                self.labels_path.write_text(json.dumps(payload))
+                digest = sha256(self.labels_path.read_bytes()).hexdigest()
+                labels = _load_reviewed_labels(self.labels_path, expected_sha256=digest, source_sha256=self.sha)
+                with self.assertRaisesRegex(ValueError, 'more than one plant'):
+                    _apply_reviewed_labels(self.service, [self.game_id], labels)
+                self.assertEqual(self.review.corrections(self.game_id), [])
+
     def test_plant_in_replay_is_not_imported(self):
         with self.store.session() as session:
             session.add(StateInterval(segment_id=self.segment_id, start_ms=80000, end_ms=83000,
