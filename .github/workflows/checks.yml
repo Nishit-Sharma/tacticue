@@ -58,7 +58,7 @@ jobs:
           path: ~/mac-tools
           key: mac-tools-macos-15-${{ hashFiles('.github/mac-tools.sh', 'backend/requirements.txt') }}
       - if: steps.changes.outputs.documents-only != 'true'
-        run: .github/mac-tools.sh
+        run: bash .github/mac-tools.sh
       - if: steps.changes.outputs.documents-only != 'true'
         run: >-
           python tools/verify.py --only python_tests ground_truth vod_corpus
