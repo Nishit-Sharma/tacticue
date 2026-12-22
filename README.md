@@ -133,14 +133,20 @@ seconds; a slower one counts as a failed frame.
     playing Clove or Phoenix.
   - A row from outside the round is not named when the same kill was already counted
     in that round or the one before.
+  - When the same opponent kills a revived player again while the first row is still
+    on screen or has just left it, the two rows can look like one. The second kill is
+    then left out. It is usually named, with a time that can be a few seconds early.
+    It is not named if the names were often unreadable at that moment.
 - **KAY/O:** a KAY/O who is knocked down can be revived, so that row is not a kill.
   His real death afterwards is. If the picture cuts away within about 1.5 seconds of
   his knockdown row, a death shown there can be hard to tell from that row. It is then
   left out and named.
 - **Kill times:** after the first pass, the app takes a second look at the five
   seconds before each row was read, ten frames per second, and times the kill at the
-  first frame that shows the row. If the second look fails, the kills stay and the
-  report says that their times are less exact. Without macOS text recognition there is
+  first frame from which the row stays on screen. If the killfeed is hidden for a
+  moment just after a row appears, the kill can be timed up to about four seconds late.
+  If the second look fails, the kills stay and the report says that their times are
+  less exact. Without macOS text recognition there is
   no second look: each kill is timed at the first checked frame where its names could
   be read, which can be later than the kill.
 - **Evidence clips:** a detected event is left out when no complete clip can be cut
