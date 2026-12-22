@@ -122,7 +122,7 @@ from wayfinder.review import (
     tactical_baseline,
     tactical_baseline_runs,
 )
-from wayfinder.official_data import OfficialData, OfficialDataUnavailable, save_key, tidy_key
+from wayfinder.official_data import OfficialData, OfficialDataUnavailable, remove_key, save_key, tidy_key
 from wayfinder.official_match import TRY_LATER, NoMatch, check_rounds, find_match, killfeed_texts, match_file, picked, shown_map
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.machine_read import machine_read_report, opponent_name
@@ -663,6 +663,13 @@ class LocalWorkflowService:
         except OfficialDataUnavailable as error:
             raise ValueError(f"The key was not saved. {error}.") from None
         save_key(key)
+
+    def remove_key(self) -> bool:
+        """Forget the GRID key. False when none was saved. Matches that were found with it stay."""
+
+        if self.official is None:
+            raise ValueError("Official match data is switched off")
+        return remove_key()
 
     def _run_batch_locked(self, batch_id: str) -> None:
         problems = self._find_matches(batch_id) if self.official is not None else []
