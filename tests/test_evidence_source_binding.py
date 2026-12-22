@@ -13,8 +13,8 @@ from sqlalchemy import select
 from backend.workflow import LocalWorkflowService
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
-from wayfinder.domain import GroundTruthCorrection, Round, StateInterval
-from wayfinder.extraction.clips import ClipSpec
+from wayfinder.domain import Artifact, GroundTruthCorrection, Round, SourceEvidence, StateInterval
+from wayfinder.extraction.clips import ClipSpec, regenerate_clip
 from wayfinder.store import WayfinderStore
 
 
@@ -114,6 +114,37 @@ class EvidenceSourceBindingTests(unittest.TestCase):
         with mock.patch('backend.workflow.regenerate_clip', side_effect=mutate):
             with self.assertRaisesRegex(ValueError, 'source changed'):
                 self.service._materialize_evidence_clip(spec, self.files[0])
+
+    def test_clip_of_a_swapped_source_is_never_registered_or_reused_by_the_retry(self):
+        spec = ClipSpec(str(self.source_ids[0]), self.hashes[0], 2300, 3000)
+        original, made = self.files[0].read_bytes(), []
+
+        def swap(spec, source, artifacts, **options):
+            source.write_bytes(self.files[1].read_bytes())
+            made.append(regenerate_clip(spec, source, artifacts, **options))
+            return made[-1]
+
+        with mock.patch('backend.workflow.regenerate_clip', side_effect=swap):
+            with self.assertRaisesRegex(ValueError, 'source changed'):
+                self.service._materialize_evidence_clip(spec, self.files[0])
+        with self.store.session() as session:
+            self.assertIsNone(session.scalar(select(Artifact).where(Artifact.sha256 == made[0].sha256)))
+            self.assertEqual(list(session.scalars(select(SourceEvidence).where(SourceEvidence.end_ms == 3000,
+                                                                               SourceEvidence.start_ms >= 2300))), [])
+        self.files[0].write_bytes(original)
+        retried = self.service._materialize_evidence_clip(spec, self.files[0])
+        self.assertNotEqual(retried.sha256, made[0].sha256)
+        self.assertTrue(self.service.apply_correction(**self.request(retried.sha256))['id'])
+
+    def test_rebuilding_a_clip_withdraws_an_older_claim_beyond_its_pictures(self):
+        clip = self.clip(end=3000)
+        self.store._record_source_clip(clip, source_sha256=self.hashes[0], start_ms=2300, end_ms=3040)
+        self.store._record_source_clip(clip, source_sha256=self.hashes[1], start_ms=2300, end_ms=3040)
+        self.clip(end=3000)
+        with self.store.session() as session:
+            spans = [(row.source_sha256, row.start_ms, row.end_ms) for row in session.scalars(select(SourceEvidence)
+                     .join(Artifact).where(Artifact.sha256 == clip.sha256).order_by(SourceEvidence.id))]
+        self.assertEqual(spans, [(self.hashes[0], 2300, 3000), (self.hashes[1], 2300, 3040)])
 
     def test_cached_clip_bytes_are_rechecked_before_reuse(self):
         clip = self.clip()

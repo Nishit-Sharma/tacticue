@@ -39,7 +39,7 @@ from .decode import (
     videotoolbox_available,
 )
 from .hud import HUDSignal, TimerMode, annotate_hud_sequence
-from .clips import ClipSpec, evidence_clip, regenerate_clip, store_clip_spec
+from .clips import ClipSpec, EvidenceClip, evidence_clip, regenerate_clip, store_clip_spec
 from .killfeed import add_trade_candidates
 from .models import (
     CPUFP32Runner,
@@ -187,6 +187,7 @@ __all__ = [
     "load_annotations",
     "load_layout_registry",
     "regenerate_clip",
+    "EvidenceClip",
     "store_clip_spec",
     "postprocess_detections",
     "postprocess_model_output",

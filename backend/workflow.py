@@ -47,7 +47,7 @@ from wayfinder.extraction.broadcast_signals import (
     BroadcastState,
     extract_broadcast_intervals,
 )
-from wayfinder.extraction.clips import ClipSpec, evidence_clip, regenerate_clip
+from wayfinder.extraction.clips import ClipSpec, EvidenceClip, evidence_clip, regenerate_clip
 from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.decode import (
     DecodePlan,
@@ -131,7 +131,7 @@ class LocalWorkflowService:
         self.artifacts = artifacts
         self.runner = JobRunner(store)
         self.ingestor = Ingestor(store=store, artifacts=artifacts)
-        self._evidence_clip_cache: dict[str, ArtifactReference] = {}
+        self._evidence_clip_cache: dict[str, EvidenceClip] = {}
         self.recorded_context = recorded_context or default_recorded_context(
             Path(__file__).resolve().parents[1]
         )
@@ -2107,6 +2107,8 @@ class LocalWorkflowService:
                 interval_end_ms=interval[1],
             )
             clip = self._materialize_evidence_clip(spec, source_path)
+            if row.timestamp_ms >= clip.end_ms:
+                raise ContractError("reviewed observation is after the last picture of its source video")
             result[row.local_id] = (clip.sha256,)
         return result
 
@@ -2135,27 +2137,26 @@ class LocalWorkflowService:
 
     def _materialize_evidence_clip(
         self, spec: ClipSpec, source_path: Path
-    ) -> ArtifactReference:
+    ) -> EvidenceClip:
         source = source_path.resolve()
         source_sha256 = file_sha256(source)
         if source_sha256 != spec.source_sha256:
             raise ContractError("clip source content does not match the recorded fingerprint")
-        clip = self._evidence_clip_cache.get(spec.sha256)
-        if clip is None:
-            clip = regenerate_clip(
-                spec,
-                source,
-                self.artifacts,
-                verified_source_sha256=source_sha256,
-            )
-            self.store.register_artifact(clip)
-            self._evidence_clip_cache[spec.sha256] = clip
+        clip = self._evidence_clip_cache.get(spec.sha256) or regenerate_clip(
+            spec,
+            source,
+            self.artifacts,
+            verified_source_sha256=source_sha256,
+        )
         path = self.artifacts.resolve(clip)
         if not path.is_file() or path.stat().st_size != clip.size_bytes or file_sha256(path) != clip.sha256:
             raise ContractError("evidence clip failed integrity verification")
         if file_sha256(source) != source_sha256:
             raise ContractError("source changed while evidence was being generated")
-        self.store._record_source_clip(clip, source_sha256=source_sha256, start_ms=spec.start_ms, end_ms=spec.end_ms)
+        # Only a clip that passed both checks may become evidence or be reused.
+        self.store.register_artifact(clip)
+        self.store._record_source_clip(clip, source_sha256=source_sha256, start_ms=clip.start_ms, end_ms=clip.end_ms)
+        self._evidence_clip_cache[spec.sha256] = clip
         return clip
 
     def _publish_progressive_dossier(

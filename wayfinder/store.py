@@ -21,7 +21,7 @@ from typing import (
     Type,
 )
 
-from sqlalchemy import Engine, create_engine, event, select, text, update
+from sqlalchemy import Engine, create_engine, delete, event, select, text, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
@@ -204,6 +204,11 @@ class WayfinderStore:
                 raise ValueError("source-bound clip requires a registered source and MP4 artifact")
             session.execute(sqlite_insert(SourceEvidence).values(source_id=source.id, artifact_id=artifact.id,
                 source_sha256=source_sha256, start_ms=start_ms, end_ms=end_ms).on_conflict_do_nothing())
+            # The same bytes always show the same length of footage, so a wider claim for them is false.
+            session.execute(delete(SourceEvidence).where(SourceEvidence.source_id == source.id,
+                SourceEvidence.artifact_id == artifact.id, SourceEvidence.start_ms <= start_ms,
+                SourceEvidence.end_ms >= end_ms,
+                SourceEvidence.end_ms - SourceEvidence.start_ms > end_ms - start_ms))
 
     def get_or_create_source(
         self,
