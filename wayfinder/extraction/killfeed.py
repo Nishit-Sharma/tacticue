@@ -32,12 +32,22 @@ _REVIVABLE_AGENT = "kayo"
 KNOCKDOWN_MIN_RING = 0.85
 KNOCKDOWN_MISREAD_MS = 1_500
 TEXT_CHECK_WORD = "KILLFEED"
+NO_TEXT_READER = (
+    "No text recognition is installed on this computer, so kills cannot be read. Nothing was analyzed. "
+    "On a Mac, install the app's Python packages again (pip install -r backend/requirements.txt), which "
+    "include pyobjc-framework-Vision. On any other computer, install Tesseract, make sure the tesseract "
+    "command runs, and install the same packages. Then run this video again."
+)
 TEXT_CHECK_TIMEOUT_S = 120.0
 TEXT_CHECK_RETRY_S = 5.0
 
 
 class _UnreadableOCR(RuntimeError):
     """OCR could not complete, rather than completing without text."""
+
+
+class _NoTextReader(_UnreadableOCR):
+    """Neither text reader is installed, so trying again cannot help."""
 
 
 class TextRecognitionUnavailable(RuntimeError):
@@ -1085,6 +1095,8 @@ def _tesseract_ocr(pixels: Any, _field: str) -> OCRRead:
         text, confidence, _ = max(values, key=lambda row: (row[2], row[1]), default=("", 0.0, 0))
         return OCRRead(text, confidence)
     except _ADAPTER_ERRORS as error:
+        if isinstance(error, ImportError) or type(error).__name__ == "TesseractNotFoundError":
+            raise _NoTextReader("Tesseract is not installed") from error
         raise _UnreadableOCR("killfeed OCR could not complete") from error
 
 
@@ -1149,6 +1161,8 @@ def prove_text_recognition(
             if TEXT_CHECK_WORD.casefold() in _identity(text):
                 return
             problem = f"it read {text!r} instead of {TEXT_CHECK_WORD!r}"
+        except _NoTextReader as error:
+            raise TextRecognitionUnavailable(NO_TEXT_READER) from error
         except _UnreadableOCR as error:
             cause = error.__cause__ or error
             problem = f"{type(cause).__name__}: {cause}"
