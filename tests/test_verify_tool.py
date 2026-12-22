@@ -88,6 +88,18 @@ class VerifyToolTest(unittest.TestCase):
                 self.assertIn(said, output)
                 self.assertIn("ok     tests.test_aa_good.A.test_1", output)
 
+    def test_a_test_that_hangs_fails_and_is_named(self):
+        for reason, text, said in (
+            ("in a test", GOOD.replace("pass", "import threading; threading.Event().wait()"), "FAILED tests.test_a_first.A.test_1"),
+            ("after its last test", GOOD.replace("pass", "import threading; threading.Thread(target=threading.Event().wait).start()"), "FAILED a test process"),
+        ):
+            with self.subTest(reason):
+                code, output = verify({"tests/test_a_first.py": text}, "--jobs", "1", "--time-limit", "3")
+                self.assertNotEqual(0, code, output)
+                self.assertIn(said, output)
+                self.assertIn("Timeout (0:00:03)!", output)
+                self.assertIn("ok     tests.test_aa_good.A.test_1", output)
+
     def test_a_new_skip_fails(self):
         skipped = {"tests/test_b.py": GOOD.replace("pass", "self.skipTest('no tesseract')")}
         self.assertEqual(0, verify(skipped)[0])

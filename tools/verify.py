@@ -39,11 +39,14 @@ TEST_SECONDS = Path(__file__).with_name("test_seconds.json")
 # A test process loads every test file once and then runs one unit after another, so that Python and the
 # libraries do not start again for each file. A unit is one test, or all tests that share a setUpClass or setUpModule.
 TEST_PROCESS = """
-import json, os, pathlib, sys, unittest, warnings
+import faulthandler, json, os, pathlib, sys, unittest, warnings
 answers = os.fdopen(os.dup(1), "w")
 log = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND)
 os.dup2(log, 1)
 os.dup2(log, 2)
+# When loading, one unit or the exit takes longer, this prints where every thread is and ends the process.
+hung_after = float(sys.argv[2])
+faulthandler.dump_traceback_later(hung_after, exit=True)
 
 def tests_in(suite):
     for test in suite:
@@ -76,6 +79,7 @@ if loader.errors:
 print(json.dumps({name: len(tests) for name, tests in units.items()}), file=answers, flush=True)
 
 for line in sys.stdin:
+    faulthandler.dump_traceback_later(hung_after, exit=True)
     os.ftruncate(log, 0)
     with warnings.catch_warnings():
         # unittest never runs the body of a plain "async def" test, or of one that yields. It only warns.
@@ -90,13 +94,13 @@ for line in sys.stdin:
 
 
 class TestProcess:
-    def __init__(self, directory: Path) -> None:
+    def __init__(self, directory: Path, time_limit: float) -> None:
         handle, log = tempfile.mkstemp(dir=directory)
         os.close(handle)
         self.log = Path(log)
         self.ran: list[str] = []
         self.process = subprocess.Popen(
-            [sys.executable, "-c", TEST_PROCESS, log], cwd=ROOT, env={**os.environ, "OMP_NUM_THREADS": "2"},
+            [sys.executable, "-c", TEST_PROCESS, log, str(time_limit)], cwd=ROOT, env={**os.environ, "OMP_NUM_THREADS": "2"},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
 
@@ -139,7 +143,7 @@ def share_out(found: dict[str, int], parts: int) -> list[list[str]]:
     return shares
 
 
-def run_python_tests(jobs: int, part: int, parts: int) -> dict[str, object]:
+def run_python_tests(jobs: int, time_limit: float, part: int, parts: int) -> dict[str, object]:
     """Run one part of the backend tests. A test that was found but did not run is a failure."""
 
     rows: list[dict[str, object]] = []
@@ -147,8 +151,8 @@ def run_python_tests(jobs: int, part: int, parts: int) -> dict[str, object]:
     lock = threading.Lock()
     with tempfile.TemporaryDirectory() as name:
         directory = Path(name)
-        first = TestProcess(directory)
-        others = [TestProcess(directory) for _ in range(jobs - 1)]
+        first = TestProcess(directory, time_limit)
+        others = [TestProcess(directory, time_limit) for _ in range(jobs - 1)]
         found = first.answer()
         if found is None:
             code = first.stop()
@@ -185,7 +189,7 @@ def run_python_tests(jobs: int, part: int, parts: int) -> dict[str, object]:
                     text += f", and its process ended with exit code {process.stop()}"
                 fail(unit, f"{text}\n{process.output()}\nBefore it, the same process ran: {', '.join(process.ran[:-1]) or 'nothing'}")
                 if outcome is None:
-                    process = TestProcess(directory)
+                    process = TestProcess(directory, time_limit)
                     listed = process.answer()
             else:
                 fail("a test process", f"it found other tests than the first one\n{process.output()}")
@@ -221,6 +225,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, help="also write the report to this file")
     parser.add_argument("--only", nargs="+", choices=(PYTHON_TESTS, *COMMANDS), help="run only these checks")
     parser.add_argument("--jobs", type=int, default=4, help="backend test processes at a time (default: 4)")
+    parser.add_argument("--time-limit", type=float, default=300, help="seconds after which a test that hangs fails (default: 300)")
     parser.add_argument("--fail-on-new-skips", action="store_true", help="fail when a test outside KNOWN_SKIPS is skipped")
     parser.add_argument("--part", type=part_of, default=(1, 1), help="run one part of the backend tests, such as 2/4")
     args = parser.parse_args()
@@ -229,7 +234,7 @@ def main() -> int:
         print(f"\n== {name} ==", flush=True)
         started = time.perf_counter()
         if name == PYTHON_TESTS:
-            tests = run_python_tests(args.jobs, *args.part)
+            tests = run_python_tests(args.jobs, args.time_limit, *args.part)
             new_skips = sorted(tests["skipped"].keys() - KNOWN_SKIPS) if args.fail_on_new_skips else []
             for test in new_skips:
                 print(f"FAILED {test} was skipped: {tests['skipped'][test]}", flush=True)
