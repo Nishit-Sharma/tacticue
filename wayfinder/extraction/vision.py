@@ -36,10 +36,11 @@ from .killfeed import (
     KillfeedTracker,
     RosterPlayer,
     _localized_row_crops,
+    killfeed_pixels,
 )
 from .killfeed_onset import LOOK_BACK_MS, KillfeedLookBack
 from .killfeed_rounds import KILLFEED_WINDOW_RULE_VERSION, in_kill_window, settle_kills
-from .layouts import LayoutRegistry, crop_region, identify_layout, load_layout_registry
+from .layouts import LayoutRegistry, identify_layout, load_layout_registry
 from .objective import (
     OBJECTIVE_RULE_VERSION,
     ObjectiveIndicator,
@@ -721,8 +722,8 @@ class VisionAccumulator:
         self.unnamed_rows = UnnamedRows()
         self.look_back: KillfeedLookBack | None = None
         self.look_back_error: str | None = None
-        # The first frame of each row that the second look traced, by the first id of its kill.
-        self.onsets: dict[str, int] = {}
+        # The first moment each row that the second look traced may have been on screen, by the first id of its kill.
+        self.shown_from: dict[str, int] = {}
         self.objective = ObjectiveTracker()
         self.ability_samples: list[AbilityTimelineSample] = []
         self.first_timestamp_ms: int | None = None
@@ -770,7 +771,7 @@ class VisionAccumulator:
         self.facts.extend(self.killfeed.observe(kill))
         if self.killfeed_reader and kill.coverage == CoverageState.VISIBLE:
             self.unnamed_rows.observe(
-                kill, crop_region(frame, layout, "killfeed").pixels, owner.number, self._live_from(frame.timestamp_ms)
+                kill, killfeed_pixels(frame, layout), owner.number, self._live_from(frame.timestamp_ms)
             )
 
         objective = (
@@ -816,9 +817,8 @@ class VisionAccumulator:
         except (ContractError, OSError, RuntimeError, ValueError) as error:
             self.look_back_error = str(error)
             return
-        moved = look_back.apply(self.facts)
-        self.onsets = {old.detection_id: new.timestamp_ms for old, new in zip(self.facts, moved)}
-        self.facts = list(moved)
+        self.shown_from = look_back.shown_from()
+        self.facts = list(look_back.apply(self.facts))
         self.look_back = look_back
 
     def _live_from(self, timestamp_ms: int) -> int:
@@ -839,7 +839,7 @@ class VisionAccumulator:
     def _named_rows(self) -> tuple[tuple[int, int], ...]:
         """Return when each row that was ever read was on screen, also where its names were not readable."""
 
-        starts = {id(seen): self.onsets.get(key, seen.first_ms) for key, seen in self.killfeed.sightings.items()}
+        starts = {id(seen): self.shown_from.get(key, seen.first_ms) for key, seen in self.killfeed.sightings.items()}
         rows = {id(seen): seen for seen in (*self.killfeed.rows_seen, *self.killfeed.sightings.values())}
         return tuple(
             (starts.get(key, seen.first_ms), max(seen.last_ms, seen.read_ms + KILLFEED_ROW_LIFE_MS))

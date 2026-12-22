@@ -73,7 +73,7 @@ class Scene:
 
     def __init__(self, *rows, bands=True, spoiled=(), glare_from=None, until_ms=NEXT_SETUP_MS,
                  from_ms=LIVE_MS, fails_after=None, players=PLAYERS, state=None, step_ms=STEP_MS,
-                 failed=(), missed=frozenset(), soft=(), joined=False):
+                 failed=(), missed=frozenset(), soft=(), blurred=(), joined=False):
         self.rows, self.bands, self.spoiled, self.glare_from, self.until_ms = (
             rows, bands, spoiled, glare_from, until_ms
         )
@@ -84,6 +84,8 @@ class Scene:
         self.failed, self.missed = failed, missed
         # Spans where the rows can be read but match only in part.
         self.soft = soft
+        # Spans where the picture is so blurred that a row still shows its color band but matches at about 0.62.
+        self.blurred = blurred
         # Whether both names of a row come back as one text, so nothing says where the victim's name is.
         self.joined = joined
 
@@ -103,6 +105,8 @@ class Scene:
             # Rows are see-through, so a bright wall behind them lights up one end.
             glare = np.clip(np.linspace(-400, 190, WIDTH), 0, None).astype(np.uint8)
             pixels = cv2.add(pixels, np.repeat(np.tile(glare, (HEIGHT, 1))[:, :, None], 3, axis=2))
+        if any(start <= timestamp_ms < end for start, end in self.blurred):
+            pixels = cv2.GaussianBlur(pixels, (0, 0), 2.5)
         if any(start <= timestamp_ms < end for start, end in self.spoiled):
             pixels[:] = 255
         return Frame(SOURCE, timestamp_ms, timestamp_ms // 20, WIDTH, HEIGHT, pixels)
@@ -406,6 +410,19 @@ class ScoreboardReturnTests(unittest.TestCase):
                 scene = self.scene(("Alpha", "Charlie", 19_500, 24_400, 22_800), soft=(soft,))
                 self.assertEqual(scene.starts(), [])
                 self.assertNamed(scene, "Alpha", "Charlie")
+
+    def test_a_named_row_gets_no_second_notice_for_the_time_it_could_not_be_read(self):
+        blurred, readable = ((22_000, 24_400),), 24_500
+        named = self.scene(("Alpha", "Charlie", 20_500, 25_400, readable), blurred=blurred)
+        self.assertEqual(named.starts(), [])
+        self.assertNamed(named, "Alpha", "Charlie")
+        self.assertEqual(len(named.unknowns), 1, named.unknowns)
+        # A row below it that is never read still gets its notice.
+        both = self.scene(("Alpha", "Charlie", 21_500, 26_400, readable), ("Bravo", "Delta", 21_500, 26_400, 99_000), blurred=blurred)
+        self.assertEqual(both.starts(), [])
+        self.assertNamed(both, "Alpha", "Charlie")
+        self.assertEqual(len(both.unknowns), 2, both.unknowns)
+        self.assertIn("could not be read from 0:00:24 to 0:00:26", both.unknowns[0])
 
     def test_a_row_that_appears_right_after_the_return_keeps_its_time(self):
         for soft in ((), ((22_400, 22_600),)):
