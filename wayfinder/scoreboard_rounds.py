@@ -15,7 +15,7 @@ from .extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from .extraction.hud import HUDSignal
 from .rounds import ROUND_RESTARTED, CriticalAmbiguity, RoundSide, RoundSignal, RoundSignalKind
 from .scoreboard_maps import (
-    CLOCK_TOLERANCE_S, LIVE_CLOCK_S, SETUP_CLOCK_MAX_S, VIEW_BRIDGE_MS, ShownMap, ShownMaps,
+    CHANGE_SEEN_MS, CLOCK_TOLERANCE_S, LIVE_CLOCK_S, SETUP_CLOCK_MAX_S, VIEW_BRIDGE_MS, ShownMap, ShownMaps,
     are_different_teams, find_maps, is_final_score, only_this_map,
 )
 
@@ -38,6 +38,8 @@ MIN_AGREEMENT = 0.8
 CLOCK_SUPPORT_MS = 10_000
 # A wrong score has been read the same way for this long at most.
 MAX_MISREAD_S = 5
+# A recap keeps one scoreboard on screen for less than this.
+MAX_RECAP_S = 60
 # This long without a clock, a live scoreboard shows the planted Spike or the end of the Round.
 NO_CLOCK_LIVE_MS = 3_000
 _CONFIDENCE = 0.85
@@ -269,11 +271,15 @@ def _choose_map(
             f"The last score read is {last.score[0]}-{last.score[1]}, at {_clock(last.last_ms)}. That is not a final "
             "score, so the map is not finished in this recording, or its end is not shown."
         )
-    if last is not None and last.seconds <= MAX_MISREAD_S and last is not chosen.standings[0]:
-        unknowns.append(
-            f"The last score, {last.score[0]}-{last.score[1]}, was read for only {last.seconds} "
-            f"second{'s' if last.seconds > 1 else ''}. If it was misread, the last round ended differently."
-        )
+    before = next((row for row in reversed(chosen.standings) if row.score and row.score != last.score), None) if last else None
+    if before is not None:
+        change_seen = last.first_ms - before.last_ms <= CHANGE_SEEN_MS
+        if last.seconds <= (MAX_MISREAD_S if change_seen else MAX_RECAP_S):
+            unknowns.append(
+                f"The last score, {last.score[0]}-{last.score[1]}, was read for only {last.seconds} "
+                f"second{'s' if last.seconds > 1 else ''}. If it was misread or is from an earlier map, "
+                "the last round ended differently."
+            )
     return chosen, tuple(unknowns)
 
 

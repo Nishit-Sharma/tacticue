@@ -327,6 +327,12 @@ class WrongScoreTests(unittest.TestCase):
         _facts, found = read(misread(live, self.truth[21][1] // 1_000 - 3, 3, (13, 8)))
         self.assertIn("The last score, 13-8, was read for only 3 seconds. If it was misread", " ".join(found.unknowns))
 
+    def test_a_recap_one_round_ahead_after_an_unfinished_map_is_named(self):
+        rows = [row for row in self.rows if row.timestamp_ms < self.truth[20][1] + AFTER_S * 1_000]
+        _facts, found = read(rows + [shown(end_of(rows) + 20 + i, 21, (13, 8), None) for i in range(20)])
+        self.assertIn("The last score, 13-8, was read for only 20 seconds. If it was misread or is from an earlier map",
+                      " ".join(found.unknowns))
+
     def test_a_final_score_makes_no_other_round_however_long_it_stays(self):
         for winners in ([0, 1] * 7 + [0] * 6, TWELVE_ALL + [0, 0], TWELVE_ALL + [0, 1, 1, 1]):
             rows, truth = play(0, winners)
