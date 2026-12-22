@@ -95,6 +95,7 @@ from wayfinder.review import (
     _clip_certifies,
     _effective_interval_rows,
     _round_clip_bounds,
+    published_extraction,
     published_maps,
     report_publication,
     report_scope_games,
@@ -115,6 +116,8 @@ _EVIDENCE_MEDIA_TYPES = {
     "video/webm",
     "video/x-matroska",
 }
+_CORRECTED_ANALYSIS_KEPT = ("this recording has saved corrections, so its report keeps the analysis they were made on; "
+                            "the new analysis read it differently and was not used")
 
 class LocalWorkflowService:
     """Local workflow API over the existing durable Wayfinder services."""
@@ -872,12 +875,12 @@ class LocalWorkflowService:
         corrections = self.store.corrections_for_map_game(map_game_id)
         published = self._published_baselines(map_game_id)
         if corrections:
-            detections = [row for row in self.store.stage_runs_for_job(job_key) if row.stage_key == "vision_detections"
-                          and row.status == "completed" and row.id == published.get("vision_detections", row.id)]
-            if len({row.idempotency_key for row in detections}) != 1 or not any(
-                row.idempotency_key == detection_key and not row.stale for row in detections
-            ):
-                raise RuntimeError("changed vision extraction requires correction-aware reanalysis")
+            try:
+                extraction = published_extraction(published, self.store.stage_runs_for_job(job_key))
+            except ValueError:
+                extraction = None
+            if extraction is None or extraction.idempotency_key != detection_key:
+                raise RuntimeError(_CORRECTED_ANALYSIS_KEPT)
         detection_stage = self.runner.run_stage(
             job_key=job_key,
             stage_key="vision_detections",
@@ -910,7 +913,7 @@ class LocalWorkflowService:
                 or not corrections or row.id == published.get("vision_observations", row.id)]
         baseline = next((row for row in runs if row.idempotency_key == observation_key), None)
         if corrections and baseline is None:
-            raise RuntimeError("changed vision observations require correction-aware reanalysis")
+            raise RuntimeError(_CORRECTED_ANALYSIS_KEPT)
         relevant = [row.id for row in corrections if "vision_observations" in row.stale_stage_keys]
         if corrections and not relevant and baseline is not None and not baseline.stale and baseline.status == "completed":
             observation_artifact = self.store.artifact(baseline.output_artifact_id)
@@ -937,7 +940,7 @@ class LocalWorkflowService:
             observation_artifact = observation_stage.artifact
             baseline = observation_stage.run
         if self._correction_watermark(map_game_id) != (corrections[-1].id if corrections else 0):
-            raise RuntimeError("correction changed while vision observations were being prepared")
+            raise RuntimeError("a correction was saved while this recording was being analyzed; run the analysis again")
         return {
             "vision_detections_artifact_id": detection_stage.artifact.id,
             "vision_observations_artifact_id": observation_artifact.id,
@@ -1476,8 +1479,7 @@ class LocalWorkflowService:
                 with self.store.session() as session:
                     game = session.get(MapGame, game_id)
                     corrected = tactical_baseline(session, game)
-                    baselines[game_id] = published_maps(session, [game]).get(game_id) or {
-                        **baselines[game_id], "tactical": corrected.id}
+                    baselines[game_id]["tactical"] = corrected.id
                 continue
             owned_observations = [
                 row.to_dict() for row in observations if int(row.context.map_game_id) == game_id

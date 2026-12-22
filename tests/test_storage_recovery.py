@@ -576,8 +576,9 @@ class CorrectionEvidenceTests(RecoveryCase):
         clip = self.clip()
         with self.store.session() as session:
             interval = session.scalar(select(StateInterval).where(StateInterval.round_id == 1))
+            extraction = session.scalar(select(StageRun).where(StageRun.stage_key == 'vision_detections'))
             detection = Detection(raw_sample=RawSample(state_interval=interval, timestamp_ms=2500,
-                                  payload_json={'clip_sha256': clip.sha256}), detector_key='fixture@1',
+                                  payload_json={'clip_sha256': clip.sha256, 'provenance': extraction.input_json}), detector_key='fixture@1',
                                   label='utility', output_json={}, detector_confidence=0.9)
             session.add(detection)
             session.flush()

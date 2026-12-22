@@ -158,7 +158,7 @@ class CoverageRevisionTests(unittest.TestCase):
                             service.run_batch(changed['id'])
                         changed = service.batch(changed['id'])
                         self.assertEqual(changed['status'], 'partial')
-                        self.assertIn('changed vision extraction', changed['sources'][0]['error'])
+                        self.assertIn('this recording has saved corrections', changed['sources'][0]['error'])
                         failed = service.submit_batch(sources=[str(source)], target_team='Fnatic', meta_window_id=batch['meta_window_id'])
                         def fail_after_new_correction(**kwargs):
                             ReviewService(store).apply_correction(correction_kind='side', map_game_id=game_id,
