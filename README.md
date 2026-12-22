@@ -283,3 +283,5 @@ are supplied with `--cpu-artifact`, `--cpu-metadata`,
 excluded. `tools/export_coreml.py --metadata <candidate-model-card>` preserves
 the legacy detector path and emits the fixed-ROI classifier logits contract used
 by this benchmark.
+
+A throwaway line, to see that the backend tests are not run for it.
