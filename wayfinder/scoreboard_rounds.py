@@ -42,9 +42,6 @@ CLOCK_TOLERANCE_S = 1.5
 CLOCK_SUPPORT_MS = 10_000
 # This long without a clock, a live scoreboard shows the planted Spike or the end of the Round.
 NO_CLOCK_LIVE_MS = 3_000
-# Broadcasts turn to replays about five seconds after a Round, and the last reading is up to a second
-# before that. A scoreboard that leaves sooner can hide kills.
-REPLAYS_AFTER_MS = 4_000
 _CONFIDENCE = 0.85
 # Kills are sampled up to a second apart, so one just before a cut can be missed too.
 _KILLS_MISSING = "Kills there or in the second before may be missing."
@@ -203,7 +200,7 @@ def read_timeline(
             left_ms = next(until for since, until in board.views if since <= ended_ms < until) - 1
             back_ms = min((row.timestamp_ms for row in (*board.rows, *(following.rows if following else ()))
                            if row.timestamp_ms > left_ms), default=end_ms)
-            if left_ms < ended_ms + REPLAYS_AFTER_MS and _left_screen(absent, left_ms, back_ms):
+            if left_ms < ended_ms + AFTER_END_MS and _left_screen(absent, left_ms, back_ms):
                 until = min(back_ms, ended_ms + AFTER_END_MS)
                 gaps.append(_gap("after_end_not_shown", number, left_ms, until, (
                     f"The scoreboard is not on screen right after this round, from {_clock(left_ms)} to {_clock(until)}. "

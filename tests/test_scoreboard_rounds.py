@@ -82,7 +82,8 @@ class ScoreboardRoundsTest(unittest.TestCase):
         rounds, gaps = read(rows + play(105, [1], first=2, score=(1, 0)))
         self.assertEqual([1, 2], sorted(rounds))
         self.assertEqual(115_000, rounds[2][RoundSignalKind.LIVE_START].timestamp_ms)
-        self.assertEqual({}, gaps)
+        # The replay begins while kills still count.
+        self.assertEqual({1: ["after_end_not_shown"]}, {number: list(found) for number, found in gaps.items()})
 
     def test_a_hidden_start_is_unknown_and_says_why(self):
         rounds, gaps = read(hide(play(0, [0]), 6, 15))
@@ -109,6 +110,14 @@ class ScoreboardRoundsTest(unittest.TestCase):
         _rounds, gaps = read(hide(rows, 32, 35))
         self.assertEqual(["after_end_not_shown"], list(gaps[1]))
         self.assertIn("from 0:00:31 to 0:00:37. Kills there", gaps[1]["after_end_not_shown"])
+
+    def test_a_scoreboard_that_leaves_while_kills_still_count_is_reported(self):
+        for last_seen, reported in ((34, True), (36, True), (37, False), (40, False)):
+            with self.subTest(last_seen=last_seen):
+                rows = play(0, [0]) + [board(second, 1, (1, 0), None) for second in range(35, last_seen + 1)]
+                rows += [absent(second) for second in range(last_seen + 1, 60)] + play(60, [1], first=2, score=(1, 0))
+                _rounds, gaps = read(rows)
+                self.assertEqual(reported, "after_end_not_shown" in gaps.get(1, {}))
 
     def test_a_round_seen_only_in_setup_states_no_live_play(self):
         rounds, gaps = read(hide(play(0, [0, 1]), 45, 70))
