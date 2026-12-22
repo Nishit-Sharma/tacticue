@@ -32,6 +32,7 @@ _LOST_STATES = {
     BroadcastState.HALFTIME,
     BroadcastState.MAP_END,
 }
+_READER_ONLY_KINDS = {RoundSignalKind.IN_VIEW, RoundSignalKind.LIVE_PLAY, RoundSignalKind.LAST_VIEW}
 
 
 @dataclass(frozen=True)
@@ -54,10 +55,14 @@ def reconstruct_game_state(
     broadcast_intervals: Sequence[BroadcastInterval],
     signals: Iterable[RoundSignal],
     *,
+    gaps: Sequence[CriticalAmbiguity] | None = None,
     corroboration_window_ms: int = 1_000,
     min_signal_confidence: float = 0.70,
 ) -> MapGameState:
     """Build official truth only from corroborated semantic evidence events.
+
+    With `gaps`, the signals are the scoreboard reader's own. Its Rounds are kept as unreviewed,
+    and each gap says why a fact about one of them is unknown.
 
     Timer resets, timestamp gaps, the first source frame, and EOF are deliberately
     absent from this contract, so none can create a Round or complete a Map Game.
@@ -65,6 +70,11 @@ def reconstruct_game_state(
 
     intervals = tuple(sorted(broadcast_intervals, key=lambda row: row.start_ms))
     _validate_intervals(intervals)
+    signals = tuple(signals)
+    if gaps is not None and (signals or gaps):
+        return _machine_read_state(intervals, signals, gaps)
+    if any(row.kind in _READER_ONLY_KINDS for row in signals):
+        raise ContractError("only the scoreboard reader can state when a Round was in view")
     if corroboration_window_ms < 0:
         raise ContractError("corroboration_window_ms must be non-negative")
     if not 0.0 <= min_signal_confidence <= 1.0:
@@ -410,6 +420,99 @@ def reconstruct_game_state(
         conflicts=tuple(dict.fromkeys(map_conflicts)),
         ambiguities=tuple(map_ambiguities),
         truncation_reasons=tuple(truncation_reasons),
+    )
+
+
+def _machine_read_state(
+    intervals: tuple[BroadcastInterval, ...],
+    signals: Sequence[RoundSignal],
+    gaps: Sequence[CriticalAmbiguity],
+) -> MapGameState:
+    """Keep the scoreboard reader's Rounds with every gap, and mark all of them unreviewed."""
+
+    shown: dict[int, dict[RoundSignalKind, RoundSignal]] = {}
+    for signal in signals:
+        if signal.round_number is not None:
+            shown.setdefault(signal.round_number, {})[signal.kind] = signal
+    reasons: dict[int, list[CriticalAmbiguity]] = {}
+    for gap in gaps:
+        reasons.setdefault(gap.round_number, []).append(gap)
+    terminal = next((row for row in signals if row.kind == RoundSignalKind.TERMINAL_SCORE), None)
+    rounds = [
+        _machine_read_round(number, shown.get(number, {}), tuple(reasons.get(number, ())), intervals)
+        for number in sorted({*shown, *reasons})
+    ]
+    truncation = []
+    if rounds[0].number > 1:
+        truncation.append(TruncationReason.LATE_START)
+    if any(row.number not in shown for row in rounds):
+        truncation.append(TruncationReason.LOST_GAME_STATE)
+    if terminal is None:
+        truncation.append(TruncationReason.EARLY_EOF)
+    start_ms, end_ms = rounds[0].start_ms, max(row.end_ms for row in rounds)
+    return MapGameState(
+        start_ms=start_ms,
+        end_ms=end_ms,
+        completion=CompletionStatus.TRUNCATED if truncation else CompletionStatus.COMPLETE,
+        rounds=tuple(rounds),
+        broadcast_intervals=intervals,
+        terminal_evidence=(
+            ({"kind": terminal.kind.value, "timestamp_ms": terminal.timestamp_ms},) if terminal else ()
+        ),
+        confidence=ConfidenceState.UNRESOLVED,
+        evidence=tuple(dict.fromkeys(item for row in rounds for item in row.evidence)),
+        conflicts=(),
+        ambiguities=(
+            CriticalAmbiguity(
+                "machine_read_rounds",
+                "The app read these rounds from the scoreboard. Nobody has reviewed them.",
+                start_ms,
+                end_ms,
+            ),
+        ),
+        truncation_reasons=tuple(truncation),
+    )
+
+
+def _machine_read_round(
+    number: int,
+    facts: dict[RoundSignalKind, RoundSignal],
+    reasons: tuple[CriticalAmbiguity, ...],
+    intervals: tuple[BroadcastInterval, ...],
+) -> OfficialRound:
+    first, last = facts.get(RoundSignalKind.IN_VIEW), facts.get(RoundSignalKind.LAST_VIEW)
+    start = facts.get(RoundSignalKind.LIVE_START)
+    play = start or facts.get(RoundSignalKind.LIVE_PLAY)
+    end = facts.get(RoundSignalKind.FINAL_ROUND_OUTCOME) or facts.get(RoundSignalKind.ROUND_OUTCOME)
+    start_ms = first.timestamp_ms if first else reasons[0].start_ms
+    end_ms = last.timestamp_ms + 1 if last else reasons[0].end_ms
+    play_ms = play.timestamp_ms if play else None
+    resolution_ms = end.timestamp_ms if end else None
+    return OfficialRound(
+        number=number,
+        start_ms=start_ms,
+        end_ms=end_ms,
+        live_start_ms=start.timestamp_ms if start else None,
+        resolution_ms=resolution_ms,
+        score_before=first.score if first else None,
+        score_after=last.score if last else None,
+        side=first.side if first else None,
+        winner=last.winner if last else None,
+        spike_state=None,
+        confidence=ConfidenceState.OBSERVED if facts else ConfidenceState.UNRESOLVED,
+        evidence=tuple(f"{row.kind.value}:{row.source_id}@{row.timestamp_ms}" for row in facts.values()),
+        conflicts=(),
+        ambiguities=reasons,
+        intervals=(
+            _round_intervals(
+                intervals, start_ms=start_ms, end_ms=end_ms, live_start_ms=play_ms, resolution_ms=resolution_ms
+            )
+            if facts
+            else ()
+        ),
+        truncated=bool(reasons),
+        machine_read=True,
+        live_play_ms=play_ms,
     )
 
 

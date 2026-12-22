@@ -119,7 +119,7 @@ def read_timeline(
                 gaps.append(_gap(
                     "round_not_shown", missing, since, until,
                     f"The scoreboard never shows this round. It was played between "
-                    f"{_clock(since)} and {_clock(until)}, so nothing else about it is known.",
+                    f"{_clock(since)} and {_clock(until)}, so nothing else about it is known and its kills were not read.",
                 ))
         views.extend((*view, number) for view in board.views)
         next_seen = following.rows[0].timestamp_ms if following else None
@@ -178,6 +178,8 @@ def read_timeline(
                     since = rounds[numbers[index - 1]][-1].timestamp_ms if index else start_ms
                 until = live_play_ms if live_play_ms is not None else next_seen or end_ms
                 reason = f"{_hidden(readings, since, until)}, so the moment this round went live is unknown."
+            if live_play_ms is not None:
+                reason += f" Kills before {_clock(live_play_ms)} were not read."
             gaps.append(_gap("live_start_not_shown", number, first_ms, live_play_ms or last_ms, reason))
             if live_play_ms is None:
                 gaps.append(_gap("live_play_not_shown", number, first_ms, last_ms,

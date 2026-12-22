@@ -350,7 +350,7 @@ def game_state(windows):
     """The parts of a game state that the sampling plan reads, with one continuous live broadcast."""
     end = max(right for pieces in windows.values() for _left, right in pieces)
     return SimpleNamespace(
-        live_owned_rounds=[SimpleNamespace(intervals=[
+        sampled_rounds=[SimpleNamespace(intervals=[
             SimpleNamespace(start_ms=left, end_ms=right, kind=SimpleNamespace(value='live')) for left, right in pieces])
             for pieces in windows.values()],
         broadcast_intervals=[SimpleNamespace(start_ms=0, end_ms=end, state=BroadcastState.LIVE_OBSERVER_FEED)])

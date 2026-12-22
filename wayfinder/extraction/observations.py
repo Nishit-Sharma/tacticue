@@ -595,19 +595,28 @@ def extract_observations(
 def _canonical_owner(
     game_state: MapGameState, timestamp_ms: int
 ) -> tuple[OfficialRound, int, int] | None:
-    broadcast_live = any(
-        row.start_ms <= timestamp_ms < row.end_ms
-        and row.state == BroadcastState.LIVE_OBSERVER_FEED
-        for row in game_state.broadcast_intervals
+    view = next(
+        (
+            row
+            for row in game_state.broadcast_intervals
+            if row.start_ms <= timestamp_ms < row.end_ms
+            and row.state == BroadcastState.LIVE_OBSERVER_FEED
+        ),
+        None,
     )
-    if not broadcast_live:
+    if view is None:
         return None
-    for round_ in game_state.ready_rounds:
+    for round_ in game_state.rounds:
+        if not (round_.ready or round_.machine_play_seen):
+            continue
         for interval in round_.intervals:
             if (
                 interval.kind != RoundIntervalKind.PAUSE
                 and interval.start_ms <= timestamp_ms < interval.end_ms
             ):
+                if round_.machine_read:
+                    # Its hidden parts stay inside its bounds, so evidence is cut from the view alone.
+                    return round_, max(round_.start_ms, view.start_ms), min(round_.end_ms, view.end_ms)
                 return round_, round_.start_ms, round_.end_ms
     return None
 

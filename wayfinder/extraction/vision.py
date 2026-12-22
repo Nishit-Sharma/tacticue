@@ -24,7 +24,7 @@ from .abilities import (
     read_ability_slots,
     reduce_ability_timeline,
 )
-from .broadcast_signals import BroadcastState
+from .broadcast_signals import BroadcastInterval, BroadcastState
 from .contract import CONTRACT_VERSION, ContractError, CoverageState, Frame
 from .champions_killfeed import ChampionsKillfeedReader
 from .decode import DecodePlan, visit_selective
@@ -672,6 +672,7 @@ class VisionAccumulator:
         self.objective = ObjectiveTracker()
         self.ability_samples: list[AbilityTimelineSample] = []
         self.last_timestamp_ms: int | None = None
+        self.view: BroadcastInterval | None = None
 
     def observe(self, frame: Frame) -> None:
         if self.last_timestamp_ms is not None and frame.timestamp_ms < self.last_timestamp_ms:
@@ -686,6 +687,11 @@ class VisionAccumulator:
             self._cover_all(frame, match.coverage, match.reason)
             return
         layout, round_id = match.layout, str(owner.number)
+        if owner.machine_read:
+            view = live_view_at(self.game_state, frame.timestamp_ms)
+            if self.view is not None and view != self.view:
+                self.killfeed.cut()
+            self.view = view
 
         regions = {region.name for region in layout.regions}
         if all((self.ability_classifier, self.ability_rules, self.rail_bindings, self.patch_window_id)) and all(
@@ -707,13 +713,16 @@ class VisionAccumulator:
                   "source-bound candidate killfeed ROI sampled" if layout.layout_version.startswith("candidate-") else
                   "reviewed killfeed ROI sampled")
         self._cover(frame, "killfeed", CoverageState.UNREADABLE if getattr(kill, "incomplete", False) else kill.coverage, reason, layout)
+        # With a hidden start, only what follows proven live play can be a kill: earlier rows may be a replay.
+        kills_from_ms = (
+            owner.live_start_ms - KILLFEED_PRE_LIVE_GRACE_MS
+            if owner.live_start_ms is not None
+            else owner.live_play_ms
+        )
         self.facts.extend(
             self.killfeed.observe(
                 kill,
-                allow_new_rows=(
-                    owner.live_start_ms is None
-                    or frame.timestamp_ms >= owner.live_start_ms - KILLFEED_PRE_LIVE_GRACE_MS
-                )
+                allow_new_rows=(kills_from_ms is None or frame.timestamp_ms >= kills_from_ms)
                 and (
                     owner.resolution_ms is None
                     or frame.timestamp_ms
@@ -915,7 +924,7 @@ def sampling_plan(windows: Iterable[tuple[int, int]], maximum: int = 4_000) -> d
 def timestamps(game_state: MapGameState, maximum: int = 4_000) -> tuple[int, ...]:
     plan = sampling_plan((
         (max(interval.start_ms, broadcast.start_ms), min(interval.end_ms, broadcast.end_ms))
-        for round_ in game_state.live_owned_rounds
+        for round_ in game_state.sampled_rounds
         for interval in round_.intervals
         for broadcast in game_state.broadcast_intervals
         if interval.kind.value != "pause" and broadcast.state == BroadcastState.LIVE_OBSERVER_FEED
@@ -1026,10 +1035,15 @@ def jsonable(value: Any) -> Any:
     return value
 
 
+def live_view_at(game_state: MapGameState, timestamp_ms: int) -> BroadcastInterval | None:
+    return next((row for row in game_state.broadcast_intervals
+                 if row.start_ms <= timestamp_ms < row.end_ms and row.state == BroadcastState.LIVE_OBSERVER_FEED), None)
+
+
 def round_at(game_state: MapGameState, timestamp_ms: int):
-    if not any(row.start_ms <= timestamp_ms < row.end_ms and row.state == BroadcastState.LIVE_OBSERVER_FEED for row in game_state.broadcast_intervals):
+    if live_view_at(game_state, timestamp_ms) is None:
         return None
-    return next((round_ for round_ in game_state.live_owned_rounds if any(row.start_ms <= timestamp_ms < row.end_ms and row.kind.value != "pause" for row in round_.intervals)), None)
+    return next((round_ for round_ in game_state.sampled_rounds if any(row.start_ms <= timestamp_ms < row.end_ms and row.kind.value != "pause" for row in round_.intervals)), None)
 
 
 def compress_coverage(rows: Iterable[Mapping[str, Any]]) -> tuple[dict[str, Any], ...]:

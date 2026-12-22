@@ -546,6 +546,7 @@ class _ActiveRow:
     evidence: list[str]
     confidence: float
     read_ms: int
+    cut_ms: int | None = None
 
 
 class KillfeedTracker:
@@ -642,6 +643,13 @@ class KillfeedTracker:
                 active.evidence = _bounded_evidence(active.evidence, row.evidence)
         return tuple(emitted)
 
+    def cut(self) -> None:
+        """The live feed left the screen. A row still shown afterwards is the same kill, seen until here."""
+
+        for active in self._active.values():
+            if active.cut_ms is None:
+                active.cut_ms = active.last_ms
+
     def flush(self) -> tuple[DetectedFact, ...]:
         return tuple(self._finalize_all())
 
@@ -675,6 +683,7 @@ class KillfeedTracker:
         assert self._context is not None
         source_id, round_id, layout_id, layout_version = self._context
         row, icon = active.row, active.row.icon
+        last_ms = active.last_ms if active.cut_ms is None else active.cut_ms
         value = CombatEvent(
             row.killer.player,
             row.victim.player,
@@ -688,7 +697,7 @@ class KillfeedTracker:
             wallbang=icon.wallbang if icon else None,
             environmental=icon.environmental if icon else None,
             first_seen_ms=active.first_ms,
-            last_visible_ms=active.last_ms,
+            last_visible_ms=last_ms,
         )
         detection_id = kill_detection_id(source_id, round_id, active.first_ms, value)
         self.sightings[detection_id] = RowSighting(round_id, active.read_ms, row.image)
@@ -702,7 +711,7 @@ class KillfeedTracker:
             active.confidence,
             "killfeed",
             evidence=tuple(dict.fromkeys(active.evidence)),
-            end_ms=active.last_ms + 1,
+            end_ms=last_ms + 1,
             coverage=CoverageState.VISIBLE,
             layout_id=layout_id,
             layout_version=layout_version,
