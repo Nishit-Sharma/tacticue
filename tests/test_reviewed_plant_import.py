@@ -187,6 +187,13 @@ class ReviewedPlantImportTests(unittest.TestCase):
                     _apply_reviewed_labels(self.service, [self.game_id], labels)
                 self.assertEqual(self.review.corrections(self.game_id), [])
 
+    def test_labels_never_attach_to_a_round_the_app_read_itself(self):
+        with self.store.session() as session:
+            session.get(Round, self.round_id).metadata_json = {'end_ms': 110000, 'machine_read': True}
+        with self.assertRaisesRegex(ValueError, 'reviewed official Round ownership'):
+            _apply_reviewed_labels(self.service, [self.game_id], self.labels)
+        self.assertEqual(self.review.corrections(self.game_id), [])
+
     def test_plant_in_replay_is_not_imported(self):
         with self.store.session() as session:
             session.add(StateInterval(segment_id=self.segment_id, start_ms=80000, end_ms=83000,

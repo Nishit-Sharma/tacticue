@@ -949,13 +949,14 @@ def _stage_coverage_for_games(stages, game_ids) -> tuple[dict[str, object], ...]
 
 
 def _sampled_round_windows(rounds, intervals, last_frame_ms) -> dict[int, list[tuple[int, int]]]:
-    """Live windows of the Rounds the detector samples: those with a known live start, outcome and owner.
+    """Live windows of the reviewed Rounds the detector samples: those with a known live start, outcome and owner.
 
     The detector requests nothing after the last frame, so a window that ends while that frame is on screen
     stops there. Containers report up to about 55 ms more; a longer tail without pictures stays in the plan.
     """
     sampled = {row.id: row.number for row in rounds
-        if row.live_start_ms is not None and row.resolution_ms is not None
+        if not row.metadata_json.get("machine_read")
+        and row.live_start_ms is not None and row.resolution_ms is not None
         and all(CriticalAmbiguity(item["code"], "", 0, 0).permits_live_ownership
                 for item in row.metadata_json.get("critical_ambiguities", ()))}
     windows = {}
@@ -1490,6 +1491,7 @@ def _apply_reviewed_labels(service, game_ids, labels):
             for row in session.scalars(
                 select(Round).where(Round.map_game_id == game_id).order_by(Round.number)
             )
+            if not (row.metadata_json or {}).get("machine_read")
         }
         source_id = game.series.segment.source_id
         intervals = _effective_interval_rows(session, game.series.segment_id)

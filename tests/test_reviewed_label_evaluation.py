@@ -5,6 +5,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
+from tests.test_machine_read_rounds import state as machine_state
+from tests.test_scoreboard_rounds import play
 from tools.vision import _reviewed_kill_evaluation, _reviewed_label_kill_evaluation, _sampled_round_windows
 from wayfinder.extraction.broadcast_signals import BroadcastState, extract_broadcast_intervals
 from wayfinder.extraction.decode import DecodePlan
@@ -480,6 +482,12 @@ class SamplingCompletenessTests(unittest.TestCase):
             coverage = scan(windows, [time for time in planned if time != missing])
             for quality in score_both(windows, coverage, 2000, 2000):
                 self.assertEqual(quality.get('f1'), score)
+
+    def test_a_round_the_app_read_itself_has_no_reviewed_window(self):
+        read = machine_state(play(0, [0, 1]))
+        self.assertEqual([(row.number, row.ambiguities, row.resolution_ms is None) for row in read.rounds],
+                         [(1, (), False), (2, (), False)])
+        self.assertEqual(self.stored_windows(read, 70000), {})
 
     def test_a_window_that_ends_with_the_video_is_complete_without_a_sample_after_the_last_frame(self):
         state = reconstruct_game_state((BroadcastInterval(0, 6006, BroadcastState.LIVE_OBSERVER_FEED, 1.0),), [
