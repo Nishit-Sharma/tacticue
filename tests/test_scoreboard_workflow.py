@@ -109,6 +109,17 @@ class ScoreboardWorkflowTests(unittest.TestCase):
             self.assertIn("so no rounds or kills were read", said)
             self.assertIn(said, built.dossier()["machine_read_rounds"]["unknowns"])
 
+    def test_two_maps_found_later_keep_the_saved_rounds_and_give_the_reason(self):
+        with app() as built:
+            with mock.patch("backend.workflow.SCOREBOARD_READER_VERSION", "scoreboard@earlier"):
+                self.assertEqual(2, len(built.analysis()["machine_read_rounds"]))
+            built.recognize = recognize(KILL_ROWS, board=lambda second: board_at(second if second < 18.1 else second - 18.1))
+            with mock.patch("wayfinder.scoreboard_maps.MAP_SECONDS", 8):
+                error = built.run()["sources"][0]["error"]
+            self.assertIn("Ascent: the result of the earlier run was kept, because no rounds could be read this time. "
+                          "This recording shows 2 maps: 0:00:0", error)
+            self.assertIn("Cut the recording so that it holds only that map", error)
+
     def test_the_slow_identity_pass_is_skipped_when_the_scoreboard_was_read(self):
         with app() as built, mock.patch(
             "wayfinder.extraction.automatic_broadcast.BroadcastCandidateDetector.detect",
