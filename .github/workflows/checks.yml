@@ -2,6 +2,9 @@ name: Checks
 
 on:
   pull_request:
+    # "edited" is there for a new base branch. A new title or text also starts a full run: it replaces
+    # the run in progress, and skipping its jobs would leave the pull request without a result.
+    types: [opened, synchronize, reopened, edited]
   push:
     branches: [main]
 

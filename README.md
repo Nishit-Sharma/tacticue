@@ -191,7 +191,9 @@ python tools/verify.py --output data/verification-report.json
 
 GitHub runs the same checks on every pull request and on every push to main, with the
 backend tests on macOS (`.github/workflows/checks.yml`). The job named `checks` passes
-only when all the others did. Run some of them with `--only`, for example
+only when all the others did. A run tests the pull request merged with its base as it was
+at that moment. A push or an edit to the pull request starts a new run; a later change to
+the base does not. Run some of the checks with `--only`, for example
 `python tools/verify.py --only python_tests --jobs 8`.
 
 The verification tool runs Python/API/end-to-end tests, Ground Truth validation, the
