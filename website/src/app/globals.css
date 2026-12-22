@@ -376,6 +376,11 @@ button:disabled {
 }
 
 .source-row > summary,
+/* A linked item stops below the page header. */
+.review-item {
+  scroll-margin-top: 5rem;
+}
+
 .review-item > summary,
 .claim > summary,
 .round-card > summary,

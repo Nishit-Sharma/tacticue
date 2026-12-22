@@ -3,12 +3,7 @@
 
 import React from "react";
 import { isReviewQueue, safeEvidenceHref } from "@/lib/schema";
-
-function formatTime(value) {
-  if (!Number.isFinite(value)) return "Timestamp unknown";
-  const seconds = Math.floor(value / 1000);
-  return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
-}
+import { formatTime, itemForHash, noEvidenceText, placeText } from "./page-state";
 
 function EvidenceSource({ row, index, opened }) {
   const href = safeEvidenceHref(row.clip_url) || safeEvidenceHref(row.frame_url);
@@ -44,16 +39,18 @@ function ReviewItem({ item, onSaved }) {
   const targetId = selected?.target_id || item.target_id;
   const canCorrect = correctionKind && Number.isInteger(targetId) && (visionReview ? Boolean(decision) : selected?.replacement);
 
-  const detectorFact = visionReview ? (
-    <section className="fact-evidence" aria-labelledby={`fact-${item.key}`}>
+  // A kill also shows the killfeed row it was read from. A decision is about the kill.
+  const detectorFacts = visionReview ? choices.map((fact, index) => (
+    <section key={fact.id || index} className="fact-evidence" aria-labelledby={`fact-${index}-${item.key}`}>
       <div className="fact-meta">
-        <h3 id={`fact-${item.key}`}>Detector fact</h3>
-        <span>{Number.isFinite(selected?.confidence) ? `${Math.round(selected.confidence * 100)}% confidence` : "Confidence unavailable"}</span>
-        <span>Coverage: {selected?.coverage || "unknown"}</span>
+        <h3 id={`fact-${index}-${item.key}`}>{choices.length > 1 ? fact.label : "Detector fact"}</h3>
+        <span>{Number.isFinite(fact.confidence) ? `${Math.round(fact.confidence * 100)}% confidence` : "Confidence unavailable"}</span>
+        <span>Coverage: {fact.coverage || "unknown"}</span>
       </div>
-      <pre>{JSON.stringify(selected?.original || {}, null, 2)}</pre>
+      <pre>{JSON.stringify(fact.original || {}, null, 2)}</pre>
     </section>
-  ) : null;
+  )) : null;
+  const missingEvidence = noEvidenceText(item);
 
   async function submit(event) {
     event.preventDefault();
@@ -115,12 +112,12 @@ function ReviewItem({ item, onSaved }) {
   }
 
   return (
-    <details className="review-item" open={item.critical} onToggle={(event) => { if (event.currentTarget.open) setOpened(true); }}>
+    <details id={item.key} className="review-item" open={item.critical} onToggle={(event) => { if (event.currentTarget.open) setOpened(true); }}>
       <summary>
         <span className="status-line">
           <span className="status-badge" data-status={item.critical ? "critical" : "unknown"}>{item.critical ? "Critical" : item.not_correctable ? "View only" : "Review"}</span>
           <strong>{item.message}</strong>
-          <span className="muted mono">Map Game {item.map_game_id}{item.round_id ? ` · Round ${item.round_id}` : ""}</span>
+          <span className="muted mono">{placeText(item)}</span>
         </span>
       </summary>
       <div className="detail-body stack">
@@ -132,20 +129,20 @@ function ReviewItem({ item, onSaved }) {
           <div className="metric"><span className="section-label">Effect</span><strong>{item.effect || "Downstream effect unknown"}</strong></div>
         </div>
 
-        <section aria-labelledby={`evidence-${item.key}`}>
+        {item.source_evidence?.length || missingEvidence ? <section aria-labelledby={`evidence-${item.key}`}>
           <h3 id={`evidence-${item.key}`}>Source evidence</h3>
           {item.source_evidence?.length ? (
             <ul className="evidence-list evidence-grid">{item.source_evidence.map((row, index) => <EvidenceSource key={row.id || index} row={row} index={index} opened={opened} />)}</ul>
           ) : (
-            <div className="empty-state">No source frame or clip was attached. Treat this boundary as unknown until it is reviewed in the VOD.</div>
+            <div className="empty-state">{missingEvidence}</div>
           )}
-        </section>
+        </section> : null}
 
-        {item.not_correctable ? detectorFact : choices.length ? (
+        {item.not_correctable ? detectorFacts : choices.length ? (
           <form className="stack" onSubmit={submit} noValidate>
             {visionReview ? (
               <>
-                {detectorFact}
+                {detectorFacts}
                 <fieldset className="decision-grid" aria-describedby={`status-${item.key}`}>
                   <legend className="field-label">Review decision</legend>
                   {["accept", "edit", "reject"].map((value, index) => (
@@ -223,6 +220,23 @@ export default function ReviewPage() {
 
   React.useEffect(() => { load(); }, [load]);
 
+  const items = Array.isArray(payload?.items) ? payload.items : [];
+  const loaded = Boolean(payload);
+  const itemsRef = React.useRef(items);
+  itemsRef.current = items;
+  React.useEffect(() => {
+    function openLinked() {
+      const card = document.getElementById(itemForHash(itemsRef.current, window.location.hash)?.key);
+      if (!card) return;
+      card.open = true;
+      card.scrollIntoView();
+      card.querySelector("summary").focus({ preventScroll: true });
+    }
+    openLinked();
+    window.addEventListener("hashchange", openLinked);
+    return () => window.removeEventListener("hashchange", openLinked);
+  }, [loaded]);
+
   async function onSaved(key) {
     setPayload((current) => {
       const removed = current.items.find((item) => item.key === key);
@@ -236,7 +250,6 @@ export default function ReviewPage() {
     window.requestAnimationFrame(() => headingRef.current?.focus());
   }
 
-  const items = Array.isArray(payload?.items) ? payload.items : [];
   return (
     <main id="main-content" className="workflow-page">
       <header className="page-header">
