@@ -275,6 +275,11 @@ class OfficialWorkflowTests(unittest.TestCase):
                 self.assertIn("hoose the event yourself", batch["error"])
                 self.assertNotIn(KEY, json.dumps(batch))
 
+    def test_a_saved_key_that_cannot_be_read_is_named_as_such(self):
+        with setup(key=None) as built, mock.patch("wayfinder.official_data.OfficialData.key_saved", return_value=True):
+            with self.assertRaisesRegex(ValueError, "saved GRID key cannot be read. Unlock the Keychain, or choose the event"):
+                built.run()
+
     def test_a_short_recap_of_another_match_does_not_stop_the_search(self):
         def board(second):
             if 14.6 <= second < 15:
@@ -457,7 +462,7 @@ class OfficialWorkflowTests(unittest.TestCase):
             second, digest = second_recording(built)
             batches = [built.run(), built.run(second)]
             service, inside = built.service(), []
-            keep = service._keep_one_match
+            keep = service._keep_matches
 
             def keep_after_the_other(*arguments):
                 if not inside:
@@ -465,7 +470,7 @@ class OfficialWorkflowTests(unittest.TestCase):
                     service.pick_match(batches[1]["id"], 0, built.series[0], 1)
                 return keep(*arguments)
 
-            with mock.patch.object(service, "_keep_one_match", keep_after_the_other):
+            with mock.patch.object(service, "_keep_matches", keep_after_the_other):
                 service.pick_match(batches[0]["id"], 0, built.series[1], 1)
             self.assertEqual([service.recorded_context.official_record(sha)["series_id"] for sha in (built.digest, digest)],
                              [built.series[1], built.series[0]])
@@ -507,7 +512,7 @@ class OfficialWorkflowTests(unittest.TestCase):
         with setup() as built:
             built.run()
             service, asked = built.service(), []
-            keep = service._keep_one_match
+            keep = service._keep_matches
             for sha256 in ("aa" * 32, "ff" * 32):
                 service.official.save(service.official.matches / f"{sha256}.json", {})
 
@@ -519,7 +524,7 @@ class OfficialWorkflowTests(unittest.TestCase):
 
             other = sqlite3.connect(built.store.database_path)
             with (mock.patch.object(service.recorded_context, "is_official", lambda sha256: True),
-                  mock.patch.object(service, "_keep_one_match", count), contextlib.closing(other)):
+                  mock.patch.object(service, "_keep_matches", count), contextlib.closing(other)):
                 for locked, matches in ((True, 1), (False, 3)):
                     with self.subTest(locked=locked), self.assertLogs("backend.workflow", "WARNING") as logged:
                         asked.clear()
@@ -562,6 +567,22 @@ class OfficialWorkflowTests(unittest.TestCase):
             batch = built.run()
             self.assertIn("from another event than the one of this report", batch["sources"][0]["error"])
             self.assertEqual(rounds(built, batch)["rounds"], [])
+
+    def test_a_match_of_another_event_on_the_same_dates_is_not_used(self):
+        with setup(listed=False) as built:
+            second, _digest = second_recording(built)
+            add_match(built)
+            built.window = built.run()["meta_window_id"]
+            self.assertIn("nowhere", built.window)
+            built.grid.series.pop(built.series[0])
+            for answers in (built.root / "official" / "answers").iterdir():
+                answers.unlink()
+            add_match(built, event="Invented Cup 2031 (Playoffs: Final)")
+            batch = built.run(second)
+            source = batch["sources"][-1]
+            self.assertIsNone(source["official_match"]["match"])
+            self.assertIn("belongs to another event than the one you chose", source["official_match"]["reason"])
+            self.assertEqual(source["official_match"]["closest"][0]["series_id"], built.series[1])
 
     def test_the_page_can_tell_how_far_the_search_is(self):
         with setup(others=1) as built:

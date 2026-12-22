@@ -18,7 +18,10 @@ test("a key that cannot be delivered is not repeated in the answer or the log", 
   t.mock.method(globalThis, "fetch", async (url, options) => { throw new Error(`${url} ${options.body}`); });
   const response = await POST(request());
   assert.equal(response.status, 503);
-  assert.ok(!(await response.text()).includes(KEY));
+  const said = await response.text();
+  assert.ok(!said.includes(KEY));
+  // The analyzer can have saved the key before its answer was lost.
+  assert.match(said, /may not have been saved.*reload this page/);
   assert.deepEqual(written, []);
 });
 

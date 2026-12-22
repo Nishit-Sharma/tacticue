@@ -26,6 +26,6 @@ export async function POST(request) {
     }));
   } catch {
     // The error could repeat what was sent, so it goes nowhere.
-    return Response.json({ detail: "The key was not saved. Start the local analyzer and try again." }, { status: 503 });
+    return Response.json({ detail: "The analyzer did not answer, so the key may not have been saved. Start the local analyzer and reload this page." }, { status: 503 });
   }
 }

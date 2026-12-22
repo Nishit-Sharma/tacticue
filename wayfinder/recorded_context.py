@@ -5,7 +5,7 @@ import json
 import logging
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .artifacts import is_sha256
 from .competitive import (
@@ -19,6 +19,11 @@ from .indexer import MetadataCatalog, SourceBinding
 from .maps import OfficialMapRegistry
 from .meta import MetaWindow, RosterWindow, TimeWindow, build_meta_windows
 
+
+# How a saved official match is written: for a recording with one map, and for one with several.
+ONE_MAP, SEVERAL_MAPS = "1.0", "2.0"
+_RECORD_FIELDS = {"series_id", "ordinal", "official_map", "date", "event", "teams", "score", "team_keys", "left", "chosen_by",
+                  "closest", "rounds"}
 
 logger = logging.getLogger(__name__)
 
@@ -59,41 +64,62 @@ class RecordedContext:
         self._validate_maps()
         self._reviewed_series = {row.key for row in self.metadata.series}
         self._official: dict[str, Mapping[str, Any]] = {}
+        # The recordings with several maps whose saved matches cannot be used.
+        self.refused_matches: set[str] = set()
+        # The events that only official matches name.
+        self.official_windows: set[str] = set()
         saved = {path.name: path.read_text for path in official.glob("*.json")} if official is not None else {}
         if changed is not None:
             saved[f"{changed['source_sha256']}.json"] = lambda **_options: json.dumps(changed)
-        for _name, read in sorted(saved.items()):
+        for name, read in sorted(saved.items()):
+            payload = None
             try:
-                self._add_official(json.loads(read(encoding="utf-8")))
+                payload = json.loads(read(encoding="utf-8"))
+                self._add_official(payload)
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                if not isinstance(payload, dict) or payload.get("schema_version") != ONE_MAP:
+                    self.refused_matches.add(name.removesuffix(".json"))
                 # One damaged file must not keep the app from starting. The app looks for that match again.
                 logger.warning("a saved official match cannot be used (%s)", type(error).__name__)
         self._name_official_maps()
 
     def _add_official(self, saved: Mapping[str, Any]) -> None:
-        source_sha256, record = str(saved["source_sha256"]), saved["record"]
-        if saved["schema_version"] != "1.0" or not is_sha256(source_sha256) or not record["rounds"]:
+        source_sha256, version = str(saved["source_sha256"]), saved["schema_version"]
+        several = version == SEVERAL_MAPS
+        maps = saved["maps"] if several else [saved]
+        if version not in {ONE_MAP, SEVERAL_MAPS} or not is_sha256(source_sha256) or not maps or not all(
+                row["record"]["rounds"] for row in maps):
             raise ValueError("unsupported saved official match")
         context, metadata, windows = self.context, self.metadata, self.windows
-        if snapshot := saved.get("snapshot"):
+        for snapshot in saved["snapshots"] if several else filter(None, [saved.get("snapshot")]):
             known = {fact.key for fact in context.facts}
             added = tuple(fact for fact in normalize_snapshot(snapshot).facts if fact.key not in known)
             context = CompetitiveContext((*context.facts, *added), context.conflicts)
             metadata = MetadataCatalog.from_competitive_context(context)
             event = snapshot["match"]["event"]
+            if not all(isinstance(game["map"], str) for game in snapshot["match"]["maps"]):
+                raise ValueError("a map of the saved official match has no name")
             patch, phase = event["patch"]["id"], event["phase"]["id"]
             if not any((row.patch_window_id, row.competition_phase_id) == (patch, phase) for row in windows):
                 dates = TimeWindow.from_iso(phase, event["phase"]["start"], event["phase"]["end"])
                 windows = (*windows, MetaWindow(patch, phase, dates.start, dates.end, ()))
-        if (binding := saved.get("binding")) and source_sha256 not in self._source_bindings:
-            self._source_bindings.update(_bindings([binding], metadata))
+        parts = lambda rows: [{**row["binding"], "source_sha256": source_sha256, "start_ms": row["start_ms"],
+                               "end_ms": row["end_ms"], "segment_review_status": "unreviewed_candidate"} for row in rows]
+        bindings = _bindings(parts(maps) if several else [row["binding"] for row in maps if row.get("binding")], metadata)
+        if several:
+            _bindings(parts(waiting_choices(saved)), metadata)
+            _check_several(saved, self._source_bindings.get(source_sha256) or bindings[source_sha256],
+                           lambda series_key: _window_of(context, windows, series_key))
+        if source_sha256 not in self._source_bindings:
+            self._source_bindings.update(bindings)
+        self.official_windows.update(row.id for row in windows[len(self.windows):])
         self.context, self.metadata, self.windows = context, metadata, windows
-        self._official[source_sha256] = record
+        self._official[source_sha256] = saved
 
     def _name_official_maps(self) -> None:
         """Every official map can be named in its own window, also one that no reviewed file knows."""
 
-        named = [(window, fact.value) for series in self.metadata.series if (window := self._series_window(series.key))
+        named = [(window, fact.value) for series in self.metadata.series if (window := self.series_window(series.key))
                  for fact in self.context.facts
                  if fact.entity_type == "map_game" and fact.field == "official_map" and fact.provenance.provider == "grid"
                  and fact.entity_key.rsplit(":", 1)[0] == series.key]
@@ -101,23 +127,46 @@ class RecordedContext:
             self.maps.add_identity(str(name), window.patch_window_id, window.start.date(),
                                    window.end.date() + timedelta(days=1))
 
-    def official_record(self, source_sha256: str) -> Mapping[str, Any] | None:
-        """The official map that this recording shows, with its rounds."""
+    def official_record(self, source_sha256: str, series_key: str | None = None,
+                        map_ordinal: int | None = None) -> Mapping[str, Any] | None:
+        """The official map that this recording shows, with its rounds. With several maps, the one that is asked for."""
 
-        return self._official.get(source_sha256)
+        saved = self._official.get(source_sha256)
+        if saved is None or saved["schema_version"] == ONE_MAP:
+            return saved and saved["record"]
+        return next((row["record"] for row in saved["maps"] if _map_key(row) == (series_key, map_ordinal)), None)
+
+    def several_official(self, source_sha256: str) -> Mapping[str, Any] | None:
+        """The saved matches of a recording with several maps, with the maps that were left out."""
+
+        saved = self._official.get(source_sha256)
+        return saved if saved is not None and saved["schema_version"] == SEVERAL_MAPS else None
+
+    def has_official(self, source_sha256: str) -> bool:
+        """Whether the official record of this recording, or of a map in it, is saved."""
+
+        return source_sha256 in self._official
+
+    def source_maps(self, source_sha256: str) -> set[tuple[str, int]]:
+        """The maps this recording shows, each as its series and its place there."""
+
+        if (binding := self.source_binding(source_sha256)) is not None:
+            return {(binding.series_key, binding.map_ordinal)}
+        return {(row.series_key, row.map_ordinal) for row in self.source_segments(source_sha256)}
 
     def is_official(self, source_sha256: str) -> bool:
-        """The match of this recording is known only from the official record."""
+        """The matches of this recording are known only from the official record."""
 
         binding = self.source_binding(source_sha256)
-        return binding is not None and binding.provider == "grid"
+        rows = self.source_segments(source_sha256) if binding is None else (binding,)
+        return bool(rows) and all(row.provider == "grid" for row in rows)
 
     def recorded_series(self, teams: Sequence[str], ordinal: int, official_map: str, score: Sequence[int],
                         played: str) -> str | None:
         """The reviewed series with this very map, or None."""
 
         for series in (row for row in self.metadata.series if row.key in self._reviewed_series):
-            window = self._series_window(series.key)
+            window = self.series_window(series.key)
             game = self.map_game_context(series.key, ordinal)
             if (set(series.teams) == set(teams) and game and game.get("official_map") == official_map
                     and game["scores"] == dict(zip(teams, score))
@@ -128,7 +177,7 @@ class RecordedContext:
     def resolve_window(self, window_id: str) -> MetaWindow:
         matches = [row for row in self.windows if row.id == window_id]
         if len(matches) != 1:
-            raise ValueError("Select one exact recorded Patch Window x Competition Phase")
+            raise ValueError("This event is not known. Reload the page, and start a new batch with an event it lists.")
         return matches[0]
 
     def choices(self) -> list[dict[str, Any]]:
@@ -158,6 +207,9 @@ class RecordedContext:
                 for row in rows
                 if row.series_key == series_key and row.map_ordinal == map_ordinal
             )
+        elif any(row.start_ms is not None for row in rows):
+            # These belong to a part of the recording, and source_segments lists them.
+            return None
         return rows[0] if len(rows) == 1 else None
 
     def source_segments(self, source_sha256: str) -> tuple[SourceBinding, ...]:
@@ -172,26 +224,11 @@ class RecordedContext:
     def source_window(self, source_sha256: str) -> MetaWindow | None:
         stored = self._source_bindings.get(source_sha256, ())
         rows = (stored,) if isinstance(stored, SourceBinding) else stored
-        series_keys = {row.series_key for row in rows}
-        if len(series_keys) != 1:
-            return None
-        return self._series_window(next(iter(series_keys)))
+        windows = {self.series_window(series_key) for series_key in {row.series_key for row in rows}}
+        return windows.pop() if len(windows) == 1 else None
 
-    def _series_window(self, series_key: str) -> MetaWindow | None:
-        values = {
-            fact.field: str(fact.value)
-            for fact in self.context.facts
-            if fact.entity_type == "series"
-            and fact.entity_key == series_key
-            and fact.field in {"patch_window_id", "competition_phase_id"}
-        }
-        matches = [
-            row
-            for row in self.windows
-            if row.patch_window_id == values.get("patch_window_id")
-            and row.competition_phase_id == values.get("competition_phase_id")
-        ]
-        return matches[0] if len(matches) == 1 else None
+    def series_window(self, series_key: str) -> MetaWindow | None:
+        return _window_of(self.context, self.windows, series_key)
 
     def map_game_context(
         self, series_key: str | None, map_ordinal: int | None
@@ -288,6 +325,70 @@ def default_recorded_context(root: Path, official: Path | None = None) -> Record
 
 def _moment(value: str) -> datetime:
     return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+
+def _window_of(context: CompetitiveContext, windows: Iterable[MetaWindow], series_key: str) -> MetaWindow | None:
+    """The event and patch a series was played in."""
+
+    values = {
+        fact.field: str(fact.value)
+        for fact in context.facts
+        if fact.entity_type == "series"
+        and fact.entity_key == series_key
+        and fact.field in {"patch_window_id", "competition_phase_id"}
+    }
+    matches = [
+        row
+        for row in windows
+        if row.patch_window_id == values.get("patch_window_id")
+        and row.competition_phase_id == values.get("competition_phase_id")
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _map_key(row: Mapping[str, Any]) -> tuple[str, int]:
+    return row["binding"]["series_key"], row["binding"]["map_ordinal"]
+
+
+def waiting_choices(saved: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What a person chose for the maps that are left out because the report covers another event."""
+
+    return [{**row["choice"], "start_ms": row["start_ms"], "end_ms": row["end_ms"]}
+            for row in saved["left_out"] if "choice" in row]
+
+
+def _check_several(saved: Mapping[str, Any], bindings: Iterable[SourceBinding],
+                   window_of: Callable[[str], MetaWindow | None]) -> None:
+    """Refuse the saved matches of a recording as a whole when any of its maps cannot be right."""
+
+    maps, left_out, waiting = saved["maps"], saved["left_out"], waiting_choices(saved)
+    known = [*maps, *waiting]
+    parts = sorted((row["start_ms"], row["end_ms"]) for row in (*maps, *left_out))
+    records = [row["record"] for row in known]
+    windows = {window_of(series_key) for series_key, _ordinal in map(_map_key, maps)}
+    if (
+        any(later[0] < end for (_start, end), later in zip(parts, parts[1:]))
+        or not all(start < end for start, end in parts)
+        # Two parts of a recording never show the same official map.
+        or len({_map_key(row) for row in known}) < len(known)
+        or len({(row["series_id"], row["ordinal"]) for row in records}) < len(known)
+        or not {_map_key(row) for row in maps} <= {(row.series_key, row.map_ordinal) for row in bindings}
+        or not all(row.keys() >= _RECORD_FIELDS and all(map(_is_round, row["rounds"]))
+                   and (row["left"] in (0, 1) or row["left"] is None and row["chosen_by"] == "person") for row in records)
+        or not all(isinstance(value, str) for row in records
+                   for value in (row["official_map"], row["date"], row["event"], *row["teams"]))
+        or not all(row["record"]["chosen_by"] == "person" and row["record"]["rounds"]
+                   and window_of(row["binding"]["series_key"]) for row in waiting)
+        or not all(isinstance(row["reason"], str) and isinstance(row["closest"], list) for row in left_out)
+        # A report covers one event.
+        or len(windows) != 1 or None in windows
+    ):
+        raise ValueError("the saved official matches of this recording contradict each other")
+
+
+def _is_round(row: Mapping[str, Any]) -> bool:
+    return row["winner"] in (0, 1) and len(row["sides"]) == 2 and all(
+        type(count) is int for field in ("kills", "deaths") for count in row[field].values())
 
 
 def _source_bindings(

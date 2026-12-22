@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import re
 from collections import deque
-from dataclasses import dataclass
-from typing import Callable, Iterable, Mapping, Sequence, Tuple
+from dataclasses import dataclass, replace
+from typing import Callable, Collection, Iterable, Mapping, Sequence, Tuple
 
 from .competitive import CompetitiveContext
 from .extraction.broadcast_signals import (
@@ -229,6 +229,12 @@ class MetadataCatalog:
             aliases={key: tuple(sorted(values)) for key, values in aliases.items()},
             series=tuple(series),
         )
+
+    def among(self, teams: Collection[str]) -> "MetadataCatalog":
+        """The same names where only these teams play. Several teams can share a tag, and here it means one of these."""
+
+        return replace(self, aliases={
+            name: tuple(key for key in keys if key in teams) or keys for name, keys in self.aliases.items()})
 
     def resolve_team(self, value: str) -> str | None:
         matches = self.teams_named(value)

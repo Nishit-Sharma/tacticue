@@ -174,4 +174,12 @@ test("the official record is optional, and a damaged one is refused", () => {
   for (const damage of [{ teams: "A" }, { chosen_by: "nobody" }, { chosen_by: undefined }]) {
     assert.equal(source({ reason: null, closest: [closest], match: { ...match, ...damage } }), false, JSON.stringify(damage));
   }
+  const map = { start_ms: 0, end_ms: 60_000, reason: null, closest: [closest], match };
+  const several = (...maps) => source({ reason: null, closest: [], match: null, maps });
+  assert.equal(several(map, { ...map, start_ms: 90_000, reason: "None fits", closest: [], match: null }), true);
+  for (const damage of [{ start_ms: null }, { end_ms: "1" }, { reason: 5 }, { closest: null }, { match: { ...match, teams: "A" } }]) {
+    assert.equal(several(map, { ...map, ...damage }), false, JSON.stringify(damage));
+  }
+  assert.equal(source({ reason: null, closest: [], maps: {} }), false);
+  assert.equal(source({ reason: null, closest: [], refused: 5 }), false);
 });

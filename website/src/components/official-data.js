@@ -1,7 +1,9 @@
 "use client";
 
 import React from "react";
+import { formatTime } from "@/app/review/page-state";
 import { changeKey } from "@/lib/official-key";
+import { matchParts } from "@/lib/official-search";
 
 /** Enter the GRID key once, or remove it. The local analyzer keeps it in this computer's private place. */
 export function OfficialDataPanel() {
@@ -165,17 +167,35 @@ function MatchText({ match }) {
   );
 }
 
-/** The official match of a recording, or why it has none, and the closest ones for a person to choose from. */
+/** The official match of a recording, or of each of its maps when it shows several. */
 export function MatchChoice({ batchId, source, onChosen }) {
+  const found = source.official_match;
+  if (!found) return null;
+  const several = Boolean(found.maps?.length);
+  const parts = matchParts(found).map((part) => (
+    <PartMatch key={part.start_ms ?? "whole"} batchId={batchId} index={source.index} part={part} inReport={!several || found.in_report !== false} onChosen={onChosen} />
+  ));
+  return (
+    <>
+      {found.refused ? <p className="muted">When this batch ran: {found.refused}.</p> : null}
+      {several ? <ol className="map-matches" aria-label="Maps in this recording">{parts}</ol> : parts}
+    </>
+  );
+}
+
+/** One official match, or why there is none, and the closest ones for a person to choose from. */
+function PartMatch({ batchId, index, part, inReport, onChosen }) {
   const [chosen, setChosen] = React.useState("");
   const [sending, setSending] = React.useState(false);
   const [error, setError] = React.useState("");
-  const found = source.official_match;
-  if (!found || (!found.reason && !found.match)) return null;
-  const { match } = found;
-  const reason = found.reason?.replace(/\.$/, "");
+  if (!part.reason && !part.match) return null;
+  const { match, start_ms } = part;
+  // Only a map beside others has a part of the recording.
+  const several = start_ms !== undefined;
+  const reason = part.reason?.replace(/\.$/, "");
+  const span = several ? `${formatTime(start_ms)} to ${formatTime(part.end_ms)}` : "";
   const id = (row) => `${row.series_id}/${row.ordinal}`;
-  const others = found.closest.filter((row) => !match || id(row) !== id(match));
+  const others = part.closest.filter((row) => !match || id(row) !== id(match));
 
   async function choose(event) {
     event.preventDefault();
@@ -191,7 +211,7 @@ export function MatchChoice({ batchId, source, onChosen }) {
       const response = await fetch(`/api/workflow/batches/${encodeURIComponent(batchId)}/official-match`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source: source.index, series_id, ordinal: Number(ordinal) }),
+        body: JSON.stringify({ source: index, series_id, ordinal: Number(ordinal), start_ms }),
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "The match was not saved. Try again.");
@@ -205,10 +225,10 @@ export function MatchChoice({ batchId, source, onChosen }) {
   const form = others.length ? (
     <form className="stack" onSubmit={choose} noValidate>
       <fieldset className="match-choice">
-        <legend>Which match does this recording show?</legend>
+        <legend>{several ? `Which match does the map from ${span} show?` : "Which match does this recording show?"}</legend>
         {others.map((row) => (
           <label key={id(row)}>
-            <input type="radio" name={`match-${source.index}`} value={id(row)} checked={chosen === id(row)} onChange={() => { setChosen(id(row)); setError(""); }} />
+            <input type="radio" name={`match-${index}-${start_ms ?? ""}`} value={id(row)} checked={chosen === id(row)} onChange={() => { setChosen(id(row)); setError(""); }} />
             <MatchText match={row} />
           </label>
         ))}
@@ -218,16 +238,20 @@ export function MatchChoice({ batchId, source, onChosen }) {
     </form>
   ) : null;
 
+  const where = several ? <h3 className="map-span">Map from {span}</h3> : null;
+  const Box = several ? "li" : "div";
   if (!match) {
     return (
-      <div className="stack">
-        <p>Not compared with the official record: {reason}.</p>
+      <Box className="stack">
+        {where}
+        <p>{inReport ? "Not compared with the official record" : "Not in the report"}: {reason}.</p>
         {form}
-      </div>
+      </Box>
     );
   }
   return (
-    <div className="stack">
+    <Box className="stack">
+      {where}
       <div>
         <p>{match.chosen_by === "person" ? "Official match, chosen by a person:" : "Official match, found by the app:"}</p>
         <MatchText match={match} />
@@ -237,11 +261,13 @@ export function MatchChoice({ batchId, source, onChosen }) {
         <details>
           <summary>Change match</summary>
           <div className="detail-body stack">
-            <p className="muted">The reports then use only the match you choose. The rounds read for the present match are replaced.</p>
+            <p className="muted">{several
+              ? "The reports then use the match you choose for this map. The rounds read for the present match are replaced."
+              : "The reports then use only the match you choose. The rounds read for the present match are replaced."}</p>
             {form}
           </div>
         </details>
       ) : null}
-    </div>
+    </Box>
   );
 }

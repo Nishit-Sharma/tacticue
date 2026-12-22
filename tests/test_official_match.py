@@ -12,7 +12,7 @@ from unittest import mock
 
 import numpy as np
 
-from tests.official_matches import Service, game, team
+from tests.official_matches import Service, game, team, winners
 from tests.recognized_video import LEAGUE, TYPES, draw
 from wayfinder.extraction import killfeed
 from wayfinder.extraction.contract import Frame
@@ -22,10 +22,11 @@ from wayfinder.extraction.killfeed import OCRBox
 from wayfinder.extraction.layout_recognition import SCOREBOARD_TYPES
 from wayfinder.extraction.layouts import load_layout_registry
 from wayfinder.official_match import (
-    Match, NoMatch, ShownMap, check_rounds, choose, find_match, killfeed_texts, match_file, official_maps, picked, shown_map,
+    CLOSEST, Match, NoMatch, SavedMatch, ShownMap, check_rounds, choose, find_match, killfeed_texts, map_part, match_file, matches_file,
+    event_facts, official_maps, one_event, picked, settle, shown_maps,
 )
 from wayfinder.scoreboard_maps import OVERTIME_LABEL
-from wayfinder.recorded_context import default_recorded_context
+from wayfinder.recorded_context import default_recorded_context, waiting_choices
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -63,11 +64,11 @@ def shown(rng, official, left, *, late=0, stop=99, missing=0.0, wrong=0, tags="b
     return ShownMap(dict(sorted(scores.items())), read[tags], tuple(names))
 
 
-def broadcast(official, tags, insert=None):
+def broadcast(official, tags, insert=None, start=0):
     """The scoreboard of a whole map, read every second. insert puts another scoreboard after one round, as
     (round, seconds, score, tags)."""
 
-    readings, moment = [], 0
+    readings, moment = [], start
 
     def show(seconds, score=None, number=0, names=tags, clock=lambda second: None):
         nonlocal moment
@@ -169,15 +170,6 @@ class FindingTests(unittest.TestCase):
         self.assertIn("Several official maps fit", result.reason)
         self.assertEqual(len(result.closest), 2)
 
-    def test_a_recording_with_two_maps_is_refused(self):
-        rng = random.Random(3)
-        _service, maps = league(rng, teams=2, meetings=1)
-        first, second = (broadcast(official, official.tags) for official in maps[:2])
-        self.assertIsInstance(choose(shown_map(first), maps), Match)
-        after = first[-1].timestamp_ms + 1_000
-        both = [*first, *(replace(row, timestamp_ms=row.timestamp_ms + after) for row in second)]
-        self.assertIn("more than one map", choose(shown_map(both), maps).reason)
-
     def test_a_recap_or_a_replay_does_not_hide_the_match(self):
         rng = random.Random(4)
         service, pair = Service(), [team(rng, 1), team(rng, 2)]
@@ -193,7 +185,7 @@ class FindingTests(unittest.TestCase):
             }.items():
                 with self.subTest(name, rounds=len(official.rounds)):
                     readings = broadcast(official, own, insert)
-                    seen = shown_map(readings)
+                    seen, = shown_maps(readings)
                     match = choose(seen, maps)
                     self.assertIsInstance(match, Match, getattr(match, "reason", None))
                     self.assertIs(match.official, official)
@@ -281,6 +273,166 @@ class FindingTests(unittest.TestCase):
             self.assertEqual(official_maps(service.series[key], service.states[key]), (), damage)
 
 
+class SeveralMapsTests(unittest.TestCase):
+    """Recordings with several maps: each has its own match, and the others only settle doubt."""
+
+    def setUp(self):
+        self.rng = random.Random(31)
+        self.service, self.pair = Service(), [team(self.rng, 1), team(self.rng, 2)]
+
+    def add(self, *won, **event):
+        """A series of the two teams, with the winners of each map."""
+
+        key = self.service.add(self.pair, [game(self.rng, self.pair, ordinal, won=rows) for ordinal, rows in enumerate(won, 1)],
+                               **event)
+        return official_maps(self.service.series[key], self.service.states[key])
+
+    def found(self, seen, *pools):
+        pool = [row for rows in pools for row in rows]
+        return settle(seen, [choose(row, pool) for row in seen])
+
+    def test_every_map_is_matched_on_its_own_whatever_comes_between(self):
+        rng, tags = self.rng, [row["tag"] for row in self.pair]
+        series = self.add(winners(rng), winners(rng), winners(rng))
+        others, own = ("QQQ", "ZZZ"), tuple(tags)
+        recap = lambda moment, seconds, score, names, clock: [HUDSignal(
+            timestamp_ms=moment + second * 1_000, overlay_present=True, round_number=sum(score) + 1, left_score=score[0],
+            right_score=score[1], left_team_name=names[0], right_team_name=names[1], timer_seconds=clock, confidence=0.9,
+            evidence=("scoreboard_ocr",)) for second in range(seconds)]
+        for name, breaks in {
+            "a desk": (), "a recap of the map before": (40, series[0].scores[-3], own, 40),
+            "a recap of another match": (60, (11, 8), others, 50), "the setup board": (9, (0, 0), own, 30),
+        }.items():
+            for count in (2, 3):
+                with self.subTest(name, maps=count):
+                    readings, spans, moment = [], [], 0
+                    for official in series[:count]:
+                        # The teams change places, as they do between maps.
+                        turned = replace(official, tags=own)
+                        rows = broadcast(turned, own, start=moment)
+                        readings += rows
+                        spans.append((moment, rows[-1].timestamp_ms))
+                        if breaks:
+                            readings += recap(rows[-1].timestamp_ms + 60_000, *breaks)
+                        moment = rows[-1].timestamp_ms + 300_000
+                    seen = shown_maps(readings)
+                    self.assertEqual(len(seen), count)
+                    for row, (start, end) in zip(seen, spans):
+                        self.assertLessEqual(row.start_ms, start)
+                        self.assertLess(end, row.end_ms)
+                        self.assertLessEqual(row.end_ms - end, 15_001)
+                    self.assertTrue(all(before.end_ms <= after.start_ms for before, after in zip(seen, seen[1:])))
+                    matches = self.found(seen, series, self.add(winners(rng)))
+                    self.assertEqual([row.official.ordinal for row in matches], list(range(1, count + 1)))
+                    self.assertEqual({row.official.series_id for row in matches}, {series[0].series_id})
+                    # What belongs to a map is enough to read it again on its own.
+                    for row in seen:
+                        alone, = shown_maps([value for value in readings if row.start_ms <= value.timestamp_ms < row.end_ms])
+                        self.assertEqual(alone.scores, row.scores)
+
+    def test_a_map_nobody_lists_is_left_out_and_the_others_count(self):
+        rng = self.rng
+        series, unlisted = self.add(winners(rng), winners(rng)), self.add(winners(rng))
+        seen = [shown(rng, row, 0) for row in (series[0], unlisted[0], series[1])]
+        first, second, third = self.found(seen, series)
+        self.assertEqual((first.official, third.official), series)
+        self.assertIsInstance(second, NoMatch)
+
+    def test_neighbors_settle_which_of_several_fitting_maps_it_is(self):
+        rng = self.rng
+        same = [row % 2 for row in range(24)] + [0, 0]
+        one, two = (winners(rng, [start] * 3 + same[:17]) for start in (0, 1))
+        this, twin = self.add(one, same, two), self.add(two, same)
+        seen = [shown(rng, row, 0) for row in this]
+        self.assertEqual(len(choose(seen[1], [*this, *twin]).fitting), 2)
+        self.assertEqual([row.official for row in self.found(seen, this, twin)], list(this))
+        # Alone, or beside a map of another series, nothing settles it.
+        self.assertIsInstance(self.found(seen[1:2], this, twin)[0], NoMatch)
+        stranger = self.add(winners(rng, (0, 1, 1, 0) * 5))
+        self.assertIsInstance(self.found([shown(rng, stranger[0], 0), seen[1]], this, twin, stranger)[1], NoMatch)
+        # Between map 1 and map 3 only map 2 can be. Before map 1 none can.
+        self.assertIsInstance(self.found([seen[1], seen[0]], this, twin)[0], NoMatch)
+        # The neighbors do not make up for names that were not read.
+        nameless = replace(seen[1], tags=(None, None))
+        self.assertIsInstance(self.found([seen[0], nameless, seen[2]], this, twin)[1], NoMatch)
+
+    def test_neighbors_never_force_a_map_that_does_not_fit(self):
+        rng = self.rng
+        series = self.add(winners(rng), winners(rng), winners(rng))
+        for doubt in ({"wrong": 3}, {"stop": 12}):
+            seen = [shown(rng, series[0], 0), shown(rng, series[1], 0, **doubt), shown(rng, series[2], 0)]
+            first, second, third = self.found(seen, series)
+            self.assertIsInstance(second, NoMatch, doubt)
+            self.assertEqual((first.official, third.official), (series[0], series[2]))
+
+    def test_a_neighbor_that_is_left_out_itself_settles_nothing(self):
+        rng = self.rng
+        third = winners(rng)
+        this, twin = self.add(winners(rng), winners(rng), third), self.add(winners(rng), winners(rng), third)
+        seen = [shown(rng, row, 0) for row in (this[1], this[0], this[2])]
+        first, second, last = self.found(seen, this, twin)
+        for row in (first, second):
+            self.assertIn("another order", row.reason)
+        self.assertIsInstance(last, NoMatch)
+        self.assertEqual({row.series_id for row in last.closest[:2]}, {this[0].series_id, twin[0].series_id})
+        # Beside a neighbor that stays, the same map is sure.
+        self.assertEqual(self.found(seen[1:], this, twin)[1].official, this[2])
+
+    def test_two_maps_never_get_the_same_official_map(self):
+        rng = self.rng
+        series = self.add(winners(rng), winners(rng))
+        seen = [shown(rng, row, 0) for row in (series[0], series[0], series[1])]
+        first, second, third = self.found(seen, series)
+        for row in (first, second):
+            self.assertIn("fit the same official map", row.reason)
+            self.assertEqual(row.closest[0], series[0])
+        self.assertEqual(third.official, series[1])
+        for stays, reason in ((SavedMatch(series[0].series_id, 1, "app"), "fit the same official map"),
+                              (SavedMatch(series[0].series_id, 1, "person"), "A person chose the official map")):
+            kept, new = settle(seen[:2], [stays, Match(series[0], 0)])
+            self.assertIs(kept, stays)
+            self.assertIn(reason, new.reason)
+
+    def test_maps_in_another_order_than_the_official_one_are_left_out(self):
+        rng = self.rng
+        series = self.add(winners(rng), winners(rng), winners(rng))
+        seen = [shown(rng, series[place], 0) for place in (0, 2, 1)]
+        first, second, third = self.found(seen, series)
+        self.assertEqual(first.official, series[0])
+        for row in (second, third):
+            self.assertIn("another order", row.reason)
+        chosen = Match(series[2], 0, "person")
+        self.assertIs(settle(seen, [Match(series[0], 0), chosen, Match(series[1], 0)])[1], chosen)
+
+    def test_one_report_covers_one_event(self):
+        rng = self.rng
+        here = self.add(winners(rng), winners(rng))
+        there = self.add(winners(rng), winners(rng), event="VCT Elsewhere", date="2031-03-02T17:00:00Z")
+        found = [Match(row, 0) for row in (*here, there[0])]
+        events = ["Nowhere", "Nowhere", "Elsewhere"]
+        first, second, third = one_event(found, (), events)
+        self.assertEqual((first, second), tuple(found[:2]))
+        self.assertIn("from Elsewhere, and the report of this recording covers Nowhere", third.reason)
+        self.assertEqual(third.closest[0], there[0])
+        self.assertEqual(one_event(found, {"Elsewhere"}, events)[2], found[2])
+        missing = NoMatch("No official map fits")
+        tied = one_event([*found, missing, Match(there[1], 0)], (), [*events, None, "Elsewhere"])
+        self.assertIs(tied[3], missing)
+        for row in (*tied[:3], tied[4]):
+            self.assertIn("as many maps from Elsewhere as from Nowhere. Choose the match of one map", row.reason)
+            self.assertLessEqual(len(row.closest), CLOSEST)
+
+    def test_a_match_is_looked_at_once_for_all_maps(self):
+        rng = self.rng
+        series = self.add(winners(rng), winners(rng))
+        with tempfile.TemporaryDirectory() as folder:
+            data, known = self.service.data(folder), {}
+            find_match(data, shown(rng, series[0], 0), [self.pair[0]["name"]], known=known)
+            with mock.patch.object(data, "rounds", side_effect=AssertionError("asked twice")):
+                found = find_match(data, shown(rng, series[1], 0), [self.pair[0]["name"]], known=known)
+        self.assertEqual((found.official.series_id, found.official.ordinal), (series[1].series_id, 2))
+
+
 class SavedMatchTests(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -320,7 +472,7 @@ class SavedMatchTests(unittest.TestCase):
     def test_a_reviewed_match_of_another_event_is_not_this_one(self):
         # The same teams, map, place and score as a reviewed match.
         series = "vct-emea-2025-stage2-koi-fnatic"
-        reviewed, window = self.context.map_game_context(series, 1), self.context._series_window(series)
+        reviewed, window = self.context.map_game_context(series, 1), self.context.series_window(series)
         teams = list(reviewed["scores"])
         played = lambda date: self.context.recorded_series(
             teams, 1, reviewed["official_map"], [reviewed["scores"][key] for key in teams], date)
@@ -373,6 +525,132 @@ class SavedMatchTests(unittest.TestCase):
         self.assertEqual((match.official.ordinal, match.left, match.chosen_by), (2, 1, "person"))
         with self.assertRaisesRegex(ValueError, "no finished map 5"):
             picked(self.data, seen, self.series, 5, [self.pair[0]["name"]])
+
+
+class SeveralSavedMatchesTests(unittest.TestCase):
+    """The saved matches of one recording with several maps."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.rng, self.service, self.sha = random.Random(12), Service(), "ab" * 32
+        self.pair = [team(self.rng, 1), team(self.rng, 2)]
+        self.series = [self.add(date) for date in ("2031-07-25T17:00:00Z", "2031-07-26T17:00:00Z")]
+        self.data = self.service.data(folder.name)
+        self.context = default_recorded_context(ROOT, self.data.matches)
+
+    def add(self, date, **event):
+        return self.service.add(self.pair, [game(self.rng, self.pair, ordinal, name=name)
+                                            for ordinal, name in ((1, "ascent"), (2, "bind"), (3, "lotus"))], date=date, **event)
+
+    def part(self, place, series, ordinal, **options):
+        """The map at this place in the recording, as an hour of it."""
+
+        official = official_maps(self.service.series[series], self.service.states[series])[ordinal - 1]
+        seen = replace(shown(self.rng, official, 1), start_ms=place * 3_600_000, end_ms=place * 3_600_000 + 3_000_000)
+        return map_part(Match(official, 1), seen, data=self.data, context=self.context,
+                        event=lambda: event_facts(self.data, [official], None), closest=(), **options)
+
+    def saved(self, *places, left_out=()):
+        parts = [self.part(place, *asked) for place, asked in enumerate(places)]
+        return matches_file(self.sha, [part for part, _snapshot in parts], left_out, [row for _part, row in parts])
+
+    def test_every_map_is_found_by_its_recording_and_its_own_place(self):
+        left = {"start_ms": 7_200_000, "end_ms": 9_000_000, "reason": "No official match fits", "closest": []}
+        context = self.context.reloaded(self.saved((self.series[0], 1), (self.series[0], 3), left_out=[left]))
+        key = f"grid-{self.series[0]}"
+        self.assertEqual(context.source_maps(self.sha), {(key, 1), (key, 3)})
+        self.assertEqual([context.official_record(self.sha, key, ordinal)["official_map"] for ordinal in (1, 3)], ["Ascent", "Lotus"])
+        self.assertIsNone(context.official_record(self.sha, key, 2))
+        self.assertIsNone(context.official_record(self.sha), "no map was named")
+        self.assertIsNone(context.source_binding(self.sha), "no match belongs to the whole recording")
+        self.assertEqual(context.source_binding(self.sha, key, 3).start_ms, 3_600_000)
+        self.assertEqual([(row.map_ordinal, row.start_ms, row.end_ms) for row in context.source_segments(self.sha)],
+                         [(1, 0, 3_000_000), (3, 3_600_000, 6_600_000)])
+        self.assertTrue(context.is_official(self.sha))
+        self.assertEqual(context.source_window(self.sha).patch_window_id, "patch-31.07")
+        self.assertEqual(context.several_official(self.sha)["left_out"], [left])
+
+    def test_maps_of_two_series_of_one_event_count_together(self):
+        context = self.context.reloaded(self.saved((self.series[0], 1), (self.series[1], 1)))
+        self.assertEqual(len(context.source_maps(self.sha)), 2)
+        self.assertEqual(context.source_window(self.sha).competition_phase_id, "vct-nowhere-stage-2-2031-regular-season")
+
+    def test_a_series_that_comes_twice_keeps_the_team_tags_of_both(self):
+        first, second = (self.part(place, self.series[0], place + 1)[1] for place in (0, 1))
+        first["match"]["teams"][0]["aliases"].append("OLDTAG")
+        snapshot, = matches_file(self.sha, [self.part(0, self.series[0], 1)[0]], [], [first, second])["snapshots"]
+        self.assertEqual(snapshot["match"]["teams"][0]["aliases"], [self.pair[0]["tag"], "OLDTAG"])
+
+    def test_a_file_that_contradicts_itself_is_refused_as_a_whole(self):
+        elsewhere = self.add("2031-03-02T17:00:00Z", event="VCT Elsewhere - Stage 1 2031 (Playoffs: Final)")
+        good = self.saved((self.series[0], 1), (self.series[0], 2))
+        self.assertEqual(len(self.context.reloaded(good).source_maps(self.sha)), 2)
+        before = self.context.reloaded()
+
+        def changed(change):
+            saved = json.loads(json.dumps(good))
+            change(saved)
+            return saved
+
+        # What a person chose for another event waits beside the matches of this one.
+        choice, snapshot = self.part(3, elsewhere, 1)
+        choice["record"]["chosen_by"] = "person"
+        waiting = {**good, "snapshots": [*good["snapshots"], snapshot], "left_out": [
+            {"start_ms": choice.pop("start_ms"), "end_ms": choice.pop("end_ms"), "reason": "x", "closest": [], "choice": choice}]}
+        context = self.context.reloaded(waiting)
+        self.assertEqual(waiting_choices(context.several_official(self.sha))[0]["record"], choice["record"])
+        self.assertEqual(len(context.source_maps(self.sha)), 2)
+
+        def waits(**change):
+            saved = json.loads(json.dumps(waiting))
+            saved["left_out"][0]["choice"]["record"].update(change)
+            return saved
+
+        damaged = {
+            "a waiting choice that no person made": waits(chosen_by="app"),
+            "a waiting choice for a map that has its match": waits(series_id=self.series[0]),
+            "a waiting choice without a team name": waits(teams=[None, "Fnatic"]),
+            "a waiting choice of a series nobody knows": {**waiting, "snapshots": good["snapshots"]},
+            "a team without a name": changed(lambda row: row["maps"][1]["record"].update(teams=[None, "Fnatic"])),
+            "a map without rounds": changed(lambda row: row["maps"][1]["record"].update(rounds=[])),
+            "no maps": changed(lambda row: row.update(maps=[])),
+            "a record without its score": changed(lambda row: row["maps"][1]["record"].pop("score")),
+            "parts that overlap": changed(lambda row: row["maps"][1].update(start_ms=2_000_000)),
+            "a part that ends before it starts": changed(lambda row: row["maps"][1].update(end_ms=3_600_000)),
+            "one official map twice": self.saved((self.series[0], 1), (self.series[0], 1)),
+            "two events": self.saved((self.series[0], 1), (elsewhere, 1)),
+            "a series nobody knows": changed(lambda row: row.update(snapshots=[])),
+            "a team on the left that the match doesn't have": changed(lambda row: row["maps"][1]["record"].update(left=3)),
+            "an unknown left team that no person chose": changed(lambda row: row["maps"][1]["record"].update(left=None)),
+            "a round without a winner": changed(lambda row: row["maps"][1]["record"]["rounds"][4].pop("winner")),
+            "a round won by nobody": changed(lambda row: row["maps"][0]["record"]["rounds"][4].update(winner=2)),
+            "a round that is no round": changed(lambda row: row["maps"][1]["record"]["rounds"].append("x")),
+            "a map without a name": changed(lambda row: row["snapshots"][0]["match"]["maps"][2].update(map=None)),
+            "a left-out map without a reason": changed(lambda row: row.update(
+                left_out=[{"start_ms": 8_000_000, "end_ms": 9_000_000, "reason": None, "closest": []}])),
+            "no text at all": "{",
+        }
+        for name, saved in damaged.items():
+            with self.subTest(name):
+                self.data.save(self.data.matches / f"{self.sha}.json", saved)
+                if isinstance(saved, str):
+                    (self.data.matches / f"{self.sha}.json").write_text(saved)
+                with self.assertLogs("wayfinder.recorded_context", "WARNING"):
+                    context = self.context.reloaded()
+                self.assertEqual((context.source_maps(self.sha), context.several_official(self.sha)), (set(), None))
+                self.assertEqual((context.context.facts, context.windows), (before.context.facts, before.windows))
+                self.assertEqual(context.refused_matches, {self.sha})
+
+    def test_a_reviewed_recording_keeps_its_own_parts(self):
+        reviewed = next(rows for rows in self.context._source_bindings.values() if len(rows) > 1)
+        sha = next(key for key, rows in self.context._source_bindings.items() if rows is reviewed)
+        self.sha, second = sha, reviewed[1]
+        part, _snapshot = self.part(0, self.series[0], 2, reviewed=second)
+        context = self.context.reloaded(matches_file(sha, [part], [], []))
+        self.assertEqual(context.source_segments(sha), reviewed)
+        self.assertFalse(context.is_official(sha))
+        self.assertEqual(context.official_record(sha, second.series_key, second.map_ordinal), part["record"])
 
 
 class CheckingTests(unittest.TestCase):

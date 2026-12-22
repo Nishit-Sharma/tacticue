@@ -216,10 +216,21 @@ without a key.
 - **Finding the match:** the scores must fit exactly one official map in 16 readings, or
   in 19 with one that does not fit, and both teams must be known from their tags or from
   two player names each. Otherwise the report says why, and the Ingest page lists the
-  closest matches for you to choose from. A recording with several maps is not compared.
+  closest matches for you to choose from.
+- **Several maps in one recording:** each map gets its own match by the same rule. The maps
+  around it only settle which of several fitting matches it is. A map without a match is
+  named in the report with its times and left out, and the others count. The next run looks
+  for it again. One report covers one event: the one you choose, or else the one with the
+  most maps. When two events have as many, the app asks you.
 - **Changing the match:** open the batch, expand its source and use "Change match". The
-  reports then hold only the match you chose. The app refuses when a person has corrected
-  or reviewed a map of the match the recording had until now.
+  reports then hold only the match you chose, for that map when the recording has several.
+  Your newest choice counts: another map that had the same official map loses it, and the
+  page and the report tell you which one. The app itself never replaces a match you chose.
+  A report for another event leaves that map out, and your choice counts again in a report
+  for its own event. A choice is lost, and named on the page or in the report, only when a
+  newer choice takes its official map or the recording no longer shows the map you chose it
+  for. The app refuses when a person has corrected or reviewed a map that would lose its
+  match or move to another part of the recording.
 - **Differences:** the report names each one on its Round. Nothing the app read is changed.
   Only a winner and score the video does not show are taken from the official record, and
   the Round says so. A correction by a person always wins. Kills of a Round whose play the
@@ -241,7 +252,7 @@ The API and the website answer only when they are opened as `localhost`, `127.0.
 | `GET` | `/health` | Check local SQLite connectivity and execution mode. |
 | `GET` | `/workflow/meta-windows` | List exact recorded Patch Window x Competition Phase choices and roster revisions. |
 | `POST` | `/workflow/batches` | Submit `sources`, `target_team`, and `meta_window_id`; returns a batch immediately. An empty `meta_window_id` means the event of the match the app finds, and is refused without a GRID key. |
-| `POST` | `/workflow/batches/{id}/official-match` | Choose the official map (`series_id`, `ordinal`) for the recording `source`, and start its batch again. |
+| `POST` | `/workflow/batches/{id}/official-match` | Choose the official map (`series_id`, `ordinal`) for the recording `source`, and `start_ms` of the map when it has several, and start its batch again. |
 | `GET` | `/workflow/official-data` | Say whether a GRID key is saved. |
 | `GET` | `/workflow/official-data/credit` | Say whether anything from GRID is saved, so that a page must show its credit. |
 | `POST` | `/workflow/official-data/key` | Try a GRID key and save it when it works. |

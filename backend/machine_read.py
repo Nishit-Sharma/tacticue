@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from wayfinder.corrections import effective_replacement
 from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Source, SourceEvidence, SourcePublication
-from wayfinder.extraction.vision import NO_KILLS, NOT_LOOKED_AT
+from wayfinder.extraction.vision import NO_KILLS, NOT_LOOKED_AT, clock_text
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
@@ -61,15 +61,19 @@ def machine_read_report(
         for row in analysis["machine_read_rounds"]:
             by_game[int(row["context"]["map_game_id"])].append(row)
         names = Counter(rows[0]["context"]["official_map"] for rows in by_game.values())
-        for game_id, rows in by_game.items():
-            game, read_map = games.get(game_id), rows[0]["context"]["official_map"]
-            if game is None or game.series.segment.source_id != publication.source_id:
-                continue
-            # A reason names its map in words, so it can be placed only when one map here has that name.
-            own = [text for text in reasons if names[read_map] == 1 and text.startswith((f"{read_map} ", f"{read_map}: "))]
+        teams_of = {game_id: _teams(session, context, game, target_team) for game_id in by_game
+                    if (game := games.get(game_id)) and game.series.segment.source_id == publication.source_id}
+        shown_names = Counter(teams["official_map"] for teams in teams_of.values())
+        for game_id, teams in teams_of.items():
+            game, rows = games[game_id], by_game[game_id]
+            read_map, shown_map = rows[0]["context"]["official_map"], teams["official_map"]
+            recording = recording_name(game.series.segment.source)
+            # A reason names its map in words, and with its place where the recording shows two maps with that name.
+            name = read_map if names[read_map] == 1 else f"{read_map} {map_place(rows)}"
+            own = [text for text in reasons if text.startswith((f"{name} ", f"{name}: "))]
             reasons = [text for text in reasons if text not in own]
-            teams = _teams(session, context, game, target_team)
-            shown_map, recording = teams["official_map"], recording_name(game.series.segment.source)
+            own = [read_map + text.removeprefix(name) for text in own]
+            label = shown_map if shown_names[shown_map] == 1 else f"{shown_map} in {recording} {map_place(rows)}"
             if game_id in reviewed_ids or _map_key(game) in reviewed_maps:
                 unknowns.append(f"{shown_map}: the app also read this map from {recording}. Those rounds are not shown, "
                                 "because a person has reviewed this map.")
@@ -88,7 +92,7 @@ def machine_read_report(
                         "teams": record["teams"], "event": record["event"], "date": record["date"],
                         "complete": len(record["agreed"]) == record["rounds"], "text": _agreement(record),
                     })
-            shown, gaps = _map_rounds(session, game, rows, own, teams, recording, intact)
+            shown, gaps = _map_rounds(session, game, rows, own, teams, label, recording, intact)
             rounds.extend(shown)
             unknowns.extend(gaps)
         unknowns.extend(reasons)
@@ -104,6 +108,11 @@ def machine_read_report(
     if compared:
         part["official_record"] = official
     return part, moved
+
+
+def map_place(rows: Sequence[Mapping[str, Any]]) -> str:
+    """Where the Rounds of one map are in the recording. It tells maps with one name apart."""
+    return f"from {clock_text(rows[0]['start_ms'])} to {clock_text(rows[-1]['end_ms'])}"
 
 
 def _without_kills(text: str) -> str:
@@ -210,7 +219,7 @@ def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: s
 
 def _map_rounds(
     session: Any, game: MapGame, rows: list[Mapping[str, Any]], reasons: list[str], teams: Mapping[str, Any],
-    recording: str, intact: Callable[[set[str]], set[str]],
+    label: str, recording: str, intact: Callable[[set[str]], set[str]],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     kills = [_kills(row) for row in rows]
     clips = {sha for found in kills for kill in found for sha in kill["evidence_ids"]}
@@ -244,7 +253,7 @@ def _map_rounds(
                         if span[0] <= kill["timestamp_ms"] < span[1]]
             kill["clip_start_ms"] = max(covering)[0] if covering else None
         if any(kill["clip_start_ms"] is None or not unchanged.issuperset(kill["evidence_ids"]) for kill in found):
-            unknowns.append(f"{shown_map} round {number} is not shown, because the clip of a kill in it is missing or "
+            unknowns.append(f"{label} round {number} is not shown, because the clip of a kill in it is missing or "
                             "was changed after it was saved.")
             continue
         unnamed = [f"{score[0]}:{score[1]}" for score, name in (
@@ -288,7 +297,7 @@ def _map_rounds(
             },
         })
     # What is left is about the whole map, whose name a person may have corrected since.
-    return shown, [*unknowns, *(shown_map + text.removeprefix(read_map) for text in reasons)]
+    return shown, [*unknowns, *(label + text.removeprefix(read_map) for text in reasons)]
 
 
 def _official_score(score: Mapping[str, int] | None, target_key: str) -> Score:

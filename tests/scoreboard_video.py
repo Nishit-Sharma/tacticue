@@ -28,8 +28,10 @@ from wayfinder.store import WayfinderStore
 
 
 SECONDS = 36
-_BLOCK = 20
-_BITS = 9
+# In a recording with several maps, each one starts so long after the one before.
+MAP_STEP = 60
+_BLOCK = 16
+_BITS = 11
 _CELLS = {
     "scoreboard_round": (40, 100, _BLOCK * (_BITS + 1), 40),
     "scoreboard_clock": (300, 100, 40, 20),
@@ -63,6 +65,23 @@ def board_at(second: float):
     return None
 
 
+def maps_board(*starts, other=lambda second: None):
+    """The live scoreboard of a recording with several maps, by the winners of the two rounds that each one shows.
+
+    A winner is 0 for the team on the left. other gives what the recording shows between the maps."""
+
+    def board(second):
+        place, within = divmod(second, MAP_STEP)
+        shown = board_at(within) if place < len(starts) else None
+        if shown is None:
+            return other(second)
+        number, score, clock = shown
+        won = starts[int(place)][: sum(score)]
+        return number, (won.count(0), won.count(1)), clock
+
+    return board
+
+
 def recognize(rows, *, failed=(), hidden=(), board=board_at):
     """Read the killfeed as usual, and the scoreboard sheet from the time drawn into it."""
 
@@ -72,7 +91,7 @@ def recognize(rows, *, failed=(), hidden=(), board=board_at):
     def read(pixels, roster):
         if pixels.shape[:2] != _SHEET:
             return feed(pixels, roster)
-        blocks = [pixels[128:142, 20 + index * 30 + 8 : 20 + index * 30 + 22].mean() > 128 for index in range(_BITS + 1)]
+        blocks = [pixels[128:142, 20 + index * 24 + 6 : 20 + index * 24 + 18].mean() > 128 for index in range(_BITS + 1)]
         if not blocks[0]:
             return ()
         second = sum(1 << index for index, white in enumerate(blocks[1:]) if white) / 10
@@ -95,17 +114,20 @@ def recognize(rows, *, failed=(), hidden=(), board=board_at):
 
 
 @made_once
-def write_video(path: Path, rows=KILL_ROWS) -> None:
+def write_video(path: Path, rows=KILL_ROWS, maps=1) -> None:
+    """Every map shows the same killfeed rows. In every second one, the teams start on the other sides."""
+
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1280, 720))
     try:
-        for index in range(SECONDS * 10):
-            second = index / 10
+        for index in range(((maps - 1) * MAP_STEP + SECONDS) * 10):
+            place, second = divmod(index / 10, MAP_STEP)
             frame = np.full((720, 1280, 3), 40, dtype=np.uint8)
             x, y, _width, _height = _CELLS["scoreboard_round"]
             for bit in range(_BITS + 1):
                 if bit == 0 or index >> (bit - 1) & 1:
                     frame[y : y + 20, x + bit * _BLOCK : x + (bit + 1) * _BLOCK] = 255
-            for name, color in (("scoreboard_left_score", (40, 40, 200)), ("scoreboard_right_score", (60, 180, 60))):
+            for name, color in zip(("scoreboard_left_score", "scoreboard_right_score"),
+                                   ((40, 40, 200), (60, 180, 60))[:: -1 if place % 2 else 1]):
                 x, y, width, height = _CELLS[name]
                 frame[y - 8 : y + height + 8, x - 8 : x + width + 8] = color
             feed = frame[:_FEED_HEIGHT, _FEED_X:]
