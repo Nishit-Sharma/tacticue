@@ -38,7 +38,7 @@ _LOWER_NAME = 0.009
 _CUT_LETTER = 0.8
 
 # Text recognition sometimes answers with a Cyrillic letter of the same shape.
-_LOOKALIKES = str.maketrans("\u041e\u0422\u0421\u0415\u0420\u0417", "OTCEP3")
+_LOOKALIKES = str.maketrans("\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0423\u0425", "ABEKMHOPCTYX")
 
 OCRFunction = Callable[[Any], "tuple[OCRBox, ...] | None"]
 
@@ -97,8 +97,8 @@ class ScoreboardReader:
             except _UnreadableOCR:
                 pass
         middle = 0.5
-        left = [box.text for box in teams if box.x + box.width / 2 < middle]
-        right = [box.text for box in teams if box.x + box.width / 2 >= middle]
+        left = [box.text.translate(_LOOKALIKES) for box in teams if box.x + box.width / 2 < middle]
+        right = [box.text.translate(_LOOKALIKES) for box in teams if box.x + box.width / 2 >= middle]
         return HUDSignal(
             frame.timestamp_ms,
             overlay_present=True,
@@ -215,7 +215,7 @@ def _score(boxes: Iterable[OCRBox]) -> tuple[int, int] | None:
 def _digits(text: str) -> str:
     """Drop stray marks, and read a lone letter O as the zero it stands for on a scoreboard."""
 
-    text = re.sub(r"[^A-Z0-9: ]", " ", text.upper().translate(_LOOKALIKES))
+    text = re.sub(r"[^A-Z0-9: ]", " ", text.upper().translate(_LOOKALIKES).replace("\u0417", "3"))
     return " ".join(re.sub(r"(?<![A-Z])O(?![A-Z])", "0", text).split())
 
 

@@ -124,6 +124,10 @@ class ScoreboardReaderTest(unittest.TestCase):
                         self.assertLess(letters[-1], 70)
                         self.assertGreater(len(letters), 40)
 
+    def test_a_team_name_read_with_lookalike_letters_is_the_same_name(self):
+        row = read(box("MKOI", 0.06, "team"), box("K\u0421", 0.57, "team"), box("ROUND 7", 0.09, "round"))
+        self.assertEqual(("MKOI", "KC"), (row.left_team_name, row.right_team_name))
+
     def test_gray_cells_have_no_side_color(self):
         row = read(box("ROUND 7", 0.09, "round"), left=(90, 90, 90), right=(90, 90, 90))
         self.assertEqual((None, None), (row.left_team_color, row.right_team_color))
