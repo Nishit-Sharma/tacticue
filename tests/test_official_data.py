@@ -304,12 +304,46 @@ class KeyTests(unittest.TestCase):
 
 
 class KeyRouteTests(unittest.TestCase):
+    @staticmethod
+    def app():
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {
+                "WAYFINDER_DB_PATH": f"{root}/db.sqlite3", "WAYFINDER_ARTIFACTS_PATH": f"{root}/artifacts"}):
+            return importlib.import_module("backend.main")
+
+    def test_a_request_that_a_foreign_page_can_send_is_refused(self):
+        from fastapi.testclient import TestClient
+
+        main, service, body = self.app(), Service(), json.dumps({"key": KEY})
+        with tempfile.TemporaryDirectory() as folder, mock.patch("backend.workflow.save_key") as save, \
+                mock.patch.object(main.workflow, "official", service.data(folder, key=None)):
+            client = TestClient(main.app)
+            paths = [route.path for route in main.app.routes if "POST" in (getattr(route, "methods", None) or ())]
+            self.assertIn("/workflow/official-data/key", paths)
+            for path in paths:
+                for kind in ("text/plain", "text/plain; charset=application/json", "application/x-www-form-urlencoded",
+                             "multipart/form-data; boundary=x", "", None):
+                    with self.subTest(path=path, kind=kind):
+                        answer = client.post(path.replace("{batch_id}", "1"), content=body,
+                                             headers={} if kind is None else {"Content-Type": kind})
+                        self.assertEqual(answer.status_code, 415)
+                        self.assertNotIn(KEY, answer.text)
+            save.assert_not_called()
+            self.assertEqual(service.asked, 0)
+            answer = client.post("/workflow/official-data/key", content=body, headers={"Content-Type": "application/json; charset=utf-8"})
+            self.assertEqual(answer.status_code, 200)
+
+    def test_text_that_cannot_be_a_key_is_refused_before_anything_is_sent(self):
+        main, service = self.app(), Service()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(main.workflow, "official", service.data(folder)):
+            for text in (f"{KEY}\n{KEY}", f"\u201c{KEY}\u201d"):
+                with self.assertRaisesRegex(ValueError, "does not look like a GRID key"):
+                    main.workflow.enter_key(text)
+        self.assertEqual(service.asked, 0)
+
     def test_a_refused_or_misplaced_key_is_never_repeated(self):
         from fastapi.testclient import TestClient
 
-        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {
-                "WAYFINDER_DB_PATH": f"{root}/db.sqlite3", "WAYFINDER_ARTIFACTS_PATH": f"{root}/artifacts"}):
-            main = importlib.import_module("backend.main")
+        main = self.app()
         service = Service()
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(main.workflow, "official", service.data(folder, key=None)):
             client, out = TestClient(main.app), io.StringIO()
@@ -319,7 +353,7 @@ class KeyRouteTests(unittest.TestCase):
                 service.fault = "refused"
                 bodies = [json.dumps({"key": KEY}), json.dumps({"key": [KEY]}), json.dumps({"kee": KEY}), f'{{"key": {KEY}']
                 for body in bodies:
-                    answer = client.post("/workflow/official-data/key", content=body)
+                    answer = client.post("/workflow/official-data/key", content=body, headers={"Content-Type": "application/json"})
                     self.assertEqual(answer.status_code, 400, body)
                     self.assertNotIn(KEY, answer.text)
                 save.assert_not_called()

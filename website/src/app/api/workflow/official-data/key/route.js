@@ -1,6 +1,8 @@
-import { backendUrl, forwardJson } from "../../../_utils.js";
+import { backendUrl, forwardJson, refuseUnlessJson } from "../../../_utils.js";
 
 export async function POST(request) {
+  const refused = refuseUnlessJson(request);
+  if (refused) return refused;
   try {
     return await forwardJson(await fetch(backendUrl("/workflow/official-data/key"), {
       method: "POST",

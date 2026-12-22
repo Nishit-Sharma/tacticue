@@ -119,7 +119,7 @@ from wayfinder.review import (
     tactical_baseline,
     tactical_baseline_runs,
 )
-from wayfinder.official_data import OfficialData, OfficialDataUnavailable, save_key
+from wayfinder.official_data import OfficialData, OfficialDataUnavailable, save_key, tidy_key
 from wayfinder.official_match import NoMatch, check_rounds, find_match, killfeed_texts, picked, save_match, shown_map
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.machine_read import machine_read_report
@@ -488,8 +488,9 @@ class LocalWorkflowService:
 
         if self.official is None:
             raise ValueError("Official match data is switched off")
+        key = tidy_key(key)
         try:
-            self.official.check_key(key.strip())
+            self.official.check_key(key)
         except OfficialDataUnavailable as error:
             raise ValueError(f"The key was not saved. {error}.") from None
         save_key(key)

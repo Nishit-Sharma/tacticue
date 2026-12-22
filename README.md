@@ -194,6 +194,8 @@ systems. Everything else works without a key.
 | `GET` | `/health` | Check local SQLite connectivity and execution mode. |
 | `GET` | `/workflow/meta-windows` | List exact recorded Patch Window x Competition Phase choices and roster revisions. |
 | `POST` | `/workflow/batches` | Submit `sources`, `target_team`, and `meta_window_id`; returns a batch immediately. An empty `meta_window_id` means the event of the match the app finds. |
+Every request that changes something must be sent as `application/json`.
+
 | `POST` | `/workflow/batches/{id}/official-match` | Choose the official map (`series_id`, `ordinal`) for the recording `source`, and start its batch again. |
 | `GET` | `/workflow/official-data` | Say whether a GRID key is saved. |
 | `POST` | `/workflow/official-data/key` | Try a GRID key and save it when it works. |

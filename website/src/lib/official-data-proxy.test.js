@@ -1,10 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
+import { POST as chooseMatch } from "../app/api/workflow/batches/[id]/official-match/route.js";
 import { POST } from "../app/api/workflow/official-data/key/route.js";
 
 const KEY = "invented-key-0123456789";
-const request = () => new Request("http://localhost/api/workflow/official-data/key", { method: "POST", body: JSON.stringify({ key: KEY }) });
+const request = (headers = { "Content-Type": "application/json" }) => new Request("http://localhost/api/workflow/official-data/key", {
+  method: "POST", headers, body: JSON.stringify({ key: KEY }),
+});
 
 test("a key that cannot be delivered is not repeated in the answer or the log", async (t) => {
   const written = [];
@@ -22,4 +25,23 @@ test("the key goes to the local analyzer in the body and not in the address", as
   assert.deepEqual(await (await POST(request())).json(), { key_saved: true });
   assert.ok(!sent.url.includes(KEY));
   assert.equal(JSON.parse(sent.body).key, KEY);
+});
+
+test("a form or plain text, which another website can send unasked, reaches neither route's analyzer", async (t) => {
+  const sent = t.mock.method(globalThis, "fetch", async () => Response.json({}));
+  const params = { params: Promise.resolve({ id: "1" }) };
+  const typeless = request({});
+  typeless.headers.delete("content-type");
+  const refused = [request({ "Content-Type": "text/plain" }), request({ "Content-Type": "text/plain; application/json" }),
+    request({ "Content-Type": "application/x-www-form-urlencoded" }), typeless];
+  const form = new FormData();
+  form.append("key", KEY);
+  refused.push(new Request("http://localhost/", { method: "POST", body: form }));
+  for (const foreign of refused) {
+    for (const route of [POST, chooseMatch]) assert.equal((await route(foreign.clone(), params)).status, 415);
+  }
+  assert.equal(sent.mock.callCount(), 0);
+  for (const route of [POST, chooseMatch]) {
+    assert.equal((await route(request({ "Content-Type": "application/json; charset=utf-8" }), params)).status, 200);
+  }
 });

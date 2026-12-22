@@ -71,7 +71,17 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="VOD-Net Backend", version="0.2.0", lifespan=lifespan)
+def only_json(request: Request) -> None:
+    """Refuse a body that is not marked as JSON.
+
+    A browser sends such a body for any web page without asking this app first. A JSON body needs its permission."""
+
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and (
+            request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json"):
+        raise HTTPException(status_code=415, detail="Send this request as application/json")
+
+
+app = FastAPI(title="VOD-Net Backend", version="0.2.0", lifespan=lifespan, dependencies=[Depends(only_json)])
 
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
 
