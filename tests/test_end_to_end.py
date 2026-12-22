@@ -14,6 +14,7 @@ import numpy as np
 from sqlalchemy import select
 
 from backend.workflow import LocalWorkflowService, _project_dossier_evidence, _valid_dossier_payload
+from tests.generated import made_once
 from wayfinder.analysis import RoundContext
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.extraction.contract import ContractError
@@ -77,6 +78,7 @@ def _signal(timestamp_ms, kind, round_number=None, **facts):
     }
 
 
+@made_once
 def _video(
     path: Path,
     *,

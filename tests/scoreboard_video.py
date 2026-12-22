@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from backend.workflow import LocalWorkflowService
+from tests.generated import made_once
 from tests.killfeed_video import _FEED_HEIGHT, _FEED_WIDTH, _FEED_X, _ROW_HEIGHT, ROOT, players, text_reader
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.extraction import killfeed
@@ -93,6 +94,7 @@ def recognize(rows, *, failed=(), hidden=(), board=board_at):
     return read
 
 
+@made_once
 def write_video(path: Path, rows=KILL_ROWS) -> None:
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1280, 720))
     try:
