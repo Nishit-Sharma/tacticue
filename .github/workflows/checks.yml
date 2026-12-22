@@ -39,7 +39,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      # No backend test or tool reads a Markdown file. When this step fails, the tests run.
+      # tools/verify.py fails a test that reads a Markdown file. When this step fails, the tests run.
       - id: changes
         if: github.event_name == 'pull_request'
         continue-on-error: true

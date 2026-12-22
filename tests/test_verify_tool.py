@@ -98,6 +98,12 @@ class VerifyToolTest(unittest.TestCase):
         for other in ({**files, "tests/test_c.py": GOOD}, {**files, "tools/test_seconds.json": '{"tests.test_b.A.test_4": 9}'}):
             self.assertNotEqual(reports[0]["shares_sha256"], report(verify(other, "--part", "1/3")[1])["shares_sha256"])
 
+    def test_a_test_that_reads_a_document_fails(self):
+        reads = GOOD.replace("pass", "import pathlib; pathlib.Path('docs/plan.md').read_text()")
+        code, output = verify({"docs/plan.md": "text", "tests/test_b.py": reads})
+        self.assertNotEqual(0, code, output)
+        self.assertIn("so no test may read docs/plan.md", output)
+
 
 if __name__ == "__main__":
     unittest.main()
