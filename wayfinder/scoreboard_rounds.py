@@ -43,8 +43,8 @@ CLOCK_SUPPORT_MS = 10_000
 # This long without a clock, a live scoreboard shows the planted Spike or the end of the Round.
 NO_CLOCK_LIVE_MS = 3_000
 _CONFIDENCE = 0.85
-# Kills are sampled up to a second apart, so one just before a cut can be missed too.
-_KILLS_MISSING = "Kills there or in the second before may be missing."
+# Kills are sampled up to a second apart and seen twice, so one just before a cut can be missed too.
+_KILLS_MISSING = "Kills there or in the two seconds before may be missing."
 
 _Value = TypeVar("_Value", bound=Hashable)
 Score = tuple[int, int]
@@ -195,16 +195,19 @@ def read_timeline(
             if _left_screen(absent, last_ms, until):
                 reason += f" {_KILLS_MISSING}"
             gaps.append(_gap("round_end_not_shown", number, since, until, reason))
-        else:
-            ended_ms = end.after.timestamp_ms
-            left_ms = next(until for since, until in board.views if since <= ended_ms < until) - 1
-            back_ms = min((row.timestamp_ms for row in (*board.rows, *(following.rows if following else ()))
-                           if row.timestamp_ms > left_ms), default=end_ms)
-            if left_ms < ended_ms + AFTER_END_MS and _left_screen(absent, left_ms, back_ms):
-                until = min(back_ms, ended_ms + AFTER_END_MS)
-                gaps.append(_gap("after_end_not_shown", number, left_ms, until, (
-                    f"The scoreboard is not on screen right after this round, from {_clock(left_ms)} to {_clock(until)}. "
-                    f"{_KILLS_MISSING}")))
+        ended_ms = end.after.timestamp_ms if end else board.first_score_ms(after)
+        if ended_ms is not None:
+            # Until the end is known, every cut between two views is one during play, reported below.
+            exits = [until - 1 for _since, until in (board.views if end else board.views[-1:])]
+            shown = [row.timestamp_ms for row in (*board.rows, *(following.rows if following else ()))]
+            away = []
+            for left_ms in exits:
+                back_ms = min((ms for ms in shown if ms > left_ms), default=end_ms)
+                if ended_ms <= left_ms < ended_ms + AFTER_END_MS and _left_screen(absent, left_ms, back_ms):
+                    away.append((left_ms, min(back_ms, ended_ms + AFTER_END_MS)))
+            if away:
+                gaps.append(_gap("after_end_not_shown", number, away[0][0], away[-1][1], (
+                    f"The scoreboard is not on screen right after this round, from {_spans(away)}. {_KILLS_MISSING}")))
         if winner is None:
             gaps.append(_gap("winner_not_shown", number, last_ms, next_seen or end_ms, (
                 "The scores shown during and after this round disagree, so its winner is unknown." if conflict
@@ -221,9 +224,8 @@ def read_timeline(
             if left[1] >= play_from and right[0] <= play_to
         ]
         if cuts:
-            spans = ", ".join(f"{_clock(a)} to {_clock(b)}" for a, b in cuts)
             gaps.append(_gap("view_interrupted", number, cuts[0][0], cuts[-1][1],
-                             f"The scoreboard is not on screen during the round at {spans}. {_KILLS_MISSING}"))
+                             f"The scoreboard is not on screen during the round at {_spans(cuts)}. {_KILLS_MISSING}"))
     return ScoreboardTimeline(_intervals(views, start_ms, end_ms), tuple(signals), tuple(gaps))
 
 
@@ -488,6 +490,10 @@ def _gap(code: str, number: int, start_ms: int, end_ms: int, message: str) -> Cr
 def _clock(timestamp_ms: int) -> str:
     seconds = timestamp_ms // 1_000
     return f"{seconds // 3_600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+
+def _spans(spans: Iterable[tuple[int, int]]) -> str:
+    return ", ".join(f"{_clock(since)} to {_clock(until)}" for since, until in spans)
 
 
 def _moment(timestamp_ms: int) -> str:
