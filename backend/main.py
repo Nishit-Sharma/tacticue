@@ -4,31 +4,22 @@ import os
 import re
 from pathlib import Path
 from contextlib import asynccontextmanager
-from typing import Any, List, Optional
+from typing import Any, Optional
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select, text
-from sqlalchemy.orm import Session
+from sqlalchemy import text
 
 try:
-    from .database import artifact_store, engine, Base, SessionLocal, store
-    from .models import Analysis, Event, Round, StrategicConclusion
-    from .serializers import build_analysis_response
+    from .database import artifact_store, engine, store
     from .workflow import LocalWorkflowService
 except ImportError:  # Support running the backend directory as a script.
-    from database import artifact_store, engine, Base, SessionLocal, store
-    from models import Analysis, Event, Round, StrategicConclusion
-    from serializers import build_analysis_response
+    from database import artifact_store, engine, store
     from workflow import LocalWorkflowService
 
 from wayfinder.review import ReviewService
-from wayfinder.domain import MapGame
-
-# Initialize DB
-Base.metadata.create_all(bind=engine)
 
 _root = Path(__file__).resolve().parents[1]
 workflow = LocalWorkflowService.production(
@@ -81,22 +72,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Dependencies
-def get_db():
-    db = SessionLocal()
-    try:
-        yield db
-    finally:
-        db.close()
-
 # Schemas
-class AnalysisOut(BaseModel):
-    id: int
-    ext_id: str
-    map: Optional[str]
-    created_ms: Optional[int]
-    count: int
-
 class BatchSubmit(BaseModel):
     sources: list[str] = Field(min_length=1, max_length=100)
     target_team: str = Field(min_length=1, max_length=128)
@@ -259,49 +235,3 @@ def workflow_evidence(sha256: str, request: Request):
         media_type=media_type,
         headers=headers,
     )
-
-@app.get("/analyses", response_model=List[AnalysisOut])
-def list_analyses(limit: int = 50, db: Session = Depends(get_db)):
-    rows = (
-        db.query(Analysis)
-        .outerjoin(Event, Event.analysis_id == Analysis.id)
-        .with_entities(
-            Analysis.id,
-            Analysis.ext_id,
-            Analysis.map,
-            Analysis.created_ms,
-            func.count(Event.id).label("count"),
-        )
-        .group_by(Analysis.id, Analysis.ext_id, Analysis.map, Analysis.created_ms)
-        .order_by(Analysis.id.desc())
-        .limit(limit)
-        .all()
-    )
-    return [
-        AnalysisOut(
-            id=row.id,
-            ext_id=row.ext_id,
-            map=row.map,
-            created_ms=row.created_ms,
-            count=int(row.count or 0),
-        )
-        for row in rows
-    ]
-
-@app.get("/analyses/{id_or_ext_id}")
-def get_analysis(id_or_ext_id: str, db: Session = Depends(get_db)):
-    # Try integer ID first
-    if id_or_ext_id.isdigit():
-        a = db.query(Analysis).filter(Analysis.id == int(id_or_ext_id)).first()
-    else:
-        a = db.query(Analysis).filter(Analysis.ext_id == id_or_ext_id).first()
-        
-    if not a:
-        raise HTTPException(status_code=404, detail="Not found")
-    
-    # Fetch related data
-    events = sorted(a.events, key=lambda x: x.timestamp_ms)
-    rounds = sorted(a.rounds, key=lambda x: x.number)
-    conclusions = a.conclusions
-    
-    return build_analysis_response(a, events, rounds, conclusions)

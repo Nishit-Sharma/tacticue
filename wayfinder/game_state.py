@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from statistics import median
-from typing import Iterable, Sequence, Tuple
+from typing import Iterable, Sequence
 
 from .extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from .extraction.contract import ContractError
