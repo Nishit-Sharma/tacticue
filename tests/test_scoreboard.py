@@ -62,7 +62,41 @@ class ScoreboardReaderTest(unittest.TestCase):
                 self.assertEqual(expected, read(box("ROUND 7", 0.09, "round"), *boxes).score)
 
     def test_a_board_without_its_round_label_is_not_live(self):
-        self.assertIs(False, read(*TEAMS, box("1:20", 0.56, "round"), box("SCORE 3 TO 3", 0.02, "score")).overlay_present)
+        clock, score = box("1:20", 0.56, "round"), box("SCORE 3 TO 3", 0.02, "score")
+        red, gray = (40, 40, 200), (50, 50, 50)
+        for left, right in ((red, red), (red, gray), (gray, gray)):
+            with self.subTest(left=left, right=right):
+                self.assertIs(False, read(*TEAMS, clock, score, left=left, right=right).overlay_present)
+        self.assertIs(False, read(*TEAMS, clock, box("SCORE", 0.02, "score")).overlay_present)
+        self.assertIs(False, read(*TEAMS, box("REPLAY", 0.07, "round"), score).overlay_present)
+
+    def test_a_lost_label_over_two_scores_on_their_side_colors_is_unread(self):
+        row = read(*TEAMS, box("1:20", 0.56, "round"), box("SCORE 3 TO 3", 0.02, "score"))
+        self.assertEqual((None, None, None, ()), (row.overlay_present, row.round_number, row.score, row.conflicts))
+
+    def test_misread_letters_are_a_label_only_over_two_scores_on_their_side_colors(self):
+        score, gray = box("SCORE 3 TO 8", 0.02, "score"), (50, 50, 50)
+        for text, number in {
+            "ROUNO 12": 12, "RQUND 9": 9, "ROUNG 10": 10, "ROUNO 1.1": 11, "ROUNO": None, "ROUNDO 13": 13,
+            "ADUND 3": 3, "RDUUD 6": 6, "ROONG 19": 19, "ROD9D 3": 3, "ROYUD": None,
+        }.items():
+            with self.subTest(text=text):
+                label = box(text, 0.07, "round")
+                row = read(*TEAMS, label, box("0:45", 0.54, "round"), score)
+                self.assertEqual(
+                    (True, number, 45, (3, 8)), (row.overlay_present, row.round_number, row.timer_seconds, row.score)
+                )
+                for left, right in (((40, 40, 200), (40, 40, 200)), (gray, gray)):
+                    self.assertIs(False, read(*TEAMS, label, score, left=left, right=right).overlay_present)
+
+    def test_other_words_that_look_like_round_are_no_label(self):
+        score, gray = box("SCORE 3 TO 8", 0.02, "score"), (50, 50, 50)
+        for text in ("ROUNDS", "ROUNDS WON", "ROUNDUP"):
+            with self.subTest(text=text):
+                self.assertIs(False, read(*TEAMS, box(text, 0.07, "round"), score).overlay_present)
+        for text in ("FOUND 3", "POUND 5", "SOUND"):
+            with self.subTest(text=text):
+                self.assertIs(False, read(*TEAMS, box(text, 0.07, "round"), score, left=gray, right=gray).overlay_present)
 
     def test_an_overtime_label_marks_the_frame_and_invents_no_number(self):
         for text in ("OVERTIME", "OVESTIME", "DVERTINE"):
