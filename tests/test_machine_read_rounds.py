@@ -7,7 +7,7 @@ import unittest
 from types import SimpleNamespace
 
 from tests.test_killfeed_round_window import ALPHA, BRAVO, CHARLIE, DELTA, FIRST, SECOND, SOURCE
-from tests.test_scoreboard_rounds import COLORS, SETUP_S, absent, board, hide, play
+from tests.test_scoreboard_rounds import COLORS, SETUP_S, absent, hide, play
 from wayfinder.extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from wayfinder.extraction.contract import ContractError, CoverageState, Frame
 from wayfinder.extraction.killfeed import KillfeedRow, KillfeedSample

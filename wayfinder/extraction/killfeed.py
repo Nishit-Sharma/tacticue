@@ -1079,10 +1079,6 @@ def _row_padding(height: int, row_count: int) -> int:
     return max(1, round(height / row_count * 0.05))
 
 
-def _row_crops(pixels: Any, row_count: int) -> tuple[Any, ...]:
-    return _localized_row_crops(pixels, row_count)[0]
-
-
 def _structural_presence(pixels: Any) -> float:
     # VCT kill rows contain both team-color panels; checking both channel orders keeps
     # OpenCV BGR and VideoToolbox RGB frames on the same cheap gate.
