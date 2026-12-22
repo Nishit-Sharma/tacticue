@@ -46,7 +46,8 @@ def read(rows, *, target="alpha"):
     rows = sorted(rows, key=lambda row: row.timestamp_ms)
     timeline = read_timeline(
         rows, start_ms=0, end_ms=rows[-1].timestamp_ms + 1_000, side_colors=COLORS,
-        resolve_team={"AAA": "alpha", "BBB": "beta"}.get, target=target,
+        resolve_team={"AAA": "alpha", "BBB": "beta"}.get,
+        match_teams=("alpha", "beta"), target=target,
     )
     rounds = {}
     for signal in timeline.signals:
@@ -133,7 +134,8 @@ class ScoreboardRoundsTest(unittest.TestCase):
                 for span in spans:
                     rows = hide(rows, *span)
                 timeline = read_timeline(rows, start_ms=0, end_ms=76_000, side_colors=COLORS,
-                                         resolve_team={"AAA": "alpha", "BBB": "beta"}.get, target="alpha")
+                                         resolve_team={"AAA": "alpha", "BBB": "beta"}.get,
+                                         match_teams=("alpha", "beta"), target="alpha")
                 said = [(gap.start_ms, gap.end_ms) for gap in timeline.gaps if gap.round_number == 1 and any(
                     text in gap.message for text in ("may be missing", "were not counted", "were not read"))]
                 for second in (second for span in spans for second in range(*span) if second < 37):

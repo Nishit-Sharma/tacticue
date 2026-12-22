@@ -9,21 +9,20 @@ from __future__ import annotations
 from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
-from typing import Callable, Hashable, Iterable, Mapping, Sequence, TypeVar
+from typing import Callable, Collection, Hashable, Iterable, Mapping, Sequence, TypeVar
 
 from .extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from .extraction.hud import HUDSignal
 from .rounds import ROUND_RESTARTED, CriticalAmbiguity, RoundSide, RoundSignal, RoundSignalKind
+from .scoreboard_maps import ShownMap, ShownMaps, are_different_teams, find_maps, is_final_score, only_this_map
 
 
-SCOREBOARD_ROUNDS_VERSION = "scoreboard-rounds@1.1"
+SCOREBOARD_ROUNDS_VERSION = "scoreboard-rounds@1.2"
 SCOREBOARD_SOURCE = "scoreboard"
 
 # Rules of the game.
 LIVE_CLOCK_S = 100
 SETUP_CLOCK_MAX_S = 45
-WINNING_SCORE = 13
-WINNING_LEAD = 2
 # Kills still count until the next buy phase.
 AFTER_END_MS = 7_000
 
@@ -55,6 +54,8 @@ class ScoreboardTimeline:
     intervals: tuple[BroadcastInterval, ...]
     signals: tuple[RoundSignal, ...]
     gaps: tuple[CriticalAmbiguity, ...]
+    # What is unknown about the map as a whole, in plain words.
+    unknowns: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -103,11 +104,18 @@ def read_timeline(
     end_ms: int,
     side_colors: Mapping[str, str],
     resolve_team: Callable[[str], str | None],
+    match_teams: Collection[str],
     target: str,
 ) -> ScoreboardTimeline:
-    """Read the Rounds of one Map Game from ordered scoreboard readings."""
+    """Read the Rounds of the one Map Game that `match_teams` played from ordered scoreboard readings."""
 
     readings = [row for row in readings if start_ms <= row.timestamp_ms < end_ms]
+    shown = find_maps(readings)
+    chosen, unknowns = _choose_map(shown, resolve_team, match_teams)
+    if chosen is None and shown.maps:
+        return ScoreboardTimeline(_intervals((), start_ms, end_ms), (), (), unknowns)
+    if chosen is not None:
+        readings = only_this_map(readings, shown, chosen)
     rounds = _by_number(readings)
     absent = [row.timestamp_ms for row in readings if row.overlay_present is False]
     boards = {number: _Board(number, rows, absent) for number, rows in rounds.items()}
@@ -226,11 +234,43 @@ def read_timeline(
         if cuts:
             gaps.append(_gap("view_interrupted", number, cuts[0][0], cuts[-1][1],
                              f"The scoreboard is not on screen during the round at {_spans(cuts)}. {_KILLS_MISSING}"))
-    return ScoreboardTimeline(_intervals(views, start_ms, end_ms), tuple(signals), tuple(gaps))
+    return ScoreboardTimeline(_intervals(views, start_ms, end_ms), tuple(signals), tuple(gaps), unknowns)
 
 
-def is_final_score(score: Score | None) -> bool:
-    return score is not None and max(score) >= WINNING_SCORE and abs(score[0] - score[1]) >= WINNING_LEAD
+def _choose_map(
+    shown: ShownMaps, resolve: Callable[[str], str | None], teams: Collection[str]
+) -> tuple[ShownMap | None, tuple[str, ...]]:
+    """Pick the map these two teams played, and say what is unknown about it or why none can be picked."""
+
+    played = [row for row in shown.maps if row.names and {resolve(name) for name in row.names} == set(teams)]
+    possible = [
+        row for row in shown.maps
+        if row in played or not any(are_different_teams(row.names, other.names) for other in played)
+    ]
+    spans = _spans((row.start_ms, row.end_ms) for row in shown.maps)
+    if len(possible) != 1:
+        if not possible:
+            return None, ()
+        return None, (
+            f"This recording shows {len(shown.maps)} maps: {spans}. The app cannot tell which of them is the one to "
+            "read, so no rounds or kills were read. Cut the recording so that it holds only that map, and analyze it again.",
+        )
+    chosen, unknowns = possible[0], []
+    if len(shown.maps) > 1:
+        unknowns.append(
+            f"This recording shows {len(shown.maps)} maps: {spans}. "
+            f"Only the one from {_spans([(chosen.start_ms, chosen.end_ms)])} is between these two teams, so only it was read."
+        )
+    openings = [span for span in shown.openings if span[0] > chosen.end_ms]
+    if openings:
+        unknowns.append(f"Another map starts in this recording, from {_spans(openings)}. It was not read.")
+    last = chosen.last_scored
+    if last is not None and not is_final_score(last.score):
+        unknowns.append(
+            f"The last score read is {last.score[0]}-{last.score[1]}, at {_clock(last.last_ms)}. That is not a final "
+            "score, so the map is not finished in this recording, or its end is not shown."
+        )
+    return chosen, tuple(unknowns)
 
 
 class _Board:
