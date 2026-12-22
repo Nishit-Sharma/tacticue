@@ -953,7 +953,8 @@ def _sampled_round_windows(rounds, intervals, last_frame_ms):
     """Live windows of the Rounds the detector samples, by Round, and the times it samples in each window.
 
     These are the Rounds with a known live start, outcome and owner. The detector plans over whole windows but
-    requests nothing after the last frame, so a window that ends while that frame is on screen stops there.
+    requests nothing after the last frame, so a window that ends while that frame is on screen stops there. One
+    that also starts after it holds no time a kill could be seen, but still needs a read beside its first sample.
     Containers report up to about 55 ms more; a longer tail without pictures stays in the plan.
     """
     sampled = {row.id: row.number for row in rounds
@@ -965,10 +966,10 @@ def _sampled_round_windows(rounds, intervals, last_frame_ms):
     planned = sampling_plan(window for _number, window in live)
     windows, plan = {}, {}
     for number, (start, end) in live:
-        in_last_frame = start <= last_frame_ms < end <= last_frame_ms + 100
-        window = (start, last_frame_ms + 1 if in_last_frame else end)
+        in_last_frame = last_frame_ms < end <= last_frame_ms + 100
+        window = (start, max(start, last_frame_ms + 1) if in_last_frame else end)
         windows.setdefault(number, []).append(window)
-        plan[window] = [time for time in planned[start, end] if time < window[1]]
+        plan[window] = [time for time in planned[start, end] if time < max(start + 1, window[1])]
     return windows, plan
 
 

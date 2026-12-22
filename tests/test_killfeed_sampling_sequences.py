@@ -232,7 +232,7 @@ def run(rng, log):
 
 class KillfeedSamplingSequenceTests(unittest.TestCase):
     def test_a_random_scan_is_scored_exactly_when_every_planned_sample_was_read(self):
-        check_seeds(run, range(150))
+        check_seeds(run, [*range(150), 13203])
 
 
 if __name__ == '__main__':
