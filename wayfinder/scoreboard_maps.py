@@ -65,6 +65,7 @@ class _Standing:
     first_ms: int
     last_ms: int
     score: Score | None
+    # The last Round number read. A new score is first shown under the label of the old Round.
     number: int | None
     names: Names | None
     seconds: int
@@ -307,7 +308,7 @@ def _state(row: HUDSignal) -> object:
 def _standing(rows: Sequence[HUDSignal]) -> _Standing:
     names = Counter(filter(None, map(_names, rows))).most_common(1)
     return _Standing(
-        rows[0].timestamp_ms, rows[-1].timestamp_ms, rows[0].score, rows[0].round_number,
+        rows[0].timestamp_ms, rows[-1].timestamp_ms, rows[0].score, rows[-1].round_number,
         names[0][0] if names and names[0][1] > 1 else None,
         len({row.timestamp_ms // 1_000 for row in rows}),
         clocks := _clocks(rows),
@@ -351,11 +352,11 @@ def _without_doubtful(standings: Sequence[_Standing]) -> list[_Standing]:
         between = kept[place + 1 :]
         ahead = next((other for other in between if _is_next(kept[place], other)), None)
         seconds = sum(other.seconds for other in between)
-        # When the next score was there right before too, and a Round of its own is played at it now, the old one is a
-        # recap shown twice. A misread shows the clock of the old score running on, or after the plant none.
+        # When the next score was there right before too, and now for longer than a misread, the old one is a recap shown
+        # twice. A longer misread keeps the label of the old Round, and its clock runs on or is gone after the plant.
         if ahead is None or seconds >= MAP_SECONDS // 2 or (
             place and seconds > MAX_MISREAD_S and kept[place - 1].score == ahead.score
-            and ahead.clocks and not _runs_on(kept[place].clocks, ahead.clocks)
+            and (ahead.number != sum(ahead.score) or ahead.clocks and not _runs_on(kept[place].clocks, ahead.clocks))
         ):
             kept.append(row)
             continue
@@ -407,7 +408,8 @@ def _doubtful_rounds(
     scored = [row for row in standings if row.score]
     neighbors = [
         pair for pair in zip(scored, scored[1:])
-        if not any(are_different_teams(shown_map.names, row.names) for row in pair)
+        # Only a live Round proves another match. A final view with a misread name must not settle the last score.
+        if not any(row.is_live and are_different_teams(shown_map.names, row.names) for row in pair)
         and (_break_ms(*pair) <= OLD_LABEL_MS or _never_left(readings, *pair))
     ]
     own = (row for row in shown_map.standings if row.score)
