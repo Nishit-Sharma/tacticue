@@ -297,6 +297,19 @@ class ReanalysisTests(ReanalysisCase):
         self.assertTrue(self.matches("plain"))
         self.assertEqual(len(self.recording.corrections()), 1)
 
+    def test_a_map_whose_rounds_were_replaced_but_not_published_cannot_be_corrected(self):
+        self.recording.analyze()
+        with mock.patch.object(workflow.LocalWorkflowService, "persist_vision_result", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.recording.analyze("late")
+        self.assertTrue(self.matches("late"))
+        with self.assertRaisesRegex(ValueError, "being analyzed again"):
+            self.recording.correct(0)
+        self.assertEqual(self.recording.corrections(), [])
+        self.assert_finished(self.recording.analyze("late"), "late")
+        self.recording.correct(0)
+        self.assertEqual(len(self.recording.corrections()), 1)
+
     def test_a_reader_that_finds_no_rounds_does_not_erase_the_saved_ones(self):
         self.recording.analyze()
         with mock.patch.object(workflow, "read_timeline", return_value=mock.Mock(intervals=(), signals=(), gaps=())):
