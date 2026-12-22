@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import importlib
 import io
 import json
@@ -19,7 +20,7 @@ from unittest import mock
 
 from tests.official_matches import KEY, Service, game, team
 from wayfinder import official_data
-from wayfinder.official_data import OfficialData, OfficialDataUnavailable, read_key, save_key
+from wayfinder.official_data import OfficialData, OfficialDataUnavailable, read_key, remove_key, save_key
 
 
 class ServiceTests(unittest.TestCase):
@@ -209,8 +210,11 @@ class ReplyTests(unittest.TestCase):
         def serve():
             connection, _address = server.accept()
             with connection:
-                connection.recv(65_536)
                 try:
+                    # Closing with a part of the request unread would reset the connection, and the reply could be lost.
+                    with connection.makefile("rb") as request:
+                        request.readline()
+                        request.read(int(http.client.parse_headers(request)["Content-Length"]))
                     for part in parts:
                         connection.sendall(part)
                         time.sleep(pause)
@@ -285,6 +289,54 @@ class KeyTests(unittest.TestCase):
                     save_key(KEY)
                 self.assertNotIn(KEY, str(caught.exception))
 
+    def test_the_keychain_entry_counts_as_removed_only_when_it_is_gone(self):
+        gone, locked = 44, 36
+        for delete, find, expected in ((0, gone, True), (gone, gone, False), (locked, 0, None), (0, 0, None), (locked, locked, None),
+                                       (locked, None, None), (None, 0, None)):
+            asked = []
+
+            def security(command, **_options):
+                asked.append(command[1])
+                code = delete if command[1].startswith("delete") else find
+                if code is None:
+                    raise subprocess.TimeoutExpired(command, 30, KEY)
+                return subprocess.CompletedProcess(command, code, stdout=KEY, stderr=KEY)
+
+            with self.subTest(delete=delete, find=find), mock.patch.object(official_data.sys, "platform", "darwin"), \
+                    mock.patch.object(official_data.subprocess, "run", security), mock.patch.dict(os.environ):
+                os.environ.pop("GRID_KEY_FILE", None)
+                if expected is None:
+                    with self.assertRaisesRegex(ValueError, "may still be saved. Unlock the Keychain") as caught:
+                        remove_key()
+                    self.assertNotIn(KEY, str(caught.exception))
+                else:
+                    self.assertIs(remove_key(), expected)
+                    self.assertEqual(asked, ["delete-generic-password", "find-generic-password"])
+
+    def test_a_locked_keychain_still_shows_that_a_key_is_saved(self):
+        def security(command, **_options):
+            # Without -w, macOS finds the entry of a locked Keychain and asks the person nothing.
+            code = 36 if "-w" in command else entry
+            return subprocess.CompletedProcess(command, code, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(official_data.sys, "platform", "darwin"), \
+                mock.patch.object(official_data.subprocess, "run", security), mock.patch.dict(os.environ):
+            os.environ.pop("GRID_KEY_FILE", None)
+            data = OfficialData(folder)
+            for entry, saved in ((0, True), (44, False)):
+                self.assertIs(data.key_saved(), saved)
+                self.assertFalse(data.has_key(), "a search still needs the key itself")
+
+    def test_a_key_file_of_the_person_is_not_removed(self):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"GRID_KEY_FILE": f"{folder}/key"}), \
+                mock.patch.object(official_data.subprocess, "run", side_effect=AssertionError("nothing may run")):
+            path = Path(folder) / "key"
+            path.write_text(KEY)
+            for platform in ("darwin", "linux"):
+                with mock.patch.object(official_data.sys, "platform", platform), self.assertRaisesRegex(ValueError, "GRID_KEY_FILE"):
+                    remove_key()
+            self.assertEqual(path.read_text(), KEY)
+
     def test_text_that_cannot_be_a_key_is_refused_without_repeating_it(self):
         for text in ("", "short", 'x" -T /bin/sh "0123456789', "two lines\nof key 0123456789", "x" * 300):
             with mock.patch.object(official_data.subprocess, "run", side_effect=AssertionError("nothing may run")):
@@ -301,6 +353,12 @@ class KeyTests(unittest.TestCase):
             self.assertEqual(read_key(), KEY)
             path, = (row for row in Path(folder).rglob("*") if row.is_file())
             self.assertEqual(path.stat().st_mode & 0o077, 0)
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError), self.assertRaisesRegex(ValueError, "still saved"):
+                remove_key()
+            self.assertEqual(read_key(), KEY)
+            self.assertIs(remove_key(), True)
+            self.assertIsNone(read_key())
+            self.assertIs(remove_key(), False)
 
 
 class KeyRouteTests(unittest.TestCase):
@@ -315,19 +373,22 @@ class KeyRouteTests(unittest.TestCase):
 
         main, service, body = self.app(), Service(), json.dumps({"key": KEY})
         with tempfile.TemporaryDirectory() as folder, mock.patch("backend.workflow.save_key") as save, \
+                mock.patch("backend.workflow.remove_key") as remove, \
                 mock.patch.object(main.workflow, "official", service.data(folder, key=None)):
             client = TestClient(main.app, base_url="http://localhost")
-            paths = [route.path for route in main.app.routes if "POST" in (getattr(route, "methods", None) or ())]
-            self.assertIn("/workflow/official-data/key", paths)
-            for path in paths:
+            changes = [(method, route.path) for route in main.app.routes for method in getattr(route, "methods", None) or ()
+                       if method not in {"GET", "HEAD", "OPTIONS"}]
+            self.assertLessEqual({("POST", "/workflow/official-data/key"), ("DELETE", "/workflow/official-data/key")}, set(changes))
+            for method, path in changes:
                 for kind in ("text/plain", "text/plain; charset=application/json", "application/x-www-form-urlencoded",
                              "multipart/form-data; boundary=x", "", None):
-                    with self.subTest(path=path, kind=kind):
-                        answer = client.post(path.replace("{batch_id}", "1"), content=body,
-                                             headers={} if kind is None else {"Content-Type": kind})
+                    with self.subTest(method=method, path=path, kind=kind):
+                        answer = client.request(method, path.replace("{batch_id}", "1"), content=body,
+                                                headers={} if kind is None else {"Content-Type": kind})
                         self.assertEqual(answer.status_code, 415)
                         self.assertNotIn(KEY, answer.text)
             save.assert_not_called()
+            remove.assert_not_called()
             self.assertEqual(service.asked, 0)
             answer = client.post("/workflow/official-data/key", content=body, headers={"Content-Type": "application/json; charset=utf-8"})
             self.assertEqual(answer.status_code, 200)
@@ -351,6 +412,32 @@ class KeyRouteTests(unittest.TestCase):
                 with self.subTest(host=host):
                     self.assertEqual(client.post("/workflow/official-data/key", headers={"Host": host}, **ask).status_code, 200)
 
+    def test_the_reply_says_what_happened_to_the_key(self):
+        from fastapi.testclient import TestClient
+
+        main = self.app()
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(official_data.sys, "platform", "linux"), \
+                mock.patch.object(main.workflow, "official", official_data.OfficialData(folder)), \
+                mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": folder}):
+            os.environ.pop("GRID_KEY_FILE", None)
+            save_key(KEY)
+            client, path = TestClient(main.app, base_url="http://localhost"), "/workflow/official-data/key"
+            remove = lambda **headers: client.request("DELETE", path, headers={"Content-Type": "application/json", **headers})
+            self.assertEqual(remove(Host="evil.example").status_code, 403)
+            self.assertEqual(client.get("/workflow/official-data").json(), {"key_saved": True, "key_file": False})
+            with mock.patch.object(Path, "unlink", side_effect=PermissionError):
+                refused = remove()
+            self.assertEqual(refused.status_code, 409)
+            self.assertIn("still saved", refused.json()["detail"])
+            for removed in (True, False):
+                answer = remove()
+                self.assertEqual((answer.status_code, answer.json()), (200, {"key_saved": False, "removed": removed}))
+            self.assertEqual(client.get("/workflow/official-data").json(), {"key_saved": False, "key_file": False})
+            os.environ["GRID_KEY_FILE"] = f"{folder}/own"
+            Path(folder, "own").write_text(KEY)
+            self.assertEqual(client.get("/workflow/official-data").json(), {"key_saved": True, "key_file": True})
+            self.assertEqual(remove().status_code, 409)
+
     def test_text_that_cannot_be_a_key_is_refused_before_anything_is_sent(self):
         main, service = self.app(), Service()
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(main.workflow, "official", service.data(folder)):
@@ -368,7 +455,7 @@ class KeyRouteTests(unittest.TestCase):
             client, out = TestClient(main.app, base_url="http://localhost"), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
                     mock.patch("backend.workflow.save_key") as save, self.assertNoLogs(level="WARNING"):
-                self.assertEqual(client.get("/workflow/official-data").json(), {"key_saved": False})
+                self.assertEqual(client.get("/workflow/official-data").json()["key_saved"], False)
                 service.fault = "refused"
                 bodies = [json.dumps({"key": KEY}), json.dumps({"key": [KEY]}), json.dumps({"kee": KEY}), f'{{"key": {KEY}']
                 for body in bodies:

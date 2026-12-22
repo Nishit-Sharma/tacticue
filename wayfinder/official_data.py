@@ -41,6 +41,8 @@ REFUSED_KEY = "GRID refused the key. Enter it again"
 UNUSABLE = "GRID's answer could not be used"
 _KEY = re.compile(r"[A-Za-z0-9_.=+/-]{16,200}")
 _SERVICE = "tacticue-grid-open-access"
+# How the security program ends when the Keychain has no such entry.
+_NOT_IN_KEYCHAIN = 44
 _REFUSALS = {"UNAUTHENTICATED", "PERMISSION_DENIED", "UNAUTHORIZED", "FORBIDDEN"}
 
 _TEAMS = """query($filter: TeamFilter) { teams(first: 50, filter: $filter) {
@@ -147,6 +149,13 @@ class OfficialData:
 
     def has_key(self) -> bool:
         return bool(self._key())
+
+    def key_saved(self) -> bool:
+        """Whether a key is saved, also one that a locked Keychain does not hand over now."""
+
+        if self._key is read_key and sys.platform == "darwin" and not key_file():
+            return _ask_keychain("find-generic-password") == 0
+        return self.has_key()
 
     def check_key(self, key: str) -> None:
         """Ask one small question with this key. Raises when it is refused or GRID cannot be reached.
@@ -412,6 +421,44 @@ def save_key(key: str) -> None:
         ok = False
     if not ok:
         raise ValueError("The key could not be saved in the macOS Keychain. Unlock the Keychain and enter it again.")
+
+
+def key_file() -> bool:
+    """Whether the key comes from a file the person names. The app only reads that file."""
+
+    return bool(os.getenv("GRID_KEY_FILE"))
+
+
+def remove_key() -> bool:
+    """Remove the key the app saved. False when none was saved. Raises when it may still be there."""
+
+    if key_file():
+        raise ValueError("The key comes from the file that GRID_KEY_FILE names, so the app does not remove it. To stop using "
+                         "it, start the app without GRID_KEY_FILE.")
+    if sys.platform != "darwin":
+        try:
+            _key_path().unlink()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise ValueError("The key could not be removed and is still saved. Delete the file tacticue/grid-key in your "
+                             "settings folder yourself.") from None
+        return True
+    removed = _ask_keychain("delete-generic-password")
+    # Ask again, to be sure that the entry is really gone.
+    if _ask_keychain("find-generic-password") != _NOT_IN_KEYCHAIN:
+        raise ValueError("The key could not be removed and may still be saved. Unlock the Keychain and try again, or delete "
+                         f"{_SERVICE} in the Keychain Access app.")
+    return removed == 0
+
+
+def _ask_keychain(command: str) -> int | None:
+    """How the security program ends for the app's entry, without reading the key. None when it does not answer."""
+
+    try:
+        return subprocess.run(["security", command, "-s", _SERVICE], capture_output=True, timeout=30).returncode
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def _key_in(path: Path) -> str | None:
