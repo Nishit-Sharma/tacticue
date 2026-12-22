@@ -391,7 +391,7 @@ class KillfeedReader:
             return None
         killer_read, killer_player, killer_crop = killer
         victim_read, victim_player, victim_crop = victim
-        if killer_player == victim_player:
+        if killer_player.team_role == victim_player.team_role:
             return None
         if icon is not None and not _valid_icon(icon):
             return None
@@ -965,7 +965,10 @@ def _wrong_letters(text: str, name: str, *, unlike: float) -> float:
 def _killer_and_victim(
     reads: Iterable[OCRBox], roster: tuple[RosterPlayer, ...]
 ) -> tuple[tuple[OCRBox, RosterPlayer], tuple[OCRBox, RosterPlayer]] | None:
-    """Return the two players a row names, the killer on the left. Anything but two clear names is no kill."""
+    """Return the two players a row names, the killer on the left, or None when it is no clear kill.
+
+    A row with two teammates shows one bringing the other back, as Sage does.
+    """
 
     named: dict[str, list[tuple[OCRBox, RosterPlayer]]] = {}
     for read in reads:
@@ -978,7 +981,7 @@ def _killer_and_victim(
         return [read.x + read.width / 2 for read, _ in matches]
 
     left, right = sorted(named.values(), key=lambda matches: min(middles(matches)))
-    if max(middles(left)) >= min(middles(right)):
+    if max(middles(left)) >= min(middles(right)) or left[0][1].team_role == right[0][1].team_role:
         return None
     return tuple(max(matches, key=lambda row: row[0].confidence) for matches in (left, right))
 
