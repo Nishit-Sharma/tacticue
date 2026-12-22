@@ -27,6 +27,8 @@ from tests.test_official_workflow import ELSEWHERE, rounds, second_recording, se
 from tests.test_machine_read_report import correct, games
 from wayfinder import recorded_context
 from wayfinder.domain import MapGame
+from wayfinder.extraction import vision
+from wayfinder.extraction.contract import ContractError
 from wayfinder.official_match import shown_maps
 
 NAMES = ("ascent", "bind", "lotus", "split")
@@ -165,6 +167,29 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
             self.assertNotEqual(built.saved.read_bytes(), before)
             self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Ascent", "Lotus"})
             self.assertEqual(len(rounds(built, batch)["rounds"]), 6)
+
+    def test_a_map_without_kills_is_named_with_its_place_where_another_has_its_name(self):
+        reason = "no kills were read, because"
+        left_out = "The map from 0:01:48 to 0:02:35 is not in this report: No official map fits"
+        for listed, name in (((STARTS[:2],), "Bind"), (((STARTS[0],), (STARTS[1],)), "Ascent in map.mp4 from 0:01:02 to 0:01:34")):
+            read = vision.visit_selective
+
+            def only_the_first_map(source, plan, *args, **options):
+                if plan.timestamps_ms[0] >= MAP_STEP * 1_000:
+                    raise ContractError("cut off")
+                return read(source, plan, *args, **options)
+
+            with (self.subTest(name=name), recording(*STARTS, listed=listed) as built,
+                  mock.patch.object(vision, "visit_selective", only_the_first_map)):
+                part = rounds(built, built.run())
+                self.assertEqual([len(row["kills"]) for row in part["rounds"]], [1, 1, 0, 0])
+                texts = part["unknowns"]
+                self.assertEqual([text.partition(f": {reason}")[0] for text in texts if reason in text], [name], texts)
+                self.assertEqual(len([text for text in texts if text.startswith(left_out)]), 1, texts)
+                # What is about one round is only at that round, and only the map that was looked at may miss some kills.
+                self.assertFalse([text for text in texts if " round 1: " in text], texts)
+                self.assertEqual([any("may be missing" in text for text in row["unknowns"]) for row in part["rounds"]],
+                                 [True, True, False, False])
 
     def test_nothing_is_guessed_when_no_map_is_listed(self):
         with recording(*STARTS[:2]) as built:

@@ -7,6 +7,7 @@ import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
+from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
 from functools import cache
 from pathlib import Path
@@ -151,7 +152,7 @@ from wayfinder.official_match import (
     shown_maps,
 )
 from wayfinder.recorded_context import RecordedContext, default_recorded_context, waiting_choices
-from backend.machine_read import machine_read_report, opponent_name
+from backend.machine_read import machine_read_report, map_place, opponent_name
 from backend.recompute import list_map_games, recompute_correction
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
@@ -2250,8 +2251,10 @@ class LocalWorkflowService:
             vision_unknowns.extend(unchecked)
         official_record: list[dict[str, Any]] = []
         baselines: dict[int, dict[str, int]] = {}
+        named = Counter(candidate.official_map for candidate in index_result.index.selected_map_games)
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
+            said: list[str] = []
             candidate_observations, baselines[game_id], unread = self._extract_candidate_vision(
                 candidate=candidate,
                 game_state=state,
@@ -2270,17 +2273,21 @@ class LocalWorkflowService:
                 rows, record = self._check_rounds(source_sha256, candidate, rows, target_team)
                 machine_read_rounds.extend(rows)
                 official_record.extend(record)
-                vision_unknowns.extend(gaps)
+                said.extend(gaps)
             else:
                 vision_observations.extend(candidate_observations)
             # Without a scoreboard, its own reason covers the kills too. With one, only a map that was refused has such a reason.
             told = (any(NOTHING_READ in text for text in map_unknowns.get(candidate.deep_queue_key, ()))
                     if scoreboard.seen else scoreboard.unknowns)
             if state.rounds or not told:
-                vision_unknowns.extend(unread)
-            vision_unknowns.extend(
+                said.extend(unread)
+            said.extend(
                 f"{candidate.official_map}: {text}" for text in map_unknowns.get(candidate.deep_queue_key, ())
             )
+            if state.machine_read_rounds and (name := candidate.official_map) and named[name] > 1:
+                # Another map here has the same name, so each text says which of them it is about.
+                said = [f"{name} {map_place(rows)}{text.removeprefix(name)}" for text in said]
+            vision_unknowns.extend(said)
         self._remove_games(leftovers, source_sha256)
         game_state_artifact_ids = []
         for candidate in index_result.index.selected_map_games:
