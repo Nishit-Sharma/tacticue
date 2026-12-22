@@ -1188,7 +1188,9 @@ class LocalWorkflowService:
             maps = [{**part, "match": None} for part in found.get("maps") or ()]
         if maps:
             fields = ("start_ms", "end_ms", "reason", "match", "closest")
-            return {**found, "match": None, "closest": [], "maps": [
+            # Without a reviewed file, only the official match tells which map a part shows, so no other one is in a report.
+            in_report = bool(unused) or not self.recorded_context.is_official(found["source_sha256"])
+            return {**found, "match": None, "closest": [], "in_report": in_report, "maps": [
                 {name: part[name] for name in fields} for part in sorted(maps, key=lambda part: part["start_ms"])]}
         record = self.recorded_context.official_record(found["source_sha256"])
         if record is None or unused:
@@ -1203,9 +1205,8 @@ class LocalWorkflowService:
         notes = [f"{refused}."] if (refused := match.get("refused")) else []
         if match["reason"]:
             return [*notes, f"The app did not compare this recording with the official record: {match['reason'].rstrip('.')}."]
-        # Without a reviewed file, only the official match tells which map this is.
-        text = ("The map {} is not in this report: {}." if self.recorded_context.is_official(match["source_sha256"]) else
-                "The app did not compare the map {} with the official record: {}.")
+        text = ("The app did not compare the map {} with the official record: {}." if match.get("in_report", True) else
+                "The map {} is not in this report: {}.")
         return notes + [text.format(_part_text(part), part["reason"].rstrip("."))
                         for part in match.get("maps") or () if part["reason"]]
 

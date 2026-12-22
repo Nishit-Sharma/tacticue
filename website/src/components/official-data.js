@@ -173,7 +173,7 @@ export function MatchChoice({ batchId, source, onChosen }) {
   if (!found) return null;
   const several = Boolean(found.maps?.length);
   const parts = matchParts(found).map((part) => (
-    <PartMatch key={part.start_ms ?? "whole"} batchId={batchId} index={source.index} part={part} onChosen={onChosen} />
+    <PartMatch key={part.start_ms ?? "whole"} batchId={batchId} index={source.index} part={part} inReport={!several || found.in_report !== false} onChosen={onChosen} />
   ));
   return (
     <>
@@ -184,7 +184,7 @@ export function MatchChoice({ batchId, source, onChosen }) {
 }
 
 /** One official match, or why there is none, and the closest ones for a person to choose from. */
-function PartMatch({ batchId, index, part, onChosen }) {
+function PartMatch({ batchId, index, part, inReport, onChosen }) {
   const [chosen, setChosen] = React.useState("");
   const [sending, setSending] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -244,7 +244,7 @@ function PartMatch({ batchId, index, part, onChosen }) {
     return (
       <Box className="stack">
         {where}
-        <p>Not compared with the official record: {reason}.</p>
+        <p>{inReport ? "Not compared with the official record" : "Not in the report"}: {reason}.</p>
         {form}
       </Box>
     );
