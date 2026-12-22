@@ -10,9 +10,11 @@ import importlib
 import json
 import os
 import random
+import re
 import tempfile
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from unittest import mock
 
 from fastapi.testclient import TestClient
@@ -25,6 +27,7 @@ from tests.test_official_workflow import ELSEWHERE, rounds, second_recording, se
 from tests.test_machine_read_report import correct, games
 from wayfinder import recorded_context
 from wayfinder.domain import MapGame
+from wayfinder.official_match import shown_maps
 
 NAMES = ("ascent", "bind", "lotus", "split")
 # The winners of the two rounds that each map shows, 0 for the team on the left.
@@ -275,6 +278,54 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
             batch = service.batch(answer["id"])
             self.assertEqual(matched(batch)[1], (twin, 1))
             self.assertRegex(" ".join(notes(built, batch)), lost)
+
+    def test_a_waiting_choice_decides_when_the_matches_of_the_other_event_no_longer_fit(self):
+        with choice_and_another_event() as (built, twin, there, nowhere, elsewhere):
+            built.window = elsewhere
+            built.run()
+            saved = json.loads(built.saved.read_text())
+            for row in saved["maps"][0]["record"]["rounds"][:2]:
+                row["winner"] ^= 1
+            built.saved.write_text(json.dumps(saved))
+            built.window = ""
+            batch = built.run()
+            self.assertEqual((batch["meta_window_id"], matched(batch)), (nowhere, [(twin, 1), None]))
+            self.assertEqual(maps_of(batch)[0]["match"]["chosen_by"], "person")
+            self.assertIn("This map is from VCT Elsewhere", maps_of(batch)[1]["reason"])
+            self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Ascent"})
+
+    def test_a_choice_that_cannot_be_saved_leaves_the_earlier_one(self):
+        with recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
+            twin = add(built, STARTS[0], (0, 0))
+            batch = choose(built, built.run(), 0, twin, 1)
+            before = built.saved.read_bytes()
+            unreadable = add(built, (0, 0), STARTS[0])
+            built.grid.states[unreadable]["games"][0]["map"] = {"name": None}
+            (built.root / "official" / "answers").rename(built.root / "official" / "old answers")
+            with self.assertRaisesRegex(ValueError, "earlier map in this match cannot be read"):
+                built.service().pick_match(batch["id"], 0, unreadable, 2, maps_of(batch)[0]["start_ms"])
+            self.assertEqual(built.saved.read_bytes(), before)
+
+    def test_a_choice_for_two_maps_that_are_shown_as_one_names_both_earlier_choices(self):
+        with recording(*STARTS, listed=(STARTS,)) as built:
+            series, batch = built.series[0], built.run()
+            twin = add(built, *STARTS)
+            (built.root / "official" / "answers").rename(built.root / "official" / "old answers")
+            for place in range(3):
+                batch = choose(built, batch, place, series, place + 1)
+
+            def one_map(readings):
+                first, second, _third = shown_maps(readings)
+                return replace(first, end_ms=second.end_ms),
+
+            before = built.saved.read_bytes()
+            for picked, names in (((twin, 1), ("Ascent", "Bind", "Lotus")), ((series, 1), ("Bind", "Lotus"))):
+                with self.subTest(picked), mock.patch("backend.workflow.shown_maps", one_map):
+                    built.saved.write_bytes(before)
+                    answer = built.service().pick_match(batch["id"], 0, *picked, maps_of(batch)[0]["start_ms"])
+                    self.assertEqual(tuple(re.findall(r"(\w+) of Movistar KOI against Fnatic on 2031-07-25, could not be kept",
+                                                      answer["notice"])), names)
+                    built.service().run_batch(answer["id"])
 
     def test_a_choice_names_the_other_choices_that_the_recording_no_longer_shows(self):
         with recording(*STARTS, listed=(STARTS,)) as built:

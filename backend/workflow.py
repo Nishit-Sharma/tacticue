@@ -541,7 +541,7 @@ class LocalWorkflowService:
             result = self._save_matches(path, sha256, scoreboard, shown, names, window, choice, before or {}, checked, saved)
         else:
             result = self._save_only_match(path, sha256, scoreboard, shown[0], names, window, choice, before or {}, checked)
-        lost = result.get("lost") or lost
+        lost = result.get("lost", lost)
         said = [f"{refused}, so the app looked for them again"] if refused else []
         if not said and not lost:
             return result
@@ -675,6 +675,8 @@ class LocalWorkflowService:
                     snapshots += [snapshot] if snapshot else []
                     continue
                 except OfficialDataUnavailable as error:
+                    if number == place:
+                        return _nothing_found(str(error))
                     row = left_out(row, str(error))
             if isinstance(row, SavedMatch):
                 parts.append({**old, "start_ms": shown.start_ms, "end_ms": shown.end_ms})
@@ -704,8 +706,7 @@ class LocalWorkflowService:
         except _MatchInUse as error:
             return {**result, "reason": str(error), "maps": [
                 {**row, "reason": row["reason"] or str(error)} for row in result["maps"]]}
-        lost = _lost_matches(file, payload, maps, maps[place] if choice else None) if file else []
-        return {**result, "lost": lost} if lost else result
+        return {**result, "lost": _lost_matches(file, payload, maps, maps[place] if choice else None)} if file else result
 
     def _of_one_event(self, found: list[Any], saved: Sequence[Mapping[str, Any] | None], window: Any,
                       place: int | None) -> list[Any]:
@@ -3877,9 +3878,12 @@ def _lost_matches(before: Mapping[str, Any], now: Mapping[str, Any], shown: Iter
     key = lambda row: (*_official_id(row), row["record"]["chosen_by"] == "person")
     kept = {key(row) for row in rows(now) if new is None or row["start_ms"] != new.start_ms}
     taken, lost = {_official_id(row) for row in now["maps"]}, []
+    # A newer choice replaces the match of its own map. When two maps are shown as one now, both matches are lost.
+    replaced = [row for row in rows(before) if new is not None and same_part(new, row["start_ms"], row["end_ms"])]
+    picked_now = {_official_id(row) for row in now["maps"] if new is not None and row["start_ms"] == new.start_ms}
     for row in rows(before):
         chosen = row["record"]["chosen_by"] == "person"
-        if key(row) in kept or new is not None and same_part(new, row["start_ms"], row["end_ms"]):
+        if key(row) in kept or row in replaced and (len(replaced) == 1 or _official_id(row) in picked_now):
             continue
         starts = {part.start_ms for part in shown if same_part(part, row["start_ms"], row["end_ms"])}
         reason = next((part["reason"] for part in now["left_out"] if part["start_ms"] in starts), None)
