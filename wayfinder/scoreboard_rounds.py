@@ -287,14 +287,13 @@ def _choose_map(
             f"The last score was read as {last.score[0]}-{last.score[1]} and as {other[0]}-{other[1]}. The scoreboard "
             "does not settle which is right, so the winner of the last round is unknown."
         )
-        return chosen, tuple(unknowns)
-    if last is not None and not is_final_score(last.score):
+    if last is not None and not is_final_score(last.score) and not is_final_score(other):
         unknowns.append(
             f"The last score read is {last.score[0]}-{last.score[1]}, at {_clock(last.last_ms)}. That is not a final "
             "score, so the map is not finished in this recording, or its end is not shown."
         )
     before = next((row for row in reversed(chosen.standings) if row.score and row.score != last.score), None) if last else None
-    if before is not None:
+    if before is not None and other is None:
         change_seen = last.first_ms - before.last_ms <= CHANGE_SEEN_MS
         if last.seconds <= (MAX_MISREAD_S if change_seen else MAX_RECAP_S):
             unknowns.append(
