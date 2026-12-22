@@ -42,10 +42,12 @@ class Scene:
     A row that ends in "knockdown" carries the ring of a player who can still be revived.
     """
 
-    def __init__(self, *rows, bands=True, spoiled=(), glare_from=None, until_ms=NEXT_SETUP_MS):
+    def __init__(self, *rows, bands=True, spoiled=(), glare_from=None, until_ms=NEXT_SETUP_MS,
+                 from_ms=LIVE_MS):
         self.rows, self.bands, self.spoiled, self.glare_from, self.until_ms = (
             rows, bands, spoiled, glare_from, until_ms
         )
+        self.from_ms = from_ms
 
     def visible(self, timestamp_ms):
         return [row for row in self.rows if row[2] <= timestamp_ms < row[3]]
@@ -111,7 +113,7 @@ class Scene:
              "model_hashes": {}, "temporal_rule_versions": {}},
             reader, None, None, None, None, None,
         )
-        for timestamp_ms in range(LIVE_MS, self.until_ms, STEP_MS):
+        for timestamp_ms in range(self.from_ms, self.until_ms, STEP_MS):
             now[0] = timestamp_ms
             accumulator.observe(self.frame(timestamp_ms))
         self.looked = []
@@ -220,6 +222,12 @@ class KillOnsetTests(unittest.TestCase):
             ("Alpha", "Delta", 63_000), ("Alpha", "Charlie", 66_800),
         )
         self.assertEqual({row.round_number for row in self.last_kills}, {1})
+
+    def test_the_second_look_never_goes_before_the_first_sample(self):
+        # Reading starts in round 2, with rows of round 1 still on screen.
+        scene = Scene(("Alpha", "Charlie", 66_800, 71_700, 0), from_ms=NEXT_SETUP_MS, until_ms=NEXT_SETUP_MS + 6_000)
+        self.assertEqual(scene.starts(), [])
+        self.assertGreaterEqual(min(scene.looked, default=NEXT_SETUP_MS), NEXT_SETUP_MS)
 
     def test_the_same_pair_counts_twice_while_the_first_row_still_shows(self):
         for second_ms in (42_000, 44_000, 45_200):

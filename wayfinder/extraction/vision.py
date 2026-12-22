@@ -671,12 +671,15 @@ class VisionAccumulator:
         self.look_back: KillfeedLookBack | None = None
         self.objective = ObjectiveTracker()
         self.ability_samples: list[AbilityTimelineSample] = []
+        self.first_timestamp_ms: int | None = None
         self.last_timestamp_ms: int | None = None
 
     def observe(self, frame: Frame) -> None:
         if self.last_timestamp_ms is not None and frame.timestamp_ms < self.last_timestamp_ms:
             raise ContractError("vision frames must be ordered")
         self.last_timestamp_ms = frame.timestamp_ms
+        if self.first_timestamp_ms is None:
+            self.first_timestamp_ms = frame.timestamp_ms
         owner = round_at(self.game_state, frame.timestamp_ms)
         if owner is None:
             self._cover_all(frame, CoverageState.NON_LIVE, "no canonical live Round owner")
@@ -732,7 +735,11 @@ class VisionAccumulator:
                 for detection_id, seen in self.killfeed.sightings.items()
                 if self._can_count(seen.read_ms) or self._can_count(seen.read_ms - LOOK_BACK_MS)
             },
-            live=lambda timestamp_ms: round_at(self.game_state, timestamp_ms) is not None,
+            # Nothing before the first sample was read, so a kill there could not be told from a replay.
+            live=lambda timestamp_ms: (
+                timestamp_ms >= (self.first_timestamp_ms or 0)
+                and round_at(self.game_state, timestamp_ms) is not None
+            ),
             rows_seen=self.killfeed.rows_seen,
         )
         look_back.run(
