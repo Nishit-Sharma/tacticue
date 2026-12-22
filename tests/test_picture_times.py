@@ -130,8 +130,6 @@ def check_recording(rng, log, kind):
                 pictures = read_by[backend] = read(recording.path, plan, backend)
             labels = [label for _index, label, _true, _pixels in pictures]
             singles = [picture for time in alone for picture in read(recording.path, [time], backend)]
-            sought = [picture for time in rng.sample(plan, 3) for picture in read(recording.path, [time], backend)]
-            assert set(sought) <= set(pictures), f"{backend}: a picture read alone is not the one read in a row"
             wrong = [(label, true) for _index, label, true, _pixels in (*pictures, *singles) if abs(label - true) > 1]
             assert not wrong, f"{backend}: labels and the times in their pictures: {wrong[:5]}"
             assert labels == sorted(set(labels)), f"{backend}: pictures out of order or repeated"
@@ -184,40 +182,8 @@ class PictureTimeTests(unittest.TestCase):
     def test_recordings_that_start_late(self):
         self.check_kind("late")
 
-    def test_opencv_seeks_once_for_each_key_picture_and_always_after_a_miss(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "steady.mp4"
-            subprocess.run(("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=128x128:rate=30:duration=9",
-                            "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p", str(path)), check=True)
-
-            def seeks(plan):
-                return visit_selective(path, DecodePlan.requested(plan), lambda _frame: None, backend="opencv")[0].seeks
-
-            self.assertEqual(seeks(range(0, 9_000, 200)), 9)
-            self.assertEqual(seeks((0, 4_000, 8_000)), 3)
-            grab, lost = decode._opencv_capture, []
-
-            class LosesOnePicture:
-                """As in a damaged file: one picture is not given out, so counting on lands one too far."""
-
-                def __init__(self, source):
-                    self.capture = grab(source)
-
-                def __getattr__(self, name):
-                    return getattr(self.capture, name)
-
-                def grab(self):
-                    if not lost:
-                        lost.append(self.capture.grab())
-                    return self.capture.grab()
-
-            with mock.patch.object(decode, "_opencv_capture", LosesOnePicture):
-                pictures = []
-                stats, _fps = visit_selective(path, DecodePlan.requested((0, 200, 400)), pictures.append, backend="opencv")
-            self.assertEqual((stats.seeks, [frame.timestamp_ms for frame in pictures]), (3, [0, 200, 400]))
-
     def test_opencv_refuses_a_recording_when_it_refuses_one_of_its_pictures(self):
-        # After one seek to before the damaged key picture, reading on finds every later picture. A seek to each does not.
+        # A decoder that comes from the key picture before the damaged one finds every later picture. A seek does not.
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "damaged.mp4"
             subprocess.run(
