@@ -673,6 +673,8 @@ class VisionAccumulator:
         self.objective = ObjectiveTracker()
         self.ability_samples: list[AbilityTimelineSample] = []
         self.first_timestamp_ms: int | None = None
+        # The first sample of each stretch of live footage, by the start of that stretch.
+        self.first_samples: dict[int, int] = {}
         self.last_timestamp_ms: int | None = None
 
     def observe(self, frame: Frame) -> None:
@@ -685,6 +687,7 @@ class VisionAccumulator:
         if owner is None:
             self._cover_all(frame, CoverageState.NON_LIVE, "no canonical live Round owner")
             return
+        self.first_samples.setdefault(self._live_from(frame.timestamp_ms), frame.timestamp_ms)
         match = identify_layout(frame, registry=self.registry, coverage=CoverageState.VISIBLE)
         if match.layout is None:
             self._cover_all(frame, match.coverage, match.reason)
@@ -759,6 +762,21 @@ class VisionAccumulator:
         self.facts = list(look_back.apply(self.facts))
         self.look_back = look_back
 
+    def _live_from(self, timestamp_ms: int) -> int:
+        return next(
+            row.start_ms for row in self.game_state.broadcast_intervals if row.start_ms <= timestamp_ms < row.end_ms
+        )
+
+    def _already_shown(self) -> frozenset[str]:
+        """Return the kills whose row was there in the first frames of their live footage."""
+
+        return frozenset(
+            detection_id
+            for detection_id, seen in self.killfeed.sightings.items()
+            if (self.look_back is None or seen.row.image is None)
+            and seen.read_ms == self.first_samples[self._live_from(seen.read_ms)]
+        ) | (self.look_back.already_shown() if self.look_back else frozenset())
+
     def _can_count(self, timestamp_ms: int) -> bool:
         owner = round_at(self.game_state, timestamp_ms)
         return owner is not None and in_kill_window(owner, timestamp_ms)
@@ -779,12 +797,19 @@ class VisionAccumulator:
                 and not seen.beside
             )
             | (self.look_back.unproven() if self.look_back else frozenset()),
+            already_shown=self._already_shown(),
         )
         self.facts = list(kept)
         return tuple(
             f"{self.context.official_map} round {row.round_number}: a killfeed row that shows "
             f"{row.fact.value.killer} killing {row.fact.value.victim} at {moment_text(row.fact.timestamp_ms)} "
             f"was left out because {row.reason}"
+            + (
+                f", so the kill happened at some moment between {moment_text(row.since_ms)} "
+                f"and {moment_text(row.fact.timestamp_ms)}"
+                if row.since_ms is not None
+                else ""
+            )
             for row in left_out
         ) + (
             (

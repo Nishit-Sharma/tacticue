@@ -124,6 +124,9 @@ seconds; a slower one counts as a failed frame.
 - **Rounds the app read itself:** the same rules apply. When the broadcast does not
   show the start of such a round, kills count from the first moment the scoreboard
   proves live play. When it does not show the end, no row is left out for being late.
+  A row that was already on screen when the scoreboard came into view is left out, and
+  the report names it with the span its kill must be from. After a restart, only play
+  after the last start counts.
 - **Replays:** broadcasts replay kills after a round, and the same rows show again.
   A row that repeats a kill already counted in that round is left out if it appears
   three seconds or more after the outcome. Before that it counts, because a revived

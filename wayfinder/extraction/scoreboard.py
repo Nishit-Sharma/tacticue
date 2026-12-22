@@ -10,12 +10,12 @@ from typing import Any, Callable, Iterable
 from ..scoreboard_rounds import SAMPLE_MS, edge_timestamps
 from .contract import ContractError, Frame
 from .decode import DecodePlan, visit_selective
-from .hud import HUDSignal, TimerMode
+from .hud import HUDSignal
 from .killfeed import OCRBox, _apple_vision_ocr, _UnreadableOCR, prove_text_recognition
 from .layouts import LayoutProfile, crop_region
 
 
-SCOREBOARD_READER_VERSION = "scoreboard@1.0"
+SCOREBOARD_READER_VERSION = "scoreboard@1.1"
 TEXT_FAILED = "scoreboard_text_recognition_failed"
 _SCORES = ("scoreboard_left_score", "scoreboard_right_score")
 _TEAMS = ("scoreboard_left_team", "scoreboard_right_team")
@@ -84,7 +84,6 @@ class ScoreboardReader:
             left_score=int(score[1]) if score else None,
             right_score=int(score[2]) if score else None,
             timer_seconds=int(clock[1]) * 60 + int(clock[2]) if clock else None,
-            timer_mode=TimerMode.LIVE if clock and int(clock[1]) * 60 + int(clock[2]) > 60 else None,
             left_team_name=" ".join(left) or None,
             right_team_name=" ".join(right) or None,
             left_team_color=_color(cells[_SCORES[0]]),

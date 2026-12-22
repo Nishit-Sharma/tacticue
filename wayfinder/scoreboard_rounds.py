@@ -6,16 +6,17 @@ is stated only when the picture shows it. Everything else becomes a gap with a r
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import Counter
 from dataclasses import dataclass
 from typing import Callable, Hashable, Iterable, Mapping, Sequence, TypeVar
 
 from .extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from .extraction.hud import HUDSignal
-from .rounds import CriticalAmbiguity, RoundSide, RoundSignal, RoundSignalKind
+from .rounds import ROUND_RESTARTED, CriticalAmbiguity, RoundSide, RoundSignal, RoundSignalKind
 
 
-SCOREBOARD_ROUNDS_VERSION = "scoreboard-rounds@1.0"
+SCOREBOARD_ROUNDS_VERSION = "scoreboard-rounds@1.1"
 SCOREBOARD_SOURCE = "scoreboard"
 
 # Rules of the game.
@@ -23,13 +24,15 @@ LIVE_CLOCK_S = 100
 SETUP_CLOCK_MAX_S = 45
 WINNING_SCORE = 13
 WINNING_LEAD = 2
+# Kills still count until the next buy phase.
+AFTER_END_MS = 7_000
 
 # How the recording is sampled and what counts as seen.
 SAMPLE_MS = 1_000
 EDGE_STEP_MS = 200
 # An edge is known when readings on both sides of it are at most this far apart.
 EDGE_MAX_GAP_MS = 1_000
-# One unread sample inside a view is a failed reading, two in a row are a cut away.
+# One failed reading does not end a view, two in a row do. A frame read without a scoreboard always does.
 # The half sample covers frames that fall just beside the requested moment.
 VIEW_BRIDGE_MS = 5 * SAMPLE_MS // 2
 MIN_READS = 2
@@ -39,7 +42,12 @@ CLOCK_TOLERANCE_S = 1.5
 CLOCK_SUPPORT_MS = 10_000
 # This long without a clock, a live scoreboard shows the planted Spike or the end of the Round.
 NO_CLOCK_LIVE_MS = 3_000
+# Broadcasts turn to replays about five seconds after a Round, and the last reading is up to a second
+# before that. A scoreboard that leaves sooner can hide kills.
+REPLAYS_AFTER_MS = 4_000
 _CONFIDENCE = 0.85
+# Kills are sampled up to a second apart, so one just before a cut can be missed too.
+_KILLS_MISSING = "Kills there or in the second before may be missing."
 
 _Value = TypeVar("_Value", bound=Hashable)
 Score = tuple[int, int]
@@ -104,7 +112,8 @@ def read_timeline(
 
     readings = [row for row in readings if start_ms <= row.timestamp_ms < end_ms]
     rounds = _by_number(readings)
-    boards = {number: _Board(number, rows) for number, rows in rounds.items()}
+    absent = [row.timestamp_ms for row in readings if row.overlay_present is False]
+    boards = {number: _Board(number, rows, absent) for number, rows in rounds.items()}
     signals: list[RoundSignal] = []
     gaps: list[CriticalAmbiguity] = []
     views: list[tuple[int, int, int]] = []
@@ -146,9 +155,6 @@ def read_timeline(
             ))
 
         add(RoundSignalKind.IN_VIEW, board.rows[0].timestamp_ms, score=before)
-        setup = next((row for row in board.rows if _in_setup(row)), None)
-        if setup is not None and (live_play_ms is None or setup.timestamp_ms < live_play_ms):
-            add(RoundSignalKind.SETUP, setup.timestamp_ms, score=before)
         if start is not None:
             add(RoundSignalKind.LIVE_START, live_play_ms, score=before)
         elif live_play_ms is not None:
@@ -168,18 +174,19 @@ def read_timeline(
             ))
 
         first_ms, last_ms = board.rows[0].timestamp_ms, board.rows[-1].timestamp_ms
+        if board.restarted and live_play_ms is not None:
+            gaps.append(_gap(ROUND_RESTARTED, number, first_ms, live_play_ms, (
+                "This round was restarted. Only play after its last start counts, "
+                f"so kills before {_moment(live_play_ms)} were not counted.")))
         if start is None:
-            if board.restarted:
-                reason = "The round clock starts more than once in this round, so its live start is unknown."
-            else:
-                since = max((row.timestamp_ms for row in board.rows if _in_setup(row)
-                             and (live_play_ms is None or row.timestamp_ms < live_play_ms)), default=None)
-                if since is None:
-                    since = rounds[numbers[index - 1]][-1].timestamp_ms if index else start_ms
-                until = live_play_ms if live_play_ms is not None else next_seen or end_ms
-                reason = f"{_hidden(readings, since, until)}, so the moment this round went live is unknown."
-            if live_play_ms is not None:
-                reason += f" Kills before {_clock(live_play_ms)} were not counted."
+            since = max((row.timestamp_ms for row in board.rows if _in_setup(row)
+                         and (live_play_ms is None or row.timestamp_ms < live_play_ms)), default=None)
+            if since is None:
+                since = rounds[numbers[index - 1]][-1].timestamp_ms if index else start_ms
+            until = live_play_ms if live_play_ms is not None else next_seen or end_ms
+            reason = f"{_hidden(readings, since, until)}, so the moment this round went live is unknown."
+            if live_play_ms is not None and not board.restarted:
+                reason += f" Kills before {_moment(live_play_ms)} were not counted."
             gaps.append(_gap("live_start_not_shown", number, first_ms, live_play_ms or last_ms, reason))
             if live_play_ms is None:
                 gaps.append(_gap("live_play_not_shown", number, first_ms, last_ms,
@@ -187,8 +194,20 @@ def read_timeline(
         if end is None:
             since = board.last_score_ms(before) or last_ms
             until = board.first_score_ms(after) or next_seen or end_ms
-            gaps.append(_gap("round_end_not_shown", number, since, until,
-                             f"{_hidden(readings, since, until)}, so the moment this round ended is unknown."))
+            reason = f"{_hidden(readings, since, until)}, so the moment this round ended is unknown."
+            if _left_screen(absent, last_ms, until):
+                reason += f" {_KILLS_MISSING}"
+            gaps.append(_gap("round_end_not_shown", number, since, until, reason))
+        else:
+            ended_ms = end.after.timestamp_ms
+            left_ms = next(until for since, until in board.views if since <= ended_ms < until) - 1
+            back_ms = min((row.timestamp_ms for row in (*board.rows, *(following.rows if following else ()))
+                           if row.timestamp_ms > left_ms), default=end_ms)
+            if left_ms < ended_ms + REPLAYS_AFTER_MS and _left_screen(absent, left_ms, back_ms):
+                until = min(back_ms, ended_ms + AFTER_END_MS)
+                gaps.append(_gap("after_end_not_shown", number, left_ms, until, (
+                    f"The scoreboard is not on screen right after this round, from {_clock(left_ms)} to {_clock(until)}. "
+                    f"{_KILLS_MISSING}")))
         if winner is None:
             gaps.append(_gap("winner_not_shown", number, last_ms, next_seen or end_ms, (
                 "The scores shown during and after this round disagree, so its winner is unknown." if conflict
@@ -207,7 +226,7 @@ def read_timeline(
         if cuts:
             spans = ", ".join(f"{_clock(a)} to {_clock(b)}" for a, b in cuts)
             gaps.append(_gap("view_interrupted", number, cuts[0][0], cuts[-1][1],
-                             f"The scoreboard is not on screen during the round at {spans}. Kills there may be missing."))
+                             f"The scoreboard is not on screen during the round at {spans}. {_KILLS_MISSING}"))
     return ScoreboardTimeline(_intervals(views, start_ms, end_ms), tuple(signals), tuple(gaps))
 
 
@@ -218,20 +237,24 @@ def is_final_score(score: Score | None) -> bool:
 class _Board:
     """The readings of one Round number, in order."""
 
-    def __init__(self, number: int, rows: Sequence[HUDSignal]):
+    def __init__(self, number: int, rows: Sequence[HUDSignal], absent: Sequence[int]):
         self.number = number
         self.rows = tuple(rows)
         self.score_before = _agreed((row.score for row in rows if row.score and sum(row.score) == number - 1), 0)
         self.score_after = _agreed((row.score for row in rows if row.score and sum(row.score) == number), 0)
-        self.views = self._views()
-        self._starts = self._live_starts()
+        self.views = self._views(absent)
+        self._played = self._before_the_new_score()
+        # The first moment that can belong to the last start, when the round was restarted.
+        self._restart_ms = self._last_restart_ms()
 
     @property
     def restarted(self) -> bool:
-        return len(self._starts) > 1
+        return self._restart_ms is not None
 
     def live_start(self) -> _Edge | None:
-        return self._starts[0] if len(self._starts) == 1 else None
+        """The barrier drop. Play before a restart does not count, so the last start is the one."""
+
+        return next((edge for edge in self._live_starts() if edge.after.timestamp_ms >= (self._restart_ms or 0)), None)
 
     def round_end(self, before: Score | None, after: Score | None) -> _Edge | None:
         """The score change, when the old and the new score are both read close to it."""
@@ -248,13 +271,24 @@ class _Board:
     def live_play_ms(self, end: _Edge | None) -> int | None:
         """The first reading that proves the barriers are down, when the start itself is hidden."""
 
-        found = [row.timestamp_ms for row in self.rows if self._runs_live(row)][:1]
+        rows = [row for row in self.rows if row.timestamp_ms >= (self._restart_ms or 0)]
+        found = [row.timestamp_ms for row in rows if self._runs_live(row)][:1]
         bare: list[HUDSignal] = []
-        for row in self.rows:
+        no_clock_ms = None
+        played_until_ms = self._played[-1].timestamp_ms if self._played else 0
+        for row in rows:
             bare = [*bare, row] if row.timer_seconds is None else []
-            if len(bare) >= MIN_READS and row.timestamp_ms - bare[0].timestamp_ms >= NO_CLOCK_LIVE_MS:
-                found.append(bare[0].timestamp_ms)
-                break
+            if row.timestamp_ms <= played_until_ms and self._ticks(row):
+                # A clock never comes back once the Spike is planted, so the board was only paused.
+                no_clock_ms = None
+            elif (
+                no_clock_ms is None
+                and len(bare) >= MIN_READS
+                and row.timestamp_ms - bare[0].timestamp_ms >= NO_CLOCK_LIVE_MS
+            ):
+                no_clock_ms = bare[0].timestamp_ms
+        if no_clock_ms is not None:
+            found.append(no_clock_ms)
         if end is not None:
             found.append(end.before.timestamp_ms)
         return min(found, default=None)
@@ -289,19 +323,42 @@ class _Board:
             return None
         return RoundSide(by_color[colors[teams.index(target)]])
 
-    def _views(self) -> tuple[tuple[int, int], ...]:
+    def _views(self, absent: Sequence[int]) -> tuple[tuple[int, int], ...]:
         views: list[tuple[int, int]] = []
         for row in self.rows:
-            if views and row.timestamp_ms - views[-1][1] <= VIEW_BRIDGE_MS:
+            if views and not _left_screen(absent, views[-1][1] - 1, row.timestamp_ms):
                 views[-1] = views[-1][0], row.timestamp_ms + 1
             else:
                 views.append((row.timestamp_ms, row.timestamp_ms + 1))
         return tuple(views)
 
+    def _before_the_new_score(self) -> tuple[HUDSignal, ...]:
+        """The readings up to the end of the round. A replay after it can show an old scoreboard."""
+
+        scored = [row for row in self.rows if row.score]
+        ended_ms = next((
+            row.timestamp_ms for row, following in zip(scored, scored[1:])
+            if row.score == following.score == self.score_after
+        ), None)
+        return tuple(row for row in self.rows if ended_ms is None or row.timestamp_ms < ended_ms)
+
+    def _last_restart_ms(self) -> int | None:
+        """Find a live clock that must have started after an earlier live reading."""
+
+        restart_ms = previous_ms = None
+        for row in self._played:
+            if not self._runs_live(row):
+                continue
+            began_ms = row.timestamp_ms - (LIVE_CLOCK_S - row.timer_seconds) * 1_000 - round(CLOCK_TOLERANCE_S * 1_000)
+            if previous_ms is not None and began_ms > previous_ms:
+                restart_ms = began_ms
+            previous_ms = row.timestamp_ms
+        return restart_ms
+
     def _live_starts(self) -> list[_Edge]:
         starts = []
         setup: HUDSignal | None = None
-        for row in self.rows:
+        for row in self._played:
             if _in_setup(row):
                 setup = row
             elif setup is not None and self._runs_live(row):
@@ -313,11 +370,14 @@ class _Board:
         return starts
 
     def _runs_live(self, row: HUDSignal) -> bool:
-        """Whether a clock above any setup clock counts down with another reading of it."""
+        """Whether a clock above any setup clock counts down."""
 
-        if row.timer_seconds is None or not 60 < row.timer_seconds <= LIVE_CLOCK_S:
-            return False
-        return any(
+        return row.timer_seconds is not None and 60 < row.timer_seconds <= LIVE_CLOCK_S and self._ticks(row)
+
+    def _ticks(self, row: HUDSignal) -> bool:
+        """Whether another reading shows the same clock counting down."""
+
+        return row.timer_seconds is not None and any(
             other is not row
             and other.timer_seconds is not None
             and other.timer_seconds != row.timer_seconds
@@ -383,6 +443,13 @@ def _intervals(
     return tuple(rows)
 
 
+def _left_screen(absent: Sequence[int], since_ms: int, until_ms: int) -> bool:
+    """Whether the scoreboard went away between two readings that show it."""
+
+    following = bisect_right(absent, since_ms)
+    return until_ms - since_ms > VIEW_BRIDGE_MS or following < len(absent) and absent[following] < until_ms
+
+
 def _in_setup(row: HUDSignal) -> bool:
     return row.timer_seconds is not None and row.timer_seconds <= SETUP_CLOCK_MAX_S
 
@@ -424,3 +491,7 @@ def _gap(code: str, number: int, start_ms: int, end_ms: int, message: str) -> Cr
 def _clock(timestamp_ms: int) -> str:
     seconds = timestamp_ms // 1_000
     return f"{seconds // 3_600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+
+def _moment(timestamp_ms: int) -> str:
+    return f"{_clock(timestamp_ms)}.{timestamp_ms % 1_000:03d}"

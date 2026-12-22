@@ -49,7 +49,7 @@ READERS = {
     "other winner": ({"board": other_winner}, [(1, 6, 14, "koi"), (2, 22, 30, "koi")]),
     "hidden start": ({"hidden": ((4, 7.5),)}, [(1, None, 14, "fnatic"), (2, 22, 30, "koi")]),
     # The map starts later, so it also gets another key.
-    "late": ({"hidden": ((0, 17),)}, [(2, 22, 30, "koi")]),
+    "late": ({"hidden": ((0, 19),)}, [(2, 22, 30, "koi")]),
 }
 KILLS = {"plain": {1: 1, 2: 1}, "other winner": {1: 1, 2: 1}, "hidden start": {1: 1, 2: 1}, "late": {2: 1}}
 SAVED = (Segment, domain.Series, MapGame, Round, StateInterval, RawSample, Detection, Observation)
