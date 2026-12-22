@@ -15,12 +15,12 @@ from .extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from .extraction.hud import HUDSignal
 from .rounds import ROUND_RESTARTED, CriticalAmbiguity, RoundSide, RoundSignal, RoundSignalKind
 from .scoreboard_maps import (
-    CHANGE_SEEN_MS, CLOCK_TOLERANCE_S, LIVE_CLOCK_S, SETUP_CLOCK_MAX_S, VIEW_BRIDGE_MS, ShownMap, ShownMaps,
+    CHANGE_SEEN_MS, CLOCK_TOLERANCE_S, LIVE_CLOCK_S, MAX_MISREAD_S, SETUP_CLOCK_MAX_S, VIEW_BRIDGE_MS, ShownMap, ShownMaps,
     are_different_teams, find_maps, is_final_score, only_this_map,
 )
 
 
-SCOREBOARD_ROUNDS_VERSION = "scoreboard-rounds@1.3"
+SCOREBOARD_ROUNDS_VERSION = "scoreboard-rounds@1.4"
 SCOREBOARD_SOURCE = "scoreboard"
 
 # After a Round, the clock counts down from less than this to the next one.
@@ -36,8 +36,6 @@ EDGE_MAX_GAP_MS = 1_000
 MIN_READS = 2
 MIN_AGREEMENT = 0.8
 CLOCK_SUPPORT_MS = 10_000
-# A wrong score has been read the same way for this long at most.
-MAX_MISREAD_S = 5
 # A recap keeps one scoreboard on screen for less than this.
 MAX_RECAP_S = 60
 # This long without a clock, a live scoreboard shows the planted Spike or the end of the Round.
@@ -117,6 +115,7 @@ def read_timeline(
         return ScoreboardTimeline(_intervals((), start_ms, end_ms), (), (), unknowns)
     if chosen is not None:
         readings = only_this_map(readings, shown, chosen)
+    doubtful = chosen.doubtful if chosen else {}
     rounds = _by_number(readings)
     absent = [row.timestamp_ms for row in readings if row.overlay_present is False]
     boards = {number: _Board(number, rows, absent) for number, rows in rounds.items()}
@@ -148,11 +147,17 @@ def read_timeline(
         after_next = following.score_before if following else None
         conflict = after is not None and after_next is not None and after != after_next
         after = None if conflict else after or after_next
+        if number - 1 in doubtful:
+            before = None
         winner_index = _winner_index(before, after)
         winner = teams[winner_index] if teams and winner_index is not None else None
 
         start = board.live_start()
-        end = board.round_end(before, after)
+        # Two scores were read there, so the first of them may not be the end.
+        end = None if doubtful.get(number) else board.round_end(before, after)
+        new_score_ms = board.first_score_ms(after)
+        if number in doubtful:
+            after = winner_index = winner = None
         live_play_ms = start.after.timestamp_ms if start else board.live_play_ms(end)
 
         def add(kind: RoundSignalKind, timestamp_ms: int, **facts: object) -> None:
@@ -180,6 +185,7 @@ def read_timeline(
             ))
 
         first_ms, last_ms = board.rows[0].timestamp_ms, board.rows[-1].timestamp_ms
+        previous_ms = rounds[numbers[index - 1]][-1].timestamp_ms if index else start_ms
         if board.restarted and live_play_ms is not None:
             gaps.append(_gap(ROUND_RESTARTED, number, first_ms, live_play_ms, (
                 "This round was restarted. Only play after its last start counts, "
@@ -188,7 +194,7 @@ def read_timeline(
             since = max((row.timestamp_ms for row in board.rows if _in_setup(row)
                          and (live_play_ms is None or row.timestamp_ms < live_play_ms)), default=None)
             if since is None:
-                since = rounds[numbers[index - 1]][-1].timestamp_ms if index else start_ms
+                since = previous_ms
             until = live_play_ms if live_play_ms is not None else next_seen or end_ms
             reason = f"{_hidden(readings, since, until)}, so the moment this round went live is unknown."
             if live_play_ms is not None and not board.restarted:
@@ -198,13 +204,15 @@ def read_timeline(
                 gaps.append(_gap("live_play_not_shown", number, first_ms, last_ms,
                                  "The scoreboard never shows this round being played, so its kills were not read."))
         if end is None:
-            since = board.last_score_ms(before) or last_ms
-            until = board.first_score_ms(after) or next_seen or end_ms
+            unscored_ms = last_ms if new_score_ms is None else first_ms if first_ms < new_score_ms else previous_ms
+            since = board.last_score_ms(before) or unscored_ms
+            until = new_score_ms or next_seen or end_ms
+            since, until = sorted((since, until))
             reason = f"{_hidden(readings, since, until)}, so the moment this round ended is unknown."
             if _left_screen(absent, last_ms, until):
                 reason += f" {_KILLS_MISSING}"
             gaps.append(_gap("round_end_not_shown", number, since, until, reason))
-        ended_ms = end.after.timestamp_ms if end else board.first_score_ms(after)
+        ended_ms = end.after.timestamp_ms if end else new_score_ms
         if ended_ms is not None:
             # Until the end is known, every cut between two views is one during play, reported below.
             exits = [until - 1 for _since, until in (board.views if end else board.views[-1:])]
@@ -219,7 +227,8 @@ def read_timeline(
                     f"The scoreboard is not on screen right after this round, from {_spans(away)}. {_KILLS_MISSING}")))
         if winner is None:
             gaps.append(_gap("winner_not_shown", number, last_ms, next_seen or end_ms, (
-                "The scores shown during and after this round disagree, so its winner is unknown." if conflict
+                f"The new score after this round {_doubt(doubtful[number])}, so its winner is unknown." if number in doubtful
+                else "The scores shown during and after this round disagree, so its winner is unknown." if conflict
                 else "The team names on the scoreboard could not be matched to the two teams, so the winner is unknown."
                 if teams is None and winner_index is not None
                 else "The score before and after this round is not shown clearly, so its winner is unknown.")))
@@ -236,6 +245,12 @@ def read_timeline(
             gaps.append(_gap("view_interrupted", number, cuts[0][0], cuts[-1][1],
                              f"The scoreboard is not on screen during the round at {_spans(cuts)}. {_KILLS_MISSING}"))
     return ScoreboardTimeline(_intervals(views, start_ms, end_ms), tuple(signals), tuple(gaps), unknowns)
+
+
+def _doubt(other: Score | None) -> str:
+    if other is None:
+        return "was read for only a few seconds, and no later score confirms it"
+    return f"was also read as {other[0]}-{other[1]}, and no later score settles which is right"
 
 
 def _choose_map(
@@ -266,6 +281,13 @@ def _choose_map(
     if openings:
         unknowns.append(f"Another map starts in this recording, from {_spans(openings)}. It was not read.")
     last = chosen.last_scored
+    other = chosen.doubtful.get(sum(last.score)) if last else None
+    if other is not None:
+        unknowns.append(
+            f"The last score was read as {last.score[0]}-{last.score[1]} and as {other[0]}-{other[1]}. The scoreboard "
+            "does not settle which is right, so the winner of the last round is unknown."
+        )
+        return chosen, tuple(unknowns)
     if last is not None and not is_final_score(last.score):
         unknowns.append(
             f"The last score read is {last.score[0]}-{last.score[1]}, at {_clock(last.last_ms)}. That is not a final "
@@ -318,7 +340,7 @@ class _Board:
         return edge if _span(edge) <= EDGE_MAX_GAP_MS and not self._clock_denies(edge) else None
 
     def _clock_denies(self, end: _Edge) -> bool:
-        """Whether the live clock ran on under the new score, or had stopped under the old one: one was misread."""
+        """Whether the live clock ran on under the new score, so that this score was misread."""
 
         clocks = [row for row in self.rows if row.timer_seconds is not None]
         live = max((row for row in clocks if row.timestamp_ms <= end.before.timestamp_ms
@@ -329,15 +351,10 @@ class _Board:
         def expected(row: HUDSignal) -> float:
             return live.timer_seconds - (row.timestamp_ms - live.timestamp_ms) / 1_000
 
-        ran_on = any(
+        return any(
             row.timer_seconds > END_COUNTDOWN_S and abs(row.timer_seconds - expected(row)) <= CLOCK_TOLERANCE_S
             for row in clocks if row.timestamp_ms - end.after.timestamp_ms > EDGE_MAX_GAP_MS
         )
-        had_stopped = sum(
-            row.timer_seconds <= END_COUNTDOWN_S < expected(row) - CLOCK_TOLERANCE_S
-            for row in clocks if live.timestamp_ms < row.timestamp_ms < end.after.timestamp_ms - EDGE_MAX_GAP_MS
-        ) > 1
-        return ran_on or had_stopped
 
     def live_play_ms(self, end: _Edge | None) -> int | None:
         """The first reading that proves the barriers are down, when the start itself is hidden."""
