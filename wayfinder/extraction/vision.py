@@ -838,6 +838,20 @@ def moment_text(timestamp_ms: int) -> str:
     return f"{clock_text(timestamp_ms)}.{timestamp_ms % 1_000:03d}"
 
 
+def event_text(observation: ExtractedObservation) -> str:
+    """Name one event by its kind, its time and who took part, so no two events read the same."""
+
+    value = observation.value
+    if isinstance(value, CombatEvent):
+        who = f"{value.killer} killed {value.victim}"
+    elif isinstance(value, TradeEvent):
+        who = f"{value.trader} killed {value.traded_player}, who had killed {value.traded_victim}"
+    else:
+        parts = (getattr(part, "value", part) for part in vars(value).values())
+        who = ", ".join(str(part) for part in parts if part is not None)
+    return f"{observation.kind.value.replace('_', ' ')} at {moment_text(observation.start_ms)} ({who})"
+
+
 def validate_provenance(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping) or set(value) != PROVENANCE_KEYS:
         raise ContractError("vision provenance fields are incomplete")

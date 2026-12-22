@@ -60,7 +60,7 @@ from wayfinder.extraction.observations import ExtractedObservation, ObservationK
 from wayfinder.extraction.vision import (
     VisionExtractionResult,
     analysis_value,
-    clock_text,
+    event_text,
     detected_fact_dict,
     evidence_payload,
     extract_candidate as extract_vision_candidate,
@@ -1563,7 +1563,7 @@ class LocalWorkflowService:
             except ClipRefused as error:
                 refused[observation.id] = (
                     f"{observation.official_map} round {observation.round_number}: a detected "
-                    f"{observation.kind.value.replace('_', ' ')} at {clock_text(observation.start_ms)} was left out "
+                    f"{event_text(observation)} was left out "
                     f"because its evidence clip could not be made ({error})"
                 )
                 continue

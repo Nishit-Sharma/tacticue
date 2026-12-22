@@ -76,6 +76,22 @@ class RefusedClipTests(unittest.TestCase):
                 for evidence_id in row["evidence_ids"]:
                     self.assertTrue(service.evidence_artifact(evidence_id)[0].is_file())
 
+    def test_two_events_in_one_second_are_named_separately(self):
+        target, opponent = players()
+        hole = "select='not(between(t,5.8,7.5))'"
+        with mock.patch(f"{__name__}.HOLE", hole), analyzed(
+            rows=((8, 12), (8.5, 12)), patches=(cut_from_a_source_with_a_hole,)
+        ) as (_service, batch, dossier):
+            source = batch["sources"][0]
+            self.assertEqual(kills(source), [])
+            for unknowns in (source["result"]["analysis"]["unknowns"], dossier["unknowns"]):
+                notices = [row for row in unknowns if "left out" in row]
+                self.assertEqual(len(notices), 2, unknowns)
+                for notice, moment, killer, victim in zip(
+                    notices, ("0:00:08.000", "0:00:08.500"), target, opponent
+                ):
+                    self.assertIn(f"kill at {moment} ({killer} killed {victim})", notice)
+
     def test_a_reviewed_event_without_a_clip_stops_the_source(self):
         with analyzed(rows=ROWS[:1], reviewed_ms=20_500, patches=(cut_from_a_source_with_a_hole,)) as (
             _service, batch, _dossier,
