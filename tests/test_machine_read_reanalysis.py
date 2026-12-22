@@ -230,10 +230,27 @@ class ReanalysisTests(ReanalysisCase):
         self.assert_finished(self.recording.analyze(), "plain")
 
     def test_the_earlier_report_is_served_until_the_new_analysis_is_finished(self):
-        self.recording.analyze()
-        before = self.recording.built.dossier()
-        self.assertTrue(self.recording.crash("late", 90))
-        self.assertEqual(self.recording.built.dossier(), before)
+        def published():
+            with self.recording.built.store.session() as session:
+                return session.scalar(select(domain.SourcePublication.result_artifact_id))
+
+        seen = set()
+        for sessions in range(1, 200, 6):
+            with self.subTest(stopped_after=sessions):
+                self.recording.start()
+                self.recording.analyze()
+                before, first = self.recording.built.dossier(), published()
+                stopped = self.recording.crash("late", sessions)
+                shown, finished = self.recording.built.dossier(), published() != first
+                self.assertEqual([row["round_number"] for row in before["machine_read_rounds"]["rounds"]], [1, 2])
+                if finished:
+                    self.assertEqual([row["round_number"] for row in shown["machine_read_rounds"]["rounds"]], [2])
+                    shown = {**shown, "machine_read_rounds": before["machine_read_rounds"]}
+                self.assertEqual(shown, before)
+                seen.add(finished)
+            if not stopped:
+                break
+        self.assertEqual((seen, stopped), ({False, True}, False))
 
     def test_a_corrected_map_is_left_alone_with_a_plain_reason(self):
         for name, first in (("rounds", self.recording.analyze), ("no rounds", self.recording.analyze_as_the_old_code)):

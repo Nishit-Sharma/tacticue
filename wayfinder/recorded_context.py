@@ -159,6 +159,16 @@ class RecordedContext:
             self.context.facts, meta_window_id=meta_window_id
         )
 
+    def team_name(self, team_key: str) -> str:
+        """The team's recorded name, or the key when the providers give none or disagree."""
+
+        names = {
+            str(fact.value)
+            for fact in self.context.facts
+            if fact.entity_type == "team" and fact.entity_key == team_key and fact.field == "name"
+        }
+        return names.pop() if len(names) == 1 else team_key
+
     def _validate_maps(self) -> None:
         unknown = _referenced_maps(self.context) - self.maps.map_ids
         if unknown:

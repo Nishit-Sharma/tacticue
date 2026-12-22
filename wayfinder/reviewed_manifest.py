@@ -126,6 +126,9 @@ def load_companion_file(path: str | Path, source_sha256: str) -> dict[str, Any]:
     return payload
 
 
+NO_COMPANION = "No reviewed override is available; named agents, utility, and official Rounds remain gated"
+
+
 def unavailable_manifest(*, source_sha256: str, reason: str) -> dict[str, Any]:
     return {
         "contract_version": MANIFEST_VERSION,

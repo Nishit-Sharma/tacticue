@@ -89,6 +89,7 @@ from wayfinder.jobs import JobRunner
 from wayfinder.indexer import IndexSample, MetadataCatalog, build_broadcast_index
 from wayfinder.pipeline import BroadcastIndexPipeline
 from wayfinder.reviewed_manifest import (
+    NO_COMPANION,
     collapse_repeated_observations,
     index_samples,
     load_companion,
@@ -116,6 +117,7 @@ from wayfinder.review import (
     tactical_baseline_runs,
 )
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
+from backend.machine_read import machine_read_report
 from backend.recompute import list_map_games, recompute_correction
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, SAMPLE_MS, read_timeline
@@ -134,6 +136,8 @@ _EVIDENCE_MEDIA_TYPES = {
 }
 # Each encoder already uses several cores, so a few at a time keep the machine busy.
 _CLIP_WORKERS = 4
+# Checking a clip reads the whole file, which is mostly waiting for the disk.
+_HASH_WORKERS = 8
 _KEPT = "{}: the result of the earlier run was kept, because"
 
 
@@ -174,6 +178,7 @@ class LocalWorkflowService:
         self.runner = JobRunner(store)
         self.ingestor = Ingestor(store=store, artifacts=artifacts)
         self._evidence_clip_cache: dict[str, EvidenceClip] = {}
+        self._evidence_files: dict[str, VerifiedFile] = {}
         self.recorded_context = recorded_context or default_recorded_context(
             Path(__file__).resolve().parents[1]
         )
@@ -663,22 +668,32 @@ class LocalWorkflowService:
                         .where(GroundTruthCorrection.map_game_id.in_(scope_ids))
                         .order_by(GroundTruthCorrection.id.desc()).limit(1)
                     ) if scope_ids else None
+                machine_read, moved = self._machine_read_part(target_team, meta_window_id, payload)
                 _, final_version, final_unpublished = self._publication_state(target_team, meta_window_id)
                 unpublished = list(dict.fromkeys([*unpublished, *final_unpublished]))
                 pending_publication = bool(unpublished) or publication_version != final_version
                 if final_correction and (type(revision) is not int or revision < final_correction or unsafe):
                     stale_map_game_ids.update(scope_ids)
                     continue
+                payload["machine_read_rounds"] = machine_read
                 payload["unknowns"] = list(dict.fromkeys([
-                    *payload["unknowns"],
-                    *self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id),
+                    *(text for text in (
+                        *payload["unknowns"],
+                        *self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id),
+                    ) if text not in moved),
                     *(["Source analysis is incomplete; not all Map Games are published"] if pending_publication else []),
                     *unpublished,
                 ]))
                 if blocked:
                     unknowns = list(payload["unknowns"])
-                    unknowns.append("Critical review or recomputation is still required for one or more Map Games"
-                        if unsafe else "One or more Map Games are incomplete; reviewed Round evidence is partial")
+                    machine_read_ids = {game_id for game_id in blocked if self._has_machine_read_rounds([game_id])}
+                    if unsafe:
+                        unknowns.append("Critical review or recomputation is still required for one or more Map Games")
+                    elif not machine_read_ids.issuperset(blocked):
+                        unknowns.append("One or more Map Games are incomplete; reviewed Round evidence is partial")
+                    if machine_read_ids:
+                        unknowns.append(
+                            "The app read the rounds of one or more Map Games itself, and nobody has reviewed them")
                     return {
                         **payload,
                         "unknowns": list(dict.fromkeys(unknowns)),
@@ -687,7 +702,7 @@ class LocalWorkflowService:
                     }
                 return {
                     **payload,
-                    "partial": _dossier_has_unknowns(payload),
+                    "partial": _dossier_has_unknowns(payload) or any(machine_read.values()),
                 }
         return {
             "target_team": target_team,
@@ -704,6 +719,7 @@ class LocalWorkflowService:
             "map_playbooks": [],
             "pattern_library": {"claims": [], "unknowns": ["No reviewed patterns available"]},
             "round_explorer": {"rounds": [], "unknowns": ["No reviewed rounds available"]},
+            "machine_read_rounds": {"rounds": [], "unknowns": []},
             "veto_forecast": None,
             "veto_trends": [],
             "unknowns": ["Analysis is incomplete or awaiting critical review"] +
@@ -836,13 +852,34 @@ class LocalWorkflowService:
             valid = (
                 path.is_file()
                 and path.stat().st_size == artifact.size_bytes
-                and file_sha256(path) == artifact.sha256
+                and self._evidence_files.setdefault(sha256, VerifiedFile(path)).sha256() == sha256
             )
         except OSError as error:
             raise ValueError("Evidence artifact not found") from error
         if not valid:
             raise ValueError("Evidence artifact not found")
         return path, artifact.media_type
+
+    def _intact_evidence(self, sha256s: set[str]) -> set[str]:
+        def intact(sha256: str) -> bool:
+            try:
+                self.evidence_artifact(sha256)
+            except ValueError:
+                return False
+            return True
+
+        with ThreadPoolExecutor(_HASH_WORKERS) as pool:
+            return {sha256 for sha256, valid in zip(sha256s, pool.map(intact, sha256s)) if valid}
+
+    def _machine_read_part(
+        self, target_team: str, meta_window_id: str, payload: Mapping[str, Any]
+    ) -> tuple[dict[str, list[Any]], set[str]]:
+        reviewed = {int(row["map_game_id"]) for row in payload["round_explorer"]["rounds"]}
+        with self.store.session() as session:
+            return machine_read_report(
+                session, self.recorded_context, target_team=target_team, meta_window_id=meta_window_id,
+                reviewed_game_ids=reviewed, intact=self._intact_evidence, recording_name=_recording_name,
+            )
 
     def apply_correction(self, **payload: Any) -> dict[str, Any]:
         review = ReviewService(self.store, self.artifacts)
@@ -1213,10 +1250,7 @@ class LocalWorkflowService:
         if manifest is None:
             manifest = unavailable_manifest(
                 source_sha256=source_sha256,
-                reason=(
-                    "No reviewed override is available; named agents, utility, and official "
-                    "Rounds remain gated"
-                ),
+                reason=NO_COMPANION,
             )
         catalog = self._metadata_catalog(manifest, target_team, source_sha256)
         duration_ms = probe_duration_ms(source_path)
