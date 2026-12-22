@@ -12,6 +12,7 @@ from sqlalchemy import select
 
 from tests.killfeed_video import players
 from tests.scoreboard_video import KILL_ROWS, app, layout_file, recognize, write_video
+from tests.test_scoreboard_workflow import UNKNOWN_LAYOUT
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.domain import MapGame, Round
 from wayfinder.review import ReviewService
@@ -184,7 +185,7 @@ class MissingFactsTests(unittest.TestCase):
             layout_file(built.layouts, "0" * 64)
             built.analysis()
             report = built.dossier()
-            reason = "The app does not know the screen layout of this recording, so no rounds or kills were read."
+            reason = UNKNOWN_LAYOUT
             self.assertEqual(report["machine_read_rounds"], {"rounds": [], "unknowns": [reason]})
             self.assertNotIn(reason, report["unknowns"])
 

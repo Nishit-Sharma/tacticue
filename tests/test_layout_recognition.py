@@ -99,7 +99,7 @@ class RefusedRecordingTests(unittest.TestCase):
         for shift in ((0, 7), (0, -7), (14, 0)):
             with self.subTest(shift=shift), unlisted_app(rows=ROWS, regions=TYPES[LEAGUE], shift=shift) as built:
                 self.assert_refused(built, UNKNOWN_LAYOUT)
-                self.assertIn(UNKNOWN_LAYOUT, " ".join(built.dossier()["unknowns"]))
+                self.assertIn(UNKNOWN_LAYOUT, built.dossier()["machine_read_rounds"]["unknowns"])
                 self.assertEqual([row["layouts"] for row in recorded(built)], [[]])
 
     def test_a_recording_that_shows_too_little_play_is_refused(self):

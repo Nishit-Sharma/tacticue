@@ -21,6 +21,7 @@ from tests.scoreboard_video import App, board_at
 from wayfinder.extraction import killfeed
 from wayfinder.extraction.killfeed import OCRBox, _UnreadableOCR
 from wayfinder.extraction.layout_recognition import SCOREBOARD_TYPES
+from wayfinder.extraction.layouts import NormalizedROI
 from wayfinder.extraction.scoreboard import _SHEET
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
 
@@ -54,13 +55,14 @@ def draw(second: float, *, regions, rows=(), size=(1280, 720), shift=(0, 0), boa
             (wide, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
             cv2.putText(frame, text, (x + (width - wide) // 2, y + (height + tall) // 2 - 1),
                         cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 2, cv2.LINE_AA)
-    # The time is always there, so the stub also knows a picture without a scoreboard.
+    # The time is always there, so the stub also knows a picture without a scoreboard. It fills less than half
+    # of the cell, because the reader takes the most common brightness of a cell for its background.
     x, y, width, height = _box(regions["scoreboard_round"], size)
     x, y = x + shift[0], y + shift[1]
     for bit in range(_BITS + 1):
         if bit == 0 or round(second * 10) >> (bit - 1) & 1:
             left, right = (round(x + width * share / (_BITS + 1)) for share in (bit, bit + 1))
-            frame[max(0, y) : y + height, left:right] = 255
+            frame[max(0, y) : y + height * 2 // 5, left:right] = 255
     x, y, width, height = _box(regions["killfeed"], size)
     for slot, (start, end) in enumerate(rows):
         if start <= second < end:
@@ -85,7 +87,10 @@ def write_video(path: Path, **drawing) -> None:
 class Reader:
     """Text recognition that knows the generated broadcast, and keeps count of what it was asked."""
 
-    def __init__(self, rows=(), *, board=board_at, failed=()):
+    def __init__(self, rows=(), *, regions, size=(1280, 720), board=board_at, failed=()):
+        _x, _y, width, height = NormalizedROI(*regions["scoreboard_round"]).to_pixels(*size)
+        # The sheet shows the round cell 60 lines high, from its column 20 on.
+        self.block = width * 60 / height / (_BITS + 1)
         self.pairs = tuple(zip(*players()))[: len(rows)]
         self.board, self.failed = board, failed
         self.feeds: list[tuple[int, int]] = []
@@ -107,12 +112,10 @@ class Reader:
         return tuple(boxes)
 
     def _scoreboard(self, sheet):
-        line = sheet[130:170, 20:320, 0].mean(axis=0) > 128
-        # The round cell fills the start of its line. Its first block is always white.
-        end = 20 + round(60 * 0.05208 * 1280 / (0.02037 * 720)) if line[:15].all() else 0
-        if not end:
+        line = sheet[128:140, 20:320, 0].mean(axis=0) > 128
+        blocks = [bool(line[round(self.block * (bit + 0.5))]) for bit in range(_BITS + 1)]
+        if not blocks[0]:
             return ()
-        blocks = [bool(line[round((end - 20) * (bit + 0.5) / (_BITS + 1))]) for bit in range(_BITS + 1)]
         second = sum(1 << index for index, white in enumerate(blocks[1:]) if white) / 10
         if any(start <= second < stop for start, stop in self.failed):
             raise _UnreadableOCR("request failed")
@@ -142,7 +145,9 @@ def unlisted_app(*, rows=(), board=board_at, failed=(), **drawing):
         built = App(Path(directory))
         write_video(built.source, rows=rows, board=board, **drawing)
         built.digest = hashlib.sha256(built.source.read_bytes()).hexdigest()
-        built.reader = Reader(rows, board=board, failed=failed)
+        built.reader = Reader(
+            rows, regions=drawing["regions"], size=drawing.get("size", (1280, 720)), board=board, failed=failed
+        )
         with (
             mock.patch.object(killfeed, "_apple_vision_ocr", lambda *args: built.reader(*args)),
             mock.patch("wayfinder.extraction.scoreboard._apple_vision_ocr", lambda *args: built.reader(*args)),
