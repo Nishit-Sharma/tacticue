@@ -101,18 +101,25 @@ class AutomaticCandidateStream:
         if self._consumed:
             raise RuntimeError("automatic candidate stream can only be consumed once")
         self._consumed = True
+        last_ms = -1
         for offset in range(0, len(self.timestamps), self.chunk_size):
             started = time.perf_counter()
             plan = DecodePlan.requested(
                 timestamps_ms=self.timestamps[offset : offset + self.chunk_size]
             )
             samples: list[IndexSample] = []
+
+            def visit(frame):
+                nonlocal last_ms
+                # In a gap, the end of one chunk and the start of the next can both get the same picture.
+                if frame.timestamp_ms > last_ms:
+                    last_ms = frame.timestamp_ms
+                    samples.append(self.detector.detect(frame, source_sha256=self.source_sha256))
+
             stats, _fps = visit_selective(
                 self.source,
                 plan,
-                lambda frame: samples.append(
-                    self.detector.detect(frame, source_sha256=self.source_sha256)
-                ),
+                visit,
                 source_id=self.source_sha256,
             )
             self.summary["chunks"] = int(self.summary["chunks"]) + 1
