@@ -35,7 +35,9 @@ jobs:
           HOMEBREW_NO_AUTO_UPDATE: "1"
           HOMEBREW_NO_INSTALL_CLEANUP: "1"
       - run: pip install -r backend/requirements.txt
-      - run: python tools/verify.py --only python_tests --jobs 3 --part ${{ matrix.part }}
+      - run: >-
+          python tools/verify.py --only python_tests ground_truth vod_corpus
+          --jobs 3 --fail-on-new-skips --part ${{ matrix.part }}
 
   website:
     runs-on: ubuntu-24.04
@@ -51,9 +53,7 @@ jobs:
           cache-dependency-path: website/package-lock.json
       - run: npm ci
         working-directory: website
-      - run: >-
-          python3 tools/verify.py --only ground_truth vod_corpus
-          website_tests website_eslint website_build npm_audit_high
+      - run: python3 tools/verify.py --only website_tests website_eslint website_build npm_audit_high
 
   # The one name to require before a merge. A skipped or cancelled job counts as a failure.
   checks:

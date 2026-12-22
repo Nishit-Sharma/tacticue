@@ -35,6 +35,12 @@ SPLIT_FILES = {
     "test_refused_clip", "test_reviewed_plant_import", "test_saved_vision_rows", "test_scoreboard_workflow",
     "test_source_hash_reuse", "test_storage_recovery", "test_vision_workflow",
 }
+# Tests that need packages or video which neither the pinned requirements nor the repository provide.
+KNOWN_SKIPS = {
+    "tests.test_coreml_parity.CoreMLParityTests.test_tiny_reviewed_mlprogram_matches_cpu_reference",
+    "tests.test_nvidia_parity.NVIDIAParityTests.test_reviewed_torchscript_exports_and_validates_on_cpu_when_available",
+    "tests.test_objective_vision.ObjectiveVisionTests.test_real_vod_low_clock_is_not_a_plant_and_spike_icon_is",
+}
 LIST_TESTS = """
 import sys, unittest
 def names(suite):
@@ -120,6 +126,7 @@ def main() -> int:
     parser.add_argument("--output", type=Path, help="also write the report to this file")
     parser.add_argument("--only", nargs="+", choices=(PYTHON_TESTS, *COMMANDS), help="run only these checks")
     parser.add_argument("--jobs", type=int, default=4, help="backend test processes at a time (default: 4)")
+    parser.add_argument("--fail-on-new-skips", action="store_true", help="fail when a test outside KNOWN_SKIPS is skipped")
     parser.add_argument("--part", type=part_of, default=(1, 1), help="run one part of the backend tests, such as 2/4")
     args = parser.parse_args()
     results = []
@@ -128,7 +135,10 @@ def main() -> int:
         started = time.perf_counter()
         if name == PYTHON_TESTS:
             tests = run_python_tests(args.jobs, *args.part)
-            passed, details = tests["ran"] > 0 and not tests["failed"], {"tests": tests}
+            new_skips = sorted(tests["skipped"].keys() - KNOWN_SKIPS) if args.fail_on_new_skips else []
+            for test in new_skips:
+                print(f"FAILED {test} was skipped: {tests['skipped'][test]}", flush=True)
+            passed, details = tests["ran"] > 0 and not tests["failed"] and not new_skips, {"tests": tests}
         else:
             command, cwd = COMMANDS[name]
             exit_code = subprocess.run(command, cwd=cwd, check=False).returncode
