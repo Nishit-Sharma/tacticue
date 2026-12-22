@@ -114,6 +114,7 @@ from wayfinder.review import (
     _clip_certifies,
     _effective_interval_rows,
     _extracted_by,
+    _published_analysis,
     _round_clip_bounds,
     published_extraction,
     published_maps,
@@ -128,7 +129,7 @@ from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.machine_read import machine_read_report, opponent_name
 from backend.recompute import list_map_games, recompute_correction
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
-from wayfinder.scoreboard_rounds import EDGE_STEP_MS, SAMPLE_MS, read_timeline
+from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
 from wayfinder.stage_input import StageInput
 from wayfinder.store import WayfinderStore
 
@@ -1077,6 +1078,7 @@ class LocalWorkflowService:
                         .order_by(GroundTruthCorrection.id.desc()).limit(1)
                     ) if scope_ids else None
                 machine_read, moved = self._machine_read_part(target_team, meta_window_id, payload)
+                source_unknowns, unfinished = self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id)
                 _, final_version, final_unpublished = self._publication_state(target_team, meta_window_id)
                 unpublished = list(dict.fromkeys([*unpublished, *final_unpublished]))
                 pending_publication = bool(unpublished) or publication_version != final_version
@@ -1092,8 +1094,8 @@ class LocalWorkflowService:
                 payload["unknowns"] = list(dict.fromkeys([
                     *(text for text in (
                         *payload["unknowns"],
-                        *self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id),
-                    ) if text not in moved),
+                        *source_unknowns,
+                    ) if text not in moved and text not in unfinished),
                     *(["Source analysis is incomplete; not all Map Games are published"] if pending_publication else []),
                     *unpublished,
                     *(doubt if not payload["round_explorer"]["rounds"] else []),
@@ -1143,20 +1145,35 @@ class LocalWorkflowService:
             "partial": True,
         }
 
-    def _reconciled_source_unknowns(self, map_game_ids: set[int], target_team: str, meta_window_id: str) -> list[str]:
+    def _reconciled_source_unknowns(
+        self, map_game_ids: set[int], target_team: str, meta_window_id: str
+    ) -> tuple[list[str], set[str]]:
+        """The notices of the saved analyses, and those that only an analysis has which is not published yet."""
+
         with self.store.session() as session:
             games = list(session.scalars(select(MapGame).join(Series).join(Segment).where(MapGame.id.in_(map_game_ids))))
             owners = {(game.series.segment.source_id, game.metadata_json.get("signal_manifest_artifact_id")) for game in games}
             runs = list(session.scalars(select(StageRun).where(
                 StageRun.stage_key.like("source:%"), StageRun.status == "completed",
                 StageRun.output_artifact_id.is_not(None)).order_by(StageRun.id)))
+            published = {row.source_id: (row.result_artifact_id, analysis) for row in session.scalars(select(SourcePublication).where(
+                SourcePublication.target_team == target_team.casefold(), SourcePublication.meta_window_id == meta_window_id))
+                if (analysis := _published_analysis(session, row))}
+        served = {artifact_id for artifact_id, _analysis in published.values()}
+        latest = {run.output_artifact_id: run.id for run in runs}
         unknowns = []
-        unreviewed: dict[tuple[Any, Any], list[str]] = {}
+        unfinished: set[str] = set()
+        newest: dict[tuple[Any, Any], list[str]] = {}
         for run in runs:
             inputs = run.input_json or {}
-            if str(inputs.get("target_team", "")).casefold() != target_team.casefold() or inputs.get("meta_window_id") != meta_window_id:
+            team, window, source = str(inputs.get("target_team", "")), inputs.get("meta_window_id"), None
+            # A run that started without an event has none in its input, but its result has the one that the app found.
+            if not window and self.recorded_context.report_team(team).casefold() == target_team.casefold():
+                source = self._artifact_json(run.output_artifact_id, verify=True)
+                team, window = target_team, source.get("meta_window_id") if isinstance(source, Mapping) else None
+            if run.output_artifact_id not in served and (team.casefold() != target_team.casefold() or window != meta_window_id):
                 continue
-            source = self._artifact_json(run.output_artifact_id, verify=True)
+            source = source or self._artifact_json(run.output_artifact_id, verify=True)
             if not isinstance(source, Mapping):
                 unknowns.append("A saved source result is unavailable or altered; companion notes may be incomplete")
                 continue
@@ -1164,19 +1181,26 @@ class LocalWorkflowService:
             if (not isinstance(analysis, Mapping) or
                     (source.get("source_id"), analysis.get("manifest_artifact_id")) not in owners):
                 continue
+            # The earlier report is served until a new analysis is published, so nothing of the new one belongs in it.
+            if run.id > latest.get(published.get(source["source_id"], (None,))[0], run.id):
+                unfinished.update(row for row in analysis.get("unknowns") or () if isinstance(row, str))
+                continue
             revision_id = analysis.get("companion_revision_artifact_id")
-            if revision_id is not None and (type(revision_id) is not int or
-                    not isinstance(self._artifact_json(revision_id, verify=True), Mapping)):
+            revision = self._artifact_json(revision_id, verify=True) if type(revision_id) is int else None
+            if revision_id is not None and not isinstance(revision, Mapping):
                 unknowns.append("A saved companion revision is unavailable or altered; its notes are unverified")
             values = analysis.get("unknowns")
             if isinstance(values, list):
                 values = [row for row in values if isinstance(row, str)]
                 if analysis.get("review_status") == "reviewed":
-                    unknowns.extend(values)
-                else:
-                    # A new analysis replaces the earlier one, so only its own gaps are still true.
-                    unreviewed[source.get("source_id"), analysis["manifest_artifact_id"]] = values
-        return [*unknowns, *(row for values in unreviewed.values() for row in values)]
+                    # Every note of a person stays. Without the file that holds them, nothing tells them from the app's gaps.
+                    unknowns.extend(revision.get("unknowns") or () if isinstance(revision, Mapping) else values)
+                # A new analysis replaces the earlier one, so only its own gaps are still true.
+                newest[source.get("source_id"), analysis["manifest_artifact_id"]] = values
+        unknowns.extend(row for values in newest.values() for row in values)
+        # What a published analysis says stays, also when a newer one says it too.
+        kept = {str(row) for _artifact_id, analysis in published.values() for row in analysis.get("unknowns") or ()}
+        return unknowns, unfinished.difference(unknowns, kept)
 
     def _dossier_evidence_resolves(self, payload: Mapping[str, Any]) -> bool:
         records = [
@@ -1966,14 +1990,18 @@ class LocalWorkflowService:
                 layout_path=scoreboard.layout_path,
             )
             if state.machine_read_rounds:
-                rows, gaps = self._machine_read_result(candidate, state, machine_contexts, candidate_observations, target_team)
+                rows, gaps = self._machine_read_result(candidate, state, machine_contexts, candidate_observations)
                 rows, record = self._check_rounds(source_sha256, candidate, rows, target_team)
                 machine_read_rounds.extend(rows)
                 official_record.extend(record)
                 vision_unknowns.extend(gaps)
             else:
                 vision_observations.extend(candidate_observations)
-            vision_unknowns.extend(unread)
+            # Without a scoreboard, its own reason covers the kills too. With one, only a map that was refused has such a reason.
+            told = (any(NOTHING_READ in text for text in map_unknowns.get(candidate.deep_queue_key, ()))
+                    if scoreboard.seen else scoreboard.unknowns)
+            if state.rounds or not told:
+                vision_unknowns.extend(unread)
             vision_unknowns.extend(
                 f"{candidate.official_map}: {text}" for text in map_unknowns.get(candidate.deep_queue_key, ())
             )
@@ -2235,7 +2263,6 @@ class LocalWorkflowService:
         state: MapGameState,
         contexts: Mapping[tuple[str, int, int], RoundContext],
         observations: tuple[AnalysisObservation, ...],
-        target_team: str,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """List one map's unreviewed Rounds with their kills, and say what is unknown about them."""
 
@@ -2249,12 +2276,6 @@ class LocalWorkflowService:
                 "observations": [row.to_dict() for row in observations if row.context == context],
             })
             unknowns.extend(f"{official_map} round {round_.number}: {gap.message}" for gap in round_.ambiguities)
-        players, _bindings = roster(
-            self.recorded_context.map_game_context(candidate.series_key, candidate.ordinal),
-            self.recorded_context.metadata.resolve_team(target_team),
-        )
-        if len(players) != 10:
-            unknowns.append(f"{official_map}: the ten players of this map are not known, so its kills were not read.")
         return rows, unknowns
 
     def _check_rounds(self, source_sha256: str, candidate: Any, rows: list[dict[str, Any]],
