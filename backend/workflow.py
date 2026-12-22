@@ -505,7 +505,10 @@ class LocalWorkflowService:
         # A map that is the only one has no part of its own yet. It is the part that shows its scoreboard.
         shown = [row if row.end_ms else replace(row, start_ms=min(row.seen_ms, default=0), end_ms=max(row.seen_ms, default=0) + 1)
                  for row in shown_maps(scoreboard.readings)]
-        context, refused = self.recorded_context, None
+        with self._context_lock:
+            # Another running app can have saved what a person chose.
+            self.recorded_context = context = self.recorded_context.reloaded()
+        refused = None
         # The app can know the chosen event only from the matches that are refused now.
         window = context.resolve_window(window_id) if window_id else None
         if len(shown) > 1 and sha256 in context.refused_matches:

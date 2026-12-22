@@ -175,6 +175,19 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
                 built.service().pick_match(batch["id"], 0, series, 1)
             self.assertEqual(matched(choose(built, batch, 1, twin, 1)), [(series, 2), (twin, 1)])
 
+    def test_a_choice_made_in_another_running_app_is_not_written_over(self):
+        with recording(*STARTS, listed=((STARTS[0], (0, 0), STARTS[2]),)) as built:
+            twin = add(built, STARTS[0], (0, 0))
+            batch, first_app = built.run(), built.service()
+            choose(built, batch, 0, twin, 1)
+            missing = add(built, STARTS[1])
+            (built.root / "official" / "answers").rename(built.root / "official" / "old answers")
+            again = first_app.submit_batch(sources=[str(built.source)], target_team="Fnatic", meta_window_id="")
+            first_app.run_batch(again["id"])
+            for service in (first_app, built.service()):
+                self.assertEqual(matched(service.batch(again["id"])), [(twin, 1), (missing, 1), (built.series[0], 3)])
+            self.assertEqual(json.loads(built.saved.read_text())["maps"][0]["record"]["chosen_by"], "person")
+
     def test_a_map_of_another_event_on_the_same_dates_is_left_out(self):
         with recording(*STARTS, listed=((STARTS[0], (0, 0), STARTS[2]),)) as built:
             add(built, STARTS[1], event="Invented Cup 2031 (Playoffs: Final)")
