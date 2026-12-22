@@ -167,7 +167,11 @@ def only_this_map(readings: Sequence[HUDSignal], shown: ShownMaps, chosen: Shown
             spans.pop(0)
         while spans and scores[spans[-1][0]] == after.score:
             spans.pop()
-        misread += spans
+        # Single readings of a misread score beside its view are misread too.
+        wrong = {scores[start] for start, _end in spans}
+        misread += spans + [
+            (moment, moment) for moment, score in scores.items() if before.last_ms < moment < after.first_ms and score in wrong
+        ]
     since = max((end for _start, end in outside if end < chosen.start_ms), default=-1)
     ends = [start for start, _end in outside if start > chosen.end_ms]
     final = chosen.last_scored if chosen.last_scored and is_final_score(chosen.last_scored.score) else None
@@ -346,10 +350,10 @@ def _without_doubtful(standings: Sequence[_Standing]) -> list[_Standing]:
         ), len(kept))
         between = kept[place + 1 :]
         ahead = next((other for other in between if _is_next(kept[place], other)), None)
-        # When the next score was there even earlier, the old one is from a recap, shown twice.
-        if (
-            ahead is None or sum(other.seconds for other in between) >= MAP_SECONDS // 2
-            or any(view.score == ahead.score for view in kept[:place])
+        seconds = sum(other.seconds for other in between)
+        # When the next score was there right before too, and now for longer than a misread, the old one is a recap shown twice.
+        if ahead is None or seconds >= MAP_SECONDS // 2 or (
+            place and seconds > MAX_MISREAD_S and kept[place - 1].score == ahead.score
         ):
             kept.append(row)
             continue
@@ -399,7 +403,9 @@ def _doubtful_rounds(
     """Find the Rounds that the other team may have won, because no later score settles a misread one."""
 
     scored = [row for row in standings if row.score]
-    neighbors = [pair for pair in zip(scored, scored[1:]) if _never_left(readings, *pair)]
+    neighbors = [
+        pair for pair in zip(scored, scored[1:]) if _break_ms(*pair) <= OLD_LABEL_MS or _never_left(readings, *pair)
+    ]
     shown = [list(rows) for _score, rows in groupby((row for row in chain if row.score), key=lambda row: row.score)]
     found: dict[int, Score | None] = {}
     for index, (before, rows) in enumerate(zip(shown, shown[1:]), 2):
