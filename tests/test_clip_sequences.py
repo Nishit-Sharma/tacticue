@@ -35,18 +35,25 @@ def numbers(path):
 
 
 class Recording:
-    def __init__(self, rng, log, root):
-        self.path = root / f'recording.{rng.choice(["mp4", "mp4", "mkv"])}'
+    def __init__(self, rng, log, root, held_end=False):
+        """held_end: the last pictures are each held for a while, and the sound runs on after them."""
+        self.path = root / f'recording{"-held" if held_end else ""}.{rng.choice(["mp4", "mp4", "mkv"])}'
         fps, seconds = rng.choice(RATES), rng.uniform(1.5, 5)
         count = int(fps * seconds)
         missing = []
-        kind = rng.choice(['steady', 'stutter', 'stutter', 'hole'])
+        kind = 'held end' if held_end else rng.choice(['steady', 'stutter', 'stutter', 'hole'])
         if kind == 'stutter':
             missing = [(at, at + rng.randint(0, max(0, int(fps * 0.2) - 2))) for at in rng.sample(range(1, count), 6)]
         elif kind == 'hole':
             at = rng.randint(1, count - 1)
             missing = [(at, at + int(fps * rng.uniform(0.25, 1.2)))]
-        audio = rng.choice([None, 0, rng.uniform(0, 0.1), rng.uniform(0.1, 2)])
+        elif kind == 'held end':
+            at = count - 1
+            for _ in range(3):
+                held = rng.randint(1, max(1, int(fps * 0.2) - 1))
+                missing.append((at - held, at - 1))
+                at -= held + 1
+        audio = rng.uniform(0.3, 2) if held_end else rng.choice([None, 0, rng.uniform(0, 0.1), rng.uniform(0.1, 2)])
         late = rng.choice([0, 0, rng.randint(1, 240)]) if audio is not None else 0
         offset = rng.choice([0, 0, 0, 5])
         log(f'{self.path.suffix} {fps:.3f} fps, {count} pictures without {missing}, audio {audio if audio is None else round(audio, 3)} s '
@@ -81,6 +88,11 @@ class Recording:
         end = rng.choice([edge(), edge(), start + rng.randint(1, 60)])
         return (start, end) if start < end else (end, start + 1)
 
+    def request_of_the_last_pictures(self, rng):
+        first = self.pictures[-rng.randint(1, 3)]
+        start = round(first[1]) - rng.randint(0, 3)
+        return start, min(self.duration, max(start + 1, round(self.pictures[-1][2]) + rng.randint(-5, 200)))
+
     def check(self, start, end, store):
         shown, other = ([row for row in self.pictures if start <= round(row[1] + tie) < end] for tie in (-0.01, 0.01))
         if shown != other:
@@ -111,6 +123,11 @@ def run(rng, log, requests=8):
         for _ in range(requests):
             start, end = recording.request(rng)
             log(f'request {start}..{end} of {recording.duration}')
+            log(f'  {recording.check(start, end, store)}')
+        recording = Recording(rng, log, Path(directory), held_end=True)
+        for _ in range(3):
+            start, end = recording.request_of_the_last_pictures(rng)
+            log(f'last pictures {start}..{end} of {recording.duration}')
             log(f'  {recording.check(start, end, store)}')
 
 

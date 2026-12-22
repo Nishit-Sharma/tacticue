@@ -132,7 +132,7 @@ def regenerate_clip(
     )
     audio_filter = f"atrim=start={start}:end={end},asetpts=PTS-{start}/TB"
     with tempfile.TemporaryDirectory() as directory:
-        output = Path(directory) / "evidence.mp4"
+        output, following = Path(directory) / "evidence.mp4", Path(directory) / "following.txt"
         command: Sequence[str] = (
             ffmpeg,
             "-hide_banner",
@@ -148,6 +148,18 @@ def regenerate_clip(
             f"{(spec.end_ms - spec.start_ms) / 1_000 + 1:.3f}",
             "-i",
             str(source),
+            # The same pass lists the first source picture after the request, if there is one.
+            "-map",
+            "0:v:0",
+            "-vf",
+            f"select='gte({frame_ms},{spec.end_ms})'",
+            "-fps_mode",
+            "passthrough",
+            "-frames:v",
+            "1",
+            "-f",
+            "framecrc",
+            str(following),
             "-map",
             "0:v:0",
             "-map",
@@ -176,7 +188,8 @@ def regenerate_clip(
         runner(command, check=True)
         if not output.is_file():
             raise RuntimeError("ffmpeg completed without producing a clip")
-        start_ms, end_ms = _picture_span_ms(output, spec, source, ffmpeg)
+        replaced = following.is_file() and any(not row.startswith("#") for row in following.read_text().splitlines())
+        start_ms, end_ms = _picture_span_ms(output, spec, source, ffmpeg, replaced)
         return EvidenceClip(**asdict(store.put_file(output, "video/mp4")), start_ms=start_ms, end_ms=end_ms)
 
 
@@ -195,9 +208,10 @@ def _shown_until_ms(source: Path, picture_ms: float, ffmpeg: str) -> float:
     return (rows[1][0] if len(rows) > 1 else sum(rows[0])) / 90
 
 
-def _picture_span_ms(path: Path, spec: ClipSpec, source: Path, ffmpeg: str) -> tuple[int, int]:
+def _picture_span_ms(path: Path, spec: ClipSpec, source: Path, ffmpeg: str, replaced: bool) -> tuple[int, int]:
     """Source time the encoded pictures are on screen: the first frame until the last one stops being shown.
 
+    replaced means the source shows a later picture, so the last one stays on screen for the whole request.
     Refuses a clip whose pictures leave part of the request blank, such as audio outlasting video.
     """
     probe = subprocess.run(
@@ -213,10 +227,9 @@ def _picture_span_ms(path: Path, spec: ClipSpec, source: Path, ffmpeg: str) -> t
     if probe.returncode or not times:
         raise ContractError("encoded evidence clip has no decodable video frames")
     end = spec.end_ms
-    # A picture is on screen at least as long as the shortest one before it. Beyond that only the source can tell:
-    # containers may leave out how long a picture is held, and an encoder may repeat an earlier duration.
-    if end - times[-1] > min((right - left for left, right in zip(times, times[1:])), default=0) + 1:
-        end = min(end, round(min(_shown_until_ms(source, times[-1], ffmpeg), times[-1] + _MAX_FRAME_GAP_MS)))
+    # The clip cannot say how long its last picture is held: an encoder may repeat an earlier duration.
+    shown_until = end if replaced else _shown_until_ms(source, times[-1], ffmpeg)
+    end = min(end, round(min(shown_until, times[-1] + _MAX_FRAME_GAP_MS)))
     if (
         max(right - left for left, right in zip([spec.start_ms, *times], times)) > _MAX_FRAME_GAP_MS
         or spec.end_ms - end > _EDGE_SLACK_MS
