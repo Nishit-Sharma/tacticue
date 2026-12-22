@@ -28,6 +28,7 @@ from .domain import (
     StateInterval,
 )
 from .pipeline import downstream_stages_for_correction, recompute_keys
+from .stage_input import StageInput
 from .store import WayfinderStore
 from .corrections import (
     correction_policy,
@@ -611,12 +612,12 @@ def _vision_items(
     detections: list[Detection],
     artifact_sha256: set[str],
 ) -> list[ReviewItem]:
-    active_provenance = dict(latest_run.input_json) if latest_run else None
-    if active_provenance is not None:
-        detections = [
-            row for row in detections
-            if row.raw_sample.payload_json.get("provenance") == active_provenance
-        ]
+    coverage: Any = ()
+    if latest_run is not None:
+        coverage = latest_run.input_json.get("coverage", ())
+        if detections:
+            stage_input = StageInput(latest_run.input_json)
+            detections = [row for row in detections if stage_input.saved(row.raw_sample.payload_json.get("provenance"))]
     items = [
         ReviewItem(
             _item_key(
@@ -656,9 +657,7 @@ def _vision_items(
             ),
             effect="Coverage remains explicit and does not create a gameplay fact.",
         )
-        for index, row in enumerate(
-            active_provenance.get("coverage", ()) if active_provenance else ()
-        )
+        for index, row in enumerate(coverage)
         if isinstance(row, Mapping)
     ]
     for detection in detections:

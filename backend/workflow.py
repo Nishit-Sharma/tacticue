@@ -117,6 +117,7 @@ from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.recompute import recompute_correction
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, SAMPLE_MS, read_timeline
+from wayfinder.stage_input import StageInput
 from wayfinder.store import WayfinderStore
 
 
@@ -882,17 +883,17 @@ class LocalWorkflowService:
 
         fact_payload = [detected_fact_dict(row) for row in result.facts]
         observation_payload = [row.to_dict() for row in result.observations]
-        detection_input = {
+        stage_input = StageInput({
             **provenance,
             "map_game_id": map_game_id,
             "coverage": list(result.coverage),
             "result_hash": stable_digest(
                 {"facts": fact_payload, "coverage": list(result.coverage)}
             ),
-        }
+        })
 
         def persist_detections() -> ArtifactReference:
-            self._persist_vision_detections(map_game_id, result, detection_input)
+            self._persist_vision_detections(map_game_id, result, stage_input)
             return self.artifacts.put_bytes(
                 json.dumps(
                     {"facts": fact_payload, "coverage": list(result.coverage)},
@@ -903,7 +904,7 @@ class LocalWorkflowService:
             )
 
         job_key = f"map-game:{map_game_id}"
-        detection_key = f"vision-detections:{source_sha256}:{map_game_id}:{stable_digest(detection_input)}"
+        detection_key = f"vision-detections:{source_sha256}:{map_game_id}:{stage_input.sha256}"
         corrections = self.store.corrections_for_map_game(map_game_id)
         published = self._published_baselines(map_game_id)
         if corrections:
@@ -918,7 +919,7 @@ class LocalWorkflowService:
             stage_key="vision_detections",
             idempotency_key=detection_key,
             map_game_id=map_game_id,
-            input_json=detection_input,
+            input_json=stage_input.value,
             operation=persist_detections,
         )
         observation_input = {
@@ -930,7 +931,7 @@ class LocalWorkflowService:
 
         def persist_observations() -> ArtifactReference:
             self._persist_vision_observations(
-                map_game_id, result.observations, detection_input
+                map_game_id, result.observations, stage_input
             )
             return self.artifacts.put_bytes(
                 json.dumps(
@@ -986,7 +987,7 @@ class LocalWorkflowService:
         self,
         map_game_id: int,
         result: VisionExtractionResult,
-        provenance: Mapping[str, Any],
+        stage_input: StageInput,
     ) -> None:
         coverage_by_sample = {
             (row.get("timestamp_ms"), row.get("lane")): dict(row)
@@ -1001,32 +1002,33 @@ class LocalWorkflowService:
                     .order_by(StateInterval.start_ms)
                 )
             )
-            provenance_key = stable_digest(provenance)
-            existing = {
-                (
-                    row.output_json.get("fact_id"),
-                    stable_digest(row.raw_sample.payload_json.get("provenance", {})),
-                ): row
-                for row in session.scalars(
-                    select(Detection)
+            # Read a few rows at a time: older databases hold megabytes in each.
+            existing_facts = {
+                output.get("fact_id")
+                for output, payload in session.execute(
+                    select(Detection.output_json, RawSample.payload_json)
                     .join(RawSample, Detection.raw_sample_id == RawSample.id)
                     .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
                     .join(Round, StateInterval.round_id == Round.id)
                     .where(Round.map_game_id == map_game_id)
+                    .execution_options(yield_per=100)
                 )
+                if stage_input.saved(payload.get("provenance"))
             }
-            samples: dict[tuple[int, str], RawSample] = {}
-            existing_sample_keys = {
-                row.payload_json.get("sample_key")
-                for row in session.scalars(
-                    select(RawSample)
+            existing_samples = {
+                (timestamp_ms, payload.get("lane"))
+                for timestamp_ms, payload in session.execute(
+                    select(RawSample.timestamp_ms, RawSample.payload_json)
                     .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
                     .join(Round, StateInterval.round_id == Round.id)
                     .where(Round.map_game_id == map_game_id)
+                    .execution_options(yield_per=100)
                 )
+                if stage_input.saved(payload.get("provenance"))
             }
+            samples: dict[tuple[int, str], RawSample] = {}
             for fact in result.facts:
-                if (fact.detection_id, provenance_key) in existing:
+                if fact.detection_id in existing_facts:
                     continue
                 interval = _fact_interval(intervals, fact.timestamp_ms, fact.end_ms)
                 if interval is None:
@@ -1040,7 +1042,7 @@ class LocalWorkflowService:
                         timestamp_ms=fact.timestamp_ms,
                         payload_json={
                             "sample_key": stable_digest(
-                                [map_game_id, fact.timestamp_ms, fact.channel, provenance]
+                                [map_game_id, fact.timestamp_ms, fact.channel, stage_input.sha256]
                             ),
                             "coverage": fact.coverage.value,
                             "lane": fact.channel,
@@ -1048,7 +1050,7 @@ class LocalWorkflowService:
                             "evidence": list(fact.evidence),
                             **evidence_payload(fact.evidence),
                             **coverage,
-                            "provenance": dict(provenance),
+                            "provenance": stage_input.reference,
                         },
                     )
                     session.add(sample)
@@ -1070,6 +1072,7 @@ class LocalWorkflowService:
                     or isinstance(timestamp_ms, bool)
                     or not isinstance(lane, str)
                     or (timestamp_ms, lane) in samples
+                    or (timestamp_ms, lane) in existing_samples
                 ):
                     continue
                 end_ms = row.get("end_ms", timestamp_ms + 1)
@@ -1078,20 +1081,17 @@ class LocalWorkflowService:
                 )
                 if interval is None:
                     continue
-                sample_digest = stable_digest(
-                    [map_game_id, timestamp_ms, lane, provenance]
-                )
-                if sample_digest in existing_sample_keys:
-                    continue
                 session.add(
                     RawSample(
                         state_interval=interval,
                         timestamp_ms=timestamp_ms,
                         payload_json={
-                            "sample_key": sample_digest,
+                            "sample_key": stable_digest(
+                                [map_game_id, timestamp_ms, lane, stage_input.sha256]
+                            ),
                             "type": "vision_coverage",
                             **dict(row),
-                            "provenance": dict(provenance),
+                            "provenance": stage_input.reference,
                         },
                     )
                 )
@@ -1100,7 +1100,7 @@ class LocalWorkflowService:
         self,
         map_game_id: int,
         observations: tuple[ExtractedObservation, ...],
-        provenance: Mapping[str, Any],
+        stage_input: StageInput,
     ) -> None:
         with self.store.session() as session:
             detections = list(
@@ -1116,19 +1116,16 @@ class LocalWorkflowService:
                 row.output_json.get("fact_id"): row
                 for row in detections
                 if row.output_json.get("fact_id")
-                and row.raw_sample.payload_json.get("provenance") == provenance
+                and stage_input.saved(row.raw_sample.payload_json.get("provenance"))
             }
             existing_ids = {
-                (
-                    row.value_json.get("extracted_observation_id"),
-                    stable_digest(row.value_json.get("vision_provenance", {})),
-                )
+                row.value_json.get("extracted_observation_id")
                 for detection in detections
                 for row in detection.observations
+                if stage_input.saved(row.value_json.get("vision_provenance"))
             }
-            provenance_key = stable_digest(provenance)
             for extracted in observations:
-                if (extracted.id, provenance_key) in existing_ids:
+                if extracted.id in existing_ids:
                     continue
                 supports = [
                     by_fact_id[value]
@@ -1140,7 +1137,7 @@ class LocalWorkflowService:
                 value = extracted.to_dict()
                 value["extracted_observation_id"] = extracted.id
                 value["supporting_detection_row_ids"] = [row.id for row in supports]
-                value["vision_provenance"] = dict(provenance)
+                value["vision_provenance"] = stage_input.reference
                 session.add(
                     Observation(
                         detection=supports[0],
