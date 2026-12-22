@@ -168,8 +168,9 @@ class OfficialWorkflowTests(unittest.TestCase):
             built.run(team=team)
             after = json.dumps(report())
             self.assertIn("New note", after)
-            # The notices of all analyses with a companion file are collected, so there an old one stays.
-            self.assertEqual("Earlier gap" in after, companion)
+            self.assertNotIn("Earlier gap", after)
+            if companion:
+                self.assertIn("Earlier note", after)
 
     def test_an_unpublished_analysis_changes_nothing_in_the_earlier_report(self):
         for first_event, new_event in itertools.product((False, True), repeat=2):

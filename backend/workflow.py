@@ -1163,14 +1163,14 @@ class LocalWorkflowService:
         latest = {run.output_artifact_id: run.id for run in runs}
         unknowns = []
         unfinished: set[str] = set()
-        unreviewed: dict[tuple[Any, Any], list[str]] = {}
+        newest: dict[tuple[Any, Any], list[str]] = {}
         for run in runs:
             inputs = run.input_json or {}
-            team, window = str(inputs.get("target_team", "")), inputs.get("meta_window_id")
+            team, window, source = str(inputs.get("target_team", "")), inputs.get("meta_window_id"), None
             # A run that started without an event has none in its input, but its result has the one that the app found.
-            source = None if window else self._artifact_json(run.output_artifact_id, verify=True)
-            if isinstance(source, Mapping):
-                team, window = self.recorded_context.report_team(team), source.get("meta_window_id")
+            if not window and self.recorded_context.report_team(team).casefold() == target_team.casefold():
+                source = self._artifact_json(run.output_artifact_id, verify=True)
+                team, window = target_team, source.get("meta_window_id") if isinstance(source, Mapping) else None
             if run.output_artifact_id not in served and (team.casefold() != target_team.casefold() or window != meta_window_id):
                 continue
             source = source or self._artifact_json(run.output_artifact_id, verify=True)
@@ -1186,18 +1186,18 @@ class LocalWorkflowService:
                 unfinished.update(row for row in analysis.get("unknowns") or () if isinstance(row, str))
                 continue
             revision_id = analysis.get("companion_revision_artifact_id")
-            if revision_id is not None and (type(revision_id) is not int or
-                    not isinstance(self._artifact_json(revision_id, verify=True), Mapping)):
+            revision = self._artifact_json(revision_id, verify=True) if type(revision_id) is int else None
+            if revision_id is not None and not isinstance(revision, Mapping):
                 unknowns.append("A saved companion revision is unavailable or altered; its notes are unverified")
             values = analysis.get("unknowns")
             if isinstance(values, list):
                 values = [row for row in values if isinstance(row, str)]
                 if analysis.get("review_status") == "reviewed":
-                    unknowns.extend(values)
-                else:
-                    # A new analysis replaces the earlier one, so only its own gaps are still true.
-                    unreviewed[source.get("source_id"), analysis["manifest_artifact_id"]] = values
-        unknowns.extend(row for values in unreviewed.values() for row in values)
+                    # Every note of a person stays. Without the file that holds them, nothing tells them from the app's gaps.
+                    unknowns.extend(revision.get("unknowns") or () if isinstance(revision, Mapping) else values)
+                # A new analysis replaces the earlier one, so only its own gaps are still true.
+                newest[source.get("source_id"), analysis["manifest_artifact_id"]] = values
+        unknowns.extend(row for values in newest.values() for row in values)
         # What a published analysis says stays, also when a newer one says it too.
         kept = {str(row) for _artifact_id, analysis in published.values() for row in analysis.get("unknowns") or ()}
         return unknowns, unfinished.difference(unknowns, kept)

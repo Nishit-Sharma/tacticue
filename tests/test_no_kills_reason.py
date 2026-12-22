@@ -1,18 +1,22 @@
 """Every way to end without kills for a map says so once, with a cause a coach understands."""
 from __future__ import annotations
 
+import json
 import unittest
 from contextlib import ExitStack
 from unittest import mock
 
 from backend import machine_read
-from tests.killfeed_video import analyzed
+from tests.killfeed_video import ROOT, analyzed
+from tests.official_matches import KEY as GRID_KEY, Service
 from tests.scoreboard_video import KILL_ROWS, app, recognize, show_rows
 from tests.test_official_workflow import second_recording, setup
 from wayfinder.extraction.contract import ContractError, CoverageState
 from wayfinder.extraction.killfeed import _UnreadableOCR
 from wayfinder.extraction.scoreboard import _SHEET
 from wayfinder.maps import OfficialMapRegistry, UnknownMapRevision
+from wayfinder.recorded_context import RecordedContext, default_recorded_context
+from wayfinder.store import WayfinderStore
 
 VISION = "wayfinder.extraction.vision."
 # The scoreboard is away during play of round 1, so that round has a notice about kills of its own.
@@ -148,6 +152,36 @@ class NoKillsReasonTests(unittest.TestCase):
                 self.assertIn(words, reason)
                 # The app looks up no match for such a recording.
                 self.assertNotIn("GRID", reason)
+
+    def test_the_reason_goes_once_a_later_analysis_with_a_companion_file_is_published(self):
+        window = default_recorded_context(ROOT).windows[0]
+        for given in (True, False):
+            with (self.subTest(event_given=given), analyzed(rows=((4, 8),), patches=(
+                    lambda *_args: gives("roster", ((), None)).start(),)) as (service, batch, dossier),
+                  mock.patch.object(RecordedContext, "source_window", return_value=window)):
+                source, reason = batch["sources"][0]["source"], self.only_reason(dossier["unknowns"])
+                service.official = Service().data(service.artifacts.root.parent / "official", GRID_KEY)
+
+                def analyze():
+                    again = service.submit_batch(sources=[source], target_team="Fnatic", meta_window_id=window.id if given else "")
+                    service.run_batch(again["id"])
+                    return service.batch(again["id"])
+
+                def report():
+                    return service.dossier(target_team="Fnatic", meta_window_id=window.id)
+
+                if not given:
+                    # The same result once more, now from a run that had to find its event.
+                    self.assertEqual(analyze()["status"], "completed")
+                mock.patch.stopall()
+                with mock.patch.object(WayfinderStore, "set_source_publication", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        analyze()
+                self.assertEqual(self.only_reason(report()["unknowns"]), reason)
+                again = analyze()
+                self.assertEqual(again["status"], "completed", again["sources"][0]["error"])
+                self.assertIn("->", json.dumps(again["sources"][0]["result"]["analysis"]["observations"]))
+                self.assertFalse([text for text in report()["unknowns"] if "no kills were read" in text])
 
     def test_maps_with_one_name_say_which_recording_has_no_kills(self):
         with setup() as built:
