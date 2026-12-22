@@ -359,7 +359,12 @@ class WorkflowApiTests(unittest.TestCase):
                     game_id = game.id
                 progressive = service.batch(batch_id)
                 self.assertEqual(progressive["map_games"][0]["official_map"], "Ascent")
-                self.assertTrue(progressive["map_games"][0]["ready"])
+                self.assertEqual(
+                    progressive["map_games"][0]["blocking_review_item_keys"],
+                    ["source_publication_pending"],
+                    "a Map Game the published result does not contain is never ready",
+                )
+                self.assertFalse(progressive["map_games"][0]["ready"])
 
                 progress = service.batch(batch_id, include_results=False)
                 self.assertEqual(progress["map_games"], progressive["map_games"])

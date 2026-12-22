@@ -7,9 +7,9 @@ import uuid
 from copy import deepcopy
 from dataclasses import asdict, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 
 from wayfinder.analysis import (
     AnalysisObservation,
@@ -95,9 +95,9 @@ from wayfinder.review import (
     _clip_certifies,
     _effective_interval_rows,
     _round_clip_bounds,
-    published_baselines,
+    published_maps,
+    report_publication,
     report_scope_games,
-    source_is_published,
     tactical_baseline,
 )
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
@@ -267,8 +267,9 @@ class LocalWorkflowService:
                                   baselines: Mapping[int, Mapping[str, int]]) -> None:
         """Extend the report of a window corrected on an earlier recording to the ones just analyzed."""
         with self.store.session() as session:
-            published = [game.id for game in report_scope_games(session, batch["target_team"], batch["meta_window_id"])
-                         if game.id not in map_game_ids and source_is_published(session, game)]
+            published = published_maps(session, [
+                game for game in report_scope_games(session, batch["target_team"], batch["meta_window_id"])
+                if game.id not in map_game_ids])
             latest = session.scalar(select(GroundTruthCorrection).where(
                 GroundTruthCorrection.map_game_id.in_([*published, *map_game_ids])
             ).order_by(GroundTruthCorrection.id.desc()).limit(1))
@@ -526,30 +527,31 @@ class LocalWorkflowService:
             "error": batch_run.error,
         }
 
-    def _source_publication_state(self, target_team: str, meta_window_id: str) -> tuple[tuple, bool]:
+    def _publication_state(self, target_team: str, meta_window_id: str) -> tuple[set[int], tuple, list[str]]:
+        """Published Map Games of one report, a version of that answer, and a note per recording it leaves out."""
         with self.store.session() as session:
-            rows = list(session.scalars(select(SourcePublication).where(
-                SourcePublication.target_team == target_team.casefold(),
-                SourcePublication.meta_window_id == meta_window_id).order_by(SourcePublication.id)))
-            games = list(session.scalars(select(MapGame).join(Series).join(Segment).where(
-                Series.target_team.ilike(target_team))))
-            marked_sources = {row.source_id for row in rows}
-            unmarked = any(game.metadata_json.get("meta_window_id") == meta_window_id
-                and game.metadata_json.get("signal_manifest_artifact_id") is not None
-                and game.series.segment.source_id not in marked_sources for game in games)
-        version = tuple((row.id, row.source_id, row.status, row.result_artifact_id) for row in rows)
-        if unmarked:
-            return version, True
-        for row in rows:
-            if row.status != "complete" or not row.result_artifact_id:
-                return version, True
-            payload = self._artifact_json(row.result_artifact_id, verify=True)
-            if not isinstance(payload, Mapping) or payload.get("source_id") != row.source_id:
-                return version, True
-        return version, False
+            published, missing = report_publication(session, target_team, meta_window_id)
+            version = tuple(session.execute(select(SourcePublication.id, SourcePublication.status,
+                SourcePublication.result_artifact_id).where(SourcePublication.target_team == target_team.casefold(),
+                SourcePublication.meta_window_id == meta_window_id).order_by(SourcePublication.id)).tuples())
+            unpublished = [f"Recording {_recording_name(source)} is unknown: its analysis is incomplete or unverified"
+                           for source in missing]
+        return published, version, unpublished
+
+    def _reports(self, runs: list[StageRun], target_team: str, meta_window_id: str,
+                 published: set[int]) -> Iterator[tuple[StageRun, dict[str, Any], list[int]]]:
+        """Saved reports, newest first. One that covers only published Map Games comes before any other."""
+        for verified in (True, False):
+            for run in runs:
+                payload = self._artifact_json(run.output_artifact_id, verify=True)
+                if not _valid_dossier_payload(payload, target_team, meta_window_id):
+                    continue
+                map_game_ids = _dossier_map_game_ids(payload)
+                if (bool(map_game_ids) and published.issuperset(map_game_ids)) == verified:
+                    yield run, payload, map_game_ids
 
     def dossier(self, *, target_team: str, meta_window_id: str) -> dict[str, Any]:
-        publication_version, pending_publication = self._source_publication_state(target_team, meta_window_id)
+        published, publication_version, unpublished = self._publication_state(target_team, meta_window_id)
         with self.store.session() as session:
             runs = list(
                 session.scalars(
@@ -564,39 +566,25 @@ class LocalWorkflowService:
             )
         stale_map_game_ids = set()
         unverified_round_evidence = False
-        for run in runs:
-            inputs = run.input_json or {}
-            if (
-                str(inputs.get("target_team", "")).casefold() != target_team.casefold()
-                or inputs.get("meta_window_id") != meta_window_id
-                or run.output_artifact_id is None
-            ):
+        runs = [run for run in runs if run.output_artifact_id is not None
+                and str((run.input_json or {}).get("target_team", "")).casefold() == target_team.casefold()
+                and (run.input_json or {}).get("meta_window_id") == meta_window_id]
+        for run, payload, map_game_ids in self._reports(runs, target_team, meta_window_id, published):
+            if stale_map_game_ids and not stale_map_game_ids.issubset(map_game_ids):
                 continue
-            payload = self._artifact_json(run.output_artifact_id, verify=True)
-            if _valid_dossier_payload(payload, target_team, meta_window_id):
-                map_game_ids = _dossier_map_game_ids(payload)
-                if stale_map_game_ids and not stale_map_game_ids.issubset(map_game_ids):
-                    continue
-                with self.store.session() as session:
-                    scope_games = session.scalars(select(MapGame).join(Series).where(
-                        Series.target_team.ilike(target_team)))
-                    scope_ids = set(map_game_ids) | {
-                        game.id for game in scope_games if game.metadata_json.get("meta_window_id") == meta_window_id
-                    }
-                    latest_correction = session.scalar(
-                        select(GroundTruthCorrection.id)
-                        .where(GroundTruthCorrection.map_game_id.in_(scope_ids))
-                        .order_by(GroundTruthCorrection.id.desc()).limit(1)
-                    ) if scope_ids else None
-                revision = inputs.get("correction_id")
-                if latest_correction and (type(revision) is not int or revision < latest_correction):
-                    stale_map_game_ids.update(map_game_ids)
-                    continue
-                payload = _project_dossier_evidence(payload)
-            else:
+            scope_ids = {*map_game_ids, *published}
+            with self.store.session() as session:
+                corrected = dict(session.execute(
+                    select(GroundTruthCorrection.map_game_id, func.max(GroundTruthCorrection.id))
+                    .where(GroundTruthCorrection.map_game_id.in_(scope_ids))
+                    .group_by(GroundTruthCorrection.map_game_id)).tuples().all())
+            revision = (run.input_json or {}).get("correction_id")
+            if corrected and (type(revision) is not int or revision < max(corrected.values())
+                              or not corrected.keys() <= set(map_game_ids)):
+                stale_map_game_ids.update(map_game_ids)
                 continue
+            payload = _project_dossier_evidence(payload)
             if self._dossier_evidence_resolves(payload):
-                map_game_ids = _dossier_map_game_ids(payload)
                 try:
                     ReviewService(self.store, self.artifacts).validate_round_evidence(scope_ids)
                 except ValueError:
@@ -614,14 +602,6 @@ class LocalWorkflowService:
                     existing_ids = list(session.scalars(
                         select(MapGame.id).where(MapGame.id.in_(map_game_ids))
                     )) if map_game_ids else []
-                    current_correction = session.scalar(
-                        select(GroundTruthCorrection.id)
-                        .where(GroundTruthCorrection.map_game_id.in_(scope_ids))
-                        .order_by(GroundTruthCorrection.id.desc()).limit(1)
-                    ) if scope_ids else None
-                if current_correction and (type(revision) is not int or revision < current_correction):
-                    stale_map_game_ids.update(scope_ids)
-                    continue
                 try:
                     readiness = {
                         row.map_game_id: row
@@ -641,8 +621,9 @@ class LocalWorkflowService:
                         .where(GroundTruthCorrection.map_game_id.in_(scope_ids))
                         .order_by(GroundTruthCorrection.id.desc()).limit(1)
                     ) if scope_ids else None
-                final_publication_version, final_publication_pending = self._source_publication_state(target_team, meta_window_id)
-                pending_publication = pending_publication or final_publication_pending or publication_version != final_publication_version
+                _, final_version, final_unpublished = self._publication_state(target_team, meta_window_id)
+                unpublished = list(dict.fromkeys([*unpublished, *final_unpublished]))
+                pending_publication = bool(unpublished) or publication_version != final_version
                 if final_correction and (type(revision) is not int or revision < final_correction or unsafe):
                     stale_map_game_ids.update(scope_ids)
                     continue
@@ -650,6 +631,7 @@ class LocalWorkflowService:
                     *payload["unknowns"],
                     *self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id),
                     *(["Source analysis is incomplete; not all Map Games are published"] if pending_publication else []),
+                    *unpublished,
                 ]))
                 if blocked:
                     unknowns = list(payload["unknowns"])
@@ -684,7 +666,7 @@ class LocalWorkflowService:
             "veto_trends": [],
             "unknowns": ["Analysis is incomplete or awaiting critical review"] +
                 (["Reviewed round evidence is unbound, altered, or no longer wholly live"] if unverified_round_evidence else []) +
-                (["Source analysis is incomplete; not all Map Games are published"] if pending_publication else []),
+                (["Source analysis is incomplete; not all Map Games are published", *unpublished] if unpublished else []),
             "partial": True,
         }
 
@@ -1494,7 +1476,7 @@ class LocalWorkflowService:
                 with self.store.session() as session:
                     game = session.get(MapGame, game_id)
                     corrected = tactical_baseline(session, game)
-                    baselines[game_id] = published_baselines(session, game) or {
+                    baselines[game_id] = published_maps(session, [game]).get(game_id) or {
                         **baselines[game_id], "tactical": corrected.id}
                 continue
             owned_observations = [
@@ -2005,7 +1987,7 @@ class LocalWorkflowService:
 
     def _published_baselines(self, map_game_id: int) -> dict[str, int]:
         with self.store.session() as session:
-            return published_baselines(session, session.get(MapGame, map_game_id))
+            return published_maps(session, [session.get(MapGame, map_game_id)]).get(map_game_id, {})
 
     def _correction_watermark(self, map_game_id: int) -> int:
         with self.store.session() as session:
@@ -2633,11 +2615,15 @@ class LocalWorkflowService:
 
 def _refuse_changed_corrected_baseline(session: Any, baselines: Mapping[int, Mapping[str, int]]) -> None:
     for game_id, stages in baselines.items():
-        published = published_baselines(session, session.get(MapGame, game_id))
+        published = published_maps(session, [session.get(MapGame, game_id)]).get(game_id)
         if published and published != stages and session.scalar(select(GroundTruthCorrection.id).where(
                 GroundTruthCorrection.map_game_id == game_id).limit(1)) is not None:
             raise ValueError(f"a correction was saved for Map Game {game_id} while its source was reanalyzed; "
                              "the previously published analysis is kept")
+
+
+def _recording_name(source: Source) -> str:
+    return source.locator if source.locator.startswith(("http://", "https://")) else Path(source.locator).name
 
 
 def _digest(value: str) -> str:
