@@ -60,6 +60,14 @@ jobs:
           key: mac-tools-macos-15-${{ hashFiles('.github/mac-tools.sh', 'backend/requirements.txt') }}
       - if: steps.changes.outputs.documents-only != 'true'
         run: bash .github/mac-tools.sh
+      # Saved before the tests, so that other runs get it early and a cancelled run does not lose it.
+      - if: >-
+          matrix.part == 1 && steps.changes.outputs.documents-only != 'true'
+          && steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/mac-tools
+          key: ${{ steps.tools.outputs.cache-primary-key }}
       - if: steps.changes.outputs.documents-only != 'true'
         run: >-
           python tools/verify.py --only python_tests ground_truth vod_corpus
@@ -71,13 +79,6 @@ jobs:
           shares=documents-only
           [ "$DOCUMENTS_ONLY" = true ] || shares="$(jq -er '.checks[0].tests.shares_sha256' "$RUNNER_TEMP/report.json")"
           echo "shares-$PART=$PARTS $shares" >> "$GITHUB_OUTPUT"
-      - if: >-
-          !cancelled() && matrix.part == 1 && steps.changes.outputs.documents-only != 'true'
-          && steps.tools.outputs.cache-hit != 'true'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/mac-tools
-          key: ${{ steps.tools.outputs.cache-primary-key }}
 
   website:
     runs-on: ubuntu-24.04
