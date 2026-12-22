@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import threading
 import time
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
@@ -31,6 +31,16 @@ _DECODERS = 2
 _PART_MS = 30_000
 # A decoder that is ahead waits here. One 1080p frame is 6 MB.
 _FRAMES_AHEAD = 32
+# Codecs hold back at most 16 pictures to reorder them. A picture further out of place means that the clock was reset.
+_MAX_REORDER = 32
+# OpenCV gives a picture's time as a rounded fraction of a millisecond.
+_SAME_TIME_MS = 0.5
+# OpenCV starts looking for a key picture this many pictures before the wanted one.
+_OPENCV_LEAD = 16
+_UNREAD_PICTURES = (
+    "some pictures of this recording could not be read at the times it says they are shown, so the file may be "
+    "damaged; convert it to MP4 or download it again"
+)
 
 
 class _VisitorError(Exception):
@@ -117,7 +127,7 @@ def decode_selective(
     capture_factory: Callable[[str], object] | None = None,
     backend: str = "auto",
 ) -> DecodeResult:
-    """Decode planned CFR frames, preferring verified VideoToolbox on Apple hosts."""
+    """Decode the picture nearest each planned time, preferring verified VideoToolbox on Apple hosts."""
 
     frames: list[Frame] = []
     stats, fps = visit_selective(
@@ -140,7 +150,10 @@ def visit_selective(
     capture_factory: Callable[[str], object] | None = None,
     backend: str = "auto",
 ) -> tuple[DecodeStats, float]:
-    """Visit planned CFR frames without retaining them in the decoder."""
+    """Visit the picture nearest each planned time once, labeled with the time the recording shows it.
+
+    Where the recording has no picture near a planned time, the label says how far away the visited one is.
+    """
 
     if backend not in {"auto", "opencv", "videotoolbox"}:
         raise ContractError(f"unknown decode backend: {backend}")
@@ -243,7 +256,7 @@ def probe_readable_end_ms(source: str | Path, *, duration_ms: int) -> int:
             "-read_intervals",
             f"{start_seconds:.3f}%",
             "-show_entries",
-            "frame=best_effort_timestamp_time",
+            "frame=best_effort_timestamp_time:format=start_time",
             "-of",
             "json",
             str(source),
@@ -253,9 +266,10 @@ def probe_readable_end_ms(source: str | Path, *, duration_ms: int) -> int:
         check=False,
     )
     try:
-        frames = json.loads(result.stdout)["frames"]
+        value = json.loads(result.stdout)
+        start = float(value.get("format", {}).get("start_time", 0))
         end_ms = round(
-            max(float(frame["best_effort_timestamp_time"]) for frame in frames) * 1_000
+            (max(float(frame["best_effort_timestamp_time"]) for frame in value["frames"]) - start) * 1_000
         )
     except (KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
         raise ContractError(
@@ -288,27 +302,17 @@ def _visit_opencv(
         fps = float(capture.get(_FPS))
         width = int(capture.get(_FRAME_WIDTH))
         height = int(capture.get(_FRAME_HEIGHT))
-        indices = plan.frame_indices(fps)
+        # A capture that is not a file has only its frame rate.
+        times = _picture_times(source) if capture_factory is None else _even_times(plan, fps)
+        indices = times.nearest(plan)
         seeks = reads = copies = 0
         for frame_index in indices:
-            if not capture.set(_POS_FRAMES, frame_index):
-                raise ContractError(f"decoder could not seek to frame {frame_index}")
+            pixels = _read_picture(capture, frame_index, times, fps)
             seeks += 1
-            ok, pixels = capture.read()
             reads += 1
-            if not ok:
-                raise ContractError(f"decoder could not read planned frame {frame_index}")
-            planned_timestamp_ms = frame_index * 1000 / fps
-            observed_timestamp_ms = float(capture.get(_POS_MSEC))
-            if not math.isfinite(observed_timestamp_ms) or abs(
-                observed_timestamp_ms - planned_timestamp_ms
-            ) > 1000 / fps:
-                raise ContractError(
-                    f"decoder timestamp for frame {frame_index} is outside one source frame"
-                )
             frame = Frame(
                 source_id=source_id or str(source),
-                timestamp_ms=round(observed_timestamp_ms),
+                timestamp_ms=times.shown_ms(frame_index),
                 frame_index=frame_index,
                 width=width,
                 height=height,
@@ -334,6 +338,34 @@ def _visit_opencv(
         )
     finally:
         capture.release()
+
+
+def _read_picture(capture, index: int, times: _PictureTimes, fps: float) -> object:
+    """Read one picture with OpenCV, which seeks to a key picture and counts on from there at an even rate.
+
+    Where pictures are missing it lands beside the wanted one. Start further back then, and read on.
+    """
+
+    def number(place: int) -> int:
+        return round(times.after_first_ms(place) * fps / 1000)
+
+    due_ms, back = times.after_first_ms(index), 0
+    while True:
+        start = max(0, number(index) - back)
+        if not capture.set(_POS_FRAMES, start):
+            raise ContractError(f"decoder could not seek to frame {start}")
+        ok, pixels = capture.read()
+        if back == 0 and not (ok and abs(capture.get(_POS_MSEC) - due_ms) <= _SAME_TIME_MS):
+            # Without a gap since the key pictures it can start from, OpenCV only misses in a damaged file.
+            if all(number(index) - number(key) == index - key for key in times.keys_before(index - _OPENCV_LEAD)):
+                raise ContractError(_UNREAD_PICTURES)
+        while ok and capture.get(_POS_MSEC) < due_ms - _SAME_TIME_MS:
+            ok, pixels = capture.read()
+        if ok and abs(capture.get(_POS_MSEC) - due_ms) <= _SAME_TIME_MS:
+            return pixels
+        if start == 0:
+            raise ContractError(_UNREAD_PICTURES)
+        back = back * 2 or _OPENCV_LEAD
 
 
 def _videotoolbox_gate() -> tuple[bool, str | None]:
@@ -388,26 +420,13 @@ def _probe_video(source: str | Path) -> tuple[float, int, int]:
     return fps, width, height
 
 
-def _ffmpeg_select_expression(indices: Sequence[int]) -> str:
-    clauses = []
-    offset = 0
-    while offset < len(indices):
-        start = indices[offset]
-        if offset + 2 < len(indices):
-            step = indices[offset + 1] - start
-            end = offset + 2
-            while end < len(indices) and indices[end] - indices[end - 1] == step:
-                end += 1
-            if step > 0 and end - offset >= 3:
-                clauses.append(
-                    f"between(n\\,{start}\\,{indices[end - 1]})"
-                    f"*not(mod(n-{start}\\,{step}))"
-                )
-                offset = end
-                continue
-        clauses.append(f"eq(n\\,{start})")
-        offset += 1
-    return "+".join(clauses)
+def _any_of(ticks: Sequence[int]) -> str:
+    """An ffmpeg expression that is true for these picture times. ffmpeg refuses a long flat sum, so halve it."""
+
+    if len(ticks) == 1:
+        return f"eq(pts\\,{ticks[0]})"
+    middle = len(ticks) // 2
+    return f"if(lt(pts\\,{ticks[middle]})\\,{_any_of(ticks[:middle])}\\,{_any_of(ticks[middle:])})"
 
 
 def _seek_groups(indices: Sequence[int], fps: float) -> tuple[tuple[int, ...], ...]:
@@ -423,52 +442,106 @@ def _seek_groups(indices: Sequence[int], fps: float) -> tuple[tuple[int, ...], .
     return tuple(tuple(group) for group in groups)
 
 
-def _parts(group: tuple[int, ...], fps: float, source: str | Path) -> list[tuple[tuple[int, ...], float]]:
-    """Cut a long run of samples into parts that can be decoded at the same time, each with its seek time.
+def _parts(group: tuple[int, ...], fps: float) -> list[tuple[int, ...]]:
+    """Cut a long run of samples into parts that can be decoded at the same time."""
 
-    One pass seeks once and counts frames from there. Stored frame times are rounded, so a seek to index / fps can
-    land one frame later. Every part therefore seeks between two stored times, to the frame one pass would count.
-    """
-
-    whole = [(group, group[0] / fps)]
     length = max(1, round(fps * _PART_MS / 1_000))
-    if group[-1] - group[0] < length:
-        return whole
     parts: dict[int, list[int]] = {}
     for index in group:
         parts.setdefault((index - group[0]) // length, []).append(index)
+    return [tuple(part) for part in parts.values()]
+
+
+@dataclass(frozen=True)
+class _PictureTimes:
+    """When a recording shows each of its pictures, in ticks of its own clock."""
+
+    shown: Sequence[int]
+    # The pictures that a decoder can start from, and how many of them to go back to land before a picture.
+    keys: tuple[int, ...]
+    keys_back: int
+    tick: Fraction
+    # Players and evidence clips count from the start of the file, OpenCV from the first video picture.
+    start: Fraction
+    first: int
+
+    def nearest(self, plan: DecodePlan) -> tuple[int, ...]:
+        return tuple(sorted({self._nearest(timestamp) for timestamp in plan.timestamps_ms}))
+
+    def _nearest(self, timestamp_ms: int) -> int:
+        wanted = (Fraction(timestamp_ms, 1_000) + self.start) / self.tick
+        after = min(bisect_left(self.shown, wanted), len(self.shown) - 1)
+        return after - 1 if after and wanted - self.shown[after - 1] < self.shown[after] - wanted else after
+
+    def shown_ms(self, index: int) -> int:
+        return max(0, round((self.shown[index] * self.tick - self.start) * 1_000))
+
+    def after_first_ms(self, index: int) -> float:
+        return float((self.shown[index] - self.first) * self.tick * 1_000)
+
+    def keys_before(self, index: int) -> list[int]:
+        """The last two key pictures up to this one, or the first picture of the recording."""
+
+        until = bisect_right(self.keys, self.shown[max(0, index)])
+        return [bisect_left(self.shown, key) for key in self.keys[max(0, until - 2) : until]] or [0]
+
+    def seek_us(self, index: int) -> int:
+        """Where to start decoding, in the whole microseconds that ffmpeg reads."""
+
+        key = bisect_right(self.keys, self.shown[index]) - self.keys_back
+        return max(0, math.ceil((self.keys[key] * self.tick - self.start) * 1_000_000)) if key >= 0 else 0
+
+
+def _even_times(plan: DecodePlan, fps: float) -> _PictureTimes:
+    count = max(plan.frame_indices(fps), default=0) + 1
+    return _PictureTimes(range(count), (0,), 1, 1 / Fraction(str(fps)), Fraction(0), 0)
+
+
+def _picture_times(source: str | Path) -> _PictureTimes:
     stat = Path(source).stat()
-    times, tick = _frame_times(str(source), (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
-    # ffmpeg reads the seek time in whole microseconds, rounds it to a tick and drops the frames before that.
-    seek = Fraction(int(group[0] / fps * 1_000_000), 1_000_000)
-    landed = bisect_left(times, math.floor(seek / tick + Fraction(1, 2)))
-    if landed + group[-1] - group[0] >= len(times):
-        return whole
-    rest = [tuple(part) for part in parts.values()][1:]
-    starts = [landed + part[0] - group[0] for part in rest]
-    return [(tuple(parts[0]), group[0] / fps)] + [
-        (part, float((times[start - 1] + times[start]) * tick / 2)) for part, start in zip(rest, starts)
-    ]
+    return _read_picture_times(str(source), (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
 
 
 @lru_cache(maxsize=2)
-def _frame_times(source: str, _file_state: tuple[int, ...]) -> tuple[tuple[int, ...], Fraction]:
-    """The stored time of every frame and the seconds in one tick. No times when they do not count the frames."""
-
+def _read_picture_times(source: str, _file_state: tuple[int, ...]) -> _PictureTimes:
+    if not shutil.which("ffprobe"):
+        raise ContractError("ffprobe is required to read when each picture is shown")
     probe = subprocess.run(
         ("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "packet=pts,flags:stream=time_base:format=start_time", "-of", "json", source),
+         "packet=pts,flags:stream=time_base,start_pts:format=format_name,start_time", "-of", "csv", source),
         capture_output=True, text=True, check=False,
     )
-    try:
-        value = json.loads(probe.stdout)
-        tick = Fraction(value["streams"][0]["time_base"])
-        packets = value["packets"]
-        times = tuple(sorted(int(row["pts"]) for row in packets))
-        plain = float(value["format"]["start_time"]) == 0 and not any("D" in row["flags"] for row in packets)
-    except (IndexError, KeyError, TypeError, ValueError):
-        return (), Fraction(1)
-    return (times if plain and times and times[0] == 0 and len(set(times)) == len(times) else ()), tick
+    rows: dict[str, list[list[str]]] = {"packet": [], "stream": [], "format": []}
+    for line in probe.stdout.splitlines():
+        name, *values = line.split(",")
+        if name in rows:
+            rows[name].append(values)
+    packets = [(int(pts), flags) for pts, flags, *_rest in rows["packet"] if pts != "N/A"]
+    keys = [pts for pts, flags in packets if "K" in flags]
+    # Pictures before the first key picture cannot be decoded. Those marked D are cut off by the file itself.
+    decoded = [pts for pts, flags in packets if "D" not in flags and pts >= (keys or [pts])[0]]
+    if probe.returncode or not decoded or not rows["stream"] or not rows["format"]:
+        raise ContractError(
+            "this recording does not say when each of its pictures is shown, so nothing in it can be timed; "
+            "convert it to MP4 and analyze that file"
+        )
+    order = sorted(range(len(decoded)), key=decoded.__getitem__)
+    if any(abs(place - rank) > _MAX_REORDER for rank, place in enumerate(order)):
+        raise ContractError(
+            "the clock inside this recording jumps back, so one time in it can mean two moments; "
+            "convert it to MP4 and analyze that file"
+        )
+    tick, first = rows["stream"][0][:2]
+    *format_name, start = rows["format"][0]
+    return _PictureTimes(
+        shown=tuple(dict.fromkeys(decoded[place] for place in order)),
+        keys=tuple(sorted(keys)),
+        # A transport stream has no list of its key pictures, so a seek to one can land just after it.
+        keys_back=2 if "mpegts" in format_name else 1,
+        tick=Fraction(tick),
+        start=Fraction(start) if start != "N/A" else Fraction(0),
+        first=int(first),
+    )
 
 
 class _PartDecoder:
@@ -516,7 +589,7 @@ class _PartDecoder:
                 self._put(pixels)
         stderr = process.stderr.read().decode("utf-8", errors="replace").strip()
         if process.wait() or read != self._count:
-            return ContractError(stderr or f"VideoToolbox returned {read} of {self._count} planned frames")
+            return ContractError(stderr or _UNREAD_PICTURES)
         return pixels
 
     def _put(self, value: memoryview | Exception) -> None:
@@ -538,8 +611,7 @@ def _visit_videotoolbox(
 
     started = time.perf_counter()
     fps, width, height = _probe_video(source)
-    indices = plan.frame_indices(fps)
-    if not indices:
+    if not plan.timestamps_ms:
         return (
             DecodeStats(
                 0,
@@ -556,14 +628,15 @@ def _visit_videotoolbox(
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise ContractError("ffmpeg is required for VideoToolbox decode")
+    times = _picture_times(source)
+    indices = times.nearest(plan)
     frame_size = width * height * 3
     frames_read = copies = seeks = 0
 
-    def start(group: tuple[int, ...], seek_seconds: float) -> _PartDecoder:
-        first_index = group[0]
-        selector = _ffmpeg_select_expression(
-            tuple(index - first_index for index in group)
-        )
+    def start(group: tuple[int, ...]) -> _PartDecoder:
+        # Pictures are chosen by their stored time, and only the first of two that share one.
+        wanted = _any_of([times.shown[index] for index in group])
+        selector = f"(isnan(prev_selected_pts)+gt(pts\\,prev_selected_pts))*{wanted}"
         command = (
             ffmpeg,
             "-v",
@@ -572,8 +645,9 @@ def _visit_videotoolbox(
             "videotoolbox",
             "-hwaccel_output_format",
             "videotoolbox_vld",
+            "-copyts",
             "-ss",
-            f"{seek_seconds:.9f}",
+            f"{times.seek_us(group[0])}us",
             "-i",
             str(source),
             "-vf",
@@ -590,18 +664,18 @@ def _visit_videotoolbox(
         )
         return _PartDecoder(command, len(group), frame_size)
 
-    waiting = deque(part for group in _seek_groups(indices, fps) for part in _parts(group, fps, source))
+    waiting = deque(part for group in _seek_groups(indices, fps) for part in _parts(group, fps))
     running: deque[tuple[tuple[int, ...], _PartDecoder]] = deque()
     try:
         while waiting or running:
             while waiting and len(running) < _DECODERS:
-                group, seek_seconds = waiting.popleft()
-                running.append((group, start(group, seek_seconds)))
+                group = waiting.popleft()
+                running.append((group, start(group)))
             group, decoder = running[0]
             for frame_index in group:
                 frame = Frame(
                     source_id=source_id or str(source),
-                    timestamp_ms=round(frame_index * 1_000 / fps),
+                    timestamp_ms=times.shown_ms(frame_index),
                     frame_index=frame_index,
                     width=width,
                     height=height,
