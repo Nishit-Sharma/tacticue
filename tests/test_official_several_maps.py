@@ -169,11 +169,37 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
             self.assertIn("A person chose the official map that fits this one", maps_of(batch)[1]["reason"])
             self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Bind"})
             self.assertEqual({row["ordinal"] for row in games_of(built)}, {2})
-            with self.assertRaisesRegex(ValueError, "already chose this official map for another map"):
-                choose(built, batch, 1, series, 2)
             with self.assertRaisesRegex(ValueError, "Choose the match for one of the maps"):
                 built.service().pick_match(batch["id"], 0, series, 1)
             self.assertEqual(matched(choose(built, batch, 1, twin, 1)), [(series, 2), (twin, 1)])
+
+    def test_two_choices_that_are_swapped_can_both_be_put_right(self):
+        with recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
+            add(built, STARTS[0], (0, 0))
+            series, batch = built.series[0], built.run()
+            batch = choose(built, batch, 0, series, 2)
+            batch = choose(built, batch, 1, series, 1)
+            self.assertEqual(matched(batch), [(series, 2), (series, 1)])
+            self.assertEqual({row["match"]["chosen_by"] for row in maps_of(batch)}, {"person"})
+            # The newest choice counts, and the answer says at once which map it took the match from.
+            service = built.service()
+            answer = service.pick_match(batch["id"], 0, series, 1, maps_of(batch)[0]["start_ms"])
+            self.assertRegex(answer["notice"], r"^The map from 0:00:\d\d to 0:01:\d\d lost its match\. A person now chose its "
+                                               r"official map for another map of this recording\. The app now looks for another "
+                                               r"one, and you can choose it yourself")
+            left, = json.loads(built.saved.read_text())["left_out"]
+            self.assertIn((series, 2), [(row["series_id"], row["ordinal"]) for row in left["closest"]])
+            service.run_batch(answer["id"])
+            batch = service.batch(answer["id"])
+            self.assertEqual([row["match"]["chosen_by"] for row in maps_of(batch)], ["person", "app"])
+            service = built.service()
+            answer = service.pick_match(batch["id"], 0, series, 2, maps_of(batch)[1]["start_ms"])
+            self.assertIsNone(answer["notice"])
+            service.run_batch(answer["id"])
+            batch = service.batch(answer["id"])
+            self.assertEqual(matched(batch), [(series, 1), (series, 2)])
+            self.assertEqual([row["match"]["chosen_by"] for row in maps_of(batch)], ["person", "person"])
+            self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Ascent", "Bind"})
 
     def test_a_choice_stays_when_the_other_saved_matches_are_refused(self):
         with recording(*STARTS, listed=(STARTS,)) as built:

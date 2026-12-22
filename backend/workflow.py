@@ -854,14 +854,18 @@ class LocalWorkflowService:
                 source_path=path, source_id=source_id, source_sha256=sha256, job_key=self._source_job_key(batch_id, index),
                 readable_end_ms=probe_readable_end_ms(path, duration_ms=probe_duration_ms(path)))
             try:
-                reason = self._save_match(path, sha256, scoreboard, str(inputs["target_team"]), str(inputs["meta_window_id"]),
-                                          choice=(series_id, ordinal, start_ms), before=match)["reason"]
+                result = self._save_match(path, sha256, scoreboard, str(inputs["target_team"]), str(inputs["meta_window_id"]),
+                                          choice=(series_id, ordinal, start_ms), before=match)
             except OfficialDataUnavailable as error:
-                reason = str(error)
-        if reason:
-            raise ValueError(f"{reason}.")
-        return self.submit_batch(sources=[row["source"] for row in batch["sources"]], target_team=str(inputs["target_team"]),
-                                 meta_window_id=str(inputs["meta_window_id"]), match_known=True)
+                result = _nothing_found(str(error))
+        if result["reason"]:
+            raise ValueError(f"{result['reason']}.")
+        had = {row["start_ms"] for row in match.get("maps") or () if row["match"]}
+        batch = self.submit_batch(sources=[row["source"] for row in batch["sources"]], target_team=str(inputs["target_team"]),
+                                  meta_window_id=str(inputs["meta_window_id"]), match_known=True)
+        return {**batch, "notice": " ".join(
+            f"The map {_part_text(row)} lost its match. {row['reason'].rstrip('.')}. The app now looks for another one, and "
+            "you can choose it yourself when this batch has finished." for row in result.get("maps") or () if row["reason"] and row["start_ms"] in had) or None}
 
     def shows_official_data(self) -> bool:
         """Whether a page can show something from GRID, which then needs its credit and notice.

@@ -377,7 +377,8 @@ def settle(maps: Sequence[ShownMap], found: Sequence[Found]) -> list[Found]:
 
     Where several official maps fit, the one that follows the sure ones of the same series is taken. Matches that cannot
     all be right are left out: the same official map twice, or another order than the official one. A match that a person
-    chose stays, and so does one from an earlier run beside a new one. Only choosing one official map twice is refused."""
+    chose stays, and so does one from an earlier run beside a new one. Only a newer choice of a person takes its official
+    map away from an older one."""
 
     # Only a match that stays can say which of several official maps its neighbor is.
     staying = _without_contradictions(found)
@@ -418,8 +419,8 @@ def _contradiction(row: Found, other: Found, comes_first: bool) -> str | None:
         return None
     (series_id, ordinal), (other_series, other_ordinal) = _identity(row), _identity(other)
     if _trust(row) == 2:
-        return ("A person already chose this official map for another map of this recording"
-                if isinstance(row, Match) and (series_id, ordinal) == (other_series, other_ordinal) else None)
+        return ("A person now chose its official map for another map of this recording"
+                if isinstance(other, Match) and (series_id, ordinal) == (other_series, other_ordinal) else None)
     if series_id != other_series or ordinal != other_ordinal and comes_first == (ordinal < other_ordinal):
         return None
     if ordinal != other_ordinal:

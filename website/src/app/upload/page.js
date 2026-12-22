@@ -66,6 +66,7 @@ function UploadWorkflow() {
   const [metaWindows, setMetaWindows] = React.useState([]);
   const [batchState, setBatch] = React.useState(null);
   const batch = batchState?.id === batchId ? batchState : null;
+  const [notice, setNotice] = React.useState({});
   const [progressError, setProgressError] = React.useState("");
   const [retryKey, setRetryKey] = React.useState(0);
   const [submitting, setSubmitting] = React.useState(false);
@@ -168,6 +169,11 @@ function UploadWorkflow() {
     if (!isWorkflowBatch(payload)) return;
     setBatch(payload);
     router.push(`/upload?batch=${encodeURIComponent(payload.id)}`, { scroll: false });
+  }
+
+  function openChosen(payload) {
+    setNotice({ batch: payload.id, text: payload.notice });
+    open(payload);
   }
 
   function reset() {
@@ -289,7 +295,10 @@ function UploadWorkflow() {
                 <span style={{ width: `${batch.progress}%` }} />
               </div>
               <div className="stack">
-                {(batch.sources || []).map((row) => <SourceProgress key={row.index} row={row} batch={batch} onChosen={open} />)}
+                {(batch.sources || []).map((row) => <SourceProgress key={row.index} row={row} batch={batch} onChosen={openChosen} />)}
+              </div>
+              <div role="status">
+                {notice.text && notice.batch === batch.id ? <div className="alert" data-tone="warning">{notice.text}</div> : null}
               </div>
               {batch.status === "partial" ? <div className="alert" data-tone="warning">Some sources failed. Available Map Games and dossiers remain usable.</div> : null}
               {batch.error ? <div role="alert" className="alert" data-tone="error">{batch.error}</div> : null}
