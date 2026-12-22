@@ -476,15 +476,20 @@ class _PartDecoder:
 
     def __init__(self, command: Sequence[str], count: int, frame_size: int):
         self._count, self._frame_size = count, frame_size
-        self._ready: queue.Queue[memoryview | ContractError] = queue.Queue(_FRAMES_AHEAD)
+        self._ready: queue.Queue[memoryview | Exception] = queue.Queue(_FRAMES_AHEAD)
         self._stopped = threading.Event()
         self._process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self._thread = threading.Thread(target=self._collect, daemon=True)
-        self._thread.start()
+        try:
+            self._thread = threading.Thread(target=self._collect, daemon=True)
+            self._thread.start()
+        except BaseException:
+            with self._process:
+                self._process.kill()
+            raise
 
     def frame(self) -> memoryview:
         value = self._ready.get()
-        if isinstance(value, ContractError):
+        if isinstance(value, Exception):
             raise value
         return value
 
@@ -495,19 +500,26 @@ class _PartDecoder:
 
     def _collect(self) -> None:
         with self._process as process:
-            read = 0
-            while read < self._count and (pixels := _read_exact(process.stdout, self._frame_size)) is not None:
-                read += 1
-                # The last frame waits for the exit code, so a failed decoder never looks complete.
-                if read < self._count:
-                    self._put(pixels)
-            stderr = process.stderr.read().decode("utf-8", errors="replace").strip()
-            failed = process.wait() or read != self._count
-        self._put(
-            ContractError(stderr or f"VideoToolbox returned {read} of {self._count} planned frames") if failed else pixels
-        )
+            try:
+                last = self._read(process)
+            except Exception as error:  # Nobody else sees this thread, so the reader must get every error.
+                process.kill()
+                last = error
+        self._put(last)
 
-    def _put(self, value: memoryview | ContractError) -> None:
+    def _read(self, process: subprocess.Popen) -> memoryview | ContractError:
+        """Hand over every frame but the last, which waits for the exit code so a failed decoder never looks complete."""
+        read = 0
+        while read < self._count and (pixels := _read_exact(process.stdout, self._frame_size)) is not None:
+            read += 1
+            if read < self._count:
+                self._put(pixels)
+        stderr = process.stderr.read().decode("utf-8", errors="replace").strip()
+        if process.wait() or read != self._count:
+            return ContractError(stderr or f"VideoToolbox returned {read} of {self._count} planned frames")
+        return pixels
+
+    def _put(self, value: memoryview | Exception) -> None:
         while not self._stopped.is_set():
             try:
                 return self._ready.put(value, timeout=0.1)
