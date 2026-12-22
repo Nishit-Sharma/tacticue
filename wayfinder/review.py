@@ -306,7 +306,9 @@ class ReviewService:
                 ))
                 keys = tuple(blocking[game.id])
                 result.append(MapGameReadiness(
-                    game.id, game.completed and not keys and not stale, keys, stale
+                    game.id,
+                    game.completed and not keys and not stale and not any(map(_is_machine_read, game.rounds)),
+                    keys, stale
                 ))
             return result
 
@@ -564,6 +566,8 @@ def _metadata_items(
         for row in rows:
             value = row if isinstance(row, dict) else {"code": str(row), "message": str(row)}
             code = str(value.get("code", kind))
+            # Nobody can resolve what is open about Rounds the app read itself, so it holds nothing back.
+            blocks = critical and not metadata.get("machine_read") and code != "machine_read_rounds"
             message = str(value.get("message", code))
             start_ms = _optional_int(value.get("start_ms"))
             end_ms = _optional_int(value.get("end_ms"))
@@ -578,7 +582,7 @@ def _metadata_items(
                     message,
                     start_ms,
                     end_ms,
-                    critical,
+                    blocks,
                     resolved.get(key),
                     _optional_text(value.get("correction_kind")),
                     _optional_int(value.get("target_id")),
@@ -766,7 +770,7 @@ def _vision_item(
         message,
         sample.timestamp_ms,
         int(payload.get("end_ms", sample.timestamp_ms + 1)),
-        critical,
+        critical and not _is_machine_read(sample.state_interval.round),
         resolved.get(key),
         correction_kind,
         target.id,
@@ -828,13 +832,17 @@ def _load_target(session: Any, target_type: str, target_id: int) -> Any:
     return target
 
 
+def _is_machine_read(round_: Round | None) -> bool:
+    return round_ is not None and bool((round_.metadata_json or {}).get("machine_read"))
+
+
 def _refuse_machine_read(target_type: str, target: Any) -> None:
     """A Round the app read itself has no reviewed baseline that a correction could be applied to."""
     if target_type in {"detections", "observations"}:
         detection = target if target_type == "detections" else target.detection
         target = detection.raw_sample.state_interval
     round_ = target if target_type == "rounds" else getattr(target, "round", None)
-    if round_ is not None and (round_.metadata_json or {}).get("machine_read"):
+    if _is_machine_read(round_):
         raise ValueError("The app read this round itself and nobody has reviewed it, so it cannot be corrected.")
 
 

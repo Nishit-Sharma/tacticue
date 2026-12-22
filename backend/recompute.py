@@ -55,6 +55,17 @@ def recompute_correction(
                           target_team, meta_window_id)
 
 
+def list_map_games(dossier: Mapping[str, Any], official_maps: Mapping[int, str]) -> None:
+    """Name every Map Game in its map's playbook, also one without a reviewed Round, which has no other place there."""
+    for playbook in dossier["map_playbooks"]:
+        game_ids = [str(game_id) for game_id, name in official_maps.items() if name == playbook["official_map"]]
+        playbook["map_games"] = list(dict.fromkeys([*playbook["map_games"], *game_ids]))
+        if game_ids:
+            playbook["unknowns"] = [
+                row for row in playbook["unknowns"] if row != "no Map Games available for this Official Map"
+            ]
+
+
 def _recompute_locked(
     store: WayfinderStore,
     artifacts: ArtifactStore,
@@ -238,6 +249,7 @@ def _recompute_locked(
         veto_forecast=previous.get("veto_forecast"),
         veto_trends=veto_trends,
     ).to_dict()
+    list_map_games(dossier, {row.id: effective_games[row.id]["official_map"] for row in games})
     dossier["effective_ground_truth"] = {
         str(row.id): {
             "map_game": effective_games[row.id],

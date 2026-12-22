@@ -59,6 +59,8 @@ class MachineReadCorrectionTests(unittest.TestCase):
         truth = report["effective_ground_truth"][str(game_id)]
         self.assertEqual(truth["map_game"]["official_map"], "Bind")
         self.assertEqual((truth["rounds"], truth["state_intervals"]), ([], []))
+        # Its kills cannot be reviewed, so they do not hold the rebuilt report back.
+        self.assertIn(str(game_id), built.dossier().get("effective_ground_truth", {}))
 
 
 class MissingReviewedBaselineTests(unittest.TestCase):

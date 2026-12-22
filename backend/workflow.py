@@ -116,7 +116,7 @@ from wayfinder.review import (
     tactical_baseline_runs,
 )
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
-from backend.recompute import recompute_correction
+from backend.recompute import list_map_games, recompute_correction
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, SAMPLE_MS, read_timeline
 from wayfinder.stage_input import StageInput
@@ -2652,21 +2652,7 @@ class LocalWorkflowService:
             veto_forecast=veto,
             veto_trends=self.recorded_context.team_map_profiles(meta_window_id),
         ).to_dict()
-        for playbook in payload["map_playbooks"]:
-            game_ids = [
-                str(row["id"])
-                for row in known_map_games
-                if row["official_map"] == playbook["official_map"]
-            ]
-            playbook["map_games"] = list(
-                dict.fromkeys([*playbook["map_games"], *game_ids])
-            )
-            if game_ids:
-                playbook["unknowns"] = [
-                    row
-                    for row in playbook["unknowns"]
-                    if row != "no Map Games available for this Official Map"
-                ]
+        list_map_games(payload, {row["id"]: row["official_map"] for row in known_map_games})
         payload["unknowns"] = list(dict.fromkeys(payload["unknowns"] + unknowns))
         return payload
 
