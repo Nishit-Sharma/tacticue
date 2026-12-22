@@ -38,8 +38,8 @@ _LOWER_NAME = 0.009
 _CUT_LETTER = 0.8
 
 # A Chinese label says 回合 and the number, in overtime too. Its dense first letter is often read as another one, and a 1
-# beside another digit as an L or I.
-_CHINESE_ROUND = re.compile(r"合 ?(?:([0-9LI]?[0-9]|[0-9][LI])(?![0-9A-Z]))?")
+# beside another digit as an L or I. A number with anything after it is not certain, so it is left out.
+_CHINESE_ROUND = re.compile(r"合 ?(?:([0-9LI]?[0-9]|[0-9][LI])$)?")
 _OTHER_WORD = re.compile("[\u4e00-\u9fff]{2}|[A-Z]{3}")
 
 # Text recognition sometimes answers with a Cyrillic letter of the same shape.

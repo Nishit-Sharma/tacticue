@@ -124,7 +124,7 @@ class ScoreboardReaderTest(unittest.TestCase):
 
         for text, number in {
             "回合12": 12, "回合 7": 7, "四合11": 11, "图合L1": 11, "图合1I": 11, "回合27": 27,
-            "图合L": None, "回合1Z": None, "回合": None,
+            "图合L": None, "回合1Z": None, "回合": None, "回合1了": None, "回合1/": None, "回合1 2": None,
         }.items():
             with self.subTest(text=text):
                 row, asked = shown(text, box("0:45", 0.54, "round"), score)

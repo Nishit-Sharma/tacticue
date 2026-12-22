@@ -50,6 +50,10 @@ NO_TEXT_READER = (
     "include pyobjc-framework-Vision. On any other computer, install Tesseract, make sure the tesseract "
     "command runs, and install the same packages. Then run this video again."
 )
+NO_CHINESE = (
+    "This Mac cannot read Chinese text, and the scoreboard of this recording needs it. "
+    "Update macOS, then run this video again."
+)
 TEXT_CHECK_TIMEOUT_S = 120.0
 TEXT_CHECK_RETRY_S = 5.0
 
@@ -1348,6 +1352,9 @@ def _apple_vision_ocr(
             raise ValueError("native OCR image could not be created")
         request = VNRecognizeTextRequest.alloc().init()
         request.setRecognitionLevel_(accurate)
+        if language != "en-US" and language not in request.supportedRecognitionLanguagesAndReturnError_(None)[0]:
+            # macOS gives no error for a language it lacks. It reads English instead.
+            raise TextRecognitionUnavailable(NO_CHINESE)
         request.setUsesLanguageCorrection_(False)
         request.setRecognitionLanguages_(native_list([language]))
         request.setCustomWords_(native_list(player.player for player in roster))
@@ -1380,5 +1387,7 @@ def _apple_vision_ocr(
                 )
             )
         return tuple(reads)
+    except TextRecognitionUnavailable:
+        raise
     except Exception as error:
         raise _UnreadableOCR("native killfeed OCR could not complete") from error

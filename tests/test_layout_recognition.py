@@ -17,7 +17,7 @@ from tests.test_scoreboard_workflow import UNKNOWN_LAYOUT
 from wayfinder.domain import Artifact, MapGame, StageRun
 from wayfinder.extraction.contract import Frame
 from wayfinder.extraction.hud import HUDSignal
-from wayfinder.extraction.killfeed import killfeed_pixels
+from wayfinder.extraction.killfeed import NO_CHINESE, TextRecognitionUnavailable, killfeed_pixels
 from wayfinder.extraction.killfeed_onset import killfeed_picture
 from wayfinder.extraction.layout_recognition import (
     LAYOUT_RULE_VERSION, SCOREBOARD_TYPES, count_pictures, decide, recognize_layout, scoreboard_in_place,
@@ -184,6 +184,22 @@ class RefusedRecordingTests(unittest.TestCase):
             built.reader.failed = ()
             self.assertEqual(len(built.analysis()["machine_read_rounds"]), 2)
 
+    def test_a_mac_without_chinese_says_so_and_the_refusal_is_not_kept(self):
+        with unlisted_app(rows=ROWS, regions=TYPES[CHINA_2025]) as built:
+            able = built.reader
+
+            def unable(pixels, roster, language="en-US"):
+                if language != "en-US":
+                    raise TextRecognitionUnavailable(NO_CHINESE)
+                return able(pixels, roster)
+
+            unable.feeds = able.feeds
+            built.reader = unable
+            self.assert_refused(built, f"No rounds or kills were read: {NO_CHINESE}")
+            self.assertEqual(recorded(built), [])
+            built.reader = able
+            self.assertEqual(len(built.analysis()["machine_read_rounds"]), 2)
+
 
 def broadcast(rng, *, rounds, step_ms=1_000, gap=0):
     """Readings of a live scoreboard. Each round keeps its score, then shows the new one for a moment."""
@@ -269,14 +285,24 @@ class RuleTests(unittest.TestCase):
                 for share, down in ((0.9, 0), (0.9, 4), (1, 10), (1, 12)):
                     self.assertEqual(shown(name, size, share, down), [], (name, size, share, down))
 
-    def recognized(self, regions, *, chinese, size=(1920, 1080)):
-        """The type the app decides on, and how often it read anything in Chinese."""
+    def recognized(self, regions, *, chinese, size=(1920, 1080), share=1):
+        """The type the app decides on, and how often it read anything in Chinese. The picture is shrunk to `share`."""
+
+        reader = Reader(regions=regions, size=size, chinese=chinese)
 
         def visit(_source, times, look, _sha256):
             for time in times:
-                look(Frame("generated", time, 0, *size, draw(time / 1_000, regions=regions, size=size)))
+                picture = draw(time / 1_000, regions=regions, size=size)
+                if share != 1:
+                    width, height = round(size[0] * share), round(size[1] * share)
+                    small = cv2.resize(picture, (width, height), interpolation=cv2.INTER_AREA)
+                    picture = np.full_like(picture, 40)
+                    left = (size[0] - width) // 2
+                    picture[:height, left : left + width] = small
+                    # The blocks in the round cell are smaller too, so the reader is told what the picture shows.
+                    reader._shown = lambda *_line, second=time / 1_000: board_at(second)
+                look(Frame("generated", time, 0, *size, picture))
 
-        reader = Reader(regions=regions, size=size, chinese=chinese)
         with mock.patch("wayfinder.extraction.layout_recognition._visit", visit):
             found = recognize_layout(
                 "generated", source_sha256="0" * 64, end_ms=36_000, ocr=lambda pixels, *language: reader(pixels, (), *language)
@@ -293,6 +319,11 @@ class RuleTests(unittest.TestCase):
         found, asked = self.recognized(regions, chinese=True)
         self.assertEqual(found, CHINA_2025)
         self.assertGreater(asked, 0)
+
+    def test_a_shrunken_chinese_scoreboard_is_not_taken_for_the_leagues(self):
+        # Only the label tells them apart: with an English one the same picture passes.
+        self.assertEqual(self.recognized(TYPES[CHINA_2025], chinese=False, share=0.92)[0], LEAGUE)
+        self.assertIsNone(self.recognized(TYPES[CHINA_2025], chinese=True, share=0.92)[0])
 
     def test_a_chinese_label_beside_an_unknown_scoreboard_is_refused(self):
         for name in (CHINA_2025, CHINA_2026):
