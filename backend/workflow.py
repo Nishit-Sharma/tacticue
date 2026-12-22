@@ -123,7 +123,7 @@ from wayfinder.review import (
     tactical_baseline_runs,
 )
 from wayfinder.official_data import OfficialData, OfficialDataUnavailable, save_key, tidy_key
-from wayfinder.official_match import TRY_LATER, NoMatch, check_rounds, find_match, killfeed_texts, match_file, picked, shown_map
+from wayfinder.official_match import TRY_LATER, NoMatch, check_rounds, find_match, killfeed_texts, match_file, picked, shown_maps
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.machine_read import machine_read_report, opponent_name
 from backend.recompute import list_map_games, recompute_correction
@@ -480,7 +480,9 @@ class LocalWorkflowService:
         context = self.recorded_context
         window = context.resolve_window(window_id) if window_id else None
         names = tuple(dict.fromkeys((context.team_name(context.metadata.resolve_team(team) or team), team)))
-        shown = shown_map(scoreboard.readings)
+        shown, *others = shown_maps(scoreboard.readings)
+        if others:
+            return ("This recording has more than one map, and the app can only find the match of a recording with one map"), ()
         found = picked(self.official, shown, *choice, names) if choice else find_match(self.official, shown, names, checked)
         if isinstance(found, NoMatch) and found.needs_names:
             shown = replace(shown, names=killfeed_texts(
