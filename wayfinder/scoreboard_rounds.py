@@ -285,7 +285,7 @@ def _choose_map(
     if other is not None:
         unknowns.append(
             f"The last score was read as {last.score[0]}-{last.score[1]} and as {other[0]}-{other[1]}. The scoreboard "
-            "does not settle which is right, so the winner of the last round is unknown."
+            "does not settle which is right, so the recording does not show who won the last round."
         )
     if last is not None and not is_final_score(last.score) and not is_final_score(other):
         unknowns.append(
