@@ -39,6 +39,9 @@ def machine_read_report(
     reviewed_maps = {key for game_id in reviewed_ids if (key := _map_key(session.get(MapGame, game_id)))}
     rounds: list[dict[str, Any]] = []
     unknowns: list[str] = []
+    official: list[dict[str, Any]] = []
+    # The report names players and teams from the official record, even where a person corrected the map since.
+    credit = False
     moved: set[str] = set()
     for publication in session.scalars(select(SourcePublication).where(
             SourcePublication.target_team == target_team.casefold(),
@@ -48,6 +51,8 @@ def machine_read_report(
             continue
         reasons = [text for text in analysis.get("unknowns", []) if text != NO_COMPANION]
         moved.update(reasons)
+        credit = credit or bool(analysis.get("official_record"))
+        records = {str(row["map_game_id"]): row for row in analysis.get("official_record", ())}
         by_game: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
         for row in analysis["machine_read_rounds"]:
             by_game[int(row["context"]["map_game_id"])].append(row)
@@ -69,11 +74,45 @@ def machine_read_report(
                 unknowns.append(f"{shown_map}: the rounds the app read are not shown, because a person changed which "
                                 "teams play on this map.")
                 continue
+            if record := records.get(str(game_id)):
+                if teams["corrected"]:
+                    unknowns.append(f"{shown_map}: the comparison with the official record is not shown, because a person "
+                                    "corrected this map.")
+                else:
+                    official.append({
+                        "map_game_id": str(game_id), "official_map": record["official_map"], "recording": recording,
+                        "teams": record["teams"], "event": record["event"], "date": record["date"],
+                        "complete": len(record["agreed"]) == record["rounds"], "text": _agreement(record),
+                    })
             shown, gaps = _map_rounds(session, game, rows, own, teams, recording, intact)
             rounds.extend(shown)
             unknowns.extend(gaps)
         unknowns.extend(reasons)
-    return {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns))}, moved
+    return {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns)), "official_record": official,
+            "official_credit": bool(credit)}, moved
+
+
+def _agreement(record: Mapping[str, Any]) -> str:
+    """How well the app's readings of one map match its official record, in plain words."""
+
+    parts = [f"{len(record['agreed'])} of {record['rounds']} rounds match the official record."]
+    if record["differ"]:
+        parts.append(f"{_rounds(record['differ'])} {'differs' if len(record['differ']) == 1 else 'differ'}.")
+    if record["filled"]:
+        parts.append(f"{_rounds(record['filled'])}: the recording does not show the winner, so it is from the official record.")
+    if record["not_read"]:
+        parts.append(f"{_rounds(record['not_read'])}: not read from this recording.")
+    if not record["kills_compared"]:
+        parts.append("Kills were not compared.")
+    if record["chosen_by"] == "person":
+        parts.append("A person chose this match.")
+    return " ".join(parts)
+
+
+def _rounds(numbers: Sequence[int]) -> str:
+    if len(numbers) == 1:
+        return f"Round {numbers[0]}"
+    return f"Rounds {', '.join(map(str, numbers[:-1]))} and {numbers[-1]}"
 
 
 def name_scores(rows: Sequence[Mapping[str, Any]], target_key: str) -> list[tuple[Score, Score]]:
@@ -129,6 +168,7 @@ def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: s
         "opponent": corrected.get("opponent", known),
         "official_map": corrected.get("official_map", game.official_map),
         # With the target team itself named as the opponent, nothing says whose rounds and kills these are.
+        "corrected": not corrected.keys().isdisjoint({"opponent", "official_map"}),
         "changed": "opponent" in corrected and key(corrected["opponent"]) == target_key,
     }
 
@@ -152,8 +192,13 @@ def _map_rounds(
     for row, found, (before, after) in zip(rows, kills, name_scores(rows, teams["key"])):
         number = row["number"]
         prefix = f"{read_map} round {number}: "
+        official = None if teams["corrected"] else row.get("official")
+        filled = official and official["winner"]
         messages = [gap["message"] for gap in row["critical_ambiguities"]]
         messages += [text.removeprefix(prefix) for text in reasons if text.startswith(prefix)]
+        if filled:
+            answered = {gap["message"] for gap in row["critical_ambiguities"] if gap["code"] == "winner_not_shown"}
+            messages = [text for text in messages if text not in answered]
         reasons = [text for text in reasons if not text.startswith(prefix)]
         for kill in found:
             covering = [span for sha in kill["evidence_ids"] if sha in unchanged for span in bounds[sha]
@@ -169,6 +214,14 @@ def _map_rounds(
             messages.append(f"The app read the score {' and then '.join(unnamed)} for this round, but not which team "
                             "has which number.")
         winner = row["winner"]
+        if filled:
+            winner = filled
+            messages.append("The recording does not show who won this round. The winner is from the official record.")
+        if official and (official["score_before"] or official["score_after"]):
+            before = before or _official_score(official["score_before"], teams["key"])
+            after = after or _official_score(official["score_after"], teams["key"])
+            messages.append("The recording does not show the whole score of this round. What is missing is from the official "
+                            "record.")
         shown.append({
             "map_game_id": str(game.id),
             "official_map": shown_map,
@@ -187,9 +240,17 @@ def _map_rounds(
             "reviewed": False,
             "kills": found,
             "unknowns": list(dict.fromkeys(messages)),
+            "official": official and {
+                "differences": official["differences"],
+                "used_for": [name for name in ("winner", "score_before", "score_after") if official[name]],
+            },
         })
     # What is left is about the whole map, whose name a person may have corrected since.
     return shown, [*unknowns, *(shown_map + text.removeprefix(read_map) for text in reasons)]
+
+
+def _official_score(score: Mapping[str, int] | None, target_key: str) -> Score:
+    return score and {_ROLES[key.casefold() != target_key]: number for key, number in score.items()}
 
 
 def _kills(row: Mapping[str, Any]) -> list[dict[str, Any]]:

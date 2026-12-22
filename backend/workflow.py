@@ -119,6 +119,8 @@ from wayfinder.review import (
     tactical_baseline,
     tactical_baseline_runs,
 )
+from wayfinder.official_data import OfficialData, OfficialDataUnavailable, save_key
+from wayfinder.official_match import NoMatch, check_rounds, find_match, killfeed_texts, picked, save_match, shown_map
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.machine_read import machine_read_report
 from backend.recompute import list_map_games, recompute_correction
@@ -186,7 +188,11 @@ class LocalWorkflowService:
         recorded_context: RecordedContext | None = None,
         vision_adapters: Mapping[str, Any] | None = None,
         reviewed_companions: Mapping[str, Path] | None = None,
+        official: OfficialData | None = None,
     ):
+        """Without official, the app looks for no match itself and asks no service."""
+
+        self.official = official
         self.store = store
         self.artifacts = artifacts
         self.runner = JobRunner(store)
@@ -194,7 +200,7 @@ class LocalWorkflowService:
         self._evidence_clip_cache: dict[str, EvidenceClip] = {}
         self._evidence_files: dict[str, VerifiedFile] = {}
         self.recorded_context = recorded_context or default_recorded_context(
-            Path(__file__).resolve().parents[1]
+            Path(__file__).resolve().parents[1], official.matches if official else None
         )
         self.vision_adapters = dict(vision_adapters or {})
         self.reviewed_companions = {
@@ -213,6 +219,7 @@ class LocalWorkflowService:
         manifest_sha256: str | None = None,
         cache_root: Path | None = None,
         reviewed_companions: Mapping[str, Path] | None = None,
+        official: OfficialData | None = None,
     ) -> "LocalWorkflowService":
         return cls(
             store,
@@ -224,6 +231,7 @@ class LocalWorkflowService:
                 cache_root=cache_root,
             ),
             reviewed_companions=reviewed_companions,
+            official=official,
         )
 
     def _other_spellings(self, target_team: str, meta_window_id: str, corrected_source: int | None = None) -> str:
@@ -255,13 +263,15 @@ class LocalWorkflowService:
             raise ValueError("A batch can contain at most 100 sources")
         team = " ".join(target_team.split())
         window = " ".join(meta_window_id.split())
-        if not team or not window:
+        if not team or not window and self.official is None:
             raise ValueError("Target Team and Meta Window are required")
         if len(team) > 128:
             raise ValueError("Target Team must be 128 characters or fewer")
         if len(window) > 256:
             raise ValueError("Meta Window must be 256 characters or fewer")
-        self.recorded_context.resolve_window(window)
+        # Without a window, the match that the app finds gives it.
+        if window:
+            self.recorded_context.resolve_window(window)
         if len(self.recorded_context.metadata.teams_named(team)) > 1:
             raise ValueError(self.recorded_context.team_doubt(team))
         team = self.recorded_context.report_team(team)
@@ -367,11 +377,131 @@ class LocalWorkflowService:
         with self.store.process_lock("batch", batch_id):
             self._run_batch_locked(batch_id)
 
+    def _find_matches(self, batch_id: str) -> None:
+        """Look for the official match of every recording, before the analysis needs its teams and event."""
+
+        job_key = self._batch_key(batch_id)
+        for source in self.batch(batch_id)["sources"]:
+            index = source["index"]
+            try:
+                self.runner.run_stage(
+                    job_key=job_key,
+                    stage_key=f"official_match:{index}",
+                    idempotency_key=f"{job_key}:official_match:{index}",
+                    operation=lambda: self.artifacts.put_bytes(
+                        json.dumps(self._find_match(batch_id, index), sort_keys=True).encode(), "application/json"),
+                )
+            except Exception as error:
+                # The analysis meets the same trouble with this recording and reports it there.
+                logger.warning("no official match was looked for in source %s: %s", index, type(error).__name__)
+
+    def _find_match(self, batch_id: str, index: int) -> dict[str, Any]:
+        inputs = self._source_inputs(batch_id, index)
+        raw_source, team = str(inputs["source"]), str(inputs["target_team"])
+        job_key = self._source_job_key(batch_id, index)
+        source = self.ingestor.ingest(raw_source, target_team_hint=team, job_key=job_key)
+        sha256, reason, closest = source.content_sha256, None, ()
+        reviewed = not raw_source.startswith(("http://", "https://")) and (
+            str(Path(raw_source).expanduser().resolve()) in self.reviewed_companions or load_companion(raw_source, sha256))
+        if reviewed:
+            reason = "A person has reviewed this recording"
+        elif self.recorded_context.source_segments(sha256):
+            reason = "This recording has several maps, and the app can only compare a recording with one map"
+        elif self.recorded_context.official_record(sha256) is None:
+            path = self._source_artifact_path(sha256)
+            with self.store.process_lock("source", sha256):
+                self._recover_source_analysis(source.source_id, sha256)
+                scoreboard = self._read_scoreboard(
+                    source_path=path, source_id=source.source_id, source_sha256=sha256, job_key=job_key,
+                    readable_end_ms=probe_readable_end_ms(path, duration_ms=probe_duration_ms(path)))
+            if scoreboard.seen:
+                try:
+                    reason, closest = self._save_match(path, sha256, scoreboard, team, str(inputs["meta_window_id"]))
+                except OfficialDataUnavailable as error:
+                    reason = str(error)
+            else:
+                reason = " ".join(scoreboard.unknowns)
+        window = self.recorded_context.source_window(sha256)
+        return {"source_sha256": sha256, "meta_window_id": window.id if window else None, "reason": reason,
+                "closest": [row.to_dict() for row in closest]}
+
+    def _save_match(self, path: Path, sha256: str, scoreboard: _Scoreboard, team: str, window_id: str,
+                    choice: tuple[str, int] | None = None) -> tuple[str | None, Iterable[Any]]:
+        """Save the official match of a recording, or return why not and the closest matches."""
+
+        context = self.recorded_context
+        window = context.resolve_window(window_id) if window_id else None
+        names = tuple(dict.fromkeys((context.team_name(context.metadata.resolve_team(team) or team), team)))
+        shown = shown_map(scoreboard.readings)
+        found = picked(self.official, shown, *choice, names) if choice else find_match(self.official, shown, names)
+        if isinstance(found, NoMatch) and found.needs_names:
+            shown = replace(shown, names=killfeed_texts(
+                path, source_sha256=sha256, layout=scoreboard.layout, readings=scoreboard.readings))
+            found = find_match(self.official, shown, names)
+        if isinstance(found, NoMatch):
+            return found.reason, found.closest
+        binding, official = context.source_binding(sha256), found.official
+        if binding is not None and not context.is_official(sha256):
+            game = context.map_game_context(binding.series_key, binding.map_ordinal) or {}
+            keys = [context.metadata.resolve_team(name) for name in official.teams]
+            if (game.get("official_map"), game.get("scores")) != (official.official_map, dict(zip(keys, official.scores[-1]))):
+                return "The official match that fits the scores is not the match recorded for this recording", ()
+        elif window is not None and not window.start.isoformat()[:10] <= official.date[:10] <= window.end.isoformat()[:10]:
+            return f"The official match that fits was played on {official.date[:10]}, outside the event you chose", (official,)
+        save_match(self.official.matches, sha256, found, shown, data=self.official, context=context, window=window)
+        self.recorded_context = context.reloaded()
+        if self.recorded_context.official_record(sha256) is None:
+            return "The official match of this recording could not be used", ()
+        return None, ()
+
+    def pick_match(self, batch_id: str, index: int, series_id: str, ordinal: int) -> dict[str, Any]:
+        """Take the official map that a person chose for one recording, and start its batch again."""
+
+        batch, inputs = self.batch(batch_id, include_results=False), self._source_inputs(batch_id, index)
+        sha256 = next(row["official_match"] for row in batch["sources"] if row["index"] == index)["source_sha256"]
+        if self.official is None or batch["status"] in {"pending", "processing"}:
+            raise ValueError("Wait until this batch has finished, and then choose the match")
+        with self.store.session() as session:
+            source_id = session.scalar(select(Source.id).where(Source.content_sha256 == sha256))
+        path = self._source_artifact_path(sha256)
+        with self.store.process_lock("source", sha256):
+            scoreboard = self._read_scoreboard(
+                source_path=path, source_id=source_id, source_sha256=sha256, job_key=self._source_job_key(batch_id, index),
+                readable_end_ms=probe_readable_end_ms(path, duration_ms=probe_duration_ms(path)))
+        try:
+            reason, _closest = self._save_match(path, sha256, scoreboard, str(inputs["target_team"]),
+                                                str(inputs["meta_window_id"]), (series_id, ordinal))
+        except OfficialDataUnavailable as error:
+            reason = str(error)
+        if reason:
+            raise ValueError(f"{reason}.")
+        return self.submit_batch(sources=[row["source"] for row in batch["sources"]], target_team=str(inputs["target_team"]),
+                                 meta_window_id=str(inputs["meta_window_id"]))
+
+    def enter_key(self, key: str) -> None:
+        """Try a GRID key, and keep it in this computer's private place when it works."""
+
+        if self.official is None:
+            raise ValueError("Official match data is switched off")
+        try:
+            self.official.check_key(key.strip())
+        except OfficialDataUnavailable as error:
+            raise ValueError(f"The key was not saved. {error}.") from None
+        save_key(key)
+
     def _run_batch_locked(self, batch_id: str) -> None:
+        if self.official is not None:
+            self._find_matches(batch_id)
         batch = self.batch(batch_id)
         job_key = self._batch_key(batch_id)
 
         def run_all() -> ArtifactReference:
+            if not batch["meta_window_id"]:
+                raise ContractError(" ".join(dict.fromkeys(
+                    ["The app could not find out which match and event this is.",
+                     *(f"{row['official_match']['reason'].rstrip('.')}." for row in batch["sources"]
+                       if row["official_match"] and row["official_match"]["reason"]),
+                     "Choose the event yourself and start again."])))
             outcomes = []
             analyzed_sources = []
             publications = []
@@ -379,9 +509,7 @@ class LocalWorkflowService:
                 index = source["index"]
                 raw_source = source["source"]
                 stage_key = f"source:{index}"
-                source_job_key = self._source_analysis_job_key(
-                    raw_source, batch["target_team"], batch["meta_window_id"]
-                )
+                source_job_key = self._source_job_key(batch_id, index)
                 if source["status"] == "failed":
                     outcomes.append({"index": index, "error": source["error"]})
                     continue
@@ -392,6 +520,11 @@ class LocalWorkflowService:
                         target_team_hint=batch["target_team"],
                         job_key=source_job_key,
                     )
+                    window = self.recorded_context.source_window(result.content_sha256)
+                    if (self.recorded_context.is_official(result.content_sha256) and window is not None
+                            and window.id != batch["meta_window_id"]):
+                        raise ContractError("This recording is from another event than the one of this report. "
+                                            "Analyze it in its own batch.")
                     with self.store.process_lock("source", result.content_sha256):
                         if names := self._other_spellings(batch["target_team"], batch["meta_window_id"], result.source_id):
                             raise ContractError(
@@ -408,6 +541,7 @@ class LocalWorkflowService:
                             target_team=batch["target_team"],
                             meta_window_id=batch["meta_window_id"],
                             job_key=source_job_key,
+                            unchecked=(source["official_match"] or {}).get("reason"),
                         )
                         reference = self.artifacts.put_bytes(json.dumps({
                             **asdict(result), "meta_window_id": batch["meta_window_id"], "analysis": analysis,
@@ -580,8 +714,11 @@ class LocalWorkflowService:
             (run for run in runs if run.stage_key.startswith("source:")),
             key=lambda run: int(run.stage_key.split(":", 1)[1]),
         )
+        found = {run.stage_key.split(":", 1)[1]: self._artifact_json(run.output_artifact_id) for run in runs
+                 if run.stage_key.startswith("official_match:") and run.output_artifact_id is not None}
         sources = [
-            self._source_payload(batch_id, run, include_result=include_results)
+            {**self._source_payload(batch_id, run, include_result=include_results), "official_match": found.get(
+                run.stage_key.split(":", 1)[1])}
             for run in source_runs
         ]
         failed = sum(row["status"] == "failed" for row in sources)
@@ -597,6 +734,11 @@ class LocalWorkflowService:
             status = "completed"
 
         team = str(batch_run.input_json.get("target_team", ""))
+        window = str(batch_run.input_json.get("meta_window_id", ""))
+        if not window:
+            window = next((row["official_match"]["meta_window_id"] for row in sources
+                           if row["official_match"] and row["official_match"]["meta_window_id"]), "")
+            team = self.recorded_context.report_team(team)
         return {
             "id": batch_id,
             "status": status,
@@ -604,13 +746,13 @@ class LocalWorkflowService:
             "target_team": team,
             "target_team_name": self.recorded_context.team_name(
                 self.recorded_context.metadata.resolve_team(team) or team),
-            "meta_window_id": batch_run.input_json.get("meta_window_id", ""),
+            "meta_window_id": window,
             "partial": status == "partial",
             "sources": sources,
             "map_games": self._map_games(
                 sources,
                 target_team=team,
-                meta_window_id=str(batch_run.input_json.get("meta_window_id", "")),
+                meta_window_id=window,
             ),
             "error": batch_run.error,
         }
@@ -767,7 +909,7 @@ class LocalWorkflowService:
             "map_playbooks": [],
             "pattern_library": {"claims": [], "unknowns": ["No reviewed patterns available"]},
             "round_explorer": {"rounds": [], "unknowns": ["No reviewed rounds available"]},
-            "machine_read_rounds": {"rounds": [], "unknowns": []},
+            "machine_read_rounds": {"rounds": [], "unknowns": [], "official_record": [], "official_credit": False},
             "saved_elsewhere": elsewhere,
             "veto_forecast": None,
             "veto_trends": [],
@@ -1245,6 +1387,7 @@ class LocalWorkflowService:
         target_team: str,
         meta_window_id: str,
         job_key: str,
+        unchecked: str | None = None,
     ) -> dict[str, Any]:
         reviewed_override = None
         if not raw_source.startswith(("http://", "https://")):
@@ -1575,6 +1718,9 @@ class LocalWorkflowService:
             vision_unknowns.extend(_unmatched_scoreboard(
                 index_result.index.map_games, scoreboard.readings, target_team, catalog.resolve_team(target_team)
             ))
+            if unchecked:
+                vision_unknowns.append(f"The app did not compare this recording with the official record: {unchecked.rstrip('.')}.")
+        official_record: list[dict[str, Any]] = []
         baselines: dict[int, dict[str, int]] = {}
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
@@ -1592,7 +1738,9 @@ class LocalWorkflowService:
             )
             if state.machine_read_rounds:
                 rows, gaps = self._machine_read_result(candidate, state, machine_contexts, candidate_observations, target_team)
+                rows, record = self._check_rounds(source_sha256, candidate, rows, target_team)
                 machine_read_rounds.extend(rows)
+                official_record.extend(record)
                 vision_unknowns.extend(gaps)
             else:
                 vision_observations.extend(candidate_observations)
@@ -1688,7 +1836,8 @@ class LocalWorkflowService:
                 for row in tactical_rounds
             ],
             "observations": [row.to_dict() for row in observations],
-            **({"machine_read_rounds": machine_read_rounds} if reviewed_override is None else {}),
+            **({"machine_read_rounds": machine_read_rounds, "official_record": official_record}
+               if reviewed_override is None else {}),
             "source_manifest_tactical_coverage": tactical_coverage,
             "tactical_coverage_basis": {"source_id": source_id, "correction_revision": 0},
             "veto": manifest.get("veto"),
@@ -1799,6 +1948,21 @@ class LocalWorkflowService:
         if len(players) != 10:
             unknowns.append(f"{official_map}: the ten players of this map are not known, so its kills were not read.")
         return rows, unknowns
+
+    def _check_rounds(self, source_sha256: str, candidate: Any, rows: list[dict[str, Any]],
+                      target_team: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Compare one map's Rounds with the official record of this recording, when there is one."""
+
+        context = self.recorded_context
+        record, binding = context.official_record(source_sha256), context.source_binding(source_sha256)
+        if record is None or binding is None or (binding.series_key, binding.map_ordinal) != (
+                candidate.series_key, candidate.ordinal):
+            return rows, []
+        target_key = context.metadata.resolve_team(target_team)
+        players, _bindings = roster(context.map_game_context(candidate.series_key, candidate.ordinal), target_key)
+        rows, summary = check_rounds(rows, record, target_key, kills_read=len(players) == 10,
+                                     name_of={key: context.team_name(key) for key in record["team_keys"]})
+        return rows, [{**summary, "map_game_id": rows[0]["context"]["map_game_id"]}] if rows else []
 
     def _extract_candidate_vision(
         self,
@@ -2400,10 +2564,15 @@ class LocalWorkflowService:
         aliases = {**metadata_catalog({}, target_team).aliases, **aliases}
         series = {row.key: row for row in self.recorded_context.metadata.series}
         series.update({row.key: row for row in reviewed.series})
+        binding = self.recorded_context.source_binding(source_sha256)
+        if binding is not None and binding.series_key in series:
+            # Several teams can share a tag. On this recording it means one of the two that play.
+            teams = series[binding.series_key].teams
+            aliases = {name: tuple(key for key in keys if key in teams) or keys for name, keys in aliases.items()}
         return MetadataCatalog(
             aliases=aliases,
             series=tuple(series.values()),
-            source_binding=self.recorded_context.source_binding(source_sha256),
+            source_binding=binding,
             source_segments=self.recorded_context.source_segments(source_sha256),
         )
 
@@ -2986,6 +3155,13 @@ class LocalWorkflowService:
             raise ValueError("Batch not found") from error
 
     def _source_job_key(self, batch_id: str, index: int) -> str:
+        inputs = self._source_inputs(batch_id, index)
+        return self._source_analysis_job_key(
+            str(inputs.get("source", "")), str(inputs.get("target_team", "")), str(inputs.get("meta_window_id", "")))
+
+    def _source_inputs(self, batch_id: str, index: int) -> Mapping[str, Any]:
+        """What was submitted for one recording."""
+
         run = next(
             (
                 row
@@ -2996,11 +3172,7 @@ class LocalWorkflowService:
         )
         if run is None:
             raise ValueError("Batch not found")
-        return self._source_analysis_job_key(
-            str(run.input_json.get("source", "")),
-            str(run.input_json.get("target_team", "")),
-            str(run.input_json.get("meta_window_id", "")),
-        )
+        return run.input_json
 
     @staticmethod
     def _source_analysis_job_key(

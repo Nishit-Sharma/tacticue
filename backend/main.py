@@ -14,18 +14,19 @@ from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
 
 try:
-    from .database import artifact_store, engine, Base, SessionLocal, store
+    from .database import DATABASE_PATH, artifact_store, engine, Base, SessionLocal, store
     from .models import Analysis, Event, Round, StrategicConclusion
     from .serializers import build_analysis_response
     from .workflow import LocalWorkflowService
 except ImportError:  # Support running the backend directory as a script.
-    from database import artifact_store, engine, Base, SessionLocal, store
+    from database import DATABASE_PATH, artifact_store, engine, Base, SessionLocal, store
     from models import Analysis, Event, Round, StrategicConclusion
     from serializers import build_analysis_response
     from workflow import LocalWorkflowService
 
 from wayfinder.review import ReviewService
 from wayfinder.domain import MapGame
+from wayfinder.official_data import OfficialData
 
 # Initialize DB
 Base.metadata.create_all(bind=engine)
@@ -42,6 +43,7 @@ workflow = LocalWorkflowService.production(
     cache_root=(
         Path(value) if (value := os.getenv("WAYFINDER_VISION_CACHE")) else None
     ),
+    official=OfficialData(DATABASE_PATH.parent / "official"),
 )
 logger = logging.getLogger(__name__)
 _startup_tasks: set[asyncio.Task[None]] = set()
@@ -100,7 +102,14 @@ class AnalysisOut(BaseModel):
 class BatchSubmit(BaseModel):
     sources: list[str] = Field(min_length=1, max_length=100)
     target_team: str = Field(min_length=1, max_length=128)
-    meta_window_id: str = Field(min_length=1, max_length=256)
+    # Empty means: the event of the match that the app finds.
+    meta_window_id: str = Field(default="", max_length=256)
+
+
+class MatchChoice(BaseModel):
+    source: int = Field(ge=0)
+    series_id: str = Field(min_length=1, max_length=64)
+    ordinal: int = Field(ge=1, le=9)
 
 
 class CorrectionSubmit(BaseModel):
@@ -184,6 +193,38 @@ def get_batch(batch_id: str):
         return workflow.batch(batch_id, include_results=False)
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
+
+
+@app.post("/workflow/batches/{batch_id}/official-match", status_code=202)
+def choose_official_match(batch_id: str, payload: MatchChoice, background_tasks: BackgroundTasks):
+    try:
+        batch = workflow.pick_match(batch_id, payload.source, payload.series_id, payload.ordinal)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    background_tasks.add_task(workflow.run_batch, batch["id"])
+    return batch
+
+
+@app.get("/workflow/official-data")
+def official_data_status():
+    return {"key_saved": workflow.official.has_key()}
+
+
+@app.post("/workflow/official-data/key")
+async def enter_official_data_key(request: Request):
+    # Read by hand, because the usual check of the request repeats what was sent in its error.
+    try:
+        payload = await request.json()
+    except ValueError:
+        payload = None
+    key = payload.get("key") if isinstance(payload, dict) else None
+    if not isinstance(key, str) or not key.strip():
+        raise HTTPException(status_code=400, detail="Enter your GRID key")
+    try:
+        await asyncio.to_thread(workflow.enter_key, key)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    return {"key_saved": True}
 
 
 @app.get("/workflow/review")

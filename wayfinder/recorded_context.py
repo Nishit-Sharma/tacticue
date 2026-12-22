@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Mapping, Sequence
 
 from .artifacts import is_sha256
 from .competitive import (
@@ -18,14 +20,26 @@ from .maps import OfficialMapRegistry
 from .meta import MetaWindow, RosterWindow, TimeWindow, build_meta_windows
 
 
+logger = logging.getLogger(__name__)
+
+
 class RecordedContext:
+    """What is known about matches: the reviewed files of the app, and the official matches it found itself.
+
+    A reviewed file always wins over an official match, and its Meta Windows stay the same with or without them.
+    """
+
     def __init__(
         self,
         snapshots: Iterable[Path | str],
         *,
         map_registry: Path | str,
         source_bindings: Iterable[Path | str] = (),
+        official: Path | None = None,
     ):
+        snapshots, source_bindings = tuple(snapshots), tuple(source_bindings)
+        self.reloaded = lambda: RecordedContext(
+            snapshots, map_registry=map_registry, source_bindings=source_bindings, official=official)
         normalized = [
             normalize_snapshot(json.loads(Path(path).read_text(encoding="utf-8")))
             for path in snapshots
@@ -40,6 +54,70 @@ class RecordedContext:
         self.maps = OfficialMapRegistry(map_registry)
         self._source_bindings = _source_bindings(source_bindings, self.metadata)
         self._validate_maps()
+        self._reviewed_series = {row.key for row in self.metadata.series}
+        self._official: dict[str, Mapping[str, Any]] = {}
+        for path in sorted(official.glob("*.json")) if official is not None else ():
+            try:
+                self._add_official(json.loads(path.read_text(encoding="utf-8")))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                # One damaged file must not keep the app from starting. The app looks for that match again.
+                logger.warning("a saved official match cannot be used (%s)", type(error).__name__)
+        self._name_official_maps()
+
+    def _add_official(self, saved: Mapping[str, Any]) -> None:
+        source_sha256, record = str(saved["source_sha256"]), saved["record"]
+        if saved["schema_version"] != "1.0" or not is_sha256(source_sha256) or not record["rounds"]:
+            raise ValueError("unsupported saved official match")
+        context, metadata, windows = self.context, self.metadata, self.windows
+        if snapshot := saved.get("snapshot"):
+            known = {fact.key for fact in context.facts}
+            added = tuple(fact for fact in normalize_snapshot(snapshot).facts if fact.key not in known)
+            context = CompetitiveContext((*context.facts, *added), context.conflicts)
+            metadata = MetadataCatalog.from_competitive_context(context)
+            event = snapshot["match"]["event"]
+            patch, phase = event["patch"]["id"], event["phase"]["id"]
+            if not any((row.patch_window_id, row.competition_phase_id) == (patch, phase) for row in windows):
+                dates = TimeWindow.from_iso(phase, event["phase"]["start"], event["phase"]["end"])
+                windows = (*windows, MetaWindow(patch, phase, dates.start, dates.end, ()))
+        if (binding := saved.get("binding")) and source_sha256 not in self._source_bindings:
+            self._source_bindings.update(_bindings([binding], metadata))
+        self.context, self.metadata, self.windows = context, metadata, windows
+        self._official[source_sha256] = record
+
+    def _name_official_maps(self) -> None:
+        """Every official map can be named in its own window, also one that no reviewed file knows."""
+
+        named = [(window, fact.value) for series in self.metadata.series if (window := self._series_window(series.key))
+                 for fact in self.context.facts
+                 if fact.entity_type == "map_game" and fact.field == "official_map" and fact.provenance.provider == "grid"
+                 and fact.entity_key.rsplit(":", 1)[0] == series.key]
+        for window, name in sorted(named, key=lambda row: (row[0].start, row[1])):
+            self.maps.add_identity(str(name), window.patch_window_id, window.start.date(),
+                                   window.end.date() + timedelta(days=1))
+
+    def official_record(self, source_sha256: str) -> Mapping[str, Any] | None:
+        """The official map that this recording shows, with its rounds."""
+
+        return self._official.get(source_sha256)
+
+    def is_official(self, source_sha256: str) -> bool:
+        """The match of this recording is known only from the official record."""
+
+        binding = self.source_binding(source_sha256)
+        return binding is not None and binding.provider == "grid"
+
+    def recorded_series(self, teams: Sequence[str], ordinal: int, official_map: str, score: Sequence[int],
+                        played: str) -> str | None:
+        """The reviewed series with this very map, or None."""
+
+        for series in (row for row in self.metadata.series if row.key in self._reviewed_series):
+            window = self._series_window(series.key)
+            game = self.map_game_context(series.key, ordinal)
+            if (set(series.teams) == set(teams) and game and game.get("official_map") == official_map
+                    and game["scores"] == dict(zip(teams, score))
+                    and window is not None and window.start <= _moment(played) < window.end):
+                return series.key
+        return None
 
     def resolve_window(self, window_id: str) -> MetaWindow:
         matches = [row for row in self.windows if row.id == window_id]
@@ -91,7 +169,9 @@ class RecordedContext:
         series_keys = {row.series_key for row in rows}
         if len(series_keys) != 1:
             return None
-        series_key = next(iter(series_keys))
+        return self._series_window(next(iter(series_keys)))
+
+    def _series_window(self, series_key: str) -> MetaWindow | None:
         values = {
             fact.field: str(fact.value)
             for fact in self.context.facts
@@ -189,21 +269,25 @@ class RecordedContext:
             raise ValueError(f"recorded provider data contains unknown maps: {sorted(unknown)}")
 
 
-def default_recorded_context(root: Path) -> RecordedContext:
+def default_recorded_context(root: Path, official: Path | None = None) -> RecordedContext:
     return RecordedContext(
         sorted((root / "data" / "competitive").glob("*.json")),
         map_registry=root / "data" / "maps" / "registry.json",
         source_bindings=sorted(
             (root / "data" / "competitive" / "source-bindings").glob("*.json")
         ),
+        official=official,
     )
+
+
+def _moment(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00"))
 
 
 def _source_bindings(
     paths: Iterable[Path | str], metadata: MetadataCatalog
 ) -> dict[str, tuple[SourceBinding, ...]]:
-    known_series = {row.key: row for row in metadata.series}
-    bindings: dict[str, list[SourceBinding]] = {}
+    found = []
     for path in paths:
         payload = json.loads(Path(path).read_text(encoding="utf-8"))
         if payload.get("schema_version") != "1.0":
@@ -211,34 +295,41 @@ def _source_bindings(
         rows = payload.get("bindings")
         if not isinstance(rows, list):
             raise ValueError("recorded source bindings must be a list")
-        for row in rows:
-            if not isinstance(row, dict):
-                raise ValueError("recorded source binding must be an object")
-            source_sha256 = str(row.get("source_sha256", ""))
-            if not is_sha256(source_sha256):
-                raise ValueError("recorded source binding requires a SHA-256")
-            binding = SourceBinding(
-                series_key=str(row.get("series_key", "")),
-                map_ordinal=row.get("map_ordinal"),
-                provider=str(row.get("provider", "")),
-                provider_match_id=str(row.get("provider_match_id", "")),
-                provider_game_id=str(row.get("provider_game_id", "")),
-                source_url=str(row.get("source_url", "")),
-                hud_player_order=(
-                    tuple(row["hud_player_order"])
-                    if isinstance(row.get("hud_player_order"), list)
-                    else None
-                ),
-                start_ms=row.get("start_ms"),
-                end_ms=row.get("end_ms"),
-                segment_review_status=row.get("segment_review_status"),
-            )
-            series = known_series.get(binding.series_key)
-            if series is None or binding.map_ordinal > len(series.maps):
-                raise ValueError("recorded source binding references an unknown Map Game")
-            rows_for_source = bindings.setdefault(source_sha256, [])
-            if binding not in rows_for_source:
-                rows_for_source.append(binding)
+        found.extend(rows)
+    return _bindings(found, metadata)
+
+
+def _bindings(found: Iterable[Any], metadata: MetadataCatalog) -> dict[str, tuple[SourceBinding, ...]]:
+    known_series = {row.key: row for row in metadata.series}
+    bindings: dict[str, list[SourceBinding]] = {}
+    for row in found:
+        if not isinstance(row, dict):
+            raise ValueError("recorded source binding must be an object")
+        source_sha256 = str(row.get("source_sha256", ""))
+        if not is_sha256(source_sha256):
+            raise ValueError("recorded source binding requires a SHA-256")
+        binding = SourceBinding(
+            series_key=str(row.get("series_key", "")),
+            map_ordinal=row.get("map_ordinal"),
+            provider=str(row.get("provider", "")),
+            provider_match_id=str(row.get("provider_match_id", "")),
+            provider_game_id=str(row.get("provider_game_id", "")),
+            source_url=str(row.get("source_url", "")),
+            hud_player_order=(
+                tuple(row["hud_player_order"])
+                if isinstance(row.get("hud_player_order"), list)
+                else None
+            ),
+            start_ms=row.get("start_ms"),
+            end_ms=row.get("end_ms"),
+            segment_review_status=row.get("segment_review_status"),
+        )
+        series = known_series.get(binding.series_key)
+        if series is None or binding.map_ordinal > len(series.maps):
+            raise ValueError("recorded source binding references an unknown Map Game")
+        rows_for_source = bindings.setdefault(source_sha256, [])
+        if binding not in rows_for_source:
+            rows_for_source.append(binding)
     resolved = {}
     for source_sha256, rows in bindings.items():
         rows.sort(key=lambda row: row.start_ms if row.start_ms is not None else -1)

@@ -70,12 +70,17 @@ class OfficialData:
     def __init__(self, folder: Path | str, *, key: Callable[[], str | None] | None = None, post: Post | None = None,
                  sleep: Callable[[float], None] = time.sleep):
         self.folder = Path(folder)
+        # The matches that the app found, by recording.
+        self.matches = self.folder / "matches"
         self._key = key or read_key
         self._post = post or _post
         self._sleep = sleep
         self._lock = threading.Lock()
         self._gaps = dict(MIN_GAP_S)
         self._last_request: dict[str, float] = {}
+
+    def has_key(self) -> bool:
+        return bool(self._key())
 
     def check_key(self, key: str) -> None:
         """Ask one small question with this key. Raises when it is refused or GRID cannot be reached."""
