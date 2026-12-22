@@ -177,7 +177,7 @@ class RecordedContext:
     def resolve_window(self, window_id: str) -> MetaWindow:
         matches = [row for row in self.windows if row.id == window_id]
         if len(matches) != 1:
-            raise ValueError("This event is not known any more. Reload the page, and start a new batch with an event it lists")
+            raise ValueError("This event is not known. Reload the page, and start a new batch with an event it lists.")
         return matches[0]
 
     def choices(self) -> list[dict[str, Any]]:

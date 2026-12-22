@@ -447,7 +447,7 @@ class LocalWorkflowService:
             except Exception as error:
                 # With an event chosen, the analysis meets the same trouble and reports it for this recording.
                 logger.warning("no official match was looked for in source %s: %s", index, type(error).__name__)
-                problems.append(f"Source {index + 1} could not be read: {error}.")
+                problems.append(f"Source {index + 1} could not be read: {str(error).rstrip('.')}.")
             finally:
                 self._searched.pop((batch_id, index), None)
         return problems

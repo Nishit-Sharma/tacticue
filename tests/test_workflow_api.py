@@ -289,12 +289,15 @@ class WorkflowApiTests(unittest.TestCase):
                         target_team="NRG",
                         meta_window_id="x" * 257,
                     )
-                with self.assertRaisesRegex(ValueError, "exact recorded"):
+                started = service.recoverable_batch_ids()
+                self.assertEqual(started, [submitted["id"]])
+                with self.assertRaisesRegex(ValueError, r"^This event is not known\. Reload the page, and start a new batch"):
                     service.submit_batch(
                         sources=[str(vod)],
                         target_team="Fnatic",
                         meta_window_id="Stage 2-ish",
                     )
+                self.assertEqual(service.recoverable_batch_ids(), started, "nothing was started")
             finally:
                 store.close()
 
