@@ -1,0 +1,473 @@
+"""One Map Game at a time: overtime, replays, other matches and several maps in generated readings."""
+
+from __future__ import annotations
+
+import random
+import unittest
+from dataclasses import replace
+
+from tests.test_scoreboard_rounds import COLORS, absent, board, hide
+from wayfinder.extraction.broadcast_signals import BroadcastState
+from wayfinder.rounds import RoundSignalKind
+from wayfinder.scoreboard_maps import MAP_SECONDS, OVERTIME_LABEL, WINNING_LEAD, WINNING_SCORE, find_maps
+from wayfinder.scoreboard_rounds import read_timeline
+
+
+OURS, THEIRS = ("AAA", "BBB"), ("CCC", "DDD")
+SETUP_S, AFTER_S = 28, 8
+
+
+def left_color(number):
+    return "red" if number <= 12 or number > 24 and number % 2 else "green"
+
+
+def shown(second, number, score, clock, *, names=OURS):
+    """A scoreboard as broadcast: in overtime its label holds no number."""
+
+    row = board(second, number, score, clock, left=left_color(number), names=names)
+    return replace(row, round_number=None, evidence=(OVERTIME_LABEL,)) if number > 24 else row
+
+
+def play(second, winners, *, first=1, score=(0, 0), live_s=lambda: 40, names=OURS):
+    """Play Rounds one after another. The label changes 8 s after the score does, as in real broadcasts."""
+
+    rows, truth = [], {}
+    for number, winner in enumerate(winners, first):
+        after = (score[0] + (winner == 0), score[1] + (winner == 1))
+        live = live_s()
+        clocks = [SETUP_S - 1 - i for i in range(SETUP_S)] + [99 - i for i in range(live)]
+        rows += [shown(second + i, number, score, clock, names=names) for i, clock in enumerate(clocks)]
+        start, end = second + SETUP_S, second + SETUP_S + live
+        rows += [shown(end + i, number, after, None, names=names) for i in range(AFTER_S)]
+        truth[number] = (start * 1_000, end * 1_000, score, after, ("alpha", "beta")[winner],
+                         "attack" if left_color(number) == "red" else "defense")
+        second, score = end + AFTER_S, after
+    return rows, truth
+
+
+def whole_map(rng, overtime=False):
+    """The winners of a finished map."""
+
+    if overtime:
+        winners = [0, 1] * 12
+        rng.shuffle(winners)
+        for _tie in range(rng.randint(0, 3)):
+            winners += rng.choice(([0, 1], [1, 0]))
+        return winners + [rng.randint(0, 1)] * 2
+    winner = rng.randint(0, 1)
+    winners = [winner] * 12 + [1 - winner] * rng.randint(0, 11)
+    rng.shuffle(winners)
+    return winners + [winner]
+
+
+def timeline(rows):
+    rows = sorted(rows, key=lambda row: row.timestamp_ms)
+    return read_timeline(
+        rows, start_ms=0, end_ms=rows[-1].timestamp_ms + 1_000, side_colors=COLORS,
+        resolve_team={"AAA": "alpha", "BBB": "beta"}.get, match_teams=("alpha", "beta"), target="alpha",
+    )
+
+
+def read(rows):
+    found = timeline(rows)
+    rounds = {}
+    for signal in found.signals:
+        if signal.round_number is not None:
+            rounds.setdefault(signal.round_number, {})[signal.kind] = signal
+    facts = {}
+    for number, kinds in rounds.items():
+        start = kinds.get(RoundSignalKind.LIVE_START)
+        end = kinds.get(RoundSignalKind.ROUND_OUTCOME) or kinds.get(RoundSignalKind.FINAL_ROUND_OUTCOME)
+        first, last = kinds[RoundSignalKind.IN_VIEW], kinds[RoundSignalKind.LAST_VIEW]
+        facts[number] = (start and start.timestamp_ms, end and end.timestamp_ms, first.score, last.score,
+                         last.winner, last.side and last.side.value)
+    return facts, found
+
+
+def misread(rows, second, seconds, score):
+    """The scoreboard stays, and only its score is read wrongly, the same way each time."""
+
+    return [replace(row, left_score=score[0], right_score=score[1])
+            if second <= row.timestamp_ms // 1_000 < second + seconds else row for row in rows]
+
+
+def paused(rows, second, view):
+    """Stop the broadcast of the map at this second to show something else, ten seconds after and before the map."""
+
+    length = len(view) + 20
+    moved = [replace(row, timestamp_ms=row.timestamp_ms + length * 1_000) if row.timestamp_ms >= second * 1_000 else row
+             for row in rows]
+    gone = [absent(second + i) for i in (*range(10), *range(length - 10, length))]
+    return moved + gone + [replace(row, timestamp_ms=(second + 10 + i) * 1_000) for i, row in enumerate(view)]
+
+
+def end_of(rows):
+    return rows[-1].timestamp_ms // 1_000 + 1
+
+
+TWELVE_ALL = [0, 1] * 12
+
+
+class OvertimeTests(unittest.TestCase):
+    def test_overtime_rounds_are_numbered_from_the_score(self):
+        rows, truth = play(0, TWELVE_ALL + [0, 1, 1, 1])
+        facts, found = read(rows)
+        self.assertEqual(truth, facts)
+        self.assertEqual((), found.unknowns)
+        self.assertEqual([], [gap.code for gap in found.gaps])
+
+    def test_a_broadcast_that_keeps_numbering_its_overtime_rounds_is_read_too(self):
+        rows, truth = play(0, whole_map(random.Random(3), overtime=True))
+        number = {row.timestamp_ms: n for n, (start, end, *_rest) in truth.items()
+                  for row in rows if start - SETUP_S * 1_000 <= row.timestamp_ms < end + AFTER_S * 1_000}
+        numbered = [replace(row, round_number=number[row.timestamp_ms], evidence=()) for row in rows]
+        self.assertEqual(truth, read(numbered)[0])
+
+    def test_an_unread_score_in_overtime_invents_no_round(self):
+        rows, truth = play(0, TWELVE_ALL + [0, 1, 1, 1])
+        unread = [replace(row, left_score=None, right_score=None) if row.evidence else row for row in rows]
+        facts, _found = read(unread)
+        self.assertEqual(list(range(1, 25)), sorted(facts))
+        # A few unread seconds inside a Round change nothing.
+        start, end = truth[26][0], truth[26][1]
+        some = [replace(row, left_score=None, right_score=None) if start < row.timestamp_ms < end - 3_000 else row for row in rows]
+        self.assertEqual(truth, read(some)[0])
+
+    def test_a_scoreboard_that_returns_with_a_new_score_starts_no_round_by_itself(self):
+        rows, truth = play(0, TWELVE_ALL + [0, 1, 1, 1])
+        end = truth[25][1] // 1_000
+        facts, _found = read(hide(rows, end - 10, end + 4))
+        self.assertEqual(truth[26], facts[26])
+        self.assertIsNone(facts[25][1])
+        self.assertEqual(((12, 12), (13, 12), "alpha"), facts[25][2:5])
+
+    def test_a_file_that_starts_in_overtime_is_read(self):
+        rows, truth = play(0, TWELVE_ALL + [0, 1, 1, 1])
+        facts, _found = read([row for row in rows if row.timestamp_ms >= truth[25][1] + 9_000])
+        self.assertEqual({number: truth[number] for number in (26, 27, 28)}, facts)
+
+
+class OneMapTests(unittest.TestCase):
+    def setUp(self):
+        self.rows, self.truth = play(200, [0, 1] * 7 + [0] * 6)
+        self.end = end_of(self.rows)
+
+    def test_nothing_shown_after_the_map_changes_it(self):
+        later = {
+            "another match at round 22": [board(self.end + 60 + i, 22, (12, 9), 80 - i, names=THEIRS) for i in range(5)],
+            "another match at the same score": [board(self.end + 60 + i, 20, (13, 7), 80 - i, names=THEIRS) for i in range(9)],
+            "an old round again": [shown(self.end + 60 + i, 6, (3, 2), 80 - i) for i in range(30)],
+            "an earlier match of these teams": [shown(self.end + 60 + i, 24, (12, 11), 80 - i) for i in range(50)],
+            "a number without a score": [shown(self.end + 60 + i, 21, None, 80 - i) for i in range(20)],
+        }
+        for name, rows in later.items():
+            for cut in (0, 9):
+                with self.subTest(name, cut=cut):
+                    # Without its last seconds the map has no final score to stop at.
+                    if cut and name in {"an earlier match of these teams", "a number without a score"}:
+                        continue
+                    facts, _found = read(self.rows[: len(self.rows) - cut] + rows)
+                    self.assertEqual(sorted(self.truth), sorted(facts))
+                    if not cut:
+                        self.assertEqual(self.truth, facts)
+
+    def test_nothing_shown_before_the_map_changes_it(self):
+        for name, rows in {
+            "another match": [board(20 + i, 11, (5, 5), 80 - i, names=THEIRS) for i in range(20)],
+            "an earlier match of these teams": [shown(20 + i, 24, (12, 11), 80 - i) for i in range(50)],
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(self.truth, read(rows + self.rows)[0])
+
+    def test_an_old_round_shown_during_the_map_changes_nothing(self):
+        pause = self.truth[10][1] // 1_000 + AFTER_S
+        later = [replace(row, timestamp_ms=row.timestamp_ms + 60_000) if row.timestamp_ms >= pause * 1_000 else row for row in self.rows]
+        old = [shown(pause + 5 + i, 4, (2, 1), 70 - i) for i in range(40)]
+        facts, found = read(later + [absent(pause + i) for i in range(5)] + old + [absent(pause + 45 + i) for i in range(15)])
+        self.assertEqual(sorted(self.truth), sorted(facts))
+        self.assertEqual([row[2:] for row in self.truth.values()], [row[2:] for row in facts.values()])
+        live = [row for row in found.intervals if row.state == BroadcastState.LIVE_OBSERVER_FEED]
+        self.assertFalse(any(row.start_ms < (pause + 45) * 1_000 and row.end_ms > (pause + 5) * 1_000 for row in live))
+
+    def test_another_match_at_the_very_same_score_is_left_out(self):
+        pause = self.truth[10][0] // 1_000 - SETUP_S + 5
+        rows = [board(row.timestamp_ms // 1_000, 10, row.score, 70, names=THEIRS)
+                if pause <= row.timestamp_ms // 1_000 < pause + 9 else row for row in self.rows]
+        facts, found = read(rows)
+        self.assertEqual(self.truth, facts)
+        self.assertFalse(any(row.state == BroadcastState.LIVE_OBSERVER_FEED and row.start_ms < (pause + 9) * 1_000
+                             and row.end_ms > pause * 1_000 for row in found.intervals))
+
+    def test_a_name_read_as_one_letter_does_not_cut_the_map(self):
+        rows, truth = play(0, whole_map(random.Random(5)))
+        last = end_of(rows) - 60
+        rows = [replace(row, left_team_name="H") if last < row.timestamp_ms / 1_000 < last + 20 else row for row in rows]
+        self.assertEqual(truth, read(rows)[0])
+
+    def test_a_file_that_starts_in_the_middle_of_a_map_is_read(self):
+        rows = [row for row in self.rows if row.timestamp_ms >= self.truth[8][0] - SETUP_S * 1_000]
+        self.assertEqual({number: row for number, row in self.truth.items() if number >= 8}, read(rows)[0])
+
+    def test_a_map_of_other_teams_in_the_same_file_is_named_and_left_out(self):
+        other, _truth = play(self.end + 100, [1, 0] * 9 + [1] * 4, names=THEIRS)
+        facts, found = read(self.rows + other)
+        self.assertEqual(self.truth, facts)
+        said, = found.unknowns
+        self.assertIn("This recording shows 2 maps: 0:03:20 to 0:28:", said)
+        self.assertIn("between these two teams, so only it was read", said)
+
+    def test_two_maps_of_the_same_teams_are_refused_with_their_times(self):
+        for cut in (0, 9):
+            with self.subTest(cut=cut):
+                other, _truth = play(self.end + 100, [1, 0] * 9 + [1] * 4)
+                facts, found = read(self.rows[: len(self.rows) - cut] + other)
+                self.assertEqual(({}, ()), (facts, found.gaps))
+                said, = found.unknowns
+                self.assertIn("shows 2 maps: 0:03:20 to 0:28:", said)
+                self.assertIn("no rounds or kills were read. Cut the recording", said)
+
+    def test_the_start_of_the_next_map_is_named_and_not_read(self):
+        other, _truth = play(self.end + 80, [1])
+        facts, found = read(self.rows + other)
+        self.assertEqual(self.truth, facts)
+        self.assertEqual(1, len(found.unknowns))
+        self.assertIn("Another map starts in this recording", found.unknowns[0])
+
+    def test_an_unfinished_map_is_said_to_be_unfinished(self):
+        rows, _truth = play(0, [0, 1, 0])
+        _facts, found = read(rows)
+        said, = found.unknowns
+        self.assertIn(f"The last score read is 2-1, at 0:03:{rows[-1].timestamp_ms // 1_000 - 180:02d}. That is not a final", said)
+        self.assertEqual((), read(self.rows)[1].unknowns)
+
+    def test_twelve_twelve_and_a_lead_of_one_in_overtime_are_unfinished(self):
+        for more in ([], [0], [0, 1, 1]):
+            with self.subTest(more=more):
+                self.assertIn("not a final score", read(play(0, TWELVE_ALL + more)[0])[1].unknowns[0])
+
+
+class WrongScoreTests(unittest.TestCase):
+    """A score that is not this map's, misread or from a recap of the same teams, and the true score comes back."""
+
+    def setUp(self):
+        # 6-4 after round 10, 12-8 after round 20, 13-9 at the end.
+        self.rows, self.truth = play(5, [0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 1, 0])
+
+    def assert_facts(self, rows, hidden=()):
+        """Every fact is right, but for the moments the break moved. Return the reading."""
+
+        facts, found = read(rows)
+        self.assertEqual({number: row[2:] for number, row in self.truth.items()}, {number: row[2:] for number, row in facts.items()})
+        self.assertEqual((), found.unknowns)
+        return facts, found
+
+    def test_a_misread_score_changes_nothing(self):
+        for number, score in ((2, (2, 0)), (11, (7, 4)), (21, (13, 8)), (15, (8, 7)), (15, (9, 6))):
+            for seconds in range(1, 6):
+                with self.subTest(number=number, score=score, seconds=seconds):
+                    start = self.truth[number][0] // 1_000 + 10
+                    facts, found = self.assert_facts(misread(self.rows, start, seconds, score))
+                    self.assertEqual(self.truth, facts)
+                    self.assertEqual((), found.gaps)
+
+    def test_a_score_misread_as_the_round_goes_live_after_a_recap_of_the_same_score_changes_nothing(self):
+        view = [shown(i, 11, (6, 4), 80 - i) for i in range(17)]
+        moved = len(view) + 20
+        rows = paused(self.rows, self.truth[10][1] // 1_000 + AFTER_S, view)
+        start, end = (moment + moved * 1_000 for moment in self.truth[11][:2])
+        for score in ((7, 4), (6, 5)):
+            with self.subTest(score=score):
+                facts, _found = self.assert_facts(misread(rows, start // 1_000, 3, score))
+                self.assertEqual((start, end), facts[11][:2])
+
+    def test_a_replay_after_a_long_round_with_a_misread_score_changes_nothing(self):
+        # Once the score was misread, the clock left is too low to show by itself that the round was live.
+        rows, truth = play(5, [0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 0], live_s=lambda: 62)
+        end = truth[11][1] // 1_000
+        view = [shown(i, 11, (6, 4), 80 - i) for i in range(24)]
+        facts, found = read(paused(misread(rows, end - 10, 4, (6, 5)), end + AFTER_S, view))
+        self.assertEqual(truth[11], facts[11])
+        live = [row for row in found.intervals if row.state == BroadcastState.LIVE_OBSERVER_FEED]
+        self.assertFalse(any(row.start_ms < (end + 42) * 1_000 and row.end_ms > (end + 18) * 1_000 for row in live))
+
+    def test_a_misread_overtime_score_changes_nothing(self):
+        rows, truth = play(0, TWELVE_ALL + [0, 1, 1, 0, 0, 0])
+        for number, score in ((25, (13, 12)), (26, (14, 12)), (27, (14, 13)), (30, (16, 14))):
+            with self.subTest(number=number):
+                self.assertEqual(truth, read(misread(rows, truth[number][0] // 1_000 + 10, 3, score))[0])
+
+    def test_a_recap_of_the_same_teams_between_rounds_changes_nothing(self):
+        for number, score, seconds in (
+            (21, (13, 9), 6), (11, (7, 5), 6), (2, (2, 1), 6), (20, (13, 8), 50), (11, (7, 5), 50),  # ahead
+            (21, (12, 9), 6), (11, (6, 5), 40),  # the same score
+            (21, (12, 8), 50), (11, (6, 4), 50), (11, (2, 1), 50),  # behind
+        ):
+            with self.subTest(number=number, score=score, seconds=seconds):
+                view = [shown(i, sum(score) + 1, score, 80 - i) for i in range(seconds)]
+                _facts, found = self.assert_facts(paused(self.rows, self.truth[number][1] // 1_000 + AFTER_S, view))
+                self.assertEqual([], [gap.code for gap in found.gaps if gap.round_number not in {number, number + 1}])
+
+    def test_a_score_that_comes_back_without_a_clock_leaves_only_the_end_unknown(self):
+        # After the plant no clock tells whether 7-4 was misread, or 6-4 was replayed after the round had ended.
+        rows, truth = play(5, [0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 0, 1])
+        planted = [replace(row, timer_seconds=None) if truth[11][0] + 10_000 <= row.timestamp_ms < truth[11][1] else row for row in rows]
+        facts, found = read(misread(planted, truth[11][0] // 1_000 + 25, 3, (7, 4)))
+        self.assertEqual({**truth, 11: (truth[11][0], None, *truth[11][2:])}, facts)
+        self.assertEqual([("round_end_not_shown", 11)], [(gap.code, gap.round_number) for gap in found.gaps])
+
+    def test_the_next_score_under_a_running_clock_is_not_the_end(self):
+        end = self.truth[11][1] // 1_000
+        facts, found = self.assert_facts(misread(self.rows, end - 4, 4, self.truth[11][3]))
+        self.assertIsNone(facts[11][1])
+        self.assertEqual([("round_end_not_shown", 11)], [(gap.code, gap.round_number) for gap in found.gaps])
+
+    def test_a_last_score_read_for_a_moment_is_named(self):
+        # Nothing after it can tell whether the score is right.
+        live = [row for row in self.rows if row.timestamp_ms < self.truth[21][1]]
+        _facts, found = read(misread(live, self.truth[21][1] // 1_000 - 3, 3, (13, 8)))
+        self.assertIn("The last score, 13-8, was read for only 3 seconds. If it was misread", " ".join(found.unknowns))
+
+    def test_a_recap_one_round_ahead_after_an_unfinished_map_is_named(self):
+        rows = [row for row in self.rows if row.timestamp_ms < self.truth[20][1] + AFTER_S * 1_000]
+        _facts, found = read(rows + [shown(end_of(rows) + 20 + i, 21, (13, 8), None) for i in range(20)])
+        self.assertIn("The last score, 13-8, was read for only 20 seconds. If it was misread or is from an earlier map",
+                      " ".join(found.unknowns))
+
+    def test_a_final_score_makes_no_other_round_however_long_it_stays(self):
+        for winners in ([0, 1] * 7 + [0] * 6, TWELVE_ALL + [0, 0], TWELVE_ALL + [0, 1, 1, 1]):
+            rows, truth = play(0, winners)
+            last, final = len(winners), truth[len(winners)][3]
+            for seconds in (5, 12, 14, 30, 100):
+                for label in (last, last + 1):
+                    with self.subTest(final=final, seconds=seconds, label=label):
+                        # The label may already count another round.
+                        board_again = [replace(rows[-1], timestamp_ms=(end_of(rows) + i) * 1_000,
+                                               round_number=label if last <= 24 else None) for i in range(seconds)]
+                        facts, found = read(rows + board_again)
+                        self.assertEqual(truth, facts)
+                        self.assertEqual(((), ()), (found.unknowns, found.gaps))
+
+
+class RandomBroadcastTests(unittest.TestCase):
+    """Whole broadcasts whose truth is known. No stated fact may be wrong, and no Round may be lost or added."""
+
+    def broadcast(self, rng):
+        overtime = rng.random() < 0.5
+        winners = whole_map(rng, overtime)
+        rows, truth, others, second, score = [], {}, [], rng.randint(0, 100), (0, 0)
+        # A recap of these teams at the very score of this map cannot be told apart from it.
+        now = None
+
+        def other(score, names, number=None):
+            nonlocal second
+            seconds = rng.randint(3, 55)
+            second += rng.randint(3, 20)
+            number = number or sum(score) + 1
+            rows.extend(shown(second + i, number, score, 80 - i, names=names) for i in range(seconds))
+            if (names, score) != (OURS, now):
+                others.append((second * 1_000, (second + seconds) * 1_000))
+            second += seconds + rng.randint(3, 20)
+
+        def near(score):
+            """What an earlier map of these teams can show: a little ahead, behind, or the very same."""
+
+            while True:
+                other = tuple(max(0, one + rng.randint(-2, 2)) for one in score)
+                if max(other) <= WINNING_SCORE or min(other) >= WINNING_SCORE - 1 and abs(other[0] - other[1]) <= WINNING_LEAD:
+                    return other
+
+        def any_score():
+            high = rng.randint(0, 12)
+            return rng.sample([high, rng.randint(0, 12)], 2)
+
+        for _index in range(rng.randint(0, 2)):
+            before = tuple(any_score())
+            # These teams at 0-0 just before their map starts at 0-0 cannot be told apart from it.
+            other(before, THEIRS if before == (0, 0) else rng.choice((OURS, THEIRS)))
+        for number, winner in enumerate(winners, 1):
+            played, facts = play(second, [winner], first=number, score=score, live_s=lambda: rng.randint(15, 60))
+            if rng.random() < 0.05:
+                # The same wrong score for some seconds, before the true one comes back.
+                wrong = facts[number][2][0] + (add := rng.randint(0, 1)), facts[number][2][1] + 1 - add
+                start, end = facts[number][0] // 1_000, facts[number][1] // 1_000
+                played = misread(played, rng.randint(start, end - 8), rng.randint(1, 5), wrong)
+            rows += played
+            truth.update(facts)
+            second, score = end_of(played), facts[number][3]
+            if number == len(winners):
+                # The final score stays for up to half a minute, and the label may count one more Round.
+                label = number + (number < 24 and rng.random() < 0.5)
+                rows += [replace(played[-1], timestamp_ms=(second + i) * 1_000, round_number=label if number <= 24 else None)
+                         for i in range(rng.randint(0, 22))]
+                second = end_of(rows)
+            if rng.random() < 0.15 and number < len(winners):
+                now, kind = score, rng.randint(0, 2)
+                if kind == 0:
+                    other(tuple(any_score()), THEIRS)
+                elif kind == 1:
+                    other(near(score), OURS)
+                elif number > 1:
+                    # An old Round of this map again.
+                    old = rng.randint(1, number - 1)
+                    other(truth[old][2], OURS, old)
+                now = None
+        for _index in range(rng.randint(0, 3)):
+            other(tuple(any_score()), rng.choice((OURS, THEIRS)))
+        return rows, truth, others, second
+
+    def spoil(self, rng, rows):
+        """Misread or miss single pictures, as text recognition does."""
+
+        spoiled = []
+        for row in rows:
+            if rng.random() < 0.02:
+                row = rng.choice((
+                    lambda row: replace(row, left_score=None, right_score=None),
+                    lambda row: replace(row, left_score=rng.randint(0, 13)),
+                    lambda row: replace(row, round_number=None),
+                    lambda row: replace(row, timer_seconds=None),
+                    lambda row: replace(row, left_team_name=None),
+                ))(row)
+            spoiled.append(row)
+        return spoiled
+
+    def check(self, seed):
+        rng = random.Random(seed)
+        rows, truth, others, second = self.broadcast(rng)
+        second_map = rng.choice((None, None, THEIRS, OURS))
+        if second_map:
+            more, _truth = play(second + 90, whole_map(rng), names=second_map)
+            rows += more
+        if rng.random() < 0.5:
+            rows = self.spoil(rng, rows)
+        facts, found = read(rows)
+        if second_map == OURS:
+            self.assertEqual({}, facts)
+            self.assertIn("shows 2 maps", found.unknowns[0])
+            return
+        self.assertEqual(list(truth), sorted(facts))
+        for number, stated in facts.items():
+            for place, (value, true) in enumerate(zip(stated, truth[number], strict=True)):
+                if place < 2 and value is not None:
+                    self.assertAlmostEqual(true, value, delta=2_000, msg=f"round {number}")
+                elif value is not None:
+                    self.assertEqual(true, value, f"round {number}")
+        live = [row for row in found.intervals if row.state == BroadcastState.LIVE_OBSERVER_FEED]
+        for start, end in others:
+            self.assertFalse(any(row.start_ms < end and row.end_ms > start for row in live), (start, end))
+        self.assertEqual(second_map is not None, any("shows 2 maps" in text for text in found.unknowns))
+        self.assertFalse(any("not a final score" in text for text in found.unknowns))
+
+    def test_random_broadcasts(self):
+        for seed in range(60):
+            with self.subTest(seed=seed):
+                self.check(seed)
+
+    def test_a_short_view_is_never_a_map_of_its_own_beside_a_long_one(self):
+        rows, _truth = play(0, [0, 1] * 5)
+        extra = [shown(end_of(rows) + 30 + i, 4, (2, 1), 70 - i) for i in range(MAP_SECONDS - 80)]
+        self.assertEqual(1, len(find_maps(rows + extra).maps))
+
+
+if __name__ == "__main__":
+    unittest.main()
