@@ -669,6 +669,7 @@ class VisionAccumulator:
         self.coverage: list[dict[str, Any]] = []
         self.killfeed = KillfeedTracker()
         self.look_back: KillfeedLookBack | None = None
+        self.look_back_error: str | None = None
         self.objective = ObjectiveTracker()
         self.ability_samples: list[AbilityTimelineSample] = []
         self.first_timestamp_ms: int | None = None
@@ -726,7 +727,10 @@ class VisionAccumulator:
     def trace_kill_onsets(
         self, visit: Callable[[tuple[int, ...], Callable[[Frame], None]], object]
     ) -> None:
-        """Take a second, denser look before each kill row and move it to its first frame."""
+        """Take a second, denser look before each kill row and move it to its first frame.
+
+        The look only refines times, so when it fails the kills already read stay as they are.
+        """
 
         self.facts.extend(self.killfeed.flush())
         look_back = KillfeedLookBack(
@@ -742,12 +746,16 @@ class VisionAccumulator:
             ),
             rows_seen=self.killfeed.rows_seen,
         )
-        look_back.run(
-            visit,
-            lambda frame: identify_layout(
-                frame, registry=self.registry, coverage=CoverageState.VISIBLE
-            ).layout,
-        )
+        try:
+            look_back.run(
+                visit,
+                lambda frame: identify_layout(
+                    frame, registry=self.registry, coverage=CoverageState.VISIBLE
+                ).layout,
+            )
+        except (ContractError, OSError, RuntimeError, ValueError) as error:
+            self.look_back_error = str(error)
+            return
         self.facts = list(look_back.apply(self.facts))
         self.look_back = look_back
 
@@ -775,6 +783,13 @@ class VisionAccumulator:
             f"{row.fact.value.killer} killing {row.fact.value.victim} at {moment_text(row.fact.timestamp_ms)} "
             f"was left out because {row.reason}"
             for row in left_out
+        ) + (
+            (
+                f"{self.context.official_map}: the second look at the killfeed failed ({self.look_back_error}), "
+                "so kill times are less exact: each is the first sampled frame that could be read",
+            )
+            if self.look_back_error is not None
+            else ()
         )
 
     def finish(self) -> VisionExtractionResult:

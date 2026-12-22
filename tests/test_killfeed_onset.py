@@ -5,7 +5,7 @@ import cv2
 import numpy as np
 
 from wayfinder.extraction import ObservationContext, ObservationKind, TeamRole
-from wayfinder.extraction.contract import Frame
+from wayfinder.extraction.contract import ContractError, Frame
 from wayfinder.extraction.killfeed import KillfeedReader, OCRBox, OCRRead, RosterPlayer
 from wayfinder.extraction.layouts import LayoutProfile, LayoutRegion, LayoutRegistry, NormalizedROI
 from wayfinder.extraction.vision import VisionAccumulator
@@ -43,10 +43,11 @@ class Scene:
     """
 
     def __init__(self, *rows, bands=True, spoiled=(), glare_from=None, until_ms=NEXT_SETUP_MS,
-                 from_ms=LIVE_MS):
+                 from_ms=LIVE_MS, fails_after=None):
         self.rows, self.bands, self.spoiled, self.glare_from, self.until_ms = (
             rows, bands, spoiled, glare_from, until_ms
         )
+        self.fails_after = fails_after
         self.from_ms = from_ms
 
     def visible(self, timestamp_ms):
@@ -120,7 +121,9 @@ class Scene:
 
         def visit(timestamps_ms, visitor):
             self.looked += timestamps_ms
-            for timestamp_ms in timestamps_ms:
+            for index, timestamp_ms in enumerate(timestamps_ms):
+                if index == self.fails_after:
+                    raise ContractError("one frame is damaged")
                 visitor(self.frame(timestamp_ms))
 
         accumulator.trace_kill_onsets(visit)
@@ -243,6 +246,18 @@ class KillOnsetTests(unittest.TestCase):
                 self.assertKills(
                     Scene(("Alpha", "Charlie", 40_000, 58_000, 0), spoiled=spoiled), ("Alpha", "Charlie", 40_000)
                 )
+
+    def test_a_failed_second_look_keeps_every_kill_at_its_first_read(self):
+        for frames_before_it_fails in (0, 1, 15):
+            with self.subTest(frames=frames_before_it_fails):
+                scene = Scene(("Alpha", "Charlie", 40_500, 45_400, 0), ("Bravo", "Delta", 52_500, 57_400, 0),
+                              fails_after=frames_before_it_fails)
+                self.assertEqual(
+                    scene.starts(), [("Alpha", "Charlie", 41_200), ("Bravo", "Delta", 53_200)]
+                )
+                self.assertEqual(len(scene.unknowns), 1)
+                for part in ("Ascent", "second look", "one frame is damaged", "kill times are less exact"):
+                    self.assertIn(part, scene.unknowns[0])
 
     def test_a_flash_shorter_than_a_quarter_second_does_not_cut_the_row_short(self):
         self.assertStarts(
