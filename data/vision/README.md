@@ -37,6 +37,13 @@ them into an external cache with `python3 tools/vision.py assets
 /absolute/cache --manifest data/vision/assets.json`. They remain `uncalibrated` and never
 become reviewed broadcast truth by being downloaded.
 
+`minimap-positions.json` pins the pictures the minimap reader needs (map plans,
+agent portraits, ability icons) by SHA-256, from Riot's own Public Content
+Catalog, and the hash of the network trained from them. The catalog's zip can be
+read in parts with HTTP ranges, so `python3 tools/positions.py fetch
+/absolute/cache` downloads only those pictures. Neither the pictures nor the
+network are in this repository.
+
 `five-minute-seed-plan.json` is a visually inspected candidate plan for the
 registered five-minute source. `tools/vision.py seed` selectively decodes only
 those timestamps and writes unreviewed JSONL plus crop-hash evidence; with
