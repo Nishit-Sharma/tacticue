@@ -37,6 +37,7 @@ from .killfeed import (
     KillfeedTracker,
     RosterPlayer,
 )
+from .killfeed_onset import KillfeedLookBack
 from .layouts import LayoutRegistry, identify_layout, load_layout_registry
 from .objective import (
     OBJECTIVE_RULE_VERSION,
@@ -619,7 +620,11 @@ def extract_candidate(
     if prove is not None:
         prove()
     try:
-        visit_selective(source_path, DecodePlan.requested(timestamps_ms=requested), accumulator.observe, source_id=source_sha256)
+        def visit(timestamps_ms, visitor):
+            return visit_selective(source_path, DecodePlan.requested(timestamps_ms=timestamps_ms), visitor, source_id=source_sha256)
+
+        visit(requested, accumulator.observe)
+        accumulator.trace_kill_onsets(visit)
         return accumulator.finish()
     except (ContractError, OSError, RuntimeError, ValueError) as error:
         reason = f"selective vision decode failed closed: {error}"
@@ -731,6 +736,27 @@ class VisionAccumulator:
         self._cover(frame, "objective", objective.coverage, objective_reason, layout)
         self.facts.extend(self.objective.observe(objective))
 
+    def trace_kill_onsets(
+        self, visit: Callable[[tuple[int, ...], Callable[[Frame], None]], object]
+    ) -> None:
+        """Take a second, denser look before each kill row and move it to its first frame."""
+
+        self.facts.extend(self.killfeed.flush())
+        look_back = KillfeedLookBack(
+            self.killfeed.sightings,
+            same_round=lambda earlier_ms, read_ms: (
+                (owner := round_at(self.game_state, earlier_ms)) is not None
+                and owner == round_at(self.game_state, read_ms)
+            ),
+        )
+        look_back.run(
+            visit,
+            lambda frame: identify_layout(
+                frame, registry=self.registry, coverage=CoverageState.VISIBLE
+            ).layout,
+        )
+        self.facts = list(look_back.apply(self.facts))
+
     def finish(self) -> VisionExtractionResult:
         self.facts.extend(self.killfeed.flush())
         if self.ability_samples and self.ability_rules and self.patch_window_id:
@@ -823,7 +849,7 @@ def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any]) -> d
             "contract_version": CONTRACT_VERSION,
             "contract_hash": file_sha256(root / "wayfinder/extraction/contract.py"),
             "layout_registry_hash": file_sha256(_layout_path(root, source_sha256)),
-            "detector_hashes": {name: file_sha256(root / f"wayfinder/extraction/{name}.py") for name in ("abilities", "killfeed", "objective", "observations")},
+            "detector_hashes": {name: file_sha256(root / f"wayfinder/extraction/{name}.py") for name in ("abilities", "killfeed", "killfeed_onset", "objective", "observations")},
             "template_hashes": hashes("template_hashes"),
             "model_hashes": hashes("model_hashes"),
             "temporal_rule_versions": rules,

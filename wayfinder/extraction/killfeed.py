@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 import time
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import Any, Callable, Iterable
@@ -113,6 +113,7 @@ class KillfeedRow:
     evidence: tuple[str, ...]
     first_seen_ms: int | None = None
     knockdown: bool = False
+    image: Any = field(default=None, compare=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.first_seen_ms is not None and (
@@ -280,12 +281,21 @@ class KillfeedReader:
                     for row_pixels in crops
                     if (row := self._read_row(row_pixels, players)) is not None
                 ]
+                rows = [
+                    replace(row, image=self._named_row_image(pixels, row, roi_reads or (), players))
+                    for row in rows
+                ]
             else:
                 rows = self._read_roi_rows(crops, bounds, roi_reads, players, pixels.shape[0])
         except _UnreadableOCR:
             return self.read(
                 frame, layout, players, round_id=round_id, coverage=CoverageState.UNREADABLE
             )
+        if frame.pixel_format == "rgb24":
+            rows = [
+                row if row.image is None else replace(row, image=row.image[:, :, ::-1])
+                for row in rows
+            ]
         unique = {row.key: row for row in rows}
         new_keys = unique.keys() - self._known_keys
         if new_keys:
@@ -435,9 +445,33 @@ class KillfeedReader:
                         "ocr-crop:full-roi",
                     ),
                     knockdown=_is_knockdown(victim_player, pixels),
+                    image=pixels.copy(),
                 )
             )
         return rows
+
+    def _named_row_image(
+        self,
+        pixels: Any,
+        row: KillfeedRow,
+        reads: tuple[OCRBox, ...],
+        roster: tuple[RosterPlayer, ...],
+    ) -> Any:
+        """Cut out a row whose color band was not found, using where its victim's name was read."""
+
+        centers = [
+            read.y + read.height / 2
+            for read in reads
+            if read.x + read.width / 2 >= 0.55
+            and (match := _box_player((read,), roster)) is not None
+            and match[1] == row.victim
+        ]
+        if len(centers) != 1:
+            return None
+        height = pixels.shape[0]
+        half = height / self.row_count * 0.4
+        center = centers[0] * height
+        return pixels[max(0, round(center - half)) : min(height, round(center + half))].copy()
 
     def _read_player(
         self,
@@ -495,6 +529,15 @@ class KillfeedReader:
         )
 
 
+@dataclass(frozen=True)
+class RowSighting:
+    """The first readable picture of a row, kept so its first appearance can be found."""
+
+    round_id: str
+    read_ms: int
+    image: Any = field(compare=False, repr=False)
+
+
 @dataclass
 class _ActiveRow:
     row: KillfeedRow
@@ -502,6 +545,7 @@ class _ActiveRow:
     last_ms: int
     evidence: list[str]
     confidence: float
+    read_ms: int
 
 
 class KillfeedTracker:
@@ -517,6 +561,7 @@ class KillfeedTracker:
         self._prime = False
         self._last_ms: int | None = None
         self._counted: set[tuple[object, ...]] = set()
+        self.sightings: dict[str, RowSighting] = {}
 
     def observe(
         self,
@@ -589,6 +634,7 @@ class KillfeedTracker:
                     sample.timestamp_ms,
                     _bounded_evidence(row.evidence),
                     row.confidence,
+                    sample.timestamp_ms,
                 )
             else:
                 active.last_ms = sample.timestamp_ms
@@ -644,11 +690,10 @@ class KillfeedTracker:
             first_seen_ms=active.first_ms,
             last_visible_ms=active.last_ms,
         )
-        identity = ":".join(
-            (source_id, round_id, str(active.first_ms), row.killer.player, row.victim.player)
-        )
+        detection_id = kill_detection_id(source_id, round_id, active.first_ms, value)
+        self.sightings[detection_id] = RowSighting(round_id, active.read_ms, row.image)
         fact = DetectedFact(
-            hashlib.sha256(identity.casefold().encode()).hexdigest(),
+            detection_id,
             source_id,
             active.first_ms,
             ObservationKind.KILL,
@@ -665,6 +710,13 @@ class KillfeedTracker:
             region="killfeed",
         )
         return (fact,)
+
+
+def kill_detection_id(
+    source_id: str, round_id: str, first_seen_ms: int, value: CombatEvent
+) -> str:
+    identity = ":".join((source_id, round_id, str(first_seen_ms), value.killer, value.victim))
+    return hashlib.sha256(identity.casefold().encode()).hexdigest()
 
 
 def add_trade_candidates(
