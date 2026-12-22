@@ -152,9 +152,10 @@ class ScoreboardRoundsTest(unittest.TestCase):
                     rows = hide(rows, *span)
                 timeline = read_timeline(rows, start_ms=0, end_ms=76_000, side_colors=COLORS,
                                          resolve_team={"AAA": "alpha", "BBB": "beta"}.get, target="alpha")
-                said = [(gap.code, says_kills_are_missing(gap)) for gap in timeline.gaps if gap.round_number == 1]
+                said = [(gap, says_kills_are_missing(gap)) for gap in timeline.gaps if gap.round_number == 1]
                 for second in (second for span in spans for second in range(*span) if second < 37):
-                    codes = [code for code, named in said if any(start <= second < end for start, end in named)]
+                    codes = [gap.code for gap, named in said if gap.start_ms <= second * 1_000 < gap.end_ms
+                             and any(start <= second < end for start, end in named)]
                     if len(codes) != 1:
                         self.fail(f"score unread for {unread_s} s, hidden {spans}: {second} s is named by {codes or 'nothing'}")
 
