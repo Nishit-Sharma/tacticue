@@ -4,6 +4,7 @@ import hashlib
 import io
 import os
 import tempfile
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Optional
@@ -66,6 +67,32 @@ def file_sha256(path: Path | str) -> str:
     digest = hashlib.sha256()
     update_file_sha256(digest, path)
     return digest.hexdigest()
+
+
+class VerifiedFile:
+    """The SHA-256 of a file that is asked for often. Make one for each stage that uses the file.
+
+    The file is read in full the first time, and again whenever its size, inode or times differ from that read.
+    """
+
+    def __init__(self, path: Path | str):
+        self.path = Path(path).resolve()
+        self._lock = threading.Lock()
+        self._read: tuple[tuple[int, ...], str] | None = None
+
+    def sha256(self) -> str:
+        with self._lock:
+            before = self._state()
+            if self._read is not None and self._read[0] == before:
+                return self._read[1]
+            sha256 = file_sha256(self.path)
+            # A file written to while it was read has no state that belongs to this hash.
+            self._read = (before, sha256) if self._state() == before else None
+            return sha256
+
+    def _state(self) -> tuple[int, ...]:
+        stat = self.path.stat()
+        return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
 def is_sha256(value: object) -> bool:

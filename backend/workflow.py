@@ -22,7 +22,7 @@ from wayfinder.analysis import (
 )
 from wayfinder.analysis.aggregate import round_won
 from wayfinder.analysis.tactics import _outcome_claims
-from wayfinder.artifacts import ArtifactReference, ArtifactStore, file_sha256, is_sha256
+from wayfinder.artifacts import ArtifactReference, ArtifactStore, VerifiedFile, file_sha256, is_sha256
 from wayfinder.domain import (
     Artifact,
     Detection,
@@ -1442,13 +1442,14 @@ class LocalWorkflowService:
             if cached is None:
                 deep_ready(candidate)
         observation_evidence = {}
+        source = VerifiedFile(source_path)
         if reviewed_override is not None:
             observation_evidence = self._materialize_observation_evidence(
                 prepared_observations,
                 windows=observation_windows,
                 source_id=source_id,
                 source_sha256=source_sha256,
-                source_path=source_path,
+                source=source,
             )
         game_ids = {
             key: str(value[2]) for key, value in candidate_states.items()
@@ -1464,7 +1465,7 @@ class LocalWorkflowService:
                     self._materialize_round_evidence(
                         source_id=source_id,
                         source_sha256=source_sha256,
-                        source_path=source_path,
+                        source=source,
                         timestamp_ms=round_.resolution_ms or round_.live_start_ms,
                         start_ms=round_.live_start_ms or round_.start_ms,
                         end_ms=round_.end_ms,
@@ -1730,14 +1731,13 @@ class LocalWorkflowService:
         clip_by_observation: dict[str, str] = {}
         clip_by_detection: dict[str, str] = {}
         refused: dict[str, str] = {}
-        for observation in result.observations:
-            try:
-                clip = self._materialize_evidence_clip(observation.clip, source_path)
-            except ClipRefused as error:
+        made = self._evidence_clips((row.clip for row in result.observations), source_path)
+        for observation, clip in zip(result.observations, made, strict=True):
+            if isinstance(clip, ClipRefused):
                 refused[observation.id] = (
                     f"{observation.official_map} round {observation.round_number}: a detected "
                     f"{observation.kind.value.replace('_', ' ')} at {clock_text(observation.start_ms)} was left out "
-                    f"because its evidence clip could not be made ({error})"
+                    f"because its evidence clip could not be made ({clip})"
                 )
                 continue
             clip_by_observation[observation.id] = clip.sha256
@@ -2283,7 +2283,7 @@ class LocalWorkflowService:
         windows: Mapping[tuple[str, int, int], tuple[tuple[int, int], ...]],
         source_id: int,
         source_sha256: str,
-        source_path: Path,
+        source: VerifiedFile,
     ) -> dict[str, tuple[str, ...]]:
         result = {}
         for row in observations:
@@ -2304,7 +2304,7 @@ class LocalWorkflowService:
                 interval_start_ms=interval[0],
                 interval_end_ms=interval[1],
             )
-            clip = self._materialize_evidence_clip(spec, source_path)
+            clip = self._materialize_evidence_clip(spec, source.path, source)
             if row.timestamp_ms >= clip.end_ms:
                 raise ContractError("reviewed observation is after the last picture of its source video")
             result[row.local_id] = (clip.sha256,)
@@ -2315,7 +2315,7 @@ class LocalWorkflowService:
         *,
         source_id: int,
         source_sha256: str,
-        source_path: Path,
+        source: VerifiedFile,
         timestamp_ms: int | None,
         start_ms: int,
         end_ms: int,
@@ -2330,30 +2330,47 @@ class LocalWorkflowService:
             interval_start_ms=start_ms,
             interval_end_ms=end_ms,
         )
-        clip = self._materialize_evidence_clip(spec, source_path)
+        clip = self._materialize_evidence_clip(spec, source.path, source)
         return clip.sha256
 
     def _materialize_evidence_clip(
-        self, spec: ClipSpec, source_path: Path
+        self, spec: ClipSpec, source_path: Path, source: VerifiedFile | None = None
     ) -> EvidenceClip:
-        source = source_path.resolve()
-        source_sha256 = file_sha256(source)
+        source = source or VerifiedFile(source_path)
+        return self._register_evidence_clip(spec, source, self._cut_evidence_clip(spec, source))
+
+    def _evidence_clips(
+        self, specs: Iterable[ClipSpec], source_path: Path
+    ) -> Iterator[EvidenceClip | ClipRefused]:
+        """Yield the registered clip of each request in order, or why its footage was refused."""
+
+        source = VerifiedFile(source_path)
+        for spec in specs:
+            try:
+                yield self._materialize_evidence_clip(spec, source_path, source)
+            except ClipRefused as error:
+                yield error
+
+    def _cut_evidence_clip(self, spec: ClipSpec, source: VerifiedFile) -> EvidenceClip:
+        source_sha256 = source.sha256()
         if source_sha256 != spec.source_sha256:
             raise ContractError("clip source content does not match the recorded fingerprint")
-        clip = self._evidence_clip_cache.get(spec.sha256) or regenerate_clip(
+        return self._evidence_clip_cache.get(spec.sha256) or regenerate_clip(
             spec,
-            source,
+            source.path,
             self.artifacts,
             verified_source_sha256=source_sha256,
         )
+
+    def _register_evidence_clip(self, spec: ClipSpec, source: VerifiedFile, clip: EvidenceClip) -> EvidenceClip:
         path = self.artifacts.resolve(clip)
         if not path.is_file() or path.stat().st_size != clip.size_bytes or file_sha256(path) != clip.sha256:
             raise ContractError("evidence clip failed integrity verification")
-        if file_sha256(source) != source_sha256:
+        if source.sha256() != spec.source_sha256:
             raise ContractError("source changed while evidence was being generated")
         # Only a clip that passed both checks may become evidence or be reused.
         self.store.register_artifact(clip)
-        self.store._record_source_clip(clip, source_sha256=source_sha256, start_ms=clip.start_ms, end_ms=clip.end_ms)
+        self.store._record_source_clip(clip, source_sha256=spec.source_sha256, start_ms=clip.start_ms, end_ms=clip.end_ms)
         self._evidence_clip_cache[spec.sha256] = clip
         return clip
 
