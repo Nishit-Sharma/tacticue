@@ -110,9 +110,16 @@ def _agreement(record: Mapping[str, Any]) -> str:
 
 
 def _rounds(numbers: Sequence[int]) -> str:
+    runs: list[list[int]] = []
+    for number in numbers:
+        if runs and number == runs[-1][-1] + 1:
+            runs[-1].append(number)
+        else:
+            runs.append([number])
+    parts = [text for run in runs for text in (map(str, run) if len(run) < 3 else [f"{run[0]} to {run[-1]}"])]
     if len(numbers) == 1:
-        return f"Round {numbers[0]}"
-    return f"Rounds {', '.join(map(str, numbers[:-1]))} and {numbers[-1]}"
+        return f"Round {parts[0]}"
+    return "Rounds " + " and ".join(filter(None, [", ".join(parts[:-1]), parts[-1]]))
 
 
 def name_scores(rows: Sequence[Mapping[str, Any]], target_key: str) -> list[tuple[Score, Score]]:

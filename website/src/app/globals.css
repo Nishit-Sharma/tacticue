@@ -722,3 +722,66 @@ button:disabled {
     outline-color: Highlight;
   }
 }
+
+.official-credit {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+/* The logo is black, so it keeps a light ground of its own. */
+.official-credit img {
+  flex: none;
+  padding: 0.35rem;
+  border-radius: 0.25rem;
+  background: white;
+}
+
+.official-data {
+  margin-top: 1rem;
+}
+
+.official-data .field {
+  max-width: 30rem;
+}
+
+.match-choice {
+  display: grid;
+  gap: 0.4rem;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.match-choice legend {
+  margin-bottom: 0.5rem;
+  font-weight: 650;
+}
+
+.match-choice label {
+  display: flex;
+  gap: 0.75rem;
+  align-items: flex-start;
+  min-height: 2.75rem;
+  padding: 0.65rem 0.75rem;
+  border: 1px solid var(--v-line);
+  border-radius: 0.4rem;
+  cursor: pointer;
+}
+
+.match-choice label:has(input:checked) {
+  border-color: var(--text);
+}
+
+.match-choice input {
+  flex: none;
+  margin-top: 0.35rem;
+}
+
+.match-choice label > span {
+  display: grid;
+  gap: 0.15rem;
+}

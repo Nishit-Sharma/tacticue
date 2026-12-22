@@ -377,9 +377,12 @@ class LocalWorkflowService:
         with self.store.process_lock("batch", batch_id):
             self._run_batch_locked(batch_id)
 
-    def _find_matches(self, batch_id: str) -> None:
-        """Look for the official match of every recording, before the analysis needs its teams and event."""
+    def _find_matches(self, batch_id: str) -> list[str]:
+        """Look for the official match of every recording, before the analysis needs its teams and event.
 
+        Returns what went wrong with a recording that could not be read."""
+
+        problems = []
         job_key = self._batch_key(batch_id)
         for source in self.batch(batch_id)["sources"]:
             index = source["index"]
@@ -392,8 +395,10 @@ class LocalWorkflowService:
                         json.dumps(self._find_match(batch_id, index), sort_keys=True).encode(), "application/json"),
                 )
             except Exception as error:
-                # The analysis meets the same trouble with this recording and reports it there.
+                # With an event chosen, the analysis meets the same trouble and reports it for this recording.
                 logger.warning("no official match was looked for in source %s: %s", index, type(error).__name__)
+                problems.append(f"Source {index + 1} could not be read: {error}.")
+        return problems
 
     def _find_match(self, batch_id: str, index: int) -> dict[str, Any]:
         inputs = self._source_inputs(batch_id, index)
@@ -490,8 +495,7 @@ class LocalWorkflowService:
         save_key(key)
 
     def _run_batch_locked(self, batch_id: str) -> None:
-        if self.official is not None:
-            self._find_matches(batch_id)
+        problems = self._find_matches(batch_id) if self.official is not None else []
         batch = self.batch(batch_id)
         job_key = self._batch_key(batch_id)
 
@@ -501,7 +505,10 @@ class LocalWorkflowService:
                     ["The app could not find out which match and event this is.",
                      *(f"{row['official_match']['reason'].rstrip('.')}." for row in batch["sources"]
                        if row["official_match"] and row["official_match"]["reason"]),
-                     "Choose the event yourself and start again."])))
+                     *problems,
+                     "Choose the match under its recording, or choose the event yourself and start again."
+                     if any(row["official_match"] and row["official_match"]["closest"] for row in batch["sources"])
+                     else "Choose the event yourself and start again."])))
             outcomes = []
             analyzed_sources = []
             publications = []

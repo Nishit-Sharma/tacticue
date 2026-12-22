@@ -11,6 +11,7 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
+from backend.machine_read import _rounds
 from backend.workflow import LocalWorkflowService
 from tests.killfeed_video import ROOT, players
 from tests.official_matches import KEY, Service, game, team, winners
@@ -132,8 +133,20 @@ class OfficialWorkflowTests(unittest.TestCase):
                 batch = built.run()
                 self.assertEqual(batch["status"], "failed")
                 self.assertIn(reason.rstrip("."), batch["error"])
-                self.assertIn("Choose the event yourself", batch["error"])
+                self.assertIn("hoose the event yourself", batch["error"])
                 self.assertNotIn(KEY, json.dumps(batch))
+
+    def test_rounds_in_a_row_are_named_as_a_run(self):
+        self.assertEqual([_rounds(row) for row in ([4], [4, 5], [1, 3, 4, 5, 9], [3, 4, 5, 6])],
+                         ["Round 4", "Rounds 4 and 5", "Rounds 1, 3 to 5 and 9", "Rounds 3 to 6"])
+
+    def test_a_missing_file_is_named_when_no_event_was_chosen(self):
+        with setup() as built:
+            built.source = built.source.with_name("gone.mp4")
+            batch = built.run()
+            self.assertEqual(batch["status"], "failed")
+            self.assertIn("Source 1 could not be read", batch["error"])
+            self.assertIn("gone.mp4", batch["error"])
 
     def test_a_match_found_once_opens_without_the_service(self):
         with setup() as built:

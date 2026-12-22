@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import React from "react";
+import { MatchChoice, OfficialDataPanel } from "@/components/official-data";
 import { isWorkflowBatch } from "@/lib/schema";
 
 const TERMINAL = new Set(["completed", "partial", "failed"]);
@@ -18,9 +19,10 @@ function StatusBadge({ status }) {
   return <span className="status-badge" data-status={status}>{status}</span>;
 }
 
-function SourceProgress({ row }) {
+function SourceProgress({ row, batch, onChosen }) {
+  const finished = TERMINAL.has(batch.status);
   return (
-    <details className="source-row">
+    <details className="source-row" open={finished && Boolean(row.official_match?.closest.length) ? true : undefined}>
       <summary>
         <span className="status-line">
           <StatusBadge status={row.status} />
@@ -45,6 +47,7 @@ function SourceProgress({ row }) {
           ))}
         </ol>
         {row.error ? <div className="alert" data-tone="error">{row.error}</div> : null}
+        {finished ? <MatchChoice batchId={batch.id} source={row} onChosen={onChosen} /> : null}
       </div>
     </details>
   );
@@ -65,7 +68,6 @@ function UploadWorkflow() {
   const [error, setError] = React.useState("");
   const sourceRef = React.useRef(null);
   const teamRef = React.useRef(null);
-  const windowRef = React.useRef(null);
   const focusSources = React.useRef(false);
 
   React.useEffect(() => {
@@ -140,12 +142,6 @@ function UploadWorkflow() {
       teamRef.current?.focus();
       return;
     }
-    if (!metaWindow.trim()) {
-      setError("Select one exact recorded Meta Window.");
-      windowRef.current?.focus();
-      return;
-    }
-
     setSubmitting(true);
     try {
       const response = await fetch("/api/workflow/batches", {
@@ -156,13 +152,18 @@ function UploadWorkflow() {
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.detail || "Unable to start the batch");
       if (!isWorkflowBatch(payload)) throw new Error("The local analyzer returned an invalid batch response");
-      setBatch(payload);
-      router.push(`/upload?batch=${encodeURIComponent(payload.id)}`, { scroll: false });
+      open(payload);
     } catch (caught) {
       setError(caught.message);
     } finally {
       setSubmitting(false);
     }
+  }
+
+  function open(payload) {
+    if (!isWorkflowBatch(payload)) return;
+    setBatch(payload);
+    router.push(`/upload?batch=${encodeURIComponent(payload.id)}`, { scroll: false });
   }
 
   function reset() {
@@ -211,7 +212,7 @@ function UploadWorkflow() {
             </div>
           </section>
 
-          <aside className="panel" aria-labelledby="scope-heading">
+          <section className="panel" aria-labelledby="scope-heading">
             <div className="panel-header"><h2 id="scope-heading">Analysis scope</h2></div>
             <div className="panel-body stack">
               <label className="field" htmlFor="target-team">
@@ -232,22 +233,21 @@ function UploadWorkflow() {
               <label className="field" htmlFor="meta-window">
                 <span className="field-label">Meta Window</span>
                 <select
-                  ref={windowRef}
                   id="meta-window"
                   name="meta_window_id"
                   className="input"
                   value={metaWindow}
                   onChange={(event) => setMetaWindow(event.target.value)}
-                  aria-invalid={Boolean(error) && !metaWindow.trim()}
-                  aria-describedby="form-error"
+                  aria-describedby="window-help form-error"
                 >
-                  <option value="">Select a recorded Patch Window × Competition Phase</option>
+                  <option value="">Find it from the recording</option>
                   {metaWindows.map((row) => (
                     <option key={row.id} value={row.id}>
                       {row.patch_window_id} × {row.competition_phase_id}
                     </option>
                   ))}
                 </select>
+                <small id="window-help">The app finds the event from the official match, which needs a GRID key. Without one, choose the event here.</small>
               </label>
               <div id="form-error" role={error ? "alert" : undefined} className={error ? "alert" : undefined} data-tone="error">
                 {error}
@@ -256,7 +256,7 @@ function UploadWorkflow() {
                 {submitting ? "Starting batch…" : "Start batch"}
               </button>
             </div>
-          </aside>
+          </section>
         </form>
       ) : !batch ? (
         <section className="panel" aria-labelledby="reopen-heading">
@@ -285,7 +285,7 @@ function UploadWorkflow() {
                 <span style={{ width: `${batch.progress}%` }} />
               </div>
               <div className="stack">
-                {(batch.sources || []).map((row) => <SourceProgress key={row.index} row={row} />)}
+                {(batch.sources || []).map((row) => <SourceProgress key={row.index} row={row} batch={batch} onChosen={open} />)}
               </div>
               {batch.status === "partial" ? <div className="alert" data-tone="warning">Some sources failed. Available Map Games and dossiers remain usable.</div> : null}
               {batch.error ? <div role="alert" className="alert" data-tone="error">{batch.error}</div> : null}
@@ -310,7 +310,7 @@ function UploadWorkflow() {
               </div>
               <div>
                 <div className="section-label">Meta Window</div>
-                <strong>{batchWindow ? `${batchWindow.patch_window_id} × ${batchWindow.competition_phase_id}` : batch.meta_window_id}</strong>
+                <strong>{batchWindow ? `${batchWindow.patch_window_id} × ${batchWindow.competition_phase_id}` : batch.meta_window_id.split("@")[0].replace("&", " × ") || (TERMINAL.has(batch.status) ? "Not found" : "Being found from the recording")}</strong>
               </div>
               {availableGames.length ? (
                 <ul className="plain-list">
@@ -326,12 +326,13 @@ function UploadWorkflow() {
               ) : (
                 <div className="empty-state">{TERMINAL.has(batch.status) ? "No Map Games were indexed. Expand each source to check its status and errors." : "No Map Games yet. This list updates while the batch runs."}</div>
               )}
-              <Link href={dossierHref} className="primary-button">Open dossier</Link>
+              {batch.meta_window_id ? <Link href={dossierHref} className="primary-button">Open dossier</Link> : null}
               {availableGames.some((game) => !game.ready) ? <Link href="/review" className="secondary-button">Review ambiguities</Link> : null}
             </div>
           </aside>
         </div>
       )}
+      {!batchId ? <OfficialDataPanel /> : null}
     </main>
   );
 }

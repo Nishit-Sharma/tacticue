@@ -133,3 +133,39 @@ test("the rounds the app read are optional, and a damaged one is refused", () =>
     assert.equal(isDossier({ ...base, machine_read_rounds: part }), false, JSON.stringify(part));
   }
 });
+
+test("the official record is optional, and a damaged one is refused", () => {
+  const base = {
+    target_team: "Fnatic", meta_window_id: "stage-1", partial: true,
+    emergency_brief: { strengths: [], weaknesses: [], tells: [], ranked_counterplay: [], unknowns: [] },
+    map_playbooks: [], pattern_library: { claims: [], unknowns: [] }, round_explorer: { rounds: [], unknowns: [] },
+    veto_trends: [], unknowns: [],
+  };
+  const round = {
+    map_game_id: "1", official_map: "Ascent", recording: "map.mp4", target_team: "FNATIC", opponent: "Movistar KOI",
+    round_number: 1, side: null, winner: null, score_before: null, score_after: null,
+    start_ms: 0, live_start_ms: null, resolution_ms: null, end_ms: 9000, reviewed: false, kills: [], unknowns: [],
+  };
+  const record = { map_game_id: "1", text: "2 of 20 rounds match the official record.", teams: ["A", "B"], event: "Cup", date: "2031-07-25", complete: false };
+  const read = (official, official_record) => isDossier({ ...base, machine_read_rounds: { rounds: [{ ...round, official }], unknowns: [], official_record } });
+  assert.equal(read(undefined, undefined), true);
+  assert.equal(read(null, []), true);
+  assert.equal(read({ differences: ["Another winner"], used_for: [] }, [record]), true);
+  for (const damage of [{ differences: null }, { differences: [1] }, "yes"]) assert.equal(read(damage, []), false, JSON.stringify(damage));
+  for (const damage of [{ text: null }, { teams: ["A"] }, { complete: 1 }, { date: 5 }]) {
+    assert.equal(read(null, [{ ...record, ...damage }]), false, JSON.stringify(damage));
+  }
+  assert.equal(read(null, {}), false);
+
+  const batch = { id: "1", status: "failed", progress: 0, target_team: "A", meta_window_id: "", partial: false, map_games: [] };
+  const closest = { series_id: "9", ordinal: 1, official_map: "Ascent", date: "2031-07-25", event: "Cup", teams: ["A", "B"], score: [13, 7] };
+  const source = (official_match) => isWorkflowBatch({ ...batch, sources: [{ index: 0, official_match }] });
+  assert.equal(source(undefined), true);
+  assert.equal(source(null), true);
+  assert.equal(source({ reason: null, closest: [] }), true);
+  assert.equal(source({ reason: "Several fit", closest: [closest] }), true);
+  for (const damage of [{ teams: "A" }, { score: [13] }, { ordinal: "1" }, { series_id: 9 }]) {
+    assert.equal(source({ reason: "Several fit", closest: [{ ...closest, ...damage }] }), false, JSON.stringify(damage));
+  }
+  assert.equal(source({ reason: "Several fit" }), false);
+});
