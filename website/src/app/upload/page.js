@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import React from "react";
 import { MatchChoice, OfficialDataPanel } from "@/components/official-data";
-import { searchStep } from "@/lib/official-search";
+import { needsChoice, searchStep } from "@/lib/official-search";
 import { isWorkflowBatch } from "@/lib/schema";
 
 const TERMINAL = new Set(["completed", "partial", "failed"]);
@@ -25,7 +25,7 @@ function SourceProgress({ row, batch, onChosen }) {
   const finished = TERMINAL.has(batch.status);
   const search = searchStep(row);
   return (
-    <details className="source-row" open={finished && Boolean(row.official_match?.closest.length) && !row.official_match.match ? true : undefined}>
+    <details className="source-row" open={finished && needsChoice(row.official_match) ? true : undefined}>
       <summary>
         <span className="status-line">
           <StatusBadge status={search ? "running" : row.status} />

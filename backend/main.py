@@ -120,6 +120,8 @@ class MatchChoice(BaseModel):
     source: int = Field(ge=0)
     series_id: str = Field(min_length=1, max_length=64)
     ordinal: int = Field(ge=1, le=9)
+    # Where the map starts in a recording with several.
+    start_ms: int | None = Field(default=None, ge=0)
 
 
 class CorrectionSubmit(BaseModel):
@@ -208,7 +210,7 @@ def get_batch(batch_id: str):
 @app.post("/workflow/batches/{batch_id}/official-match", status_code=202)
 def choose_official_match(batch_id: str, payload: MatchChoice, background_tasks: BackgroundTasks):
     try:
-        batch = workflow.pick_match(batch_id, payload.source, payload.series_id, payload.ordinal)
+        batch = workflow.pick_match(batch_id, payload.source, payload.series_id, payload.ordinal, payload.start_ms)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     background_tasks.add_task(workflow.run_batch, batch["id"])
