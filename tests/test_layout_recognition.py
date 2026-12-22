@@ -269,21 +269,35 @@ class RuleTests(unittest.TestCase):
                 for share, down in ((0.9, 0), (0.9, 4), (1, 10), (1, 12)):
                     self.assertEqual(shown(name, size, share, down), [], (name, size, share, down))
 
+    def recognized(self, regions, *, chinese, size=(1920, 1080)):
+        """The type the app decides on, and how often it read anything in Chinese."""
+
+        def visit(_source, times, look, _sha256):
+            for time in times:
+                look(Frame("generated", time, 0, *size, draw(time / 1_000, regions=regions, size=size)))
+
+        reader = Reader(regions=regions, size=size, chinese=chinese)
+        with mock.patch("wayfinder.extraction.layout_recognition._visit", visit):
+            found = recognize_layout(
+                "generated", source_sha256="0" * 64, end_ms=36_000, ocr=lambda pixels, *language: reader(pixels, (), *language)
+            )
+        return found.layout_id, reader.in_chinese
+
+    def test_an_english_label_settles_a_scoreboard_whose_size_also_fits_a_chinese_one(self):
+        # Score digits 35 lines high are within the tolerance of the league's 32 and of the 36 in China in 2025.
+        regions = dict(TYPES[LEAGUE])
+        for name in ("scoreboard_left_score", "scoreboard_right_score"):
+            x, y, width, height = regions[name]
+            regions[name] = [x, y - height * 0.05, width, height * 1.1]
+        self.assertEqual(self.recognized(regions, chinese=False), (LEAGUE, 0))
+        found, asked = self.recognized(regions, chinese=True)
+        self.assertEqual(found, CHINA_2025)
+        self.assertGreater(asked, 0)
+
     def test_a_chinese_label_beside_an_unknown_scoreboard_is_refused(self):
-        def recognized(regions, size=(1920, 1080)):
-            def visit(_source, times, look, _sha256):
-                for time in times:
-                    look(Frame("generated", time, 0, *size, draw(time / 1_000, regions=regions, size=size)))
-
-            reader = Reader(regions=regions, size=size, chinese=True)
-            with mock.patch("wayfinder.extraction.layout_recognition._visit", visit):
-                return recognize_layout(
-                    "generated", source_sha256="0" * 64, end_ms=36_000, ocr=lambda pixels, *language: reader(pixels, (), *language)
-                ).layout_id
-
         for name in (CHINA_2025, CHINA_2026):
             known = TYPES[name]
-            self.assertEqual(recognized(known), name)
+            self.assertEqual(self.recognized(known, chinese=True)[0], name)
             x, y, width, height = known["scoreboard_left_score"]
             left, top, wide, tall = known["scoreboard_round"]
             for change in (
@@ -293,7 +307,7 @@ class RuleTests(unittest.TestCase):
                 {"scoreboard_round": [left, top + 0.01, wide, tall]},
             ):
                 with self.subTest(name=name, change=change):
-                    self.assertIsNone(recognized(known | change))
+                    self.assertIsNone(self.recognized(known | change, chinese=True)[0])
 
     def test_both_looks_at_the_killfeed_use_the_same_size(self):
         frame = Frame("generated", 0, 0, 1280, 720, draw(9, regions=TYPES[LEAGUE], rows=ROWS))
