@@ -4,33 +4,41 @@ from __future__ import annotations
 
 import re
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from ..scoreboard_maps import OVERTIME_LABEL
 from ..scoreboard_rounds import SAMPLE_MS, edge_timestamps
 from .contract import ContractError, Frame
 from .decode import DecodePlan, visit_selective
 from .hud import HUDSignal
 from .killfeed import OCRBox, _apple_vision_ocr, _UnreadableOCR, prove_text_recognition
-from .layouts import LayoutProfile, crop_region
+from .layouts import Crop, LayoutProfile, crop_region
 
 
-SCOREBOARD_READER_VERSION = "scoreboard@1.2"
+SCOREBOARD_READER_VERSION = "scoreboard@1.4"
 TEXT_FAILED = "scoreboard_text_recognition_failed"
 _SCORES = ("scoreboard_left_score", "scoreboard_right_score")
 _TEAMS = ("scoreboard_left_team", "scoreboard_right_team")
 SCOREBOARD_REGIONS = (*_TEAMS, *_SCORES, "scoreboard_round", "scoreboard_clock")
 _ROUND = re.compile(r"\bROUND\b\s*(?:(\d{1,2})\b)?")
 _CLOCK = re.compile(r"^(\d):([0-5]\d)$")
-_SCORE = re.compile(r"^SCORE\s*(\d{1,2})\s+(?:TO\s*)?(\d{1,2})$")
+_SCORE = re.compile(r"^SCORE\s*(\d{1,2})(?:\s*TO\s*|\s+)(\d{1,2})$")
 # The three rows of the sheet given to text recognition, as (top, bottom) shares of its height.
 _SHEET = (300, 640)
 _TEAM_ROW, _ROUND_ROW, _SCORE_ROW = (0, 100), (100, 200), (200, 300)
 # Share of red minus green in a score cell. Both package colors measure above 0.15 either way.
 _MIN_COLOR = 0.08
+# The digits are white, so all three channels are bright there. The side color never is.
+_WHITE = 110
+# Without a record or seed under it, a team name is printed lower, by this share of the picture's height.
+_LOWER_NAME = 0.009
+# A name is that low when its letters are cut by the cell's lower edge.
+_CUT_LETTER = 0.8
 
 # Text recognition sometimes answers with a Cyrillic letter of the same shape.
-_LOOKALIKES = str.maketrans("\u041e\u0422\u0421\u0415\u0420\u0417", "OTCEP3")
+_LOOKALIKES = str.maketrans("\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0423\u0425", "ABEKMHOPCTYX")
 
 OCRFunction = Callable[[Any], "tuple[OCRBox, ...] | None"]
 
@@ -49,49 +57,69 @@ class ScoreboardReader:
         if not supports_scoreboard(layout):
             raise ContractError(f"layout {layout.layout_id} has no scoreboard regions")
         self.layout = layout
+        self._lower_names = replace(layout, regions=tuple(
+            replace(row, roi=replace(row.roi, y=row.roi.y + _LOWER_NAME)) if row.name in _TEAMS else row
+            for row in layout.regions
+        ))
         self._ocr = ocr or (lambda pixels: _apple_vision_ocr(pixels, ()))
 
     def read(self, frame: Frame) -> HUDSignal:
-        """Read one frame. A board without its round label, as in a replay, is no scoreboard."""
+        """Read one frame. A board without its round label, as in a replay, is no scoreboard.
+
+        In overtime the label holds no number. The frame then has none either, and is marked OVERTIME_LABEL.
+        """
 
         import cv2
 
         cells = {}
         for name in SCOREBOARD_REGIONS:
-            crop = crop_region(frame, self.layout, name)
-            pixels = crop.pixels
-            cells[name] = pixels[:, :, ::-1] if crop.pixel_format == "rgb24" else pixels
+            cells[name] = _bgr(crop_region(frame, self.layout, name))
         gray = {name: cv2.cvtColor(value.copy(), cv2.COLOR_BGR2GRAY) for name, value in cells.items()}
+        for name in _TEAMS:
+            if _is_cut_below(gray[name]):
+                gray[name] = cv2.cvtColor(_bgr(crop_region(frame, self._lower_names, name)).copy(), cv2.COLOR_BGR2GRAY)
+        sheet = _sheet(gray)
         try:
-            boxes = self._ocr(_sheet(gray))
+            boxes = self._text(sheet)
         except _UnreadableOCR:
             return HUDSignal(frame.timestamp_ms, conflicts=(TEXT_FAILED,))
-        if boxes is None:
-            raise ScoreboardUnavailable("this computer has no text recognition that can read a scoreboard")
         teams, label, scores = (_row(boxes, row) for row in (_TEAM_ROW, _ROUND_ROW, _SCORE_ROW))
-        shown = _ROUND.search(_digits(" ".join(box.text for box in label)))
-        if shown is None:
+        text = _digits(" ".join(box.text for box in label))
+        shown, overtime = _ROUND.search(text), _is_overtime(text)
+        if shown is None and not overtime:
             return HUDSignal(frame.timestamp_ms, overlay_present=False)
         clock = next((match for box in label if (match := _CLOCK.match(_digits(box.text)))), None)
-        score = _SCORE.match(_digits(" ".join(box.text for box in scores)))
+        score = _score(scores)
+        if score is None:
+            # Beside the other rows a lone digit is sometimes lost. The line alone keeps it.
+            try:
+                score = _score(sorted(self._text(sheet[slice(*_SCORE_ROW)]), key=lambda box: box.x))
+            except _UnreadableOCR:
+                pass
         middle = 0.5
-        left = [box.text for box in teams if box.x + box.width / 2 < middle]
-        right = [box.text for box in teams if box.x + box.width / 2 >= middle]
+        left = [box.text.translate(_LOOKALIKES) for box in teams if box.x + box.width / 2 < middle]
+        right = [box.text.translate(_LOOKALIKES) for box in teams if box.x + box.width / 2 >= middle]
         return HUDSignal(
             frame.timestamp_ms,
             overlay_present=True,
             overlay_layout=self.layout.layout_id,
-            left_score=int(score[1]) if score else None,
-            right_score=int(score[2]) if score else None,
+            left_score=score[0] if score else None,
+            right_score=score[1] if score else None,
             timer_seconds=int(clock[1]) * 60 + int(clock[2]) if clock else None,
             left_team_name=" ".join(left) or None,
             right_team_name=" ".join(right) or None,
             left_team_color=_color(cells[_SCORES[0]]),
             right_team_color=_color(cells[_SCORES[1]]),
-            round_number=int(shown[1] or 0) or None,
+            round_number=int(shown[1] or 0) or None if shown else None,
             confidence=0.85,
-            evidence=("scoreboard_ocr",),
+            evidence=("scoreboard_ocr", OVERTIME_LABEL) if overtime else ("scoreboard_ocr",),
         )
+
+    def _text(self, pixels: Any) -> tuple[OCRBox, ...]:
+        boxes = self._ocr(pixels)
+        if boxes is None:
+            raise ScoreboardUnavailable("this computer has no text recognition that can read a scoreboard")
+        return boxes
 
 
 def read_scoreboard(
@@ -171,15 +199,42 @@ def _row(boxes: Iterable[OCRBox], row: tuple[int, int]) -> list[OCRBox]:
     )
 
 
+def _is_overtime(text: str) -> bool:
+    """Whether a word is OVERTIME, with up to three letters misread. HALFTIME shares only four."""
+
+    return any(
+        len(word) == len("OVERTIME") and sum(a == b for a, b in zip(word, "OVERTIME")) >= 5 for word in text.split()
+    )
+
+
+def _score(boxes: Iterable[OCRBox]) -> tuple[int, int] | None:
+    shown = _SCORE.match(_digits(" ".join(box.text for box in boxes)))
+    return (int(shown[1]), int(shown[2])) if shown else None
+
+
 def _digits(text: str) -> str:
     """Drop stray marks, and read a lone letter O as the zero it stands for on a scoreboard."""
 
-    text = re.sub(r"[^A-Z0-9: ]", " ", text.upper().translate(_LOOKALIKES))
+    text = re.sub(r"[^A-Z0-9: ]", " ", text.upper().translate(_LOOKALIKES).replace("\u0417", "3"))
     return " ".join(re.sub(r"(?<![A-Z])O(?![A-Z])", "0", text).split())
 
 
+def _bgr(crop: Crop) -> Any:
+    return crop.pixels[:, :, ::-1] if crop.pixel_format == "rgb24" else crop.pixels
+
+
+def _is_cut_below(cell: Any) -> bool:
+    import numpy as np
+
+    dark, bright = (float(value) for value in (np.median(cell), cell.max()))
+    return float(cell[-1].max()) - dark > _CUT_LETTER * (bright - dark) > 0
+
+
 def _color(cell: Any) -> str | None:
-    blue, green, red = (float(cell[:, :, channel].mean()) for channel in range(3))
+    behind = cell[cell.min(axis=2) < _WHITE]
+    if not len(behind):
+        return None
+    _blue, green, red = (float(value) for value in behind.mean(axis=0))
     balance = (red - green) / max(red + green, 1.0)
     if abs(balance) < _MIN_COLOR:
         return None
