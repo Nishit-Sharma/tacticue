@@ -5,17 +5,24 @@ import hashlib
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import zipfile
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from io import BytesIO
 from pathlib import Path
+from unittest import mock
 
 import cv2
 import numpy as np
 
+from tools import positions as tool
 from tools.positions import _agent_id, _icon_features, _targets, wanted
 from tools.positions_scenes import Kit, make_scene
 from wayfinder import positions
@@ -78,6 +85,16 @@ def network_answer(icons, doubt=0.0):
         kind[(0, *spot)] -= doubt
         likeness[(slice(None), *spot)] = 0
         likeness[(AGENTS.index(agent), *spot)] = 12
+    return kind, likeness
+
+
+def torn_answer(icons, x, y, chances):
+    """The same, but at (x, y) the network is torn between agents, with these chances."""
+    kind, likeness = network_answer(icons)
+    row, column = int(y / 2), int(x / 2)
+    likeness[:, row - 1 : row + 2, column - 1 : column + 2] = -12
+    for agent, chance in chances.items():
+        likeness[AGENTS.index(agent), row - 1 : row + 2, column - 1 : column + 2] = np.log(chance)
     return kind, likeness
 
 
@@ -153,6 +170,50 @@ class MatchIconsTest(unittest.TestCase):
         # With no doubt about the team it stays a stranger
         reading = match_icons(*network_answer(icons), AGENTS, TEAM, GROUND)
         self.assertEqual((places(reading)["a2"].state, len(reading.strangers)), (UNKNOWN, 1))
+
+    def test_the_outline_rule_leaves_a_player_who_is_seen_elsewhere_alone(self) -> None:
+        # birch is clearly seen at its own spot; the other team's birch, far off, is on nobody's list
+        icons = icons_of(TEAM) + [("defender", "birch", 330.0, 220.0, 0.8)]
+        reading = match_icons(*network_answer(icons, doubt=0.15), AGENTS, TEAM, GROUND)
+        place = places(reading)["a2"]
+        self.assertEqual((place.state, place.reason), (SEEN, ""))
+        self.assertLess(np.hypot(place.x - SPOTS["a2"][0], place.y - SPOTS["a2"][1]), 3)
+        self.assertEqual([(s.side, s.agent) for s in reading.strangers], [("defender", "birch")])
+        # Nor does a player only faintly seen at their own spot jump to that far icon
+        faint = [icon for icon in icons_of(TEAM) if icon[1] != "birch"] + [("attacker", "birch", *SPOTS["a2"], 0.25)]
+        reading = match_icons(*network_answer(faint + icons[-1:], doubt=0.05), AGENTS, TEAM, GROUND)
+        self.assertEqual((places(reading)["a2"].state, len(reading.strangers)), (UNKNOWN, 1))
+        # An attacker who looks like elm right beside the defenders' elm does not become that elm
+        pair = [TEAM[0], Player("d3", "elm", "defender")]
+        icons = [("attacker", "ash", 110.0, 130.0, 0.98), ("defender", "elm", 116.0, 130.0, 0.98)]
+        reading = match_icons(*torn_answer(icons, 110.0, 130.0, {"elm": 0.7, "ash": 0.3}), AGENTS, pair, GROUND)
+        self.assertEqual((places(reading)["d3"].state, places(reading)["d3"].reason), (SEEN, ""))
+        self.assertEqual([(s.side, s.agent) for s in reading.strangers], [("attacker", "elm")])
+
+    def test_a_listed_agent_who_only_resembles_the_icon_does_not_get_it(self) -> None:
+        answer = torn_answer(icons_of(TEAM), *SPOTS["a1"], {"elm": 0.7, "ash": 0.23, "fir": 0.07})
+        reading = match_icons(*answer, AGENTS, TEAM, GROUND)
+        place = places(reading)["a1"]
+        self.assertEqual((place.state, place.x), (UNKNOWN, None))
+        self.assertIn(CHECK_ROSTER, place.reason)
+        self.assertIn("elm", place.reason)
+        self.assertEqual([(s.side, s.agent) for s in reading.strangers], [("attacker", "elm")])
+        self.assertEqual(roster_doubts([reading] * 3)["not_on_the_list"], [("attacker", "elm", 3)])
+
+    def test_agents_off_the_list_count_for_less_but_still_count(self) -> None:
+        # Best of six, though the network is far from sure: the list settles it
+        answer = torn_answer(icons_of(TEAM), *SPOTS["a1"], {"ash": 0.34, "elm": 0.33, "gum": 0.33})
+        self.assertEqual(places(match_icons(*answer, AGENTS, TEAM, GROUND))["a1"].state, SEEN)
+        # A stranger with a slight look of birch does not make birch's own clear place doubtful
+        icons = icons_of(TEAM) + [("attacker", "elm", 330.0, 220.0, 0.98)]
+        reading = match_icons(*torn_answer(icons, 330.0, 220.0, {"elm": 0.97, "birch": 0.03}), AGENTS, TEAM, GROUND)
+        self.assertEqual(places(reading)["a2"].state, SEEN)
+        self.assertEqual([(s.side, s.agent) for s in reading.strangers], [("attacker", "elm")])
+
+    def test_one_icon_goes_to_one_player_only(self) -> None:
+        icons = [icon for icon in icons_of(TEAM) if icon[1] != "birch"]
+        reading = match_icons(*torn_answer(icons, *SPOTS["a1"], {"ash": 0.6, "birch": 0.4}), AGENTS, TEAM, GROUND)
+        self.assertEqual((places(reading)["a1"].state, places(reading)["a2"].state), (SEEN, UNKNOWN))
 
     def test_a_list_with_the_sides_swapped_places_nobody(self) -> None:
         swapped = [replace(p, side="defender" if p.side == "attacker" else "attacker") for p in TEAM]
@@ -258,12 +319,26 @@ class OverTimeTest(unittest.TestCase):
     def test_roster_doubts_need_more_than_one_moment(self) -> None:
         wrong = [TEAM[1], TEAM[2], TEAM[3], Player("wrong", "gum", "attacker")]
         reading = match_icons(*network_answer(icons_of(TEAM)), AGENTS, wrong, GROUND)
-        self.assertEqual(roster_doubts([reading] * 2), {"not_on_the_list": [], "never_seen": []})
-        self.assertEqual(roster_doubts([reading] * 3), {"not_on_the_list": [("attacker", "ash", 3)], "never_seen": ["wrong"]})
+        self.assertEqual(roster_doubts([reading] * 2), {"not_on_the_list": [], "hardly_seen": []})
+        self.assertEqual(roster_doubts([reading] * 3), {"not_on_the_list": [("attacker", "ash", 3)], "hardly_seen": ["wrong"]})
         swapped = [replace(p, side="defender" if p.side == "attacker" else "attacker") for p in wrong]
         turned = [("defender" if side == "attacker" else "attacker", *rest) for side, *rest in icons_of(TEAM)]
         later = match_icons(*network_answer(turned), AGENTS, swapped, GROUND)
-        self.assertEqual(roster_doubts([reading] * 3 + [later] * 3)["never_seen"], ["wrong"])
+        self.assertEqual(roster_doubts([reading] * 3 + [later] * 3)["hardly_seen"], ["wrong"])
+
+
+    def test_a_long_true_match_is_not_doubted_for_a_few_odd_moments(self) -> None:
+        fine = match_icons(*network_answer(icons_of(TEAM)), AGENTS, TEAM, GROUND)
+        odd = match_icons(*torn_answer(icons_of(TEAM), *SPOTS["a1"], {"elm": 0.7, "ash": 0.3}), AGENTS, TEAM, GROUND)
+        self.assertEqual(roster_doubts([fine] * 92 + [odd] * 8), {"not_on_the_list": [], "hardly_seen": []})
+        self.assertEqual(roster_doubts([fine] * 70 + [odd] * 30)["not_on_the_list"], [("attacker", "elm", 30)])
+        # Seen now and then is still hardly ever
+        self.assertEqual(roster_doubts([odd] * 95 + [fine] * 5)["hardly_seen"], ["a1"])
+
+    def test_a_wrong_agent_who_dies_early_in_most_rounds_is_still_noticed(self) -> None:
+        odd = match_icons(*torn_answer(icons_of(TEAM), *SPOTS["a1"], {"elm": 0.7, "ash": 0.3}), AGENTS, TEAM, GROUND)
+        dead = match_icons(*network_answer(icons_of(TEAM[1:])), AGENTS, [replace(TEAM[0], alive=False), *TEAM[1:]], GROUND)
+        self.assertEqual(roster_doubts([odd] * 10 + [dead] * 90)["not_on_the_list"], [("attacker", "elm", 10)])
 
 
 class PicturesTest(unittest.TestCase):
@@ -317,6 +392,25 @@ class PicturesTest(unittest.TestCase):
         with self.assertRaises(PositionsUnavailable):
             pinned_bytes(self.weights, "0" * 64)
 
+    def test_says_where_a_missing_network_does_not_come_from(self) -> None:
+        with self.assertRaises(PositionsUnavailable) as caught:
+            Reader(self.cache, self.weights, self.manifest)
+        message = str(caught.exception)
+        self.assertIn("net.pt is missing", message)
+        self.assertIn("does not bring it", message)
+        self.assertIn("not public", message)
+        self.assertNotIn(str(self.cache), message)
+
+    def test_check_opens_an_unpinned_network_only_when_told_it_is_new(self) -> None:
+        import torch
+
+        from wayfinder.positions_net import IconNet
+
+        torch.save(IconNet().state_dict(), self.weights)
+        with mock.patch("torch.load", side_effect=AssertionError("opened")), self.assertRaises(PositionsUnavailable):
+            tool.check(self.cache, self.weights, 0, manifest=self.manifest)
+        self.assertEqual(tool.check(self.cache, self.weights, 0, new=True, manifest=self.manifest), {})
+
     def test_reader_opens_the_pinned_network_and_answers_for_everybody(self) -> None:
         import torch
 
@@ -344,8 +438,8 @@ class PicturesTest(unittest.TestCase):
                 time.sleep(0.2)
             return False
 
-        tool = Path(positions.__file__).resolve().parents[1] / "tools/positions.py"
-        command = [sys.executable, str(tool), "train", str(self.cache), str(self.weights), "--manifest", str(self.manifest),
+        script = Path(tool.__file__).resolve()
+        command = [sys.executable, str(script), "train", str(self.cache), str(self.weights), "--manifest", str(self.manifest),
                    "--workers", "2", "--device", "cpu", "--steps"]
         done = subprocess.Popen([*command, "2"], stdout=subprocess.PIPE, text=True, start_new_session=True)
         self.addCleanup(lambda: group_is_gone(done.pid, 0.1) or os.killpg(done.pid, signal.SIGKILL))
@@ -377,6 +471,68 @@ class PicturesTest(unittest.TestCase):
             kind, owner = _targets([(0, *p) for p in players], 1, ROWS, COLUMNS)
             self.assertEqual(set(np.unique(owner[owner >= 0])) <= set(range(len(players))), True)
             self.assertTrue(((kind > 0) == (owner >= 0)).all())
+
+
+class DownloadTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        patch = mock.patch.object(tool.time, "sleep")
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_a_refused_connection_and_a_missing_page_are_errors(self) -> None:
+        class NotThere(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_error(404)
+
+            def log_message(self, *_) -> None:
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), NotThere)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f"http://127.0.0.1:{server.server_port}/catalog.zip"
+        try:
+            with self.assertRaisesRegex(PositionsUnavailable, "could not download .*catalog.zip.*404"):
+                tool._curl(url)
+        finally:
+            server.shutdown()
+            server.server_close()
+        with self.assertRaisesRegex(PositionsUnavailable, "could not download .*catalog.zip"):
+            tool._curl(url)
+
+    def test_a_server_that_never_answers_is_given_up_on(self) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as silent, mock.patch.object(tool, "MAX_SECONDS", 1):
+            with self.assertRaisesRegex(PositionsUnavailable, "timed out"):
+                tool._curl(f"http://127.0.0.1:{silent.getsockname()[1]}/catalog.zip")
+
+    def test_fetches_pinned_files_and_names_one_that_is_gone(self) -> None:
+        packed = BytesIO()
+        with zipfile.ZipFile(packed, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.writestr("Maps/1.png", b"a plan" * 50)
+        data = packed.getvalue()
+
+        def curl(*arguments: str) -> bytes:
+            if arguments[0] == "--head":
+                return f"HTTP/2 200\r\nContent-Length: {len(data)}\r\n".encode()
+            start, end = arguments[1].split("-")
+            return data[int(start) : int(end) + 1]
+
+        def rows(file: str) -> dict:
+            pin = {"id": "1", "files": {"plan": file}, "sha256": {"plan": hashlib.sha256(b"a plan" * 50).hexdigest()}}
+            return {"agents": [], "maps": [pin], "abilities": []}
+
+        cache = Path(self.folder.name)
+        with mock.patch.object(tool, "_curl", curl), mock.patch("builtins.print"):
+            tool.fetch(cache, "1.00", rows("Maps/1.png"))
+            self.assertEqual((cache / "1.00/Maps/1.png").read_bytes(), b"a plan" * 50)
+            with self.assertRaisesRegex(PositionsUnavailable, "Maps/2.png is not in catalog 1.00"):
+                tool.fetch(cache, "1.00", rows("Maps/2.png"))
+        with mock.patch.object(tool, "_curl", lambda *_: b""), self.assertRaises(PositionsUnavailable):
+            tool.fetch(cache, "2.00", rows("Maps/1.png"))
+        data = b"<html>please sign in to this network</html>"
+        with mock.patch.object(tool, "_curl", curl), self.assertRaisesRegex(PositionsUnavailable, "is not the catalog"):
+            tool.fetch(cache, "2.00", rows("Maps/1.png"))
 
 
 class IconFeaturesTest(unittest.TestCase):
