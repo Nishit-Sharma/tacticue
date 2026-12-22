@@ -718,13 +718,17 @@ class LocalWorkflowService:
                 report = lambda game: (game.series.target_team.casefold(), str(game.metadata_json.get("meta_window_id", "")))
                 others = [game for game in games
                           if (game.series.external_id, game.ordinal) not in maps]
-                for game in others:
+                parts = {(row.series_key, row.map_ordinal): row for row in context.source_segments(sha256)}
+                # The new analysis would read the rounds of such a map from another part of the recording.
+                moved = [game for game in games if (part := parts.get((game.series.external_id, game.ordinal)))
+                         and not same_part(part, game.series.segment.start_ms, game.series.segment.end_ms)]
+                for game in (*others, *moved):
                     try:
                         _refuse_reviewed(session, game)
                     except RuntimeError:
                         raise _MatchInUse(f"The match was not changed, because a person has corrected or reviewed "
                                           f"{game.official_map} in the match this recording had until now") from None
-                    reports[report(game)] = game.series.target_team
+                reports.update({report(game): game.series.target_team for game in others})
                 kept = {report(game) for game in games if game not in others}
                 for row in list(session.scalars(select(SourcePublication).where(SourcePublication.source_id == source_id))):
                     scope = row.target_team, row.meta_window_id

@@ -22,7 +22,7 @@ from tests.official_matches import game, winners
 from tests.scoreboard_video import KILL_ROWS, MAP_STEP, layout_file, maps_board, recognize, write_video
 from tests.killfeed_video import players
 from tests.test_official_workflow import ELSEWHERE, rounds, setup
-from tests.test_machine_read_report import games
+from tests.test_machine_read_report import correct, games
 from wayfinder import recorded_context
 from wayfinder.domain import MapGame
 
@@ -175,6 +175,17 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
                 built.service().pick_match(batch["id"], 0, series, 1)
             self.assertEqual(matched(choose(built, batch, 1, twin, 1)), [(series, 2), (twin, 1)])
 
+    def test_a_choice_never_moves_a_corrected_map_to_another_part(self):
+        with recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
+            batch, series = built.run(), built.series[0]
+            correct_map(built, 2)
+            before, report = built.saved.read_bytes(), rounds(built, batch)["rounds"]
+            self.assertTrue(report)
+            with self.assertRaisesRegex(ValueError, "not changed, because a person has corrected or reviewed Bind"):
+                choose(built, batch, 0, series, 2)
+            self.assertEqual((built.saved.read_bytes(), rounds(built, batch)["rounds"]), (before, report))
+            self.assertEqual(matched(built.run()), [(series, 1), (series, 2)])
+
     def test_a_choice_made_in_another_running_app_is_not_written_over(self):
         with recording(*STARTS, listed=((STARTS[0], (0, 0), STARTS[2]),)) as built:
             twin = add(built, STARTS[0], (0, 0))
@@ -310,6 +321,12 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
                 workflow.pick_match.assert_called_with("1", 0, "9000", 2, start.get("start_ms"))
             self.assertEqual(client.post("/workflow/batches/1/official-match", json={
                 "source": 0, "series_id": "9000", "ordinal": 2, "start_ms": -1}).status_code, 422)
+
+
+def correct_map(built, ordinal):
+    with built.store.session() as session:
+        game_id = next(row.id for row in session.scalars(select(MapGame)) if row.ordinal == ordinal)
+    correct(built, "map_revision", game_id, game_id, {"official_map": "Haven"})
 
 
 def games_of(built):
