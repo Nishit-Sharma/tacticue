@@ -55,6 +55,17 @@ def recompute_correction(
                           target_team, meta_window_id)
 
 
+def list_map_games(dossier: Mapping[str, Any], official_maps: Mapping[int, str]) -> None:
+    """Name every Map Game in its map's playbook, also one without a reviewed Round, which has no other place there."""
+    for playbook in dossier["map_playbooks"]:
+        game_ids = [str(game_id) for game_id, name in official_maps.items() if name == playbook["official_map"]]
+        playbook["map_games"] = list(dict.fromkeys([*playbook["map_games"], *game_ids]))
+        if game_ids:
+            playbook["unknowns"] = [
+                row for row in playbook["unknowns"] if row != "no Map Games available for this Official Map"
+            ]
+
+
 def _recompute_locked(
     store: WayfinderStore,
     artifacts: ArtifactStore,
@@ -88,17 +99,21 @@ def _recompute_locked(
             for row in games
         }
         correction_watermark = max((row.id for row in corrections), default=0)
-        round_models = {row.id: list(row.rounds) for row in games}
+        # Rounds the app read itself are unreviewed, so they have no baseline and stay out of the report.
+        machine_read = {round_.id for row in games for round_ in row.rounds
+                        if (round_.metadata_json or {}).get("machine_read")}
+        round_models = {row.id: [round_ for round_ in row.rounds if round_.id not in machine_read] for row in games}
         intervals_by_game = {
-            row.id: list(
-                session.scalars(
+            row.id: [
+                interval for interval in session.scalars(
                     select(StateInterval)
                     .outerjoin(Round, StateInterval.round_id == Round.id)
                     .where(StateInterval.segment_id == row.series.segment_id,
                            or_(StateInterval.round_id.is_(None), Round.map_game_id == row.id))
                     .order_by(StateInterval.start_ms)
                 )
-            )
+                if interval.round_id not in machine_read
+            ]
             for row in games
         }
 
@@ -234,6 +249,7 @@ def _recompute_locked(
         veto_forecast=previous.get("veto_forecast"),
         veto_trends=veto_trends,
     ).to_dict()
+    list_map_games(dossier, {row.id: effective_games[row.id]["official_map"] for row in games})
     dossier["effective_ground_truth"] = {
         str(row.id): {
             "map_game": effective_games[row.id],

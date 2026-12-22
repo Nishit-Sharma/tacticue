@@ -121,7 +121,48 @@ export function isDossier(value) {
     Array.isArray(value.emergency_brief.unknowns) &&
     Array.isArray(value.pattern_library.unknowns) &&
     Array.isArray(value.round_explorer.rounds) &&
-    Array.isArray(value.round_explorer.unknowns)
+    Array.isArray(value.round_explorer.unknowns) &&
+    (value.machine_read_rounds === undefined || isMachineReadPart(value.machine_read_rounds))
+  );
+}
+
+const orNull = (check) => (value) => value === null || check(value);
+const isText = (value) => typeof value === "string";
+const isTeamRole = orNull((value) => value === "target_team" || value === "opponent");
+const isScore = orNull((value) => isRecord(value) && Number.isInteger(value.target_team) && Number.isInteger(value.opponent));
+
+function isMachineReadPart(value) {
+  return isRecord(value) && Array.isArray(value.unknowns) && Array.isArray(value.rounds) && value.rounds.every((round) => (
+    isRecord(round) &&
+    round.reviewed === false &&
+    ["map_game_id", "official_map", "recording", "target_team", "opponent"].every((key) => isText(round[key])) &&
+    Number.isInteger(round.round_number) &&
+    orNull((side) => side === "attack" || side === "defense")(round.side) &&
+    isTeamRole(round.winner) &&
+    isScore(round.score_before) &&
+    isScore(round.score_after) &&
+    Number.isFinite(round.start_ms) &&
+    Number.isFinite(round.end_ms) &&
+    orNull(Number.isFinite)(round.live_start_ms) &&
+    orNull(Number.isFinite)(round.resolution_ms) &&
+    Array.isArray(round.unknowns) &&
+    Array.isArray(round.kills) &&
+    round.kills.every(isMachineReadKill)
+  ));
+}
+
+function isMachineReadKill(value) {
+  return (
+    isRecord(value) &&
+    isText(value.id) &&
+    Number.isFinite(value.timestamp_ms) &&
+    Number.isFinite(value.clip_start_ms) &&
+    orNull(isText)(value.killer) &&
+    orNull(isText)(value.victim) &&
+    isTeamRole(value.killer_team) &&
+    isTeamRole(value.victim_team) &&
+    Array.isArray(value.evidence_ids) &&
+    Boolean(evidenceArtifactHref(value.evidence_ids[0]))
   );
 }
 

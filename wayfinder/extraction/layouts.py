@@ -75,8 +75,14 @@ class LayoutProfile:
     source_sha256: Tuple[str, ...]
     regions: Tuple[LayoutRegion, ...]
     source_only: bool = False
+    side_colors: Tuple[Tuple[str, str], ...] = ()
 
     def __post_init__(self) -> None:
+        if self.side_colors and (
+            {side for side, _color in self.side_colors} != {"attack", "defense"}
+            or {color for _side, color in self.side_colors} != {"red", "green"}
+        ):
+            raise ContractError("layout side colors must give attack and defense one color each")
         if not all(
             isinstance(value, str) and value.strip()
             for value in (self.layout_id, self.layout_version, self.package_id)
@@ -302,6 +308,7 @@ def _load_profile(value: object) -> LayoutProfile:
         tuple(raw_sources),
         tuple(regions),
         value.get("source_only", False),
+        tuple(sorted(dict(value.get("side_colors", {})).items())),
     )
 
 

@@ -1,6 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { emptyPatternText, isPlainClick, patternState, roundIdFromHash } from "../app/dossier/[team]/page-state.js";
+import {
+  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPlainClick, killCountText, patternState, roundIdFromHash,
+  roundsByMap, roundTimesText, scoreText, winnerText,
+} from "../app/dossier/[team]/page-state.js";
 
 const withheld = "Tactical patterns unavailable until per-kind Round coverage is reviewed";
 const dossier = (unknowns, rounds = [{}]) => ({ pattern_library: { claims: [], unknowns }, round_explorer: { rounds } });
@@ -26,4 +29,58 @@ test("only a plain left click on a round link stays in the page", () => {
   for (const change of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
     assert.equal(isPlainClick({ ...click, ...change }), false, JSON.stringify(change));
   }
+});
+
+const appRound = (change = {}) => ({
+  map_game_id: "1", official_map: "Ascent", recording: "map.mp4", target_team: "FNATIC", opponent: "Movistar KOI",
+  round_number: 4, side: "attack", winner: "opponent", score_after: { target_team: 3, opponent: 1 },
+  start_ms: 354988, live_start_ms: 383617, resolution_ms: 499600, end_ms: 499600, kills: [], unknowns: [], ...change,
+});
+
+test("a round the app read names both teams, and says unknown for what was not read", () => {
+  assert.equal(winnerText(appRound()), "Movistar KOI won");
+  assert.equal(winnerText(appRound({ winner: "target_team" })), "FNATIC won");
+  assert.equal(winnerText(appRound({ winner: null })), "Winner unknown");
+  assert.equal(scoreText(appRound()), "FNATIC 3 : 1 Movistar KOI");
+  assert.equal(scoreText(appRound({ score_after: { target_team: 0, opponent: 0 } })), "FNATIC 0 : 0 Movistar KOI");
+  assert.equal(scoreText(appRound({ score_after: null })), "Score unknown");
+  assert.equal(killCountText([]), "No kills read");
+  assert.equal(killCountText([{}]), "1 kill");
+  assert.equal(killCountText([{}, {}]), "2 kills");
+});
+
+test("the times of a round never pass the last moment seen off as its end", () => {
+  assert.equal(roundTimesText(appRound()), "Live from 0:06:23 to 0:08:19.");
+  assert.equal(roundTimesText(appRound({ resolution_ms: null })), "Live from 0:06:23, end unknown. Last seen at 0:08:19.");
+  assert.equal(
+    roundTimesText(appRound({ live_start_ms: null })), "First seen at 0:05:54, start of play unknown. Ended at 0:08:19.",
+  );
+  assert.equal(
+    roundTimesText(appRound({ live_start_ms: null, resolution_ms: null })),
+    "Seen from 0:05:54 to 0:08:19. Start of play and end unknown.",
+  );
+  assert.equal(clock(3_723_999), "1:02:03");
+  assert.equal(clock(null), "unknown");
+});
+
+test("a clip starts two seconds before its kill and never before the clip itself", () => {
+  assert.equal(clipStartSeconds({ timestamp_ms: 55022, clip_start_ms: 52052 }), 0.97);
+  assert.equal(clipStartSeconds({ timestamp_ms: 1000, clip_start_ms: 0 }), 0);
+});
+
+test("rounds the app read are grouped by map and recording in the order they came", () => {
+  const rounds = [appRound(), appRound({ round_number: 5 }), appRound({ map_game_id: "2", official_map: "Bind" })];
+  assert.deepEqual(roundsByMap(rounds).map((rows) => rows.map((row) => [row.official_map, row.round_number])), [
+    [["Ascent", 4], ["Ascent", 5]], [["Bind", 4]],
+  ]);
+  assert.deepEqual(roundsByMap([]), []);
+});
+
+test("rounds the app read lead the page only while nothing is reviewed", () => {
+  const report = (reviewed, part) => ({ round_explorer: { rounds: reviewed }, machine_read_rounds: part });
+  const part = { rounds: [appRound()], unknowns: [] };
+  assert.equal(appRoundsPlace(report([], part)), "first");
+  assert.equal(appRoundsPlace(report([{}], part)), "after_reviewed");
+  assert.equal(appRoundsPlace(report([], { rounds: [], unknowns: ["No layout"] })), "first");
+  for (const empty of [undefined, { rounds: [], unknowns: [] }]) assert.equal(appRoundsPlace(report([], empty)), null);
 });

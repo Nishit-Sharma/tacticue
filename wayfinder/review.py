@@ -28,6 +28,7 @@ from .domain import (
     StateInterval,
 )
 from .pipeline import downstream_stages_for_correction, recompute_keys
+from .stage_input import StageInput
 from .store import WayfinderStore
 from .corrections import (
     correction_policy,
@@ -54,6 +55,8 @@ class ReviewItem:
     source_evidence: tuple[dict[str, Any], ...] = ()
     competing_facts: tuple[dict[str, Any], ...] = ()
     effect: str | None = None
+    # Why no correction to this item can be saved.
+    not_correctable: str | None = None
 
     @property
     def resolved(self) -> bool:
@@ -77,6 +80,7 @@ class ReviewItem:
             "source_evidence": list(self.source_evidence),
             "competing_facts": list(self.competing_facts),
             "effect": self.effect,
+            "not_correctable": self.not_correctable,
         }
 
 
@@ -143,6 +147,10 @@ class ReviewService:
             published = published_maps(session, [game, *scope])
             if game.id not in published:
                 raise ValueError("source publication is incomplete; correction is not yet available")
+            built_from = session.get(StageRun, published[game.id].get("vision_detections", 0))
+            if ((built_from.input_json if built_from else {}).get("rounds_revision", 0)
+                    != (game.metadata_json.get("machine_state") or {}).get("revision", 0)):
+                raise ValueError("This map is being analyzed again. Correct it when that analysis has finished.")
             target = _load_target(session, target_type, target_id)
             _validate_scope(session, game, target_type, target)
             corrections = list(session.scalars(select(GroundTruthCorrection).where(
@@ -152,7 +160,7 @@ class ReviewService:
                 extraction = published_extraction(published[game.id], session.scalars(
                     select(StageRun).where(StageRun.map_game_id == game.id).order_by(StageRun.id)))
                 if correction_kind in {"detection", "observation"} and not _extracted_by(
-                        extraction, target if correction_kind == "detection" else target.detection):
+                        extraction, [target if correction_kind == "detection" else target.detection]):
                     raise ValueError("this detection is not part of the published analysis; "
                                      "reload the review page and review the detection shown there")
             # Recomputation reads every corrected Map Game in the report, so none may be ambiguous.
@@ -286,7 +294,9 @@ class ReviewService:
                 ))
                 keys = tuple(blocking[game.id])
                 result.append(MapGameReadiness(
-                    game.id, game.completed and not keys and not stale, keys, stale
+                    game.id,
+                    game.completed and not keys and not stale and not any(map(_is_machine_read, game.rounds)),
+                    keys, stale
                 ))
             return result
 
@@ -453,8 +463,13 @@ def published_extraction(stages: Mapping[str, int], runs: Iterable[StageRun]) ->
     return rows[0] if rows else None
 
 
-def _extracted_by(extraction: StageRun | None, detection: Detection) -> bool:
-    return extraction is None or (detection.raw_sample.payload_json or {}).get("provenance") == extraction.input_json
+def _extracted_by(extraction: StageRun | None, detections: Iterable[Detection]) -> list[Detection]:
+    """The detections that this detector run saved. Without a run nothing tells them apart, so all of them count."""
+    rows = list(detections)
+    if extraction is None or not rows:
+        return rows
+    stage_input = StageInput(extraction.input_json)
+    return [row for row in rows if stage_input.saved((row.raw_sample.payload_json or {}).get("provenance"))]
 
 
 def report_scope_games(session: Any, target_team: str, meta_window_id: Any) -> list[MapGame]:
@@ -536,8 +551,7 @@ def _review_items(
                                         "analysis_unsettled", str(error), None, None, True))
             continue
         items.extend(_vision_items(
-            game.id, resolved, extraction, [row for row in detections[game.id] if _extracted_by(extraction, row)],
-            artifact_sha256
+            game.id, resolved, extraction, _extracted_by(extraction, detections[game.id]), artifact_sha256
         ))
     return items
 
@@ -572,6 +586,8 @@ def _metadata_items(
         for row in rows:
             value = row if isinstance(row, dict) else {"code": str(row), "message": str(row)}
             code = str(value.get("code", kind))
+            # Nobody can resolve what is open about Rounds the app read itself, so it holds nothing back.
+            blocks = critical and not metadata.get("machine_read") and code != "machine_read_rounds"
             message = str(value.get("message", code))
             start_ms = _optional_int(value.get("start_ms"))
             end_ms = _optional_int(value.get("end_ms"))
@@ -586,13 +602,14 @@ def _metadata_items(
                     message,
                     start_ms,
                     end_ms,
-                    critical,
+                    blocks,
                     resolved.get(key),
                     _optional_text(value.get("correction_kind")),
                     _optional_int(value.get("target_id")),
                     _mapping_rows(value.get("source_evidence", value.get("evidence", []))),
                     _mapping_rows(value.get("competing_facts", value.get("candidates", []))),
                     _optional_text(value.get("effect")),
+                    _MACHINE_READ if metadata.get("machine_read") else None,
                 )
             )
     return items
@@ -760,7 +777,9 @@ def _vision_item(
             }
         )
     coverage = payload.get("coverage")
-    message = f"Review {code.replace('_', ' ')} {kind.removeprefix('vision_')}"
+    machine_read = _is_machine_read(sample.state_interval.round)
+    name = f"{code.replace('_', ' ')} {kind.removeprefix('vision_')}"
+    message = f"{name.capitalize()} read by the app" if machine_read else f"Review {name}"
     return ReviewItem(
         key,
         map_game_id,
@@ -770,7 +789,7 @@ def _vision_item(
         message,
         sample.timestamp_ms,
         int(payload.get("end_ms", sample.timestamp_ms + 1)),
-        critical,
+        critical and not machine_read,
         resolved.get(key),
         correction_kind,
         target.id,
@@ -785,7 +804,8 @@ def _vision_item(
                 "coverage": coverage,
             },
         ),
-        "Recomputes this Map Game from append-only Ground Truth.",
+        "Not counted in the report." if machine_read else "Recomputes this Map Game from append-only Ground Truth.",
+        _MACHINE_READ if machine_read else None,
     )
 
 
@@ -832,6 +852,23 @@ def _load_target(session: Any, target_type: str, target_id: int) -> Any:
     return target
 
 
+_MACHINE_READ = "The app read this round itself and nobody has reviewed it, so it cannot be corrected."
+
+
+def _is_machine_read(round_: Round | None) -> bool:
+    return round_ is not None and bool((round_.metadata_json or {}).get("machine_read"))
+
+
+def _refuse_machine_read(target_type: str, target: Any) -> None:
+    """A Round the app read itself has no reviewed baseline that a correction could be applied to."""
+    if target_type in {"detections", "observations"}:
+        detection = target if target_type == "detections" else target.detection
+        target = detection.raw_sample.state_interval
+    round_ = target if target_type == "rounds" else getattr(target, "round", None)
+    if _is_machine_read(round_):
+        raise ValueError(_MACHINE_READ)
+
+
 def _validate_scope(session: Any, game: MapGame, target_type: str, target: Any) -> None:
     if target_type == "map_games" and target.id != game.id:
         raise ValueError("correction target does not belong to the affected Map Game")
@@ -850,6 +887,7 @@ def _validate_scope(session: Any, game: MapGame, target_type: str, target: Any) 
         interval = detection.raw_sample.state_interval
         if interval.round_id is None or interval.round.map_game_id != game.id:
             raise ValueError("correction target does not belong to the affected Map Game")
+    _refuse_machine_read(target_type, target)
 
 
 def _validate_replacement(correction_kind: str, replacement: Mapping[str, Any]) -> None:

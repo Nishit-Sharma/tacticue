@@ -231,8 +231,11 @@ class MetadataCatalog:
         )
 
     def resolve_team(self, value: str) -> str | None:
-        matches = self.aliases.get(_identity(value), ())
+        matches = self.teams_named(value)
         return matches[0] if len(matches) == 1 else None
+
+    def teams_named(self, value: str) -> Tuple[str, ...]:
+        return self.aliases.get(_identity(value), ())
 
     def to_dict(self) -> dict[str, object]:
         return {

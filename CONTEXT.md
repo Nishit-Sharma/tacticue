@@ -98,6 +98,10 @@ _Avoid_: Veto Prediction
 **Ground Truth**:
 A human-reviewed correction or annotation accepted as the reference answer for evaluating later analyzer changes.
 
+**Machine-read Round**:
+A Round the app read from the scoreboard and killfeed itself and that nobody has reviewed. A report lists it apart from reviewed Rounds, and no claim or count uses it.
+_Avoid_: Ground Truth, Reviewed Round
+
 **Observation**:
 A fact directly supported by source evidence and linked to its Broadcast VOD timestamp or clip.
 

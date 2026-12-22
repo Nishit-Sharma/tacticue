@@ -46,7 +46,7 @@ That one command starts FastAPI and Next.js. SQLite and the artifact directory a
 created on demand; Postgres, Redis, Celery, Docker, accounts, and cloud services are
 not part of the local runtime.
 
-Open [http://localhost:3000/upload](http://localhost:3000/upload). Add one local path or supported YouTube/Twitch URL per line, choose the Target Team and one exact Meta Window recorded from the checked-in VLR and rib.gg provider snapshots, then submit. The page reports every source/stage independently and exposes associated Map Games without waiting for the rest of a long broadcast. Free text is not accepted as proof of an exact Patch Window x Competition Phase.
+Open [http://localhost:3000/upload](http://localhost:3000/upload). Add one local path or supported YouTube/Twitch URL per line, enter the Target Team by any recorded name (`FNC`, `Fnatic`, `Movistar KOI`), choose one exact Meta Window recorded from the checked-in VLR and rib.gg provider snapshots, then submit. The page reports every source/stage independently and exposes associated Map Games without waiting for the rest of a long broadcast. Free text is not accepted as proof of an exact Patch Window x Competition Phase.
 
 Submitting opens `/upload?batch=<batch-id>`. Keep that address to reopen the saved
 batch after a reload or navigation. Reopening reads its existing state without
@@ -82,6 +82,10 @@ fabricates facts: automatic Map Game indexing can complete while unsupported det
 remain explicit unknowns. [The deterministic end-to-end test](tests/test_end_to_end.py)
 is the compact contract example.
 
+Add the companion before the first analysis. A recording the app has already analyzed
+without one cannot take it afterwards: the run stops, and the earlier result stays. To
+use the companion then, start the app with other, empty data paths, as described above.
+
 Confirmed claims and recommendations only display when every evidence identifier
 resolves to a persisted, content-addressed frame or clip regenerated from the hashed
 source. Arbitrary companion strings and original source files are never served as
@@ -97,7 +101,7 @@ store to generate new clips; existing artifacts are not automatically replaced.
 
 1. **Ingest** accepts local files and YouTube/Twitch URLs in one batch. Invalid sources fail independently.
 2. **Review** presents critical ambiguities, source evidence, competing facts, and the downstream effect before recording an append-only correction.
-3. **Dossier** presents the emergency brief, map playbooks, pattern evidence, Round explorer, and Veto Forecast. Expand a claim to inspect evidence, Observations, sample/denominator, confidence, contradictions, and unknowns.
+3. **Dossier** presents the emergency brief, map playbooks, pattern evidence, Round explorer, and Veto Forecast. Expand a claim to inspect evidence, Observations, sample/denominator, confidence, contradictions, and unknowns. **Rounds read by the app** lists, apart from everything reviewed, the Rounds and kills the app read itself, each kill with its clip. Nobody has checked them.
 
 The Round explorer uses live stage intervals only. Replay and replay-transition wall time is excluded, and Setup through Resolution remains visible alongside Reaction and Pivot evidence.
 
@@ -114,13 +118,21 @@ batch continue.
 If text recognition works but fails on some frames, the rest of the video is still
 read. The report lists each affected Round under its unknowns, with the time span
 and the number of frames, because kills there may be missing. A row that stays on
-screen across such a gap is counted once. One Tesseract read may take at most two
+screen across such a gap is counted once. If the text of the scoreboard could not be read in
+some frames, the next run reads it again. One Tesseract read may take at most two
 seconds; a slower one counts as a failed frame.
 
 - **Which kills count:** a kill counts when its row first appears between the start
   of the live round and seven seconds after the outcome, when the next buy phase
   begins. Rows from up to two seconds before the live start also count, in case the
   start was marked a little late.
+- **Rounds the app read itself:** the same rules apply. When the broadcast does not
+  show the start of such a round, kills count from the first moment the scoreboard
+  proves live play. When it does not show the end, no row is left out for being late.
+  A row that was already on screen when the scoreboard came into view is left out, and
+  the report names it with the span its kill must be from. When the scoreboard leaves
+  while kills still count, the report says that kills there may be missing. After a
+  restart, only play after the last start counts.
 - **Replays:** broadcasts replay kills after a round, and the same rows show again.
   A row that repeats a kill already counted in that round is left out if it appears
   three seconds or more after the outcome. Before that it counts, because a revived

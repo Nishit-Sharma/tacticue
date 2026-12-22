@@ -8,6 +8,10 @@ from .extraction.broadcast_signals import BroadcastInterval
 from .extraction.contract import ContractError
 
 
+# Code of the gap that says a Round the app read itself was started again.
+ROUND_RESTARTED = "round_restarted"
+
+
 class ConfidenceState(str, Enum):
     CORROBORATED = "corroborated"
     OBSERVED = "observed"
@@ -35,6 +39,10 @@ class RoundSignalKind(str, Enum):
     ROUND_OUTCOME = "round_outcome"
     FINAL_ROUND_OUTCOME = "final_round_outcome"
     TERMINAL_SCORE = "terminal_score"
+    # Only the scoreboard reader states these. A reviewed companion states edges instead.
+    IN_VIEW = "in_view"
+    LIVE_PLAY = "live_play"
+    LAST_VIEW = "last_view"
 
 
 class CompletionStatus(str, Enum):
@@ -187,6 +195,10 @@ class OfficialRound:
     intervals: Tuple[RoundStateInterval, ...]
     source_truncated_start: bool = False
     truncated: bool = False
+    # The app read this Round itself, so nobody has reviewed it.
+    machine_read: bool = False
+    # First moment the picture proves live play. Only the scoreboard reader states it.
+    live_play_ms: int | None = None
 
     @property
     def overtime(self) -> bool:
@@ -195,7 +207,8 @@ class OfficialRound:
     @property
     def ready(self) -> bool:
         return (
-            not self.ambiguities
+            not self.machine_read
+            and not self.ambiguities
             and self.live_start_ms is not None
             and self.resolution_ms is not None
         )
@@ -205,10 +218,21 @@ class OfficialRound:
         """Whether corroborated live bounds own facts despite missing Setup footage."""
 
         return (
-            self.live_start_ms is not None
+            not self.machine_read
+            and self.live_start_ms is not None
             and self.resolution_ms is not None
             and all(row.permits_live_ownership for row in self.ambiguities)
         )
+
+    @property
+    def restarted(self) -> bool:
+        return any(row.code == ROUND_RESTARTED for row in self.ambiguities)
+
+    @property
+    def machine_play_seen(self) -> bool:
+        """Whether this unreviewed Round was shown live, so what is seen in it belongs to it."""
+
+        return self.machine_read and self.live_play_ms is not None
 
     @property
     def tactical_duration_ms(self) -> int:
@@ -252,6 +276,7 @@ class OfficialRound:
             "evidence": list(self.evidence),
             "conflicts": list(self.conflicts),
             "critical_ambiguities": [ambiguity.to_dict() for ambiguity in self.ambiguities],
+            **({"machine_read": True, "live_play_ms": self.live_play_ms} if self.machine_read else {}),
         }
 
 
@@ -276,6 +301,16 @@ class MapGameState:
     @property
     def live_owned_rounds(self) -> tuple[OfficialRound, ...]:
         return tuple(round_ for round_ in self.rounds if round_.live_owned)
+
+    @property
+    def machine_read_rounds(self) -> tuple[OfficialRound, ...]:
+        return tuple(round_ for round_ in self.rounds if round_.machine_read)
+
+    @property
+    def sampled_rounds(self) -> tuple[OfficialRound, ...]:
+        """Rounds whose live footage is searched for gameplay facts."""
+
+        return tuple(round_ for round_ in self.rounds if round_.live_owned or round_.machine_play_seen)
 
     def to_dict(self) -> dict[str, object]:
         return {

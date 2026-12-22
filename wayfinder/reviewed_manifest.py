@@ -5,7 +5,7 @@ import json
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Iterable, Mapping, NamedTuple
+from typing import Any, Callable, Iterable, Mapping, NamedTuple
 
 from .analysis.aggregate import AnalysisObservation, RoundContext
 from .analysis.veto import VetoForecast, VetoRules, forecast_veto
@@ -124,6 +124,9 @@ def load_companion_file(path: str | Path, source_sha256: str) -> dict[str, Any]:
     reviewed_tactical_coverage(payload, observations)
     _strings(payload.get("unknowns", []), "Companion unknowns")
     return payload
+
+
+NO_COMPANION = "No reviewed override is available; named agents, utility, and official Rounds remain gated"
 
 
 def unavailable_manifest(*, source_sha256: str, reason: str) -> dict[str, Any]:
@@ -490,7 +493,8 @@ def validate_media_bounds(
 
 
 def reviewed_veto(
-    payloads: list[Mapping[str, Any]], *, meta_window_id: str, target_team: str
+    payloads: list[Mapping[str, Any]], *, meta_window_id: str, target_team: str,
+    resolve: Callable[[str], str] = str,
 ) -> VetoForecast | None:
     values = [payload.get("veto") for payload in payloads if payload.get("veto") is not None]
     if not values:
@@ -506,7 +510,7 @@ def reviewed_veto(
     team_b = _required_text(value.get("team_b"), "Veto team_b")
     if _identity(team_a) == _identity(team_b):
         raise ContractError("companion veto input needs two distinct teams")
-    if _identity(target_team) not in {_identity(team_a), _identity(team_b)}:
+    if _identity(resolve(target_team)) not in {_identity(resolve(team_a)), _identity(resolve(team_b))}:
         raise ContractError("companion veto input does not include the Target Team")
     profiles = value.get("profiles", [])
     if not isinstance(profiles, list):

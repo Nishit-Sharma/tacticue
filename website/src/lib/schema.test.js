@@ -101,3 +101,35 @@ test("workflow payload guards reject partial transport data", () => {
   assert.equal(evidenceArtifactHref("https://example.com/evidence.mp4"), null);
   assert.equal(evidenceArtifactHref("A".repeat(64)), null);
 });
+
+test("the rounds the app read are optional, and a damaged one is refused", () => {
+  const base = {
+    target_team: "Fnatic", meta_window_id: "stage-1", partial: true,
+    emergency_brief: { strengths: [], weaknesses: [], tells: [], ranked_counterplay: [], unknowns: [] },
+    map_playbooks: [], pattern_library: { claims: [], unknowns: [] }, round_explorer: { rounds: [], unknowns: [] },
+    veto_trends: [], unknowns: [],
+  };
+  const kill = {
+    id: "kill-1", timestamp_ms: 8000, killer: "Alfajer", victim: null, killer_team: "target_team", victim_team: null,
+    evidence_ids: ["a".repeat(64)], clip_start_ms: 5000,
+  };
+  const round = {
+    map_game_id: "1", official_map: "Ascent", recording: "map.mp4", target_team: "FNATIC", opponent: "Movistar KOI",
+    round_number: 1, side: null, winner: null, score_before: { target_team: 0, opponent: 0 }, score_after: null,
+    start_ms: 0, live_start_ms: null, resolution_ms: null, end_ms: 9000, reviewed: false, kills: [kill], unknowns: [],
+  };
+  const read = (rounds, unknowns = []) => isDossier({ ...base, machine_read_rounds: { rounds, unknowns } });
+  assert.equal(isDossier(base), true);
+  assert.equal(read([]), true);
+  assert.equal(read([round, { ...round, winner: "opponent", side: "defense", kills: [] }], ["No layout"]), true);
+  for (const damage of [
+    { map_game_id: 1 }, { round_number: "1" }, { kills: null }, { unknowns: null }, { winner: "Fnatic" }, { side: "left" },
+    { score_after: [1, 0] }, { score_after: { target_team: 1 } }, { start_ms: null }, { resolution_ms: "9" },
+    { reviewed: true }, { target_team: null },
+    { kills: [{ ...kill, clip_start_ms: null }] }, { kills: [{ ...kill, evidence_ids: [] }] },
+    { kills: [{ ...kill, evidence_ids: ["javascript:alert(1)"] }] }, { kills: [{ ...kill, killer_team: "FNC" }] },
+  ]) assert.equal(read([{ ...round, ...damage }]), false, JSON.stringify(damage));
+  for (const part of [null, [], { rounds: [] }, { rounds: {}, unknowns: [] }]) {
+    assert.equal(isDossier({ ...base, machine_read_rounds: part }), false, JSON.stringify(part));
+  }
+});
