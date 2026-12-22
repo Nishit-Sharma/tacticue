@@ -14,8 +14,8 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Mapping
 
 from .contract import Frame
-from .killfeed import KILLFEED_ROW_LIFE_MS, KillfeedRow, RowSighting, kill_detection_id
-from .layouts import LayoutProfile, crop_region
+from .killfeed import KILLFEED_ROW_LIFE_MS, KillfeedRow, RowSighting, kill_detection_id, killfeed_pixels
+from .layouts import LayoutProfile
 from .observations import DetectedFact
 
 
@@ -274,7 +274,7 @@ class KillfeedLookBack:
 def killfeed_picture(frame: Frame, layout: LayoutProfile) -> Any:
     """Return the killfeed as BGR, so both decode backends compare alike."""
 
-    pixels = crop_region(frame, layout, "killfeed").pixels
+    pixels = killfeed_pixels(frame, layout)
     return pixels[:, :, ::-1] if frame.pixel_format == "rgb24" else pixels
 
 
