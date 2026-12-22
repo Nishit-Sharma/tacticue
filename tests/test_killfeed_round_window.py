@@ -45,20 +45,29 @@ def game_state():
     )
 
 
-def kills(*shown):
-    """Show (pair, start, end) rows and return (killer, start) for every kill in the report."""
+def kills(*shown, failed=(), missed=(), step_ms=STEP_MS):
+    """Show (pair, start, end) rows and return (killer, round, start) for every kill in the report.
+
+    Text recognition fails in the `failed` spans and finds no names in the `missed` ones.
+    """
+
+    def within(spans, timestamp_ms):
+        return any(start <= timestamp_ms < end for start, end in spans)
 
     def read(frame, layout, _roster, round_id):
+        if within(failed, frame.timestamp_ms):
+            return KillfeedSample(frame.source_id, frame.timestamp_ms, round_id, CoverageState.UNREADABLE,
+                                  None, None, ())
         rows = tuple(
             KillfeedRow(killer, victim, None, None, 0.99, ("read",))
             for (killer, victim), start, end in shown
-            if start <= frame.timestamp_ms < end
+            if start <= frame.timestamp_ms < end and not within(missed, frame.timestamp_ms)
         )
         return KillfeedSample(frame.source_id, frame.timestamp_ms, round_id, CoverageState.VISIBLE,
                               layout.layout_id, layout.layout_version, rows)
 
     result = extract_visual_facts(
-        [Frame(SOURCE, value, value // 100, 1920, 1080, None) for value in range(2_000, 122_000, STEP_MS)],
+        [Frame(SOURCE, value, value // 100, 1920, 1080, None) for value in range(2_000, 122_000, step_ms)],
         context=ObservationContext(SOURCE, SOURCE, "1", "Ascent", "ascent-2025-01", "Target", "Opponent"),
         game_state=game_state(), roster=(ALPHA, BRAVO, CHARLIE, DELTA), layout_registry=load_layout_registry(),
         provenance={
@@ -103,6 +112,24 @@ class RoundWindowTests(unittest.TestCase):
         self.assertEqual(
             kills((FIRST, 34_000, 38_800), (FIRST, 50_000, 54_800)),
             [("Alpha", 1, 34_000), ("Alpha", 1, 50_000)],
+        )
+
+    def test_one_kill_counts_once_when_reads_fail_and_are_then_missed(self):
+        for step_ms in (100, STEP_MS):
+            for name, spans in {
+                "missed right after": {"failed": ((41_000, 41_700),), "missed": ((41_700, 42_500),)},
+                "missed later": {"failed": ((41_000, 41_700),), "missed": ((42_500, 43_300),)},
+                "two gaps": {"failed": ((41_000, 41_700), (43_000, 43_700)), "missed": ((43_700, 44_400),)},
+            }.items():
+                with self.subTest(step_ms=step_ms, spans=name):
+                    self.assertEqual(
+                        kills((FIRST, 40_400, 45_300), step_ms=step_ms, **spans), [("Alpha", 1, 40_400)]
+                    )
+
+    def test_the_same_pair_counts_again_once_the_row_before_a_gap_is_gone(self):
+        self.assertEqual(
+            kills((FIRST, 34_000, 38_900), (FIRST, 42_000, 46_900), failed=((35_000, 35_900),)),
+            [("Alpha", 1, 34_000), ("Alpha", 1, 42_000)],
         )
 
 

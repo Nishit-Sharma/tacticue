@@ -25,6 +25,8 @@ KILLFEED_RULE_VERSION = "killfeed-row@1.11"
 KILLFEED_POST_OUTCOME_GRACE_MS = 7_000
 # Nobody can be killed before the barriers drop; the allowance covers an imprecise live start.
 KILLFEED_PRE_LIVE_GRACE_MS = 2_000
+# A row stays on screen for 4.8 to 5.0 seconds on both reviewed broadcasts.
+KILLFEED_ROW_LIFE_MS = 5_400
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
 _NAME_OCR = "--psm 7 --oem 3"
@@ -560,7 +562,8 @@ class KillfeedTracker:
         self.max_gap_ms = max_gap_ms
         self._context: tuple[str, str, str | None, str | None] | None = None
         self._active: dict[tuple[object, ...], _ActiveRow] = {}
-        self._blocked: set[tuple[object, ...]] = set()
+        # Rows that must not count, by the time they were first seen.
+        self._blocked: dict[tuple[object, ...], int] = {}
         self._prime = False
         self._last_ms: int | None = None
         self._counted: set[tuple[object, ...]] = set()
@@ -594,21 +597,27 @@ class KillfeedTracker:
         emitted = []
         if self._context is None:
             self._context = context
-        elif self._context != context:
-            emitted.extend(self._finalize_all())
-            self._context, self._blocked, self._prime = context, set(), True
-            self._counted = set()
         if coverage != CoverageState.VISIBLE:
-            emitted.extend(self._finalize_all())
-            self._blocked, self._prime = set(), True
+            emitted.extend(self._suspend())
             return tuple(emitted)
+        if self._context != context:
+            emitted.extend(self._suspend())
+            if self._context[:2] != context[:2]:
+                self._counted = set()
+            self._context = context
         if sample.layout_id is None or sample.layout_version is None:
             raise ContractError("visible killfeed samples require a reviewed layout")
         keys = {row.key for row in sample.rows}
         if self._prime:
-            self._blocked, self._prime = set(keys), False
-        else:
-            self._blocked.intersection_update(keys)
+            for key in keys:
+                self._blocked.setdefault(key, sample.timestamp_ms)
+            self._prime = False
+        # One missed read does not make a new row: it stays blocked until it must have left the screen.
+        self._blocked = {
+            key: since_ms
+            for key, since_ms in self._blocked.items()
+            if key in keys or sample.timestamp_ms - since_ms <= KILLFEED_ROW_LIFE_MS
+        }
         for key, active in tuple(self._active.items()):
             if sample.timestamp_ms - active.last_ms > self.max_gap_ms:
                 emitted.extend(self._finalize(key))
@@ -620,7 +629,7 @@ class KillfeedTracker:
             if active is None:
                 if not allow_new_rows or (not allow_repeats and row.key in self._counted):
                     # A row that arrives while it cannot be a kill stays out for as long as it shows.
-                    self._blocked.add(row.key)
+                    self._blocked[row.key] = sample.timestamp_ms
                     continue
                 if self._misread_knockdown(row, keys, sample.timestamp_ms):
                     continue
@@ -675,6 +684,14 @@ class KillfeedTracker:
                 self._counted.discard(twin_key)
             return False
         return timestamp_ms - twin.last_ms <= KNOCKDOWN_MISREAD_MS
+
+    def _suspend(self) -> list[DetectedFact]:
+        """End every row where reading breaks off, and keep them from counting again after it."""
+
+        for key, active in self._active.items():
+            self._blocked[key] = active.first_ms
+        self._prime = True
+        return self._finalize_all()
 
     def _finalize_all(self) -> list[DetectedFact]:
         return [fact for key in tuple(self._active) for fact in self._finalize(key)]
