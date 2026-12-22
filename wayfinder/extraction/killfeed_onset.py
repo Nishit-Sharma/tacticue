@@ -22,7 +22,8 @@ LOOK_BACK_MS = 5_000
 LOOK_STAGE_MS = 1_200
 # Compression, a flash or a scene cut can spoil the match for a frame or two.
 MAX_DIP_MS = 250
-# On reviewed rows from two broadcasts a fully shown row scores 0.79 or more and other rows 0.61 or less.
+# On one reviewed full map a fully shown row scores 0.79 or more. Other rows score 0.61 or less there
+# and 0.37 or less on a second broadcast.
 MIN_MATCH = 0.70
 # The victim side is always covered by the row itself, however short the row is.
 _VICTIM_SIDE = 0.62
