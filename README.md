@@ -6,8 +6,7 @@ TactiCue is a local-first Valorant VOD analyzer for fast professional opponent p
 
 - `wayfinder/` contains local ingestion, durable SQLite jobs, source/round truth, review corrections, tactical analysis, dossiers, veto forecasts, and portable acceleration contracts.
 - `backend/` exposes the local FastAPI workflow. It uses SQLite WAL and content-addressed artifacts; Redis, Celery, Postgres, cloud services, and authentication are not required.
-- `website/` is the Next.js analyst interface for Ingest, Review, Dossier, legacy analysis timelines, and visualizations.
-- `cv_processing/` contains the legacy detector adapters retained by the reviewed Wayfinder extraction path.
+- `website/` is the Next.js analyst interface for Ingest, Review, and Dossier.
 
 ## Prerequisites
 
@@ -32,9 +31,8 @@ cd ..
 Use a Python 3.11 or 3.12 interpreter to create the environment; `python3.12` above is
 an example. Install from the pinned backend requirements for the default local
 runtime. The root and optional ONNX/NVIDIA requirement files inherit that same
-baseline. Only the standard OpenCV distribution is installed, so Ultralytics and
-the runtime share one pinned `cv2` provider. Do not install a headless OpenCV
-wheel alongside it in the same environment.
+baseline. The standard OpenCV distribution provides `cv2`. Do not install a headless
+OpenCV wheel alongside it in the same environment.
 
 ## Run locally
 
@@ -178,8 +176,6 @@ seconds; a slower one counts as a failed frame.
 | `POST` | `/workflow/review/corrections` | Record an audited correction and invalidate affected stages. |
 | `GET` | `/workflow/dossiers/{target_team}?meta_window_id=...` | Read the latest matching completed dossier or an explicit partial/unknown contract. |
 | `GET` | `/workflow/evidence/{sha256}` | Read a persisted evidence frame or clip by content hash. Original source media, unsafe MIME types, and paths outside the artifact root are rejected. |
-| `GET` | `/analyses` | List legacy analysis/event records. |
-| `GET` | `/analyses/{id_or_ext_id}` | Read a legacy analysis payload. |
 
 Interactive API documentation is available at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
 
@@ -221,7 +217,6 @@ hardware gate.
 - `tools/benchmark.py` measures representative end-to-end and cache budgets without treating synthetic samples as hardware evidence.
 - `tools/benchmark_m5.py` records truthful Apple Silicon timing, copy, and memory evidence.
 - `tools/export_coreml.py` and `tools/export_onnx.py` export reviewed portable model artifacts.
-- `tools/site_mask_builder.py` and `tools/convert_mask_coords.py` manage versioned map geometry inputs.
 
 Focused vision release evidence is generated separately:
 
