@@ -85,11 +85,12 @@ class ScoreboardReader:
         except _UnreadableOCR:
             return HUDSignal(frame.timestamp_ms, conflicts=(TEXT_FAILED,))
         teams, label, scores = (_row(boxes, row) for row in (_TEAM_ROW, _ROUND_ROW, _SCORE_ROW))
-        text = _label(" ".join(box.text for box in label))
-        shown, overtime = _ROUND.search(text), _is_overtime(text)
         colors = _color(cells[_SCORES[0]]), _color(cells[_SCORES[1]])
+        sides = None not in colors and colors[0] != colors[1]
+        text = _label(" ".join(box.text for box in label), 2 if sides else 1)
+        shown, overtime = _ROUND.search(text), _is_overtime(text)
         unread = shown is None and not overtime
-        if unread and (None in colors or colors[0] == colors[1] or re.search(r"[A-Z]{3}", text)):
+        if unread and (not sides or re.search(r"[A-Z]{3}", text)):
             return HUDSignal(frame.timestamp_ms, overlay_present=False)
         clock = next((match for box in label if (match := _CLOCK.match(_digits(box.text)))), None)
         score = _score(scores)
@@ -204,11 +205,14 @@ def _row(boxes: Iterable[OCRBox], row: tuple[int, int]) -> list[OCRBox]:
     )
 
 
-def _label(text: str) -> str:
-    """The round label, with ROUND corrected when one letter is misread. In small pictures it often is ROUNO."""
+def _label(text: str, wrong: int) -> str:
+    """The round label, with ROUND corrected when up to `wrong` letters are misread, as in ROUNO or ADUND.
+
+    Small pictures often need that. Two wrong letters are only safe over two scores on their side colors.
+    """
 
     text = _digits(re.sub(r"(?<=\d)\.(?=\d)", "", text))
-    return " ".join("ROUND" if _is_like(word, "ROUND", 4) else word for word in text.split())
+    return " ".join("ROUND" if _is_like(word, "ROUND", 5 - wrong) else word for word in text.split())
 
 
 def _is_overtime(text: str) -> bool:

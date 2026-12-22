@@ -80,6 +80,14 @@ class ScoreboardReaderTest(unittest.TestCase):
                 row = read(*TEAMS, box(text, 0.07, "round"), box("0:45", 0.54, "round"), box("SCORE 3 TO 8", 0.02, "score"))
                 self.assertEqual((True, number, 45), (row.overlay_present, row.round_number, row.timer_seconds))
 
+    def test_two_misread_letters_are_a_label_only_over_two_scores_on_their_side_colors(self):
+        score = box("SCORE 3 TO 8", 0.02, "score")
+        for text, number in {"ADUND 3": 3, "RDUUD 6": 6, "ROONG 19": 19, "ROD9D 3": 3, "ROYUD": None}.items():
+            with self.subTest(text=text):
+                row = read(*TEAMS, box(text, 0.07, "round"), score)
+                self.assertEqual((True, number, (3, 8)), (row.overlay_present, row.round_number, row.score))
+                self.assertIs(False, read(*TEAMS, box(text, 0.07, "round"), score, right=(40, 40, 200)).overlay_present)
+
     def test_an_overtime_label_marks_the_frame_and_invents_no_number(self):
         for text in ("OVERTIME", "OVESTIME", "DVERTINE"):
             for score, expected in (("SCORE 13 TO 12", (13, 12)), ("SCORE", None)):
