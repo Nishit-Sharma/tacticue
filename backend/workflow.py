@@ -154,6 +154,7 @@ class _Scoreboard:
     key: str = ""
     summary: Mapping[str, object] = field(default_factory=dict)
     unknowns: tuple[str, ...] = ()
+    unread_frames: int = 0
 
     @property
     def seen(self) -> bool:
@@ -164,6 +165,14 @@ class _Scoreboard:
             yield IndexSample(BroadcastSample(
                 row.timestamp_ms, hud=row, observer_feed=row.overlay_present, confidence=row.confidence
             ))
+
+
+class _IncompleteReadings(RuntimeError):
+    """Scoreboard readings with frames whose text could not be read. This run may use them, but none may reuse them."""
+
+    def __init__(self, message: str, saved: Mapping[str, Any]):
+        super().__init__(message)
+        self.saved = saved
 
 
 class LocalWorkflowService:
@@ -1390,7 +1399,7 @@ class LocalWorkflowService:
 
         candidate_states: dict[str, tuple[Any, MapGameState, int]] = {}
         # Maps whose saved Rounds differ from this analysis. They change only once the new kills are ready to be saved.
-        replacements: dict[int, ArtifactReference] = {}
+        replacements: dict[int, tuple[ArtifactReference, int]] = {}
 
         def deep_ready(candidate: Any) -> None:
             if reviewed_override is not None:
@@ -1427,12 +1436,13 @@ class LocalWorkflowService:
                 meta_window_id=meta_window_id,
                 candidate=candidate,
                 state=state,
+                unread_frames=scoreboard.unread_frames,
                 claimed={value[2] for value in candidate_states.values()},
             )
             if current:
                 self._save_canonical_state(game_id, source_id, candidate, reference)
             else:
-                replacements[game_id] = reference
+                replacements[game_id] = reference, scoreboard.unread_frames
             candidate_states[candidate.deep_queue_key] = (candidate, state, game_id)
             if not self._is_published(game_id):
                 self._publish_progressive_dossier(
@@ -1682,11 +1692,21 @@ class LocalWorkflowService:
             readings, summary = read_scoreboard(
                 source_path, source_sha256=source_sha256, layout=layout, end_ms=readable_end_ms + 1
             )
+            saved = {"readings": [row.to_dict() for row in readings], "summary": summary}
+            failed = [row.timestamp_ms for row in readings if TEXT_FAILED in row.conflicts]
+            if failed:
+                raise _IncompleteReadings(
+                    f"Text recognition failed in {len(failed)} frame{'s' if len(failed) > 1 else ''} of the scoreboard "
+                    f"from {clock_text(failed[0])} to {clock_text(failed[-1])}, so rounds or kills there may be missing. "
+                    "Run the analysis again to read them.",
+                    saved,
+                )
             return self.artifacts.put_bytes(
-                json.dumps({"readings": [row.to_dict() for row in readings], "summary": summary}, sort_keys=True).encode(),
+                json.dumps(saved, sort_keys=True).encode(),
                 "application/vnd.wayfinder.scoreboard-readings+json",
             )
 
+        unknowns = []
         try:
             stage = self.runner.run_stage(
                 job_key=job_key,
@@ -1697,22 +1717,21 @@ class LocalWorkflowService:
             )
         except (ScoreboardUnavailable, TextRecognitionUnavailable) as error:
             return _Scoreboard(unknowns=(f"No rounds or kills were read: {str(error).rstrip('.')}.",))
-        saved = self._artifact_json(stage.artifact.id, verify=True)
+        except _IncompleteReadings as error:
+            # The failed stage makes the next run read again. Its index must not be found under the key of a full reading.
+            saved, key = error.saved, _digest(key + json.dumps(error.saved, sort_keys=True))
+            unknowns.append(str(error))
+        else:
+            saved = self._artifact_json(stage.artifact.id, verify=True)
         if not isinstance(saved, Mapping):
             raise RuntimeError("saved scoreboard readings are unavailable or altered")
         readings = tuple(HUDSignal.from_dict(row) for row in saved["readings"])
-        unknowns = []
-        failed = [row.timestamp_ms for row in readings if TEXT_FAILED in row.conflicts]
-        if failed:
-            unknowns.append(
-                f"Text recognition failed in {len(failed)} frame{'s' if len(failed) > 1 else ''} of the scoreboard "
-                f"from {clock_text(failed[0])} to {clock_text(failed[-1])}, so rounds or kills there may be missing."
-            )
         if not any(row.overlay_present for row in readings):
             unknowns.append(
                 "No round number could be read from the scoreboard in any frame, so no rounds or kills were read."
             )
-        return _Scoreboard(readings, layout, key, saved["summary"], tuple(unknowns))
+        return _Scoreboard(readings, layout, key, saved["summary"], tuple(unknowns),
+                           sum(TEXT_FAILED in row.conflicts for row in readings))
 
     def _has_machine_read_rounds(self, map_game_ids: list[int]) -> bool:
         with self.store.session() as session:
@@ -1761,7 +1780,7 @@ class LocalWorkflowService:
         readable_end_ms: int,
         target_team: str,
         meta_window_id: str,
-        replacement: ArtifactReference | None,
+        replacement: tuple[ArtifactReference, int] | None,
     ) -> tuple[tuple[AnalysisObservation, ...], dict[str, int], tuple[str, ...]]:
         result = extract_vision_candidate(
             source_path=source_path,
@@ -1837,7 +1856,7 @@ class LocalWorkflowService:
                 ),
             )
         if replacement is not None:
-            self._replace_rounds(game_id, candidate, game_state, replacement, target_team)
+            self._replace_rounds(game_id, candidate, game_state, *replacement, target_team)
         persisted = self.persist_vision_result(game_id, result)
         return self._vision_analysis_observations(
             game_id, result.observations, contexts, clip_by_observation
@@ -2047,6 +2066,7 @@ class LocalWorkflowService:
         meta_window_id: str,
         candidate: Any,
         state: MapGameState,
+        unread_frames: int,
         claimed: set[int],
     ) -> tuple[ArtifactReference, int, bool]:
         """Save a map found in the recording. Return its state, its Map Game and whether that holds this state."""
@@ -2070,8 +2090,15 @@ class LocalWorkflowService:
                 still_empty = (not existing.rounds and not state.rounds
                                and existing.metadata_json.get("deep_queue_key") == candidate.deep_queue_key)
                 if reviewed_override or still_empty or _saved_state_sha256(session, existing) == reference.sha256:
+                    if unread_frames < _unread_frames(existing):
+                        existing.metadata_json = {**existing.metadata_json, "machine_state": {
+                            **existing.metadata_json["machine_state"], "unread_frames": unread_frames}}
                     return reference, existing.id, True
                 _refuse_reviewed(session, existing)
+                if existing.rounds and unread_frames > _unread_frames(existing):
+                    raise RuntimeError(
+                        f"{_KEPT.format(existing.official_map)} text recognition failed in {unread_frames} "
+                        f"frame{'s' if unread_frames > 1 else ''} of the scoreboard this time. Run the analysis again.")
                 if existing.rounds and not state.rounds:
                     raise RuntimeError(f"{_KEPT.format(existing.official_map)} no rounds could be read this time.")
                 return reference, existing.id, False
@@ -2089,7 +2116,8 @@ class LocalWorkflowService:
                         manifest_artifact_id if reviewed_override else None
                     ),
                     "meta_window_id": meta_window_id,
-                    **({} if reviewed_override else {"machine_state": {"sha256": reference.sha256, "revision": 0}}),
+                    **({} if reviewed_override else {"machine_state": {
+                        "sha256": reference.sha256, "revision": 0, "unread_frames": unread_frames}}),
                 },
             )
             self._write_game_state(session, game, source, candidate, state, target_team)
@@ -2172,7 +2200,8 @@ class LocalWorkflowService:
                 )
 
     def _replace_rounds(
-        self, game_id: int, candidate: Any, state: MapGameState, reference: ArtifactReference, target_team: str
+        self, game_id: int, candidate: Any, state: MapGameState, reference: ArtifactReference, unread_frames: int,
+        target_team: str,
     ) -> None:
         """Give an unreviewed Map Game the Rounds of a new analysis, all of them or none."""
 
@@ -2183,7 +2212,7 @@ class LocalWorkflowService:
             old, source_id = game.series.segment, game.series.segment.source_id
             _detach_rounds(session, game)
             game.metadata_json = {**game.metadata_json, "machine_state": {
-                "sha256": reference.sha256, "revision": _rounds_revision(game) + 1}}
+                "sha256": reference.sha256, "revision": _rounds_revision(game) + 1, "unread_frames": unread_frames}}
             self._write_game_state(session, game, old.source, candidate, state, target_team)
             _delete_unused_segment(session, old)
         self._save_canonical_state(game_id, source_id, candidate, reference)
@@ -2965,6 +2994,11 @@ def _scope_games(
 def _rounds_revision(game: MapGame) -> int:
     """How often the Rounds of this Map Game were replaced."""
     return (game.metadata_json.get("machine_state") or {}).get("revision", 0)
+
+
+def _unread_frames(game: MapGame) -> int:
+    """In how many scoreboard frames no text could be read when the saved Rounds were."""
+    return (game.metadata_json.get("machine_state") or {}).get("unread_frames", 0)
 
 
 def _saved_state_sha256(session: Any, game: MapGame) -> str | None:

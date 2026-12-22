@@ -189,7 +189,7 @@ class UnreadableScoreboardTests(unittest.TestCase):
             said = [text for text in analysis["unknowns"] if text.startswith("Text recognition failed")]
             self.assertEqual(said, [
                 "Text recognition failed in 3 frames of the scoreboard from 0:00:09 to 0:00:11, "
-                "so rounds or kills there may be missing."
+                "so rounds or kills there may be missing. Run the analysis again to read them."
             ])
 
     def test_a_readable_scoreboard_of_an_unknown_match(self):
