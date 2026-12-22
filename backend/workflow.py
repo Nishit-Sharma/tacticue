@@ -95,6 +95,7 @@ from wayfinder.review import (
     ReviewService,
     _clip_certifies,
     _effective_interval_rows,
+    _extracted_by,
     _round_clip_bounds,
     published_extraction,
     published_maps,
@@ -1595,7 +1596,8 @@ class LocalWorkflowService:
             )
         persisted = self.persist_vision_result(game_id, result)
         return self._vision_analysis_observations(
-            game_id, result.observations, contexts, clip_by_observation
+            game_id, result.observations, contexts, clip_by_observation,
+            persisted["baselines"]["vision_detections"],
         ), persisted["baselines"], (*result.unknowns, *refused.values())
 
     def _materialize_vision_crops(
@@ -1734,8 +1736,11 @@ class LocalWorkflowService:
         extracted: tuple[ExtractedObservation, ...],
         contexts: Mapping[tuple[str, int, int], RoundContext],
         clips: Mapping[str, str],
+        extraction_id: int,
     ) -> tuple[AnalysisObservation, ...]:
         with self.store.session() as session:
+            extraction = session.get(StageRun, extraction_id)
+            # Two analyses can read the same kill, so its id alone may find the other analysis's row.
             stored = {
                 row.value_json.get("extracted_observation_id"): row
                 for row in session.scalars(
@@ -1746,6 +1751,7 @@ class LocalWorkflowService:
                     .join(Round, StateInterval.round_id == Round.id)
                     .where(Round.map_game_id == game_id)
                 )
+                if _extracted_by(extraction, row.detection)
             }
         rows = []
         for observation in extracted:

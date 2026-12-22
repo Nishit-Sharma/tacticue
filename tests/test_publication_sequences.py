@@ -3,6 +3,7 @@ import contextlib
 import copy
 import hashlib
 import json
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -118,22 +119,23 @@ class History:
         return {game for games, path in self.published.values() if path not in self.altered for game in games}
 
     def read_kills(self, name, release):
-        """What one extractor release finds in a recording: up to two kills, never the ones another release finds."""
-        return [f'{name[:-4]}-{release}-{number}' for number in range([1, 2, 0, 1][(len(name) + release + self.salt) % 4])]
+        """What one extractor release finds: up to two kills. The first is the same in every release, the second never."""
+        return [f'{name[:-4]}-{number and release}-{number}'
+                for number in range([1, 2, 0, 1][(len(name) + release + self.salt) % 4])]
 
     def kills(self, game):
-        """The kills of the published analysis of a Map Game."""
+        """The kills of the published analysis of a Map Game, each with the extractor release that read it."""
         name = self.maps()[game]
-        return self.read_kills(name, self.reader[name]) if game in self.current_maps() else []
+        return [(kill, self.reader[name]) for kill in self.read_kills(name, self.reader[name])] if game in self.current_maps() else []
 
     def decisions(self, game):
         """Victims the report must show for a Map Game, and its published kills nobody has decided on."""
         shown, undecided = [], []
-        stored = {row: name for row, name in self.stored_kills(game).items() if name in self.kills(game)}
-        for name in self.kills(game):
+        stored = self.stored_kills(game)
+        for name, release in self.kills(game):
             latest = {}
             for owner, kind, target, replacement in self.saved.values():
-                if stored.get((kind, target)) == name:
+                if stored.get((kind, target)) == (name, release):
                     latest[kind] = replacement
             seen, fact = latest.get('observation'), latest.get('detection', {})
             if seen is None:
@@ -144,12 +146,14 @@ class History:
         return sorted(shown), undecided
 
     def stored_kills(self, game):
-        """Every kill in the database, published or not: (correction kind, row id) -> name."""
+        """Every kill in the database, published or not: (correction kind, row id) -> (name, extractor release)."""
+        def release(row):
+            return int(row.raw_sample.payload_json['provenance']['contract_hash'][0], 16)
         with self.store.session() as session:
             rows = [row for row in session.scalars(select(Detection))
                     if row.raw_sample.state_interval.round.map_game_id == game]
-            return {**{('detection', row.id): row.output_json['fact_id'] for row in rows},
-                    **{('observation', seen.id): seen.value_json['extracted_observation_id']
+            return {**{('detection', row.id): (row.output_json['fact_id'], release(row)) for row in rows},
+                    **{('observation', seen.id): (seen.value_json['extracted_observation_id'], release(row))
                        for row in rows for seen in row.observations}}
 
     def queue(self, game):
@@ -477,15 +481,15 @@ class History:
     def check_queue(self, game, current):
         """The review page offers exactly the kills of the published analysis, and no other kill can be decided on."""
         offered, stored, published = self.queue(game), self.stored_kills(game), self.kills(game)
-        expected = {row: name for row, name in stored.items() if name in published}
+        expected = {row: kill[0] for row, kill in stored.items() if kill in published}
         if self.maps()[game] not in self.unbound or offered:
             assert {row: name for row, (name, _key) in offered.items()} == expected, (
                 f'Map Game {game} offers {offered}, published {expected}')
         if game not in current:
             self.refused(self.payload(game))
-        for row, name in stored.items():
-            if name not in published:
-                message = self.refused(self.kill_payload(game, row, (name, None), 'accept'))
+        for row, kill in stored.items():
+            if kill not in published:
+                message = self.refused(self.kill_payload(game, row, (kill[0], None), 'accept'))
                 assert game not in current or 'reload' in message or 'rerun' in message, message
 
     def check_report(self, current, maps):
@@ -511,6 +515,10 @@ class History:
         if not self.altered and not self.unfinished and not self.withheld and not open_kills and self.corrected() & current:
             assert self.corrected() & current <= shown.keys(), f'the finished report {report["unknowns"]} shows only {sorted(shown)}'
 
+    def other_release(self):
+        """Update the app, or go back to the version before."""
+        self.release = 3 - self.release
+
     # The generator.
 
     def step(self, depth=0):
@@ -524,7 +532,7 @@ class History:
 
         if kind in {'fail', 'die', 'edit during'} and rng.random() < 0.6:
             # The app was updated since: a published recording gets a second, still unpublished set of kills.
-            self.release += 1
+            self.other_release()
             self.log(f'extractor release {self.release}')
             corrected = {name for game, name in self.maps().items() if game in self.corrected()}
             waiting = sorted(self.published.keys() - corrected)
@@ -577,7 +585,7 @@ class History:
             self.log(f'companion of {some[0]} is {variant}')
             self.set_companion(some[0], variant)
         elif kind == 'release':
-            self.release += 1
+            self.other_release()
             self.log(f'extractor release {self.release}')
         elif kind == 'reopen':
             self.log('reopen')
@@ -591,8 +599,9 @@ class History:
         return True
 
 
-def run(rng, log, steps=6):
-    """One random history of about `steps` steps that ends with every input repaired."""
+@contextlib.contextmanager
+def opened(rng, log):
+    """A History whose recordings and extractor are imitated."""
     with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
         root, provenance = Path(directory), {}
 
@@ -612,6 +621,12 @@ def run(rng, log, steps=6):
             stack.enter_context(mock.patch.object(workflow, name, value))
         history = History(root, rng, log)
         stack.callback(lambda: history.close())
+        yield history
+
+
+def run(rng, log, steps=6):
+    """One random history of about `steps` steps that ends with every input repaired."""
+    with opened(rng, log) as history:
         beginning = rng.choice(['new', 'new', 'new', 'new', 'unpublished', 'corrected', 'promoted', 'no baselines'])
         log(f'database: {beginning}')
         if beginning == 'new':
@@ -631,6 +646,30 @@ def run(rng, log, steps=6):
 class PublicationSequenceTests(unittest.TestCase):
     def test_random_histories_keep_every_correction_and_report_only_verified_maps(self):
         check_seeds(run, [*range(6), 12, 30, 260, 532])
+
+    def test_a_kill_accepted_after_returning_to_an_earlier_analysis_stays_in_the_report(self):
+        """Two analyses read the same kill, so the database has it twice."""
+        def fail():
+            raise RuntimeError('stopped')
+
+        # The second analysis finishes, or stops after its kills are saved.
+        for action in (None, fail):
+            with self.subTest(second_analysis_stops=bool(action)), opened(random.Random(0), lambda _step: None) as history:
+                history.read_kills = lambda _name, _release: ['same-kill']
+                history.set_companion('first.mp4', 'reviewed')
+                history.analyze(['first.mp4'])
+                history.other_release()
+                history.analyze(['first.mp4'], action, 13)
+                self.assertEqual(history.reader['first.mp4'], 1 if action else 2)
+                history.other_release()
+                history.analyze(['first.mp4'])
+                history.check()
+                self.assertEqual(sorted(history.stored_kills(1).values()),
+                                 [('same-kill', 1), ('same-kill', 1), ('same-kill', 2), ('same-kill', 2)])
+                for target, offered in sorted(history.queue(1).items()):
+                    history.edit(1, payload=history.kill_payload(1, target, offered, 'accept'))
+                    history.check()
+                self.assertEqual(history.decisions(1), (['same-kill'], []))
 
 
 if __name__ == '__main__':
