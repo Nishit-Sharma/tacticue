@@ -95,6 +95,8 @@ class RecordedContext:
             context = CompetitiveContext((*context.facts, *added), context.conflicts)
             metadata = MetadataCatalog.from_competitive_context(context)
             event = snapshot["match"]["event"]
+            if not all(isinstance(game["map"], str) for game in snapshot["match"]["maps"]):
+                raise ValueError("a map of the saved official match has no name")
             patch, phase = event["patch"]["id"], event["phase"]["id"]
             if not any((row.patch_window_id, row.competition_phase_id) == (patch, phase) for row in windows):
                 dates = TimeWindow.from_iso(phase, event["phase"]["start"], event["phase"]["end"])
@@ -360,12 +362,18 @@ def _check_several(saved: Mapping[str, Any], bindings: Iterable[SourceBinding],
         or len({_map_key(row) for row in maps}) < len(maps)
         or len({(row["series_id"], row["ordinal"]) for row in records}) < len(maps)
         or not {_map_key(row) for row in maps} <= {(row.series_key, row.map_ordinal) for row in bindings}
-        or not all(row.keys() >= _RECORD_FIELDS for row in records)
+        or not all(row.keys() >= _RECORD_FIELDS and all(map(_is_round, row["rounds"]))
+                   and (row["left"] in (0, 1) or row["left"] is None and row["chosen_by"] == "person") for row in records)
         or not all(isinstance(row["reason"], str) and isinstance(row["closest"], list) for row in left_out)
         # A report covers one event.
         or len(windows) != 1 or None in windows
     ):
         raise ValueError("the saved official matches of this recording contradict each other")
+
+
+def _is_round(row: Mapping[str, Any]) -> bool:
+    return row["winner"] in (0, 1) and len(row["sides"]) == 2 and all(
+        type(count) is int for field in ("kills", "deaths") for count in row[field].values())
 
 
 def _source_bindings(

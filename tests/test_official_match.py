@@ -589,6 +589,12 @@ class SeveralSavedMatchesTests(unittest.TestCase):
             "one official map twice": self.saved((self.series[0], 1), (self.series[0], 1)),
             "two events": self.saved((self.series[0], 1), (elsewhere, 1)),
             "a series nobody knows": changed(lambda row: row.update(snapshots=[])),
+            "a team on the left that the match doesn't have": changed(lambda row: row["maps"][1]["record"].update(left=3)),
+            "an unknown left team that no person chose": changed(lambda row: row["maps"][1]["record"].update(left=None)),
+            "a round without a winner": changed(lambda row: row["maps"][1]["record"]["rounds"][4].pop("winner")),
+            "a round won by nobody": changed(lambda row: row["maps"][0]["record"]["rounds"][4].update(winner=2)),
+            "a round that is no round": changed(lambda row: row["maps"][1]["record"]["rounds"].append("x")),
+            "a map without a name": changed(lambda row: row["snapshots"][0]["match"]["maps"][2].update(map=None)),
             "a left-out map without a reason": changed(lambda row: row.update(
                 left_out=[{"start_ms": 8_000_000, "end_ms": 9_000_000, "reason": None, "closest": []}])),
             "no text at all": "{",
