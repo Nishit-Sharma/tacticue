@@ -203,7 +203,9 @@ With your own [GRID Open Access](https://grid.gg/riot-open-access) key, the app 
 official match a recording shows and compares every Round it read with that match: winner,
 side, score, and each player's kills and deaths. Enter the key once on the Ingest page. It
 is kept in the macOS Keychain, or in a private file under `~/.config/tacticue` on other
-systems. Everything else works without a key.
+systems. "Remove key" on the same page deletes it, and matches found earlier stay. A key
+in a file of your own, named by `GRID_KEY_FILE`, is only read. Everything else works
+without a key.
 
 - **Finding the match:** the scores must fit exactly one official map in 16 readings, or
   in 19 with one that does not fit, and both teams must be known from their tags or from
@@ -242,6 +244,7 @@ The API and the website answer only when they are opened as `localhost`, `127.0.
 | `GET` | `/workflow/official-data` | Say whether a GRID key is saved. |
 | `GET` | `/workflow/official-data/credit` | Say whether anything from GRID is saved, so that a page must show its credit. |
 | `POST` | `/workflow/official-data/key` | Try a GRID key and save it when it works. |
+| `DELETE` | `/workflow/official-data/key` | Remove the GRID key that the app saved. |
 | `GET` | `/workflow/batches/{batch_id}` | Read per-source/stage progress and progressively available Map Games. |
 | `GET` | `/workflow/review` | List unresolved ambiguities, facts the app read with their evidence, and stretches it could not read. Each kill is one item, and a correction may name any of its `keys`. Frames where nothing was found are left out. |
 | `POST` | `/workflow/review/corrections` | Record an audited correction and invalidate affected stages. |

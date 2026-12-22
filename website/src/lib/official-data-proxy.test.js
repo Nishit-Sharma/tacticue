@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import { POST as startBatch } from "../app/api/workflow/batches/route.js";
 import { POST as chooseMatch } from "../app/api/workflow/batches/[id]/official-match/route.js";
-import { POST } from "../app/api/workflow/official-data/key/route.js";
+import { DELETE, POST } from "../app/api/workflow/official-data/key/route.js";
 import { POST as correct } from "../app/api/workflow/review/route.js";
 import { middleware } from "../middleware.js";
 
@@ -30,10 +30,25 @@ test("the key goes to the local analyzer in the body and not in the address", as
   assert.equal(JSON.parse(sent.body).key, KEY);
 });
 
+test("a removal is passed on as it is, and a lost answer is not told as a success", async (t) => {
+  let sent;
+  const fetch = t.mock.method(globalThis, "fetch", async (url, options) => {
+    sent = { path: new URL(url).pathname, method: options.method, type: options.headers["Content-Type"], body: options.body };
+    return Response.json({ detail: "Unlock the Keychain." }, { status: 409 });
+  });
+  const refused = await DELETE(request());
+  assert.deepEqual([refused.status, await refused.json()], [409, { detail: "Unlock the Keychain." }]);
+  assert.deepEqual(sent, { path: "/workflow/official-data/key", method: "DELETE", type: "application/json", body: undefined });
+  fetch.mock.mockImplementation(async () => { throw new Error("offline"); });
+  const lost = await DELETE(request());
+  assert.equal(lost.status, 503);
+  assert.match((await lost.json()).detail, /may still be saved/);
+});
+
 test("a form or plain text, which another website can send unasked, reaches the analyzer through no route", async (t) => {
   const sent = t.mock.method(globalThis, "fetch", async () => Response.json({}));
   const params = { params: Promise.resolve({ id: "1" }) };
-  const routes = [POST, chooseMatch, startBatch, correct];
+  const routes = [POST, DELETE, chooseMatch, startBatch, correct];
   const typeless = request({});
   typeless.headers.delete("content-type");
   const refused = [request({ "Content-Type": "text/plain" }), request({ "Content-Type": "text/plain; application/json" }),
