@@ -594,6 +594,7 @@ class SeveralSavedMatchesTests(unittest.TestCase):
             return saved
 
         damaged = {
+            "a team without a name": changed(lambda row: row["maps"][1]["record"].update(teams=[None, "Fnatic"])),
             "a map without rounds": changed(lambda row: row["maps"][1]["record"].update(rounds=[])),
             "no maps": changed(lambda row: row.update(maps=[])),
             "a record without its score": changed(lambda row: row["maps"][1]["record"].pop("score")),

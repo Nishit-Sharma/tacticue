@@ -367,6 +367,8 @@ def _check_several(saved: Mapping[str, Any], bindings: Iterable[SourceBinding],
         or not {_map_key(row) for row in maps} <= {(row.series_key, row.map_ordinal) for row in bindings}
         or not all(row.keys() >= _RECORD_FIELDS and all(map(_is_round, row["rounds"]))
                    and (row["left"] in (0, 1) or row["left"] is None and row["chosen_by"] == "person") for row in records)
+        or not all(isinstance(value, str) for row in records
+                   for value in (row["official_map"], row["date"], row["event"], *row["teams"]))
         or not all(isinstance(row["reason"], str) and isinstance(row["closest"], list) for row in left_out)
         # A report covers one event.
         or len(windows) != 1 or None in windows

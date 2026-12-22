@@ -21,7 +21,7 @@ from sqlalchemy import select
 from tests.official_matches import game, winners
 from tests.scoreboard_video import KILL_ROWS, MAP_STEP, layout_file, maps_board, recognize, write_video
 from tests.killfeed_video import players
-from tests.test_official_workflow import ELSEWHERE, rounds, setup
+from tests.test_official_workflow import ELSEWHERE, rounds, second_recording, setup
 from tests.test_machine_read_report import correct, games
 from wayfinder import recorded_context
 from wayfinder.domain import MapGame
@@ -184,7 +184,8 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
             # The newest choice counts, and the answer says at once which map it took the match from.
             service = built.service()
             answer = service.pick_match(batch["id"], 0, series, 1, maps_of(batch)[0]["start_ms"])
-            self.assertRegex(answer["notice"], r"^The map from 0:00:\d\d to 0:01:\d\d lost its match\. A person now chose its "
+            self.assertRegex(answer["notice"], r"^The map from 0:00:\d\d to 0:01:\d\d lost its match, Ascent of Movistar KOI "
+                                               r"against Fnatic on 2031-07-25\. A person now chose its "
                                                r"official map for another map of this recording\. The app now looks for another "
                                                r"one, and you can choose it yourself")
             left, = json.loads(built.saved.read_text())["left_out"]
@@ -192,6 +193,7 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
             service.run_batch(answer["id"])
             batch = service.batch(answer["id"])
             self.assertEqual([row["match"]["chosen_by"] for row in maps_of(batch)], ["person", "app"])
+            self.assertTrue(any("lost its match, Ascent of" in text for text in notes(built, batch)), "the report says it too")
             service = built.service()
             answer = service.pick_match(batch["id"], 0, series, 2, maps_of(batch)[1]["start_ms"])
             self.assertIsNone(answer["notice"])
@@ -219,6 +221,53 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
                 said, = [text for text in notes(built, batch) if "looked for them again" in text]
                 self.assertRegex(said, r"The match that a person chose for the map from 0:01:\d\d to 0:02:\d\d, Lotus of Movistar "
                                        r"KOI against Fnatic on 2031-07-25, could not be kept")
+
+    def test_a_report_for_another_event_names_the_choice_it_cannot_keep(self):
+        with recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
+            twin = add(built, STARTS[0], (0, 0))
+            nowhere = choose(built, built.run(), 0, twin, 1)["meta_window_id"]
+            there = add(built, (0, 0), STARTS[1], **ELSEWHERE)
+            # Another recording makes the other event known.
+            second, _digest = second_recording(built)
+            (built.root / "official" / "answers").rename(built.root / "official" / "old answers")
+            built.window = choose(built, built.run(second), 1, there, 2)["meta_window_id"]
+            self.assertNotEqual(nowhere, built.window)
+            # Only the other event has a match for the second map now.
+            built.grid.states[built.series[0]]["games"].pop()
+            (built.root / "official" / "answers").rename(built.root / "official" / "older answers")
+            batch = built.run()
+            self.assertEqual(matched(batch), [None, (there, 2)])
+            lost = (r"The match that a person chose for the map from 0:00:\d\d to 0:00:\d\d, Ascent of Movistar KOI against Fnatic "
+                    r"on 2031-07-25, could not be kept, because this report covers another event\.")
+            self.assertRegex(" ".join(notes(built, batch)), lost)
+            self.assertNotIn("could not be kept", " ".join(notes(built, built.run())), "it is named once")
+
+    def test_a_choice_names_the_other_choices_that_the_recording_no_longer_shows(self):
+        with recording(*STARTS, listed=(STARTS,)) as built:
+            twin = add(built, STARTS[0], STARTS[1], (0, 0))
+            batch = choose(built, built.run(), 0, twin, 1)
+            batch = choose(built, batch, 2, built.series[0], 3)
+            # A newer reader does not see the last map, and the page is still the old one.
+            built.recognize = recognize(KILL_ROWS, board=maps_board(*STARTS, other=recap), hidden=((119, 170),))
+            with mock.patch("backend.workflow.SCOREBOARD_READER_VERSION", "newer"):
+                service = built.service()
+                answer = service.pick_match(batch["id"], 0, twin, 2, maps_of(batch)[1]["start_ms"])
+                lost = (r"The match that a person chose for the map from 0:01:\d\d to 0:02:\d\d, Lotus of Movistar KOI against "
+                        r"Fnatic on 2031-07-25, could not be kept")
+                self.assertRegex(answer["notice"], lost)
+                self.assertNotIn("Ascent", answer["notice"])
+                service.run_batch(answer["id"])
+                batch = service.batch(answer["id"])
+                self.assertEqual(matched(batch), [(twin, 1), (twin, 2)])
+                self.assertRegex(" ".join(notes(built, batch)), lost)
+
+    def test_an_old_page_is_told_which_choice_of_another_app_it_took_away(self):
+        with recording(*STARTS[:2], listed=((STARTS[0], (0, 0)),)) as built:
+            series, batch, old = built.series[0], built.run(), built.service()
+            self.assertEqual(matched(batch), [(series, 1), None])
+            choose(built, batch, 1, series, 2)
+            answer = old.pick_match(batch["id"], 0, series, 2, maps_of(batch)[0]["start_ms"])
+            self.assertRegex(answer["notice"], "lost its match, Bind of .* A person now chose its official map for another map")
 
     def test_refused_matches_stay_saved_until_others_take_their_place(self):
         with recording(*STARTS, listed=(STARTS,)) as built:
