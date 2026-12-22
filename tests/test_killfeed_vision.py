@@ -20,6 +20,7 @@ from wayfinder.extraction.killfeed import (
     _structural_presence,
     _tesseract_ocr,
     add_trade_candidates,
+    resolve_roster_player,
 )
 from wayfinder.extraction.killfeed_rounds import KILLFEED_POST_OUTCOME_GRACE_MS
 from wayfinder.extraction.layouts import (
@@ -193,6 +194,81 @@ class KillfeedVisionTests(unittest.TestCase):
 
         self.assertEqual([row.key for row in sample.rows], [("alpha", "charlie")])
         self.assertEqual(len(calls), 1)
+
+    def _names_on_one_row(self, *boxes):
+        """Read one row whose texts stand at the given places from left (0) to right (1)."""
+        pixels = np.zeros((60, 120, 3), dtype=np.uint8)
+        pixels[8:26, 60:90] = (80, 80, 210)
+        pixels[8:26, 90:] = (160, 180, 100)
+        reader = KillfeedReader(
+            ocr=lambda *_args: self.fail("per-crop OCR should not run"),
+            roi_ocr=lambda *_args: tuple(
+                OCRBox(text, 0.99, middle - 0.05, 0.13, 0.10, 0.20) for text, middle in boxes
+            ),
+            row_count=3,
+        )
+        frame = Frame("source", 1_000, 10, 120, 60, pixels)
+        sample = reader.read(frame, _layout(), ROSTER, round_id="round-1")
+        return [(row.killer.player, row.victim.player) for row in sample.rows]
+
+    def test_the_left_name_is_the_killer_wherever_the_two_names_stand(self):
+        for left, right in ((0.30, 0.80), (0.56, 0.80), (0.20, 0.50)):
+            with self.subTest(left=left, right=right):
+                self.assertEqual(
+                    self._names_on_one_row(("Alpha", left), ("Charlie", right)), [("Alpha", "Charlie")]
+                )
+                self.assertEqual(
+                    self._names_on_one_row(("Alpha", right), ("Charlie", left)), [("Charlie", "Alpha")]
+                )
+
+    def test_a_row_without_two_clear_names_is_no_kill(self):
+        for boxes in (
+            (("Alpha", 0.30),),
+            (("Alpha", 0.30), ("Alpha", 0.80)),
+            (("Alpha", 0.30), ("Bravo", 0.50), ("Charlie", 0.80)),
+            (("Alpha", 0.30), ("Charlie", 0.50), ("Alpha", 0.80)),
+        ):
+            with self.subTest(boxes=boxes):
+                self.assertEqual(self._names_on_one_row(*boxes), [])
+
+    def test_a_name_with_one_or_two_look_alike_letters_wrong_is_read(self):
+        roster = tuple(
+            RosterPlayer(name, TeamRole.TARGET) for name in ("flomi", "Quenche", "Marnod", "Tessik", "Bo1t")
+        )
+        for text, name in (
+            ("Ilomi", "flomi"),
+            ("homi", "flomi"),
+            ("Quencne", "Quenche"),
+            ("Ouenohe", None),
+            ("Mamod", "Marnod"),
+            ("Te55ik", "Tessik"),
+            ("TEAM Ilomi", "flomi"),
+            ("fxomi", None),
+            ("IIoml", None),
+            ("Bolt", "Bo1t"),
+            ("8olt", None),
+        ):
+            with self.subTest(text=text):
+                player = resolve_roster_player(text, roster) or resolve_roster_player(text.split()[-1], roster)
+                self.assertEqual(player.player if player else None, name)
+
+    def test_a_misread_name_close_to_two_players_stays_unread(self):
+        for names, text in (
+            (("flomi", "fioma"), "fiomi"),
+            (("Kelso", "Kelsa"), "Ke1so"),
+            (("Darrek", "Darek"), "Darrck"),
+            (("ivo", "invo"), "inv0"),
+        ):
+            for sides in ((TeamRole.TARGET, TeamRole.TARGET), (TeamRole.TARGET, TeamRole.OPPONENT)):
+                with self.subTest(names=names, text=text, sides=sides):
+                    roster = tuple(RosterPlayer(name, side) for name, side in zip(names, sides))
+                    self.assertIsNone(resolve_roster_player(text, roster))
+                    for player in roster:
+                        self.assertEqual(resolve_roster_player(player.player, roster), player)
+
+    def test_another_player_two_unlike_letters_away_does_not_hide_a_name(self):
+        roster = (RosterPlayer("flomi", TeamRole.TARGET), RosterPlayer("fiona", TeamRole.OPPONENT))
+        self.assertEqual(resolve_roster_player("fiomi", roster), roster[0])
 
     def test_successful_empty_roi_read_does_not_spawn_crop_ocr_without_color_bands(self):
         reader = KillfeedReader(
