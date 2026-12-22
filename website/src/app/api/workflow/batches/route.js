@@ -1,6 +1,8 @@
-import { backendUrl, forwardJson } from "../../_utils";
+import { backendUrl, forwardJson, refuseUnlessJson } from "../../_utils.js";
 
 export async function POST(request) {
+  const refused = refuseUnlessJson(request);
+  if (refused) return refused;
   try {
     const response = await fetch(backendUrl("/workflow/batches"), {
       method: "POST",

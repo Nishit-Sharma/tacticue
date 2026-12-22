@@ -1,4 +1,4 @@
-import { backendUrl, forwardJson } from "../../_utils";
+import { backendUrl, forwardJson, refuseUnlessJson } from "../../_utils.js";
 
 export async function GET(request) {
   try {
@@ -7,13 +7,15 @@ export async function GET(request) {
     return forwardJson(await fetch(backendUrl(`/workflow/review${query}`), { cache: "no-store" }));
   } catch {
     return Response.json(
-      { detail: "Unable to load the review queue. Check the local analyzer and try again." },
+      { detail: "The list could not be loaded. Check that the app is running and try again." },
       { status: 503 },
     );
   }
 }
 
 export async function POST(request) {
+  const refused = refuseUnlessJson(request);
+  if (refused) return refused;
   try {
     return forwardJson(await fetch(backendUrl("/workflow/review/corrections"), {
       method: "POST",
@@ -23,7 +25,7 @@ export async function POST(request) {
     }));
   } catch {
     return Response.json(
-      { detail: "Unable to save the correction. Check the local analyzer and try again." },
+      { detail: "The correction could not be saved. Check that the app is running and try again." },
       { status: 503 },
     );
   }

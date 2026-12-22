@@ -3,6 +3,15 @@ export function backendUrl(pathname) {
   return `${base.replace(/\/$/, "")}${pathname}`;
 }
 
+/**
+ * Refuse a request that is not application/json, or return null. A page on another website can send a form or plain
+ * text here without the browser asking first, but not JSON.
+ */
+export function refuseUnlessJson(request) {
+  const type = request.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
+  return type === "application/json" ? null : Response.json({ detail: "Send this request as application/json" }, { status: 415 });
+}
+
 export async function forwardJson(response) {
   const text = await response.text();
   let payload;
