@@ -6,7 +6,7 @@ import random
 import unittest
 from types import SimpleNamespace
 
-from tests.test_killfeed_round_window import ALPHA, BRAVO, CHARLIE, DELTA, FIRST, SECOND, SOURCE
+from tests.test_killfeed_round_window import ALPHA, BLACK, BRAVO, CHARLIE, DELTA, FIRST, SECOND, SOURCE
 from tests.test_scoreboard_rounds import COLORS, SETUP_S, absent, hide, play
 from wayfinder.extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from wayfinder.extraction.contract import ContractError, CoverageState, Frame
@@ -108,7 +108,7 @@ def report(rows, *shown):
                               layout.layout_id, layout.layout_version, visible)
 
     result = extract_visual_facts(
-        [Frame(SOURCE, value, value // 100, 1920, 1080, None) for value in timestamps(game_state) if value % STEP_MS == 0],
+        [Frame(SOURCE, value, value // 100, 1920, 1080, BLACK) for value in timestamps(game_state) if value % STEP_MS == 0],
         context=ObservationContext(SOURCE, SOURCE, "1", "Ascent", "ascent-2025-01", "Target", "Opponent"),
         game_state=game_state, roster=(ALPHA, BRAVO, CHARLIE, DELTA), layout_registry=load_layout_registry(),
         provenance={

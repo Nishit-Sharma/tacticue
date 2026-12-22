@@ -29,15 +29,17 @@ from .contract import CONTRACT_VERSION, ContractError, CoverageState, Frame
 from .champions_killfeed import ChampionsKillfeedReader
 from .decode import DecodePlan, visit_selective
 from .killfeed import (
+    KILLFEED_ROW_LIFE_MS,
     KILLFEED_RULE_VERSION,
     KillfeedReader,
     KillfeedSample,
     KillfeedTracker,
     RosterPlayer,
+    _localized_row_crops,
 )
 from .killfeed_onset import LOOK_BACK_MS, KillfeedLookBack
 from .killfeed_rounds import KILLFEED_WINDOW_RULE_VERSION, in_kill_window, settle_kills
-from .layouts import LayoutRegistry, identify_layout, load_layout_registry
+from .layouts import LayoutRegistry, crop_region, identify_layout, load_layout_registry
 from .objective import (
     OBJECTIVE_RULE_VERSION,
     ObjectiveIndicator,
@@ -642,6 +644,45 @@ def extract_candidate(
         )
 
 
+class UnnamedRows:
+    """Find killfeed rows that stay on screen without readable names, so no kill is dropped in silence."""
+
+    # Six rows fill the killfeed. A real row's color band takes most of its sixth; the game behind rarely matches that.
+    ROWS, BAND = 6, (0.8, 1.05)
+    MIN_MS = 1_000
+
+    def __init__(self) -> None:
+        self._samples: list[tuple[int, int, int, tuple[int, int]]] = []
+
+    def observe(self, sample: KillfeedSample, pixels: Any, round_number: int, live_from_ms: int) -> None:
+        shortest, longest = (share * pixels.shape[0] / self.ROWS for share in self.BAND)
+        bands = sum(shortest <= end - start <= longest for start, end in _localized_row_crops(pixels, self.ROWS)[1])
+        self._samples.append((sample.timestamp_ms, bands, len(sample.rows), (round_number, live_from_ms)))
+
+    def notices(self, official_map: str, named: Iterable[tuple[int, int]]) -> tuple[str, ...]:
+        """Name each time with more bands than rows. `named` holds when each row that was ever read was on screen."""
+
+        named = tuple(named)
+        spans: list[list[int]] = []
+        last = None
+        for now, bands, read, stretch in self._samples:
+            if bands <= max(read, sum(start <= now <= end for start, end in named)):
+                last = None
+                continue
+            if last != stretch:
+                spans.append([stretch[0], now, now])
+            last, spans[-1][2] = stretch, now
+        rounds: dict[int, list[str]] = {}
+        for number, start, end in spans:
+            if end - start >= self.MIN_MS:
+                rounds.setdefault(number, []).append(f"{clock_text(start)} to {clock_text(end)}")
+        return tuple(
+            f"{official_map} round {number}: what looks like a killfeed row could not be read "
+            f"from {', '.join(times)}, so a kill there may be missing"
+            for number, times in sorted(rounds.items())
+        )
+
+
 class VisionAccumulator:
     """One streaming join over reviewed HUD lanes."""
 
@@ -677,8 +718,11 @@ class VisionAccumulator:
         self.facts: list[DetectedFact] = []
         self.coverage: list[dict[str, Any]] = []
         self.killfeed = KillfeedTracker()
+        self.unnamed_rows = UnnamedRows()
         self.look_back: KillfeedLookBack | None = None
         self.look_back_error: str | None = None
+        # The first frame of each row that the second look traced, by the first id of its kill.
+        self.onsets: dict[str, int] = {}
         self.objective = ObjectiveTracker()
         self.ability_samples: list[AbilityTimelineSample] = []
         self.first_timestamp_ms: int | None = None
@@ -724,6 +768,10 @@ class VisionAccumulator:
                   "reviewed killfeed ROI sampled")
         self._cover(frame, "killfeed", CoverageState.UNREADABLE if getattr(kill, "incomplete", False) else kill.coverage, reason, layout)
         self.facts.extend(self.killfeed.observe(kill))
+        if self.killfeed_reader and kill.coverage == CoverageState.VISIBLE:
+            self.unnamed_rows.observe(
+                kill, crop_region(frame, layout, "killfeed").pixels, owner.number, self._live_from(frame.timestamp_ms)
+            )
 
         objective = (
             self.objective_reader.read(frame, layout, self.roster, round_id=round_id)
@@ -768,7 +816,9 @@ class VisionAccumulator:
         except (ContractError, OSError, RuntimeError, ValueError) as error:
             self.look_back_error = str(error)
             return
-        self.facts = list(look_back.apply(self.facts))
+        moved = look_back.apply(self.facts)
+        self.onsets = {old.detection_id: new.timestamp_ms for old, new in zip(self.facts, moved)}
+        self.facts = list(moved)
         self.look_back = look_back
 
     def _live_from(self, timestamp_ms: int) -> int:
@@ -786,9 +836,35 @@ class VisionAccumulator:
             and seen.read_ms == self.first_samples[self._live_from(seen.read_ms)]
         ) | (self.look_back.already_shown() if self.look_back else frozenset())
 
+    def _named_rows(self) -> tuple[tuple[int, int], ...]:
+        """Return when each row that was ever read was on screen, also where its names were not readable."""
+
+        starts = {id(seen): self.onsets.get(key, seen.first_ms) for key, seen in self.killfeed.sightings.items()}
+        rows = {id(seen): seen for seen in (*self.killfeed.rows_seen, *self.killfeed.sightings.values())}
+        return tuple(
+            (starts.get(key, seen.first_ms), max(seen.last_ms, seen.read_ms + KILLFEED_ROW_LIFE_MS))
+            for key, seen in rows.items()
+        )
+
     def _can_count(self, timestamp_ms: int) -> bool:
         owner = round_at(self.game_state, timestamp_ms)
         return owner is not None and in_kill_window(owner, timestamp_ms)
+
+    def _late_kills(self) -> tuple[str, ...]:
+        """Name the counted kills that the second look had no picture for, so they keep the time of their first read."""
+
+        rounds: dict[int, list[str]] = {}
+        for fact in self.facts if self.look_back else ():
+            seen = self.killfeed.sightings.get(fact.detection_id)
+            if seen is not None and seen.row.image is None:
+                rounds.setdefault(round_at(self.game_state, fact.timestamp_ms).number, []).append(
+                    f"{fact.value.killer} killing {fact.value.victim} at {moment_text(fact.timestamp_ms)}"
+                )
+        return tuple(
+            f"{self.context.official_map} round {number}: the first moment of a killfeed row could not be found, "
+            f"so these times can be up to {LOOK_BACK_MS // 1_000} seconds late: {', '.join(kills)}"
+            for number, kills in sorted(rounds.items())
+        )
 
     def _settle_kills(self) -> tuple[str, ...]:
         """Keep the kills of each Round, and name every other row that no counted kill explains."""
@@ -830,7 +906,7 @@ class VisionAccumulator:
         )
 
     def finish(self) -> VisionExtractionResult:
-        left_out = self._settle_kills()
+        left_out, late = self._settle_kills(), self._late_kills()
         if self.ability_samples and self.ability_rules and self.patch_window_id:
             ability = reduce_ability_timeline(tuple(self.ability_samples), self.ability_rules, patch_window_id=self.patch_window_id)
             self.facts.extend((*ability.states, *ability.uses))
@@ -840,7 +916,12 @@ class VisionAccumulator:
             extract_observations(facts, context=self.context, game_state=self.game_state),
             compress_coverage(self.coverage),
             self.provenance,
-            (*self._unread_killfeed(), *left_out),
+            (
+                *self._unread_killfeed(),
+                *self.unnamed_rows.notices(self.context.official_map, self._named_rows()),
+                *late,
+                *left_out,
+            ),
         )
 
     def _unread_killfeed(self) -> tuple[str, ...]:
