@@ -110,6 +110,7 @@ from wayfinder.review import (
     ReviewService,
     _clip_certifies,
     _effective_interval_rows,
+    _extracted_by,
     _round_clip_bounds,
     published_extraction,
     published_maps,
@@ -1840,7 +1841,8 @@ class LocalWorkflowService:
             self._replace_rounds(game_id, candidate, game_state, replacement, target_team)
         persisted = self.persist_vision_result(game_id, result)
         return self._vision_analysis_observations(
-            game_id, result.observations, contexts, clip_by_observation
+            game_id, result.observations, contexts, clip_by_observation,
+            persisted["baselines"]["vision_detections"],
         ), persisted["baselines"], (*result.unknowns, *refused.values())
 
     def _materialize_vision_crops(
@@ -1979,19 +1981,20 @@ class LocalWorkflowService:
         extracted: tuple[ExtractedObservation, ...],
         contexts: Mapping[tuple[str, int, int], RoundContext],
         clips: Mapping[str, str],
+        extraction_id: int,
     ) -> tuple[AnalysisObservation, ...]:
         with self.store.session() as session:
-            stored = {
-                row.value_json.get("extracted_observation_id"): row
-                for row in session.scalars(
-                    select(Observation)
-                    .join(Detection, Observation.detection_id == Detection.id)
-                    .join(RawSample, Detection.raw_sample_id == RawSample.id)
-                    .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
-                    .join(Round, StateInterval.round_id == Round.id)
-                    .where(Round.map_game_id == game_id)
-                )
-            }
+            found = list(session.scalars(
+                select(Observation)
+                .join(Detection, Observation.detection_id == Detection.id)
+                .join(RawSample, Detection.raw_sample_id == RawSample.id)
+                .join(StateInterval, RawSample.state_interval_id == StateInterval.id)
+                .join(Round, StateInterval.round_id == Round.id)
+                .where(Round.map_game_id == game_id)
+            ))
+            # Two analyses can read the same kill, so its id alone may find the other analysis's row.
+            ours = {row.id for row in _extracted_by(session.get(StageRun, extraction_id), [row.detection for row in found])}
+            stored = {row.value_json.get("extracted_observation_id"): row for row in found if row.detection_id in ours}
         rows = []
         for observation in extracted:
             context = next(
