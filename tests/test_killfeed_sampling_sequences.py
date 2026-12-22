@@ -165,7 +165,7 @@ class Scan:
         return verdict
 
     def check_plan(self):
-        """The detector plans a sample at the start of every live piece and at every step after it, within the cap."""
+        """The detector plans a sample at the start of every live piece and at every step after it, by the smallest step within the cap."""
         gaps, tail = set(), 0
         for pieces in self.pieces.values():
             for left, right in pieces:
@@ -175,6 +175,10 @@ class Scan:
                 tail = max(tail, right - inside[-1])
         assert len(gaps) <= 1 and (not gaps or tail <= max(gaps)), f'steps {gaps}, a piece ends {tail} ms after its last sample'
         assert len(self.planned) <= CAP, len(self.planned)
+        pieces = [piece for pieces in self.pieces.values() for piece in pieces]
+        # Without a second sample anywhere, the step is at least the longest piece.
+        finer = (max(gaps) if gaps else -(-max(right - left for left, right in pieces) // 100) * 100) - 100
+        assert not finer or sum(len(range(*piece, finer)) for piece in pieces) > CAP, f'a step of {finer} ms fits the cap too'
 
     def kills(self):
         """Reviewed kills and detected ones, as (Round, time, killer); each has its own killer."""
