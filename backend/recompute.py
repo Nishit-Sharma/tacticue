@@ -88,17 +88,21 @@ def _recompute_locked(
             for row in games
         }
         correction_watermark = max((row.id for row in corrections), default=0)
-        round_models = {row.id: list(row.rounds) for row in games}
+        # Rounds the app read itself are unreviewed, so they have no baseline and stay out of the report.
+        machine_read = {round_.id for row in games for round_ in row.rounds
+                        if (round_.metadata_json or {}).get("machine_read")}
+        round_models = {row.id: [round_ for round_ in row.rounds if round_.id not in machine_read] for row in games}
         intervals_by_game = {
-            row.id: list(
-                session.scalars(
+            row.id: [
+                interval for interval in session.scalars(
                     select(StateInterval)
                     .outerjoin(Round, StateInterval.round_id == Round.id)
                     .where(StateInterval.segment_id == row.series.segment_id,
                            or_(StateInterval.round_id.is_(None), Round.map_game_id == row.id))
                     .order_by(StateInterval.start_ms)
                 )
-            )
+                if interval.round_id not in machine_read
+            ]
             for row in games
         }
 
