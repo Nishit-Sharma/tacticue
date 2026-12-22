@@ -15,6 +15,7 @@ from wayfinder.extraction.killfeed import (
     OCRRead,
     RosterPlayer,
     TRADE_RULE_VERSION,
+    TextRecognitionUnavailable,
     _apple_vision_modules,
     _apple_vision_ocr,
     _structural_presence,
@@ -366,6 +367,24 @@ class KillfeedVisionTests(unittest.TestCase):
                     sample = reader.read(frame, _layout(), ROSTER, round_id="round-1")
                 self.assertEqual(sample.coverage, CoverageState.UNREADABLE)
                 self.assertEqual(sample.rows, ())
+
+    def test_a_mac_that_cannot_read_a_language_says_so_instead_of_reading_english(self):
+        request_type = mock.Mock()
+        request = request_type.alloc.return_value.init.return_value
+        request.supportedRecognitionLanguagesAndReturnError_.return_value = (("en-US", "fr-FR"), None)
+        request.results.return_value = ()
+        handler_type = mock.Mock()
+        perform = handler_type.alloc.return_value.initWithCIImage_options_.return_value.performRequests_error_
+        perform.return_value = (True, None)
+        modules = (mock.Mock(), mock.Mock(), handler_type, request_type, 1, list)
+        pixels = np.zeros((60, 120, 3), dtype=np.uint8)
+        with mock.patch("wayfinder.extraction.killfeed._apple_vision_modules", return_value=modules):
+            with self.assertRaisesRegex(TextRecognitionUnavailable, "cannot read Chinese"):
+                _apple_vision_ocr(pixels, (), "zh-Hans")
+            perform.assert_not_called()
+            self.assertEqual(_apple_vision_ocr(pixels, ()), ())
+            request.supportedRecognitionLanguagesAndReturnError_.return_value = (("en-US", "zh-Hans"), None)
+            self.assertEqual(_apple_vision_ocr(pixels, (), "zh-Hans"), ())
 
     def test_text_recognition_is_given_macos_text_that_outlives_python(self):
         modules = _apple_vision_modules()
