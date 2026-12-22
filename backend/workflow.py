@@ -1166,11 +1166,14 @@ class LocalWorkflowService:
         unreviewed: dict[tuple[Any, Any], list[str]] = {}
         for run in runs:
             inputs = run.input_json or {}
-            # A run that started without an event has none in its input, also after the app found and published one.
-            if run.output_artifact_id not in served and (str(inputs.get("target_team", "")).casefold() != target_team.casefold()
-                                                         or inputs.get("meta_window_id") != meta_window_id):
+            team, window = str(inputs.get("target_team", "")), inputs.get("meta_window_id")
+            # A run that started without an event has none in its input, but its result has the one that the app found.
+            source = None if window else self._artifact_json(run.output_artifact_id, verify=True)
+            if isinstance(source, Mapping):
+                team, window = self.recorded_context.report_team(team), source.get("meta_window_id")
+            if run.output_artifact_id not in served and (team.casefold() != target_team.casefold() or window != meta_window_id):
                 continue
-            source = self._artifact_json(run.output_artifact_id, verify=True)
+            source = source or self._artifact_json(run.output_artifact_id, verify=True)
             if not isinstance(source, Mapping):
                 unknowns.append("A saved source result is unavailable or altered; companion notes may be incomplete")
                 continue

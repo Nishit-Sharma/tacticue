@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib
+import itertools
 import json
 import os
 import random
@@ -109,40 +110,80 @@ def rounds(built, batch):
 
 
 class OfficialWorkflowTests(unittest.TestCase):
-    def test_a_report_that_began_without_an_event_keeps_its_notices_until_the_next_analysis_is_published(self):
+    # Where a new analysis can end before it is published, from the first step to a refusal by the last one.
+    STOPS = {
+        "nothing saved": (LocalWorkflowService, "_analyze_source", KeyboardInterrupt),
+        "analysis saved": (LocalWorkflowService, "_build_dossier", KeyboardInterrupt),
+        "report saved": (WayfinderStore, "set_source_publication", KeyboardInterrupt),
+        "refused": (WayfinderStore, "set_source_publication", ContractError("refused")),
+    }
+
+    def assert_the_earlier_report_is_kept(self, *, companion, first_event, new_event, stops, team="Fnatic"):
+        """Publish one analysis, stop the next ones, then publish again. An event is given to a run, or found by the app."""
+
         event, extract = default_recorded_context(ROOT).windows[0], LocalWorkflowService._extract_candidate_vision
 
         def with_a_gap(service, **kwargs):
             *rest, unread = extract(service, **kwargs)
             return *rest, (*unread, "Earlier gap")
 
-        for companion in (False, True):
-            for owner, moment in ((LocalWorkflowService, "_build_dossier"), (WayfinderStore, "set_source_publication")):
-                with self.subTest(companion=companion, moment=moment), setup() as built, ExitStack() as stack:
-                    file = built.source.with_name(f"{built.source.name}.wayfinder.json")
-                    manifest = {**_reviewed_manifest(built.digest), "unknowns": ["Earlier note"]}
-                    if companion:
-                        file.write_text(json.dumps(manifest))
-                        stack.enter_context(mock.patch.object(RecordedContext, "source_window", return_value=event))
-                    with mock.patch.object(LocalWorkflowService, "_extract_candidate_vision", with_a_gap):
-                        batch = built.run()
-                    self.assertEqual(batch["status"], "completed", batch["sources"][0]["error"])
+        def stopped(stop):
+            owner, name, error = self.STOPS[stop]
+            with mock.patch.object(owner, name, side_effect=error):
+                if isinstance(error, Exception):
+                    return self.assertIn("refused", json.dumps(built.run(team=team)))
+                with self.assertRaises(error):
+                    built.run(team=team)
 
-                    def report():
-                        return built.service().dossier(target_team="Fnatic", meta_window_id=batch["meta_window_id"])
+        def report():
+            shown = built.service().dossier(target_team="Fnatic", meta_window_id=window)
+            return {**shown, "unknowns": sorted(shown["unknowns"])}
 
-                    before = report()["unknowns"]
-                    self.assertLessEqual({"Earlier note", "Earlier gap"} if companion else {NO_COMPANION}, set(before))
-                    if companion:
-                        file.write_text(json.dumps({**manifest, "unknowns": ["New note"]}))
-                    else:
-                        stack.enter_context(mock.patch("backend.workflow._unmatched_scoreboard", return_value=["New note"]))
-                    built.window = batch["meta_window_id"]
-                    with mock.patch.object(owner, moment, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-                        built.run()
-                    self.assertCountEqual(report()["unknowns"], before)
-                    built.run()
-                    self.assertIn("New note", json.dumps(report()))
+        with setup() as built, ExitStack() as stack:
+            file = built.source.with_name(f"{built.source.name}.wayfinder.json")
+            manifest = {**_reviewed_manifest(built.digest), "unknowns": ["Earlier note"]}
+            if companion:
+                file.write_text(json.dumps(manifest))
+                stack.enter_context(mock.patch.object(RecordedContext, "source_window", return_value=event))
+            if first_event:
+                # The app knows the invented event only once it has found the match.
+                stopped("nothing saved")
+                built.window = built.service().recorded_context.source_window(built.digest).id
+            with mock.patch.object(LocalWorkflowService, "_extract_candidate_vision", with_a_gap):
+                batch = built.run(team=team)
+            self.assertEqual(batch["status"], "completed", batch["sources"][0]["error"])
+            window = batch["meta_window_id"]
+            before = report()
+            self.assertLessEqual({"Earlier note", "Earlier gap"} if companion else {NO_COMPANION}, set(before["unknowns"]))
+            self.assertIn("Earlier gap", json.dumps(before))
+            if companion:
+                file.write_text(json.dumps({**manifest, "unknowns": ["New note"]}))
+            else:
+                stack.enter_context(mock.patch("backend.workflow._unmatched_scoreboard", return_value=["New note"]))
+            built.window = window if new_event else ""
+            for stop in stops:
+                with self.subTest(companion=companion, first_event=first_event, new_event=new_event, stop=stop):
+                    stopped(stop)
+                    self.assertEqual(report(), before)
+            built.run(team=team)
+            after = json.dumps(report())
+            self.assertIn("New note", after)
+            # The notices of all analyses with a companion file are collected, so there an old one stays.
+            self.assertEqual("Earlier gap" in after, companion)
+
+    def test_an_unpublished_analysis_changes_nothing_in_the_earlier_report(self):
+        for first_event, new_event in itertools.product((False, True), repeat=2):
+            self.assert_the_earlier_report_is_kept(
+                companion=False, first_event=first_event, new_event=new_event, stops=self.STOPS)
+
+    def test_an_unpublished_analysis_of_a_team_typed_by_its_tag_changes_nothing_in_the_earlier_report(self):
+        self.assert_the_earlier_report_is_kept(
+            companion=False, first_event=False, new_event=False, stops=("report saved",), team="FNC")
+
+    def test_an_unpublished_analysis_with_a_companion_file_changes_nothing_in_the_earlier_report(self):
+        for first_event, new_event in itertools.product((False, True), repeat=2):
+            self.assert_the_earlier_report_is_kept(
+                companion=True, first_event=first_event, new_event=new_event, stops=self.STOPS)
 
     def test_the_match_and_event_are_found_without_a_window_and_every_round_is_checked(self):
         with setup() as built:
