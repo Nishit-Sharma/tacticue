@@ -5,7 +5,7 @@ import json
 import logging
 import uuid
 from copy import deepcopy
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
@@ -44,6 +44,7 @@ from wayfinder.corrections import effective_replacement
 from wayfinder.extraction.automatic_broadcast import AutomaticCandidateStream
 from wayfinder.extraction.broadcast_signals import (
     BroadcastInterval,
+    BroadcastSample,
     BroadcastState,
     extract_broadcast_intervals,
 )
@@ -55,8 +56,18 @@ from wayfinder.extraction.decode import (
     probe_readable_end_ms,
     visit_selective,
 )
-from wayfinder.extraction.layouts import crop_region, frame_pixel_array, load_layout_registry
+from wayfinder.extraction.hud import HUDSignal
+from wayfinder.extraction.killfeed import TextRecognitionUnavailable
+from wayfinder.extraction.layouts import LayoutProfile, crop_region, frame_pixel_array, load_layout_registry
 from wayfinder.extraction.observations import ExtractedObservation, ObservationKind
+from wayfinder.extraction import scoreboard as scoreboard_reader
+from wayfinder.extraction.scoreboard import (
+    SCOREBOARD_READER_VERSION,
+    TEXT_FAILED,
+    ScoreboardUnavailable,
+    read_scoreboard,
+    supports_scoreboard,
+)
 from wayfinder.extraction.vision import (
     VisionExtractionResult,
     analysis_value,
@@ -66,6 +77,7 @@ from wayfinder.extraction.vision import (
     extract_candidate as extract_vision_candidate,
     jsonable,
     load_production_vision_adapters,
+    roster,
     stable_digest,
     validate_provenance,
     _layout_path,
@@ -73,7 +85,7 @@ from wayfinder.extraction.vision import (
 from wayfinder.game_state import reconstruct_game_state
 from wayfinder.ingest import Ingestor
 from wayfinder.jobs import JobRunner
-from wayfinder.indexer import MetadataCatalog, build_broadcast_index
+from wayfinder.indexer import IndexSample, MetadataCatalog, build_broadcast_index
 from wayfinder.pipeline import BroadcastIndexPipeline
 from wayfinder.reviewed_manifest import (
     collapse_repeated_observations,
@@ -103,7 +115,8 @@ from wayfinder.review import (
 )
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.recompute import recompute_correction
-from wayfinder.rounds import CompletionStatus, MapGameState
+from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
+from wayfinder.scoreboard_rounds import EDGE_STEP_MS, SAMPLE_MS, read_timeline
 from wayfinder.store import WayfinderStore
 
 
@@ -116,6 +129,27 @@ _EVIDENCE_MEDIA_TYPES = {
     "video/webm",
     "video/x-matroska",
 }
+
+@dataclass(frozen=True)
+class _Scoreboard:
+    """What the app read from a recording's scoreboard, and the plain reasons for what it could not."""
+
+    readings: tuple[HUDSignal, ...] = ()
+    layout: LayoutProfile | None = None
+    key: str = ""
+    summary: Mapping[str, object] = field(default_factory=dict)
+    unknowns: tuple[str, ...] = ()
+
+    @property
+    def seen(self) -> bool:
+        return any(row.overlay_present for row in self.readings)
+
+    def index_samples(self) -> Iterator[IndexSample]:
+        for row in self.readings:
+            yield IndexSample(BroadcastSample(
+                row.timestamp_ms, hud=row, observer_feed=row.overlay_present, confidence=row.confidence
+            ))
+
 
 class LocalWorkflowService:
     """Local workflow API over the existing durable Wayfinder services."""
@@ -252,7 +286,7 @@ class LocalWorkflowService:
         with self.store.session() as session:
             game_ids = set(session.scalars(select(MapGame.id).join(Series).join(Segment).where(Segment.source_id == source_id)))
             runs = list(session.scalars(select(StageRun).where(StageRun.status == "running")))
-            source_stages = {"reviewed_override_manifest", "reviewed_companion_revision", "broadcast_index", "automatic_broadcast_index"}
+            source_stages = {"reviewed_override_manifest", "reviewed_companion_revision", "scoreboard_readings", "broadcast_index", "automatic_broadcast_index"}
             map_stages = {"canonical_game_state", "deep_observations", "tactical_claims", "tactical_baseline", "vision_detections", "vision_observations"}
             for run in runs:
                 inputs = run.input_json or {}
@@ -1281,12 +1315,26 @@ class LocalWorkflowService:
             saved_revision = self._artifact_json(revision_artifact_id, verify=True)
             if not isinstance(saved_revision, Mapping) or manifest_digest(saved_revision) != manifest_digest(revision):
                 raise ContractError("reviewed companion revision artifact is unavailable or altered")
+        scoreboard = _Scoreboard()
+        if reviewed_override is None:
+            scoreboard = self._read_scoreboard(
+                source_path=source_path,
+                source_id=source_id,
+                source_sha256=source_sha256,
+                readable_end_ms=readable_end_ms,
+                job_key=job_key,
+            )
+            if not scoreboard.seen and self._has_machine_read_rounds([game.id for game in existing_games]):
+                raise RuntimeError(" ".join((*scoreboard.unknowns, "The rounds from the earlier run were kept.")))
+        # The scoreboard names no map, so it can only index a recording whose match is already known.
+        indexed_by_scoreboard = scoreboard.seen and bool(catalog.source_binding or catalog.source_segments)
         automatic_stream = AutomaticCandidateStream(
             source_path,
             source_sha256=source_sha256,
             duration_ms=duration_ms,
             metadata=catalog,
         )
+        decode_summary = scoreboard.summary if indexed_by_scoreboard else automatic_stream.summary
         consumed_automatic: list[Any] = []
 
         def automatic_samples() -> Iterable[Any]:
@@ -1304,6 +1352,16 @@ class LocalWorkflowService:
                 prepared_candidate, state = prepared
                 if prepared_candidate != candidate:
                     raise RuntimeError("reviewed index changed after validation")
+            elif scoreboard.seen:
+                timeline = read_timeline(
+                    scoreboard.readings,
+                    start_ms=candidate.start_ms,
+                    end_ms=candidate.end_ms,
+                    side_colors=dict(scoreboard.layout.side_colors),
+                    resolve_team=catalog.resolve_team,
+                    target=catalog.resolve_team(target_team),
+                )
+                state = reconstruct_game_state(timeline.intervals, timeline.signals, gaps=timeline.gaps)
             else:
                 intervals = extract_broadcast_intervals(
                     [row.broadcast for row in consumed_automatic], end_ms=duration_ms
@@ -1347,17 +1405,23 @@ class LocalWorkflowService:
                 target_team=target_team,
                 meta_window_id=meta_window_id,
                 source_sha256=source_sha256,
-                index_progress=automatic_stream.summary,
+                index_progress=decode_summary,
             )
 
+        if reviewed_override is not None:
+            signal_key, first_samples = digest, lambda: reviewed_samples
+        elif indexed_by_scoreboard:
+            signal_key, first_samples = f"scoreboard:{scoreboard.key}", scoreboard.index_samples
+        else:
+            signal_key, first_samples = f"automatic-v1:{source_sha256}", automatic_samples
         index_result = BroadcastIndexPipeline(
             store=self.store, artifacts=self.artifacts
         ).run(
             job_key=job_key,
             source_key=source_sha256,
-            signal_key=(digest if reviewed_override is not None else f"automatic-v1:{source_sha256}"),
+            signal_key=signal_key,
             end_ms=end_ms,
-            samples=(lambda: reviewed_samples) if reviewed_override is not None else automatic_samples,
+            samples=first_samples,
             metadata=catalog,
             target_team=target_team,
             on_deep_ready=deep_ready,
@@ -1413,8 +1477,17 @@ class LocalWorkflowService:
             if reviewed_override is not None
             else None,
         )
+        machine_contexts = self._round_contexts(
+            index_result.index.selected_map_games,
+            {key: (value[0], value[1]) for key, value in candidate_states.items()},
+            game_ids=game_ids,
+            target_team=target_team,
+            meta_window_id=meta_window_id,
+            rounds_of=lambda state: state.machine_read_rounds,
+        )[0]
+        machine_read_rounds: list[dict[str, Any]] = []
         vision_observations = []
-        vision_unknowns: list[str] = []
+        vision_unknowns: list[str] = list(scoreboard.unknowns)
         baselines: dict[int, dict[str, int]] = {}
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
@@ -1422,14 +1495,19 @@ class LocalWorkflowService:
                 candidate=candidate,
                 game_state=state,
                 game_id=game_id,
-                contexts=contexts,
+                contexts={**contexts, **machine_contexts},
                 source_path=source_path,
                 source_sha256=source_sha256,
                 readable_end_ms=readable_end_ms,
                 target_team=target_team,
                 meta_window_id=meta_window_id,
             )
-            vision_observations.extend(candidate_observations)
+            if state.machine_read_rounds:
+                rows, gaps = self._machine_read_result(candidate, state, machine_contexts, candidate_observations, target_team)
+                machine_read_rounds.extend(rows)
+                vision_unknowns.extend(gaps)
+            else:
+                vision_observations.extend(candidate_observations)
             vision_unknowns.extend(unread)
         game_state_artifact_ids = []
         for candidate in index_result.index.selected_map_games:
@@ -1510,7 +1588,7 @@ class LocalWorkflowService:
             "companion_revision_artifact_id": revision_artifact_id,
             "broadcast_index_artifact_id": index_result.artifact.id,
             "automatic_broadcast_index_artifact_id": automatic.artifact.id,
-            "decode": automatic_stream.summary,
+            "decode": decode_summary,
             "game_state_artifact_ids": game_state_artifact_ids,
             "official_maps": list(dict.fromkeys(official_maps)),
             "rounds": [
@@ -1522,10 +1600,108 @@ class LocalWorkflowService:
                 for row in tactical_rounds
             ],
             "observations": [row.to_dict() for row in observations],
+            **({"machine_read_rounds": machine_read_rounds} if reviewed_override is None else {}),
             "source_manifest_tactical_coverage": tactical_coverage,
             "tactical_coverage_basis": {"source_id": source_id, "correction_revision": 0},
             "veto": manifest.get("veto"),
         }
+
+    def _read_scoreboard(
+        self, *, source_path: Path, source_id: int, source_sha256: str, readable_end_ms: int, job_key: str
+    ) -> _Scoreboard:
+        """Read the scoreboard of the whole recording once, or say why it cannot be read."""
+
+        layout_path = _layout_path(Path(__file__).resolve().parents[1], source_sha256)
+        known = [row for row in load_layout_registry(layout_path).layouts if source_sha256 in row.source_sha256]
+        layout = next((row for row in known if supports_scoreboard(row)), None)
+        if layout is None:
+            return _Scoreboard(unknowns=((
+                "The app does not know where the scoreboard is in this recording's screen layout, "
+                "so no rounds or kills were read."
+                if known
+                else "The app does not know the screen layout of this recording, so no rounds or kills were read."
+            ),))
+        inputs = {
+            "reader": SCOREBOARD_READER_VERSION,
+            "reader_sha256": file_sha256(Path(scoreboard_reader.__file__)),
+            "sample_ms": SAMPLE_MS,
+            "edge_step_ms": EDGE_STEP_MS,
+            "source_sha256": source_sha256,
+            "layout_id": layout.layout_id,
+            "layouts_sha256": file_sha256(layout_path),
+        }
+        key = _digest(json.dumps(inputs, sort_keys=True))
+
+        def read() -> ArtifactReference:
+            readings, summary = read_scoreboard(
+                source_path, source_sha256=source_sha256, layout=layout, end_ms=readable_end_ms + 1
+            )
+            return self.artifacts.put_bytes(
+                json.dumps({"readings": [row.to_dict() for row in readings], "summary": summary}, sort_keys=True).encode(),
+                "application/vnd.wayfinder.scoreboard-readings+json",
+            )
+
+        try:
+            stage = self.runner.run_stage(
+                job_key=job_key,
+                stage_key="scoreboard_readings",
+                idempotency_key=f"scoreboard-readings:{key}",
+                input_json={"source_id": source_id, **inputs},
+                operation=read,
+            )
+        except (ScoreboardUnavailable, TextRecognitionUnavailable) as error:
+            return _Scoreboard(unknowns=(f"No rounds or kills were read: {str(error).rstrip('.')}.",))
+        saved = self._artifact_json(stage.artifact.id, verify=True)
+        if not isinstance(saved, Mapping):
+            raise RuntimeError("saved scoreboard readings are unavailable or altered")
+        readings = tuple(HUDSignal.from_dict(row) for row in saved["readings"])
+        unknowns = []
+        failed = [row.timestamp_ms for row in readings if TEXT_FAILED in row.conflicts]
+        if failed:
+            unknowns.append(
+                f"Text recognition failed in {len(failed)} frame{'s' if len(failed) > 1 else ''} of the scoreboard "
+                f"from {clock_text(failed[0])} to {clock_text(failed[-1])}, so rounds or kills there may be missing."
+            )
+        if not any(row.overlay_present for row in readings):
+            unknowns.append(
+                "No round number could be read from the scoreboard in any frame, so no rounds or kills were read."
+            )
+        return _Scoreboard(readings, layout, key, saved["summary"], tuple(unknowns))
+
+    def _has_machine_read_rounds(self, map_game_ids: list[int]) -> bool:
+        with self.store.session() as session:
+            return any(
+                (row or {}).get("machine_read")
+                for row in session.scalars(select(Round.metadata_json).where(Round.map_game_id.in_(map_game_ids)))
+            )
+
+    def _machine_read_result(
+        self,
+        candidate: Any,
+        state: MapGameState,
+        contexts: Mapping[tuple[str, int, int], RoundContext],
+        observations: tuple[AnalysisObservation, ...],
+        target_team: str,
+    ) -> tuple[list[dict[str, Any]], list[str]]:
+        """List one map's unreviewed Rounds with their kills, and say what is unknown about them."""
+
+        official_map = candidate.official_map or "Unknown"
+        rows, unknowns = [], []
+        for round_ in state.machine_read_rounds:
+            context = contexts[(candidate.series_key or "unknown", candidate.ordinal or 1, round_.number)]
+            rows.append({
+                **round_.to_dict(),
+                "context": asdict(context),
+                "observations": [row.to_dict() for row in observations if row.context == context],
+            })
+            unknowns.extend(f"{official_map} round {round_.number}: {gap.message}" for gap in round_.ambiguities)
+        players, _bindings = roster(
+            self.recorded_context.map_game_context(candidate.series_key, candidate.ordinal),
+            self.recorded_context.metadata.resolve_team(target_team),
+        )
+        if len(players) != 10:
+            unknowns.append(f"{official_map}: the ten players of this map are not known, so its kills were not read.")
+        return rows, unknowns
 
     def _extract_candidate_vision(
         self,
@@ -2059,6 +2235,7 @@ class LocalWorkflowService:
         target_team: str,
         meta_window_id: str,
         round_evidence: Callable[[Any], tuple[str, ...]] | None = None,
+        rounds_of: Callable[[MapGameState], Iterable[OfficialRound]] = lambda state: state.live_owned_rounds,
     ) -> tuple[
         dict[tuple[str, int, int], RoundContext],
         dict[tuple[str, int, int], tuple[int, int]],
@@ -2080,7 +2257,7 @@ class LocalWorkflowService:
                 "Unknown",
             )
             key_prefix = (candidate.series_key or "unknown", candidate.ordinal or 1)
-            for round_ in state.live_owned_rounds:
+            for round_ in rounds_of(state):
                 key = (*key_prefix, round_.number)
                 contexts[key] = RoundContext(
                     meta_window_id=meta_window_id,
@@ -2413,6 +2590,7 @@ class LocalWorkflowService:
             key
             for key in (
                 "reviewed_override_manifest",
+                "scoreboard_readings",
                 "automatic_broadcast_index",
                 "broadcast_index",
             )
@@ -2452,6 +2630,8 @@ class LocalWorkflowService:
             if not source_exists or revision:
                 analysis["rounds"] = []
                 analysis["observations"] = []
+                if "machine_read_rounds" in analysis:
+                    analysis["machine_read_rounds"] = []
                 analysis["source_baseline_withheld"] = True
         manifest_artifact_id = (
             analysis.get("manifest_artifact_id")
@@ -2491,7 +2671,7 @@ class LocalWorkflowService:
             "source_id": source_id,
             "signal_manifest_artifact_id": manifest_artifact_id,
             "status": run.status,
-            "progress": round(
+            "progress": 100 if run.status == "completed" else round(
                 100 * sum(row["status"] == "completed" for row in stages) / len(stages)
             ),
             "stages": stages,
