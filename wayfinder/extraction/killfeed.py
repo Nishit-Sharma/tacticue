@@ -6,6 +6,7 @@ import time
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import lru_cache
+from itertools import combinations
 from typing import Any, Callable, Iterable
 
 from .contract import ContractError, CoverageState, Frame
@@ -20,11 +21,22 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.13"
+KILLFEED_RULE_VERSION = "killfeed-row@1.14"
 # A row stays on screen for 4.8 to 5.0 seconds on both reviewed broadcasts.
 KILLFEED_ROW_LIFE_MS = 5_400
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
+# Small letters that text recognition takes for each other. Two letters can also run together into one.
+_LOOKALIKES = frozenset(
+    frozenset(pair)
+    for group in ("1fijlt", "0goq", "69gq", "ce", "hn", "nu", "uv", "vy", "bd", "8b", "5s", "2z")
+    for pair in combinations(group, 2)
+) | {frozenset(pair) for pair in (("fl", "h"), ("li", "h"), ("rn", "m"), ("vv", "w"), ("cl", "d"))}
+# How many letters of a name may be wrong, and how many must be right.
+MAX_WRONG_LETTERS = 2
+MIN_RIGHT_LETTERS = 3
+# The victim's name stands right of this part of the row. A long killer's name can reach past it.
+VICTIM_MIN_X = 0.55
 _NAME_OCR = "--psm 7 --oem 3"
 _ADAPTER_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
 # The one agent whose ultimate lets a killed player be revived: the row carries a ring icon.
@@ -381,7 +393,7 @@ class KillfeedReader:
             return None
         killer_read, killer_player, killer_crop = killer
         victim_read, victim_player, victim_crop = victim
-        if killer_player == victim_player:
+        if killer_player.team_role == victim_player.team_role:
             return None
         if icon is not None and not _valid_icon(icon):
             return None
@@ -425,19 +437,13 @@ class KillfeedReader:
                 for read in reads
                 if start <= (read.y + read.height / 2) * roi_height < end
             )
-            killer = _box_player(
-                (read for read in matching if read.x + read.width / 2 < 0.55), roster
-            )
-            victim = _box_player(
-                (read for read in matching if read.x + read.width / 2 >= 0.55), roster
-            )
-            if killer is None or victim is None or killer[1] == victim[1]:
+            named = _killer_and_victim(matching, roster, row_height=1 / self.row_count)
+            if named is None:
                 continue
             presence = float(self._presence(pixels))
             if presence < self.min_presence:
                 continue
-            killer_read, killer_player = killer
-            victim_read, victim_player = victim
+            (killer_read, killer_player), (victim_read, victim_player) = named
             icon = self._icons(
                 pixels[:, int(pixels.shape[1] * 0.35) : max(1, int(pixels.shape[1] * 0.65))]
             )
@@ -895,7 +901,12 @@ def resolve_roster_player(
     threshold: float = 0.82,
     margin: float = 0.08,
 ) -> RosterPlayer | None:
-    """Return one conservative roster match or abstain."""
+    """Return the one player this text can name, or None.
+
+    A few letters may be misread: most of a long name must be right, or all but one or two letters that look
+    alike, as in Ilyuh for flyuh. It is never a guess: when the text may also be another player of either team,
+    with two look-alike letters wrong or with one of those and one letter of any kind, only an exact name counts.
+    """
 
     token = _identity(text)
     if not token:
@@ -908,10 +919,79 @@ def resolve_roster_player(
         key=lambda value: value[0],
         reverse=True,
     )
-    if not ranked or ranked[0][0] < threshold:
+    if not ranked:
         return None
-    runner_up = ranked[1][0] if len(ranked) > 1 else 0.0
-    return ranked[0][1] if ranked[0][0] - runner_up >= margin else None
+    (score, player), others = ranked[0], ranked[1:]
+    if others and score - others[0][0] < margin:
+        return None
+    name = _identity(player.player)
+    if token == name:
+        return player
+    if any(
+        _wrong_letters(token, _identity(other.player), unlike=1.5) < MAX_WRONG_LETTERS + 1
+        for _, other in others
+    ):
+        return None
+    allowed = min(MAX_WRONG_LETTERS, len(name) - MIN_RIGHT_LETTERS)
+    look_alikes = _wrong_letters(token, name, unlike=MAX_WRONG_LETTERS + 1)
+    return player if score >= threshold or look_alikes <= allowed else None
+
+
+@lru_cache(maxsize=4_096)
+def _wrong_letters(text: str, name: str, *, unlike: float) -> float:
+    """Count the wrong, missing and extra letters of a misread name: a look-alike as 1, any other as `unlike`."""
+
+    if abs(len(text) - len(name)) > MAX_WRONG_LETTERS:
+        return MAX_WRONG_LETTERS + 1
+    count = {(0, 0): 0}
+    for row in range(len(text) + 1):
+        for column in range(len(name) + 1):
+            ways = []
+            for tall, wide in ((1, 1), (1, 2), (2, 1), (1, 0), (0, 1)):
+                if row < tall or column < wide:
+                    continue
+                seen, meant = text[row - tall : row], name[column - wide : column]
+                if seen == meant:
+                    cost = 0
+                elif frozenset((seen, meant)) in _LOOKALIKES:
+                    cost = max(tall, wide)
+                elif tall + wide <= 2:
+                    cost = unlike
+                else:
+                    continue
+                ways.append(count[row - tall, column - wide] + cost)
+            count.setdefault((row, column), min(ways, default=0))
+    return count[len(text), len(name)]
+
+
+def _killer_and_victim(
+    reads: Iterable[OCRBox], roster: tuple[RosterPlayer, ...], *, row_height: float
+) -> tuple[tuple[OCRBox, RosterPlayer], tuple[OCRBox, RosterPlayer]] | None:
+    """Return the two players a row names, the killer on the left, or None when it is no clear kill.
+
+    With one name unread, a stray name nearby or a name of the next row could take its place. So the
+    victim must stand in the right part of the row, and both names at the same height. A row with two
+    teammates usually shows one bringing the other back, as Sage does.
+    """
+
+    named: dict[str, list[tuple[OCRBox, RosterPlayer]]] = {}
+    for read in reads:
+        if (match := _box_player((read,), roster)) is not None:
+            named.setdefault(match[1].player, []).append(match)
+    if len(named) != 2:
+        return None
+
+    def middles(matches: list[tuple[OCRBox, RosterPlayer]]) -> list[float]:
+        return [read.x + read.width / 2 for read, _ in matches]
+
+    left, right = sorted(named.values(), key=lambda matches: min(middles(matches)))
+    if max(middles(left)) >= min(middles(right)) or min(middles(right)) < VICTIM_MIN_X:
+        return None
+    killer, victim = (max(matches, key=lambda row: row[0].confidence) for matches in (left, right))
+    heights = [read.y + read.height / 2 for read, _ in (killer, victim)]
+    if abs(heights[0] - heights[1]) > row_height / 2 or killer[1].team_role == victim[1].team_role:
+        return None
+    return killer, victim
 
 
 def _box_player(

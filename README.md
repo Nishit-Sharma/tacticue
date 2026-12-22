@@ -140,6 +140,12 @@ works. When something that looks like a killfeed row stays on screen for a secon
 more and its names are never read, the report lists that Round and time under its
 unknowns. Sometimes that is only a wall behind the killfeed.
 
+- **Who killed whom:** the name on the left of a row is the killer and the name on the right
+  is the victim. A row that does not clearly show two different players gives no kill. Neither
+  does a row with two teammates: it is usually one bringing the other back to life. A real kill
+  of a teammate is not counted either.
+- **Misread names:** a name with one or two letters taken for look-alikes, such as I for l, is
+  still accepted. When the text could just as well be another player of either team, it stays unread.
 - **Which kills count:** a kill counts when its row first appears between the start
   of the live round and seven seconds after the outcome, when the next buy phase
   begins. Rows from up to two seconds before the live start also count, in case the
