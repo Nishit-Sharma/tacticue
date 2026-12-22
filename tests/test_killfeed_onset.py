@@ -68,7 +68,7 @@ class Scene:
 
     def __init__(self, *rows, bands=True, spoiled=(), glare_from=None, until_ms=NEXT_SETUP_MS,
                  from_ms=LIVE_MS, fails_after=None, players=PLAYERS, state=None, step_ms=STEP_MS,
-                 failed=(), missed=frozenset()):
+                 failed=(), missed=frozenset(), joined=False):
         self.rows, self.bands, self.spoiled, self.glare_from, self.until_ms = (
             rows, bands, spoiled, glare_from, until_ms
         )
@@ -77,6 +77,8 @@ class Scene:
         self.players, self.state = players, state or game_state()
         # Samples where text recognition fails, and (row, sample) pairs where it finds no name.
         self.failed, self.missed = failed, missed
+        # Whether both names of a row come back as one text, so nothing says where the victim's name is.
+        self.joined = joined
 
     def visible(self, timestamp_ms):
         return [row for row in self.rows if row[2] <= timestamp_ms < row[3]]
@@ -113,7 +115,9 @@ class Scene:
             return tuple(
                 OCRBox(name, 0.99, x, (TOP + slot * 38) / HEIGHT, width, ROW / HEIGHT)
                 for slot, row in readable()
-                for name, x, width in ((row[0], 0.12, 0.2), (row[1], 0.7, 0.18))
+                for name, x, width in (
+                    ((f"{row[0]} {row[1]}", 0.12, 0.76),) if self.joined else ((row[0], 0.12, 0.2), (row[1], 0.7, 0.18))
+                )
             )
 
         calls = []
@@ -328,6 +332,25 @@ class KillOnsetTests(unittest.TestCase):
             scene.unknowns,
             ("Ascent round 1: what looks like a killfeed row could not be read from 0:00:41 to 0:00:44, "
              "so a kill there may be missing",),
+        )
+
+    def test_a_row_first_read_two_seconds_late_and_then_traced_needs_no_notice(self):
+        scene = Scene(("Alpha", "Charlie", 40_300, 45_300, 42_300))
+        self.assertStarts(scene, Charlie=40_300)
+        self.assertEqual(scene.unknowns, ())
+
+    def test_two_rows_with_the_same_names_on_screen_together_need_no_notice(self):
+        scene = Scene(("Alpha", "Charlie", 40_000, 44_900, 0), ("Alpha", "Charlie", 41_300, 46_200, 0))
+        self.assertEqual(len(scene.starts()), 2)
+        self.assertEqual(scene.unknowns, ())
+
+    def test_a_kill_whose_row_cannot_be_traced_says_that_its_time_can_be_late(self):
+        scene = Scene(("Alpha", "Charlie", 40_500, 45_500, 43_000), bands=False, joined=True)
+        self.assertEqual(scene.starts(), [("Alpha", "Charlie", 43_600)])
+        self.assertEqual(
+            scene.unknowns,
+            ("Ascent round 1: the first moment of a killfeed row could not be found, so these times can be "
+             "up to 5 seconds late: Alpha killing Charlie at 0:00:43.600",),
         )
 
     def test_a_row_that_is_read_late_or_lost_for_a_moment_needs_no_notice(self):

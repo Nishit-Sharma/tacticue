@@ -125,6 +125,11 @@ works. When something that looks like a killfeed row stays on screen for a secon
 more and its names are never read, the report lists that Round and time under its
 unknowns. Sometimes that is only a wall behind the killfeed.
 
+Each kill is timed by a second look for the first frame that shows its row. A row whose
+place on screen could not be found can't be looked for, so its kill keeps the time its
+names were first read. The report names each such kill, because that time can be up to
+five seconds late.
+
 - **Which kills count:** a kill counts when its row first appears between the start
   of the live round and seven seconds after the outcome, when the next buy phase
   begins. Rows from up to two seconds before the live start also count, in case the
