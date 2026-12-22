@@ -20,12 +20,16 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.10"
+KILLFEED_RULE_VERSION = "killfeed-row@1.11"
 KILLFEED_POST_OUTCOME_GRACE_MS = 2_000
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
 _NAME_OCR = "--psm 7 --oem 3"
 _ADAPTER_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
+# The one agent whose ultimate lets a killed player be revived: the row carries a ring icon.
+_REVIVABLE_AGENT = "kayo"
+KNOCKDOWN_MIN_RING = 0.85
+KNOCKDOWN_MISREAD_MS = 1_500
 TEXT_CHECK_WORD = "KILLFEED"
 TEXT_CHECK_TIMEOUT_S = 120.0
 TEXT_CHECK_RETRY_S = 5.0
@@ -105,6 +109,7 @@ class KillfeedRow:
     confidence: float
     evidence: tuple[str, ...]
     first_seen_ms: int | None = None
+    knockdown: bool = False
 
     def __post_init__(self) -> None:
         if self.first_seen_ms is not None and (
@@ -114,10 +119,8 @@ class KillfeedRow:
 
     @property
     def key(self) -> tuple[object, ...]:
-        return (
-            self.killer.player.casefold(),
-            self.victim.player.casefold(),
-        )
+        pair = (self.killer.player.casefold(), self.victim.player.casefold())
+        return (*pair, "knockdown") if self.knockdown else pair
 
 
 @dataclass(frozen=True)
@@ -374,6 +377,7 @@ class KillfeedReader:
                 icon.confidence if icon else 1.0,
             ),
             tuple(dict.fromkeys(evidence)),
+            knockdown=_is_knockdown(victim_player, pixels),
         )
 
     def _read_roi_rows(
@@ -427,6 +431,7 @@ class KillfeedReader:
                         f"ocr-raw:victim:{victim_read.text}",
                         "ocr-crop:full-roi",
                     ),
+                    knockdown=_is_knockdown(victim_player, pixels),
                 )
             )
         return rows
@@ -539,11 +544,9 @@ class KillfeedTracker:
             self._blocked, self._prime = set(keys), False
         else:
             self._blocked.intersection_update(keys)
-        emitted.extend(
-            self._finalize(key)
-            for key, active in tuple(self._active.items())
-            if sample.timestamp_ms - active.last_ms > self.max_gap_ms
-        )
+        for key, active in tuple(self._active.items()):
+            if sample.timestamp_ms - active.last_ms > self.max_gap_ms:
+                emitted.extend(self._finalize(key))
 
         for row in sample.rows:
             if row.key in self._blocked:
@@ -551,6 +554,8 @@ class KillfeedTracker:
             active = self._active.get(row.key)
             if active is None:
                 if not allow_new_rows:
+                    continue
+                if self._misread_knockdown(row, keys, sample.timestamp_ms):
                     continue
                 if row.first_seen_ms is not None and row.first_seen_ms > sample.timestamp_ms:
                     raise ContractError("killfeed row first-seen time cannot be in the future")
@@ -576,11 +581,32 @@ class KillfeedTracker:
     def flush(self) -> tuple[DetectedFact, ...]:
         return tuple(self._finalize_all())
 
-    def _finalize_all(self) -> list[DetectedFact]:
-        return [self._finalize(key) for key in tuple(self._active)]
+    def _misread_knockdown(
+        self, row: KillfeedRow, keys: set[tuple[object, ...]], timestamp_ms: int
+    ) -> bool:
+        """Keep one knockdown row from also counting as a kill when its icon is unclear in a frame.
 
-    def _finalize(self, key: tuple[object, ...]) -> DetectedFact:
+        The icon can wash out over a bright background. Two rows for the same pair in one
+        frame are a real knockdown followed by a real kill.
+        """
+
+        twin_key = replace(row, knockdown=not row.knockdown).key
+        twin = self._active.get(twin_key)
+        if twin is None or twin_key in keys:
+            return False
+        if row.knockdown:
+            if timestamp_ms - twin.read_ms <= KNOCKDOWN_MISREAD_MS:
+                del self._active[twin_key]
+            return False
+        return timestamp_ms - twin.last_ms <= KNOCKDOWN_MISREAD_MS
+
+    def _finalize_all(self) -> list[DetectedFact]:
+        return [fact for key in tuple(self._active) for fact in self._finalize(key)]
+
+    def _finalize(self, key: tuple[object, ...]) -> tuple[DetectedFact, ...]:
         active = self._active.pop(key)
+        if active.row.knockdown:
+            return ()
         assert self._context is not None
         source_id, round_id, layout_id, layout_version = self._context
         row, icon = active.row, active.row.icon
@@ -602,13 +628,13 @@ class KillfeedTracker:
         identity = ":".join(
             (source_id, round_id, str(active.first_ms), row.killer.player, row.victim.player)
         )
-        return DetectedFact(
+        fact = DetectedFact(
             hashlib.sha256(identity.casefold().encode()).hexdigest(),
             source_id,
             active.first_ms,
             ObservationKind.KILL,
             value,
-            DetectorVersion("killfeed-roi", "1.3"),
+            DetectorVersion("killfeed-roi", "1.4"),
             active.confidence,
             "killfeed",
             evidence=tuple(dict.fromkeys(active.evidence)),
@@ -619,6 +645,7 @@ class KillfeedTracker:
             rule_version=KILLFEED_RULE_VERSION,
             region="killfeed",
         )
+        return (fact,)
 
 
 def add_trade_candidates(
@@ -887,6 +914,49 @@ def _structural_presence(pixels: Any) -> float:
         return min(1.0, max(scores) * 5.0)
     except (AttributeError, ImportError, TypeError, ValueError):
         return 0.0
+
+
+def _is_knockdown(victim: RosterPlayer, pixels: Any) -> bool:
+    if victim.agent is not None and _identity(victim.agent) != _REVIVABLE_AGENT:
+        return False
+    return _ring_strength(pixels) >= KNOCKDOWN_MIN_RING
+
+
+def _ring_strength(pixels: Any) -> float:
+    """Return how much of a light circle, as tall as the row, shows in the middle of a row.
+
+    Each candidate is scored by the share of its outline that is light and clearly lighter
+    than the area just inside it, which weapon and headshot icons and names do not reach.
+    """
+
+    import numpy as np
+
+    light = np.asarray(pixels).min(axis=2).astype(np.int16)
+    height, width = light.shape
+    columns = np.arange(int(width * 0.35), int(width * 0.85))
+    if height < 8 or not columns.size:
+        return 0.0
+    angles = np.linspace(0, 2 * np.pi, 48, endpoint=False)
+    best = 0.0
+    for radius in np.arange(0.46, 0.65, 0.03) * height:
+        for center in (height - 1) / 2 + np.array((-1.0, 0.0, 1.0)):
+            inside_crop = np.abs(np.rint(center + radius * np.sin(angles)) - (height - 1) / 2) <= (
+                height - 1
+            ) / 2
+
+            def sample(distance: float) -> Any:
+                y = np.rint(center + distance * np.sin(angles[inside_crop])).astype(int)
+                x = np.rint(distance * np.cos(angles[inside_crop])).astype(int)
+                return light[
+                    np.clip(y, 0, height - 1)[None, :],
+                    np.clip(columns[:, None] + x[None, :], 0, width - 1),
+                ]
+
+            outline = np.maximum.reduce([sample(radius + step) for step in (-1, 0, 1)])
+            inside = sample(radius * 0.76)
+            share = ((outline > 150) & (outline - inside > 40)).mean(axis=1).max()
+            best = max(best, float(share))
+    return best
 
 
 def _tesseract_ocr(pixels: Any, _field: str) -> OCRRead:
