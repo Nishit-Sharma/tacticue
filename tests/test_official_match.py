@@ -475,6 +475,23 @@ class CheckingTests(unittest.TestCase):
         _checked, summary = self.check(rows, kills_read=False)
         self.assertEqual((summary["not_read"], summary["differ"], summary["kills_compared"]), ([2, 5], [], False))
 
+    def test_a_map_without_any_kill_is_compared_by_everything_else(self):
+        rows = self.rows()
+        for row in rows:
+            row["observations"] = [{"attributes": {"vision_kind": "trade", "vision_value": {}}}]
+        checked, summary = self.check(rows)
+        self.assertEqual((summary["agreed"], summary["kills_compared"]), ([row["number"] for row in checked], False))
+        rows[4]["winner"] = self.keys[rows[4]["winner"] == self.keys[0]]
+        self.assertEqual(self.check(rows)[1]["differ"], [5])
+
+    def test_one_kill_on_a_map_is_enough_to_compare_the_kills(self):
+        rows = self.rows()
+        for row in rows[1:]:
+            row["observations"] = []
+        _checked, summary = self.check(rows)
+        self.assertEqual((summary["agreed"][:1], summary["kills_compared"]), ([1], True))
+        self.assertTrue(summary["differ"])
+
 
 if __name__ == "__main__":
     unittest.main()

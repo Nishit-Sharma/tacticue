@@ -28,6 +28,7 @@ from tests.official_matches import KEY, Service, game, team, winners
 from tests.scoreboard_video import KILL_ROWS, app, board_at, recognize
 from tests.test_machine_read_report import correct, games
 from wayfinder.domain import Round
+from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.vision import load_production_vision_adapters
 from wayfinder.review import ReviewService
 
@@ -554,6 +555,18 @@ class OfficialWorkflowTests(unittest.TestCase):
             text = part["official_record"][0]["text"]
             self.assertIn("Round 2: part of the play is hidden, so not every kill was read.", text)
             self.assertNotIn("differ", text)
+
+    def test_a_map_without_kills_is_compared_by_winner_side_and_score_only(self):
+        for team in ("Fnatic", "Movistar KOI"):
+            with self.subTest(team=team), setup() as built, mock.patch(
+                    "wayfinder.extraction.vision.visit_selective", side_effect=ContractError("cut off")):
+                part = rounds(built, built.run(team=team))
+                self.assertEqual([row["kills"] for row in part["rounds"]], [[], []])
+                self.assertEqual([row["official"]["differences"] for row in part["rounds"]], [[], []])
+                text = part["official_record"][0]["text"]
+                self.assertTrue(text.startswith("2 of ") and text.endswith(" Kills were not compared."), text)
+                self.assertNotIn("differ", text)
+                self.assertEqual(len([text for text in part["unknowns"] if "no kills were read" in text]), 1)
 
     def test_a_person_who_corrects_the_map_wins_over_the_official_record(self):
         with setup() as built:

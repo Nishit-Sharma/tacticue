@@ -292,6 +292,23 @@ class UnreadableScoreboardTests(unittest.TestCase):
             self.assertIn("this map was not found this time.", source["error"])
             self.assertEqual(built.dossier(), before)
 
+    def test_a_recording_that_starts_late_names_the_rounds_before_it_once(self):
+        def from_round_four(second):
+            shown = board_at(second)
+            return shown and (shown[0] + 3, (shown[1][0] + 2, shown[1][1] + 1), shown[2])
+
+        for team in ("Fnatic", "Movistar KOI"):
+            with self.subTest(team=team), app() as built:
+                built.recognize = recognize(KILL_ROWS, board=from_round_four)
+                window = built.run(team=team)["meta_window_id"]
+                part = built.service().dossier(target_team=team, meta_window_id=window)["machine_read_rounds"]
+                self.assertEqual([row["round_number"] for row in part["rounds"]], [4, 5])
+                self.assertEqual([len(row["kills"]) for row in part["rounds"]], [1, 1])
+                said = [text for text in part["unknowns"] if "Rounds 1 to 3" in text]
+                self.assertEqual(said, ["Ascent: The first score read is 2-1, at 0:00:02. Rounds 1 to 3 were played before that, "
+                                        "but not shown in this recording, or could not be read."])
+                self.assertTrue(any("The last score read is 3-2" in text for text in part["unknowns"]), part["unknowns"])
+
     def test_unknown_players(self):
         with app() as built, mock.patch("wayfinder.extraction.vision.roster", return_value=((), None)), mock.patch(
             "backend.workflow.roster", return_value=((), None)

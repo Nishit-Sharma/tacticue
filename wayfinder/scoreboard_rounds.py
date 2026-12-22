@@ -123,6 +123,8 @@ def read_timeline(
     gaps: list[CriticalAmbiguity] = []
     views: list[tuple[int, int, int]] = []
     numbers = sorted(boards)
+    if numbers and numbers[0] > 1:
+        unknowns = (_missing_start(boards, numbers[0]), *unknowns)
     for index, number in enumerate(numbers):
         board = boards[number]
         following = boards.get(number + 1)
@@ -245,6 +247,17 @@ def read_timeline(
             gaps.append(_gap("view_interrupted", number, cuts[0][0], cuts[-1][1],
                              f"The scoreboard is not on screen during the round at {_spans(cuts)}. {KILLS_MISSING}"))
     return ScoreboardTimeline(_intervals(views, start_ms, end_ms), tuple(signals), tuple(gaps), unknowns)
+
+
+def _missing_start(boards: Mapping[int, _Board], first: int) -> str:
+    """Say which Rounds were played before the first one that was read."""
+
+    row = next((row for number in sorted(boards) for row in boards[number].rows
+                if row.score and row.score in (boards[number].score_before, boards[number].score_after)), None)
+    known = (f"score read is {row.score[0]}-{row.score[1]}, at {_clock(row.timestamp_ms)}" if row else
+             f"round read is round {first}, at {_clock(boards[first].rows[0].timestamp_ms)}")
+    missing = "Round 1 was" if first == 2 else f"Rounds 1 {'and' if first == 3 else 'to'} {first - 1} were"
+    return f"The first {known}. {missing} played before that, but not shown in this recording, or could not be read."
 
 
 def _doubt(other: Score | None) -> str:

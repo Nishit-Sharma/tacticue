@@ -109,6 +109,39 @@ def end_of(rows):
 TWELVE_ALL = [0, 1] * 12
 
 
+class MissingStartTests(unittest.TestCase):
+    """A recording that starts after round 1."""
+
+    def test_the_rounds_before_the_first_one_read_are_named_once(self):
+        for first, score, missing in ((2, (0, 1), "Round 1 was"), (3, (1, 1), "Rounds 1 and 2 were"), (4, (2, 1), "Rounds 1 to 3 were")):
+            with self.subTest(first=first):
+                rows, truth = play(5, [0, 1], first=first, score=score)
+                facts, found = read(rows)
+                self.assertEqual(truth, facts)
+                said, *others = found.unknowns
+                self.assertEqual(said, f"The first score read is {score[0]}-{score[1]}, at 0:00:05. {missing} played before that, "
+                                       "but not shown in this recording, or could not be read.")
+                # The end has its own notice.
+                self.assertIn("The last score read is", others[0])
+                self.assertFalse([text for text in others if "The first" in text])
+                self.assertEqual((), found.gaps)
+
+    def test_a_recording_that_starts_after_a_round_names_only_the_rounds_before_it(self):
+        rows, _truth = play(0, [0, 1], first=3, score=(1, 1))
+        facts, found = read(rows[SETUP_S + 40:])
+        self.assertEqual([3, 4], sorted(facts))
+        self.assertIn("The first score read is 2-1, at 0:01:08. Rounds 1 and 2 were played before that", found.unknowns[0])
+
+    def test_without_any_score_the_first_round_is_named(self):
+        rows, _truth = play(0, [0, 1], first=4, score=(2, 1))
+        _facts, found = read([replace(row, left_score=None, right_score=None) for row in rows])
+        self.assertIn("The first round read is round 4, at 0:00:00. Rounds 1 to 3 were played before that", found.unknowns[0])
+
+    def test_a_recording_from_round_1_says_nothing_about_its_start(self):
+        for rows in (play(0, [0, 1])[0], play(0, TWELVE_ALL + [0, 0])[0], play(0, [0, 1])[0][SETUP_S + 40:]):
+            self.assertFalse([text for text in read(rows)[1].unknowns if "The first" in text])
+
+
 class OvertimeTests(unittest.TestCase):
     def test_overtime_rounds_are_numbered_from_the_score(self):
         rows, truth = play(0, TWELVE_ALL + [0, 1, 1, 1])
