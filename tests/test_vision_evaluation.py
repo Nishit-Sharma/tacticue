@@ -14,7 +14,6 @@ from wayfinder.evaluation import (
 )
 from wayfinder.extraction import (
     AnnotationRow,
-    CoverageState,
     LayoutProfile,
     LayoutRegion,
     LayoutRegistry,

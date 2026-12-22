@@ -5,7 +5,6 @@ from pathlib import Path
 from sqlalchemy import select
 from sqlalchemy.exc import DatabaseError
 
-from backend.serializers import serialize_detection, serialize_inference
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import (
     Artifact,
@@ -154,10 +153,8 @@ class StoreTests(unittest.TestCase):
                 stored_stage = session.scalar(select(StageRun).where(StageRun.id == stage.id))
                 self.assertTrue(stored_stage.stale)
                 self.assertEqual(stored_stage.output_artifact.sha256, reference.sha256)
-                self.assertEqual(serialize_detection(original)["detector_confidence"], 0.91)
-                self.assertEqual(
-                    serialize_inference(recommendation.inferences[0])["claim_confidence"], 0.7
-                )
+                self.assertEqual(original.detector_confidence, 0.91)
+                self.assertEqual(recommendation.inferences[0].claim_confidence, 0.7)
 
                 original.label = "mutated"
                 with self.assertRaises(DatabaseError):
