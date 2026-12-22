@@ -6,9 +6,15 @@ Three steps, each able to say no:
 2. `minimap_share` checks for one picture that those walls are really on screen.
 3. `Reader.read` finds the portrait of each living player on the list it is given.
 
-The reader compares every icon with all agents in the catalog, not only with the ten on the list, so
-an icon nobody on the list explains is reported and never given to somebody else. `fill_gaps` follows
-players over time, for moments without a clear picture only.
+The reader compares every icon with all agents in the catalog, not only with the ten on the list. When an
+agent off the list fits an icon better, nobody gets it and it is reported as a stranger. `fill_gaps`
+follows players over time, for moments without a clear picture only.
+
+A single moment cannot prove the list right. A wrong agent who looks like the real one is sometimes
+placed, and with the two sides swapped a moment can look fine. When both teams have the same five agents,
+no picture ever shows that the sides are swapped. So before using any place, a caller must run
+`roster_doubts` over the whole match and stop if it names anybody, and must confirm which team attacks in
+some other way than from the minimap.
 
 Riot's pictures and the trained network are not part of the repository. `tools/positions.py` fetches
 and makes them; this module opens only files whose hash is pinned in the manifest.
@@ -19,7 +25,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
@@ -51,12 +57,21 @@ MIN_STRANGER = 0.5
 # An agent who is not on the list has to look this much more like the icon than one who is.
 STRANGER_HANDICAP = 4.0
 SAME_ICON = 7.0
+# On a true list, a player looked like one and the same other agent in up to 8 % of their moments; a wrong
+# agent showed in 32 % or more, even the closest lookalike.
+DOUBT_SHARE = 0.15
 MAX_GAP_MS = 1500
 MAX_SPEED = 25.0  # minimap pixels a second; running is about 20
 
 
 class PositionsUnavailable(RuntimeError):
     """A picture or the network is missing, or is not the pinned file."""
+
+
+NO_NETWORK = (
+    "the trained network {name} is missing. `tools/positions.py fetch` does not bring it: the file is not public, so ask "
+    "the project's owner for it. Training again makes a different file, which needs a new pin and a new test"
+)
 
 
 # Pictures --------------------------------------------------------------------------------------
@@ -91,13 +106,17 @@ class Pictures:
         return self.load("maps", name, "plan")
 
 
-def pinned_bytes(path: Path, sha256: str) -> bytes:
+def pinned_bytes(path: Path, sha256: str, missing: str = "{name} is missing; run tools/positions.py fetch") -> bytes:
     if not path.is_file():
-        raise PositionsUnavailable(f"{path.name} is missing; run tools/positions.py fetch")
+        raise PositionsUnavailable(missing.format(name=path.name))
     data = path.read_bytes()
     if hashlib.sha256(data).hexdigest() != sha256:
         raise PositionsUnavailable(f"{path.name} is not the pinned file")
     return data
+
+
+def network_bytes(path: Path, pins: Mapping) -> bytes:
+    return pinned_bytes(Path(path), pins["network"]["sha256"], NO_NETWORK)
 
 
 def round_cut(bust: np.ndarray, scale: float, left: float, top: float, size: int = 64) -> np.ndarray:
@@ -297,7 +316,6 @@ class Reading:
     strangers: tuple[Stranger, ...] = ()
     dead_shown: tuple[str, ...] = ()
     minimap: float = 0.0
-    notes: tuple[str, ...] = field(default=())
 
 
 def _all_unknown(players: Sequence[Player], reason: str, minimap: float = 0.0) -> Reading:
@@ -362,6 +380,11 @@ def match_icons(
 
     clear = {p: f for p, f in found.items() if f[0] >= MIN_SCORE and f[3] < NEAR_EQUAL * f[0]}
     strangers = _strangers(spots, shares, agents, players, [f for f in found.values() if f[0] >= MIN_SCORE], middle)
+    # An agent on the list who only resembles the icon must not get it: the one who fits better is a stranger.
+    for player, (score, x, y, _) in list(clear.items()):
+        if better := _better_off_list(likeness, agents, players, player, x, y):
+            del clear[player]
+            strangers += (Stranger(player.side, better, x, y, score),)
     # The player the camera follows has a cream outline, which can hide the team colour. An icon read as the
     # other team's is that player's if they are nowhere else and their own best place is this very icon.
     outlined = {}
@@ -398,6 +421,17 @@ def match_icons(
     return Reading(tuple(places), strangers, dead_shown, minimap)
 
 
+def _better_off_list(likeness, agents, players, player, x: float, y: float) -> str:
+    """The agent not on the player's side of the list who fits the icon at (x, y) better than the player's own, if any."""
+    row, column = int(y / 2), int(x / 2)
+    near = likeness[:, max(0, row - 1) : row + 2, max(0, column - 1) : column + 2]
+    fits = np.exp(near - near.max(0))
+    fits = (fits / fits.sum(0)).mean((1, 2))
+    listed = {p.agent for p in players if p.side == player.side}
+    best = max((agent for agent in agents if agent not in listed), key=lambda agent: fits[agents.index(agent)], default="")
+    return best if best and fits[agents.index(best)] > fits[agents.index(player.agent)] else ""
+
+
 def _strangers(spots, shares, agents, players, explained, middle) -> tuple[Stranger, ...]:
     out = []
     for side in SIDES:
@@ -427,7 +461,7 @@ class Reader:
 
         self.pictures = Pictures(cache, manifest)
         self.agents = self.pictures.agents
-        weights = pinned_bytes(Path(network), self.pictures.pins["network"]["sha256"])
+        weights = network_bytes(network, self.pictures.pins)
         self.matcher = Matcher(weights, [self.pictures.portrait(agent) for agent in self.agents], device)
 
     def ground(self, fit: MapFit) -> Ground:
@@ -448,18 +482,34 @@ class Reader:
 
 
 def roster_doubts(readings: Sequence[Reading], least: int = 3) -> dict[str, list]:
-    """Signs over many moments that the list is wrong: agents seen who are not on it, players never seen."""
+    """Signs over many moments that the list is wrong: agents seen who are not on it, players hardly ever seen.
+
+    Give it the readings of the whole match, and trust no single moment while it names anybody. It cannot
+    notice swapped sides when both teams have the same five agents.
+    """
     strangers: dict[tuple[str, str], int] = {}
-    seen: dict[tuple[str, str], list[bool]] = {}  # by name, because teams change sides
+    agents: dict[str, int] = {}
+    alive: dict[tuple[str, str], int] = {}  # by name, because teams change sides
+    seen: dict[tuple[str, str], list[bool]] = {}
     for reading in readings:
         for key in {(s.side, s.agent) for s in reading.strangers}:
             strangers[key] = strangers.get(key, 0) + 1
+        for agent in {s.agent for s in reading.strangers}:
+            agents[agent] = agents.get(agent, 0) + 1
         for place in reading.places:
-            if place.reason not in (NOT_LIVE, NO_MINIMAP, KILLS_DISAGREE, LIST_DISAGREES):
-                seen.setdefault((place.player.name, place.player.agent), []).append(place.state == SEEN)
+            key = place.player.name, place.player.agent
+            if place.reason not in (NOT_LIVE, NO_MINIMAP):
+                alive[key] = alive.get(key, 0) + 1
+                if place.reason not in (KILLS_DISAGREE, LIST_DISAGREES):
+                    seen.setdefault(key, []).append(place.state == SEEN)
+    # Whoever is wrongly on the list was alive at least this often
+    fewest = min((count for count in alive.values() if count >= least), default=0)
+    enough = max(least, DOUBT_SHARE * fewest)
     return {
-        "not_on_the_list": sorted((*key, count) for key, count in strangers.items() if count >= least),
-        "never_seen": sorted(name for (name, _), hits in seen.items() if len(hits) >= least and not any(hits)),
+        "not_on_the_list": sorted((*key, count) for key, count in strangers.items() if agents[key[1]] >= enough),
+        "hardly_seen": sorted(
+            name for (name, _), hits in seen.items() if len(hits) >= least and sum(hits) < DOUBT_SHARE * len(hits)
+        ),
     }
 
 
