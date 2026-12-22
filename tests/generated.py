@@ -1,8 +1,11 @@
 """Seeded generated checks: a few fixed seeds in the suite, any number of fresh ones from the command line."""
 import argparse
+import fcntl
 import functools
 import random
+import tempfile
 import time
+from pathlib import Path
 
 
 def made_once(write):
@@ -19,6 +22,13 @@ def made_once(write):
             path.write_bytes(made[key])
 
     return copy
+
+
+def hold_hardware_decoder(test):
+    """Let one test at a time use the hardware decoder of this machine. On the virtual Macs of GitHub it fails or hangs under several."""
+    lock = open(Path(tempfile.gettempdir()) / "tacticue-hardware-decoder.lock", "w")
+    test.addCleanup(lock.close)
+    fcntl.flock(lock, fcntl.LOCK_EX)
 
 
 class GeneratedFailure(AssertionError):

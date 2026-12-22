@@ -10,6 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests.generated import hold_hardware_decoder
 from wayfinder.extraction import decode
 from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.decode import DecodePlan, videotoolbox_available, visit_selective
@@ -37,6 +38,7 @@ def recording():
 class TwoPartDecodeTests(unittest.TestCase):
     def setUp(self):
         _directory, self.source = recording()
+        hold_hardware_decoder(self)
         self.processes, real = [], subprocess.Popen
 
         def start(command, *args, **options):

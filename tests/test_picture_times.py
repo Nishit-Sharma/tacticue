@@ -14,7 +14,7 @@ from unittest import mock
 
 import numpy as np
 
-from tests.generated import check_seeds, main
+from tests.generated import check_seeds, hold_hardware_decoder, main
 from tools.vision import _killfeed_sampling_problem
 from wayfinder.extraction import decode
 from wayfinder.extraction.contract import ContractError
@@ -169,6 +169,7 @@ def any_kind(rng, log):
 class PictureTimeTests(unittest.TestCase):
     # Every picture is labeled with the time it is shown. Each kind of recording is a test that any process can run.
     def check_kind(self, kind):
+        hold_hardware_decoder(self)
         check_seeds(lambda rng, log: check_recording(rng, log, kind), range(2))
 
     def test_steady_recordings(self):
