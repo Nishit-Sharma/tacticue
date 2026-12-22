@@ -209,13 +209,14 @@ class WorkflowApiTests(unittest.TestCase):
                 for batch_id in batch_ids:
                     recovered.prepare_batch_recovery(batch_id)
                     if batch_id == abandoned["id"]:
+                        # Source-owned stages remain untouched until its process fence is acquired.
                         self.assertEqual(
                             recovered_store.stage_run(broadcast_index.id).status,
-                            "pending",
+                            "running",
                         )
                         self.assertEqual(
                             recovered_store.stage_run(owned_running.id).status,
-                            "pending",
+                            "running",
                         )
                         self.assertEqual(
                             recovered_store.stage_run(owned_failed.id).status,
@@ -232,7 +233,7 @@ class WorkflowApiTests(unittest.TestCase):
                     if batch_id == pending["id"]:
                         self.assertEqual(
                             recovered_store.stage_run(pending_acquire.id).status,
-                            "pending",
+                            "running",
                         )
                     recovered.run_batch(batch_id)
 
@@ -358,7 +359,12 @@ class WorkflowApiTests(unittest.TestCase):
                     game_id = game.id
                 progressive = service.batch(batch_id)
                 self.assertEqual(progressive["map_games"][0]["official_map"], "Ascent")
-                self.assertTrue(progressive["map_games"][0]["ready"])
+                self.assertEqual(
+                    progressive["map_games"][0]["blocking_review_item_keys"],
+                    ["source_publication_pending"],
+                    "a Map Game the published result does not contain is never ready",
+                )
+                self.assertFalse(progressive["map_games"][0]["ready"])
 
                 progress = service.batch(batch_id, include_results=False)
                 self.assertEqual(progress["map_games"], progressive["map_games"])
@@ -429,7 +435,16 @@ class WorkflowApiTests(unittest.TestCase):
                 complete = service.dossier(
                     target_team="fnatic", meta_window_id=window
                 )
-                self.assertFalse(complete["partial"])
+                self.assertTrue(complete["partial"])
+                self.assertTrue(any("per-kind Round coverage" in row for row in complete["unknowns"]))
+
+                malformed = {**complete_payload, "round_explorer": {"rounds": [None], "unknowns": []}}
+                service.runner.run_stage(
+                    job_key="dossier:fnatic:malformed", stage_key="dossier", idempotency_key="dossier:fnatic:malformed",
+                    input_json={"target_team": "Fnatic", "meta_window_id": window},
+                    operation=lambda: service.artifacts.put_bytes(json.dumps(malformed).encode(), "application/json"),
+                )
+                self.assertTrue(service.dossier(target_team="Fnatic", meta_window_id=window)["partial"])
 
                 invalid_payload = {
                     **complete_payload,
@@ -450,7 +465,7 @@ class WorkflowApiTests(unittest.TestCase):
                         json.dumps(invalid_payload).encode(), "application/json"
                     ),
                 )
-                self.assertFalse(
+                self.assertTrue(
                     service.dossier(
                         target_team="Fnatic", meta_window_id=window
                     )["partial"]

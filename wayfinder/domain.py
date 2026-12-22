@@ -58,6 +58,19 @@ class Source(Base):
     segments: Mapped[List["Segment"]] = relationship(back_populates="source")
 
 
+class SourcePublication(Base):
+    __tablename__ = "source_publications"
+    __table_args__ = (UniqueConstraint("source_id", "target_team", "meta_window_id", name="source_publication_scope"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_id: Mapped[int] = mapped_column(ForeignKey("sources.id", ondelete="RESTRICT"), index=True)
+    target_team: Mapped[str] = mapped_column(String(128))
+    meta_window_id: Mapped[str] = mapped_column(String(128))
+    status: Mapped[str] = mapped_column(String(16))
+    result_artifact_id: Mapped[Optional[int]] = mapped_column(ForeignKey("artifacts.id", ondelete="RESTRICT"))
+    artifact_root: Mapped[Optional[str]] = mapped_column(Text)
+
+
 class Segment(Base):
     __tablename__ = "segments"
     __table_args__ = (
@@ -161,6 +174,21 @@ class Artifact(Base):
     size_bytes: Mapped[int] = mapped_column(Integer)
     media_type: Mapped[Optional[str]] = mapped_column(String(255))
     created_at_ms: Mapped[int] = mapped_column(Integer, default=now_ms)
+
+
+class SourceEvidence(Base):
+    __tablename__ = "source_evidence"
+    __table_args__ = (
+        UniqueConstraint("source_id", "artifact_id", "start_ms", "end_ms", name="source_evidence_unique"),
+        CheckConstraint("start_ms >= 0 AND end_ms > start_ms", name="source_evidence_interval"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    source_id: Mapped[int] = mapped_column(ForeignKey("sources.id", ondelete="RESTRICT"), index=True)
+    artifact_id: Mapped[int] = mapped_column(ForeignKey("artifacts.id", ondelete="RESTRICT"), index=True)
+    source_sha256: Mapped[str] = mapped_column(String(64))
+    start_ms: Mapped[int] = mapped_column(Integer)
+    end_ms: Mapped[int] = mapped_column(Integer)
 
 
 class RawSample(Base):

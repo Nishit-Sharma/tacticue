@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 from sqlalchemy import select
 
-from backend.workflow import LocalWorkflowService
+from backend.workflow import LocalWorkflowService, _project_dossier_evidence, _valid_dossier_payload
 from wayfinder.analysis import RoundContext
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.extraction.contract import ContractError
@@ -310,8 +310,20 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 stream.write(b"source-two")
             for source in (first, repeated_path, second):
                 digest = hashlib.sha256(source.read_bytes()).hexdigest()
+                manifest = _reviewed_manifest(digest)
+                manifest["tactical_coverage"] = [{
+                    "series_key": "vct-emea-2025-stage2-fnatic-giantx", "ordinal": 1,
+                    "round_number": 1, "kind": "pressure_commitment", "team_role": "target_team",
+                    "start_ms": 2500, "end_ms": 2600, "observation_ids": ["pressure-r1"],
+                    "review_references": ["reviewed:coverage:r1"], "reviewed": True, "status": "complete",
+                }, {
+                    "series_key": "vct-emea-2025-stage2-fnatic-giantx", "ordinal": 1,
+                    "round_number": 1, "kind": "utility", "team_role": "target_team",
+                    "start_ms": 2500, "end_ms": 2600, "observation_ids": [],
+                    "review_references": ["reviewed:coverage:zero"], "reviewed": True, "status": "complete",
+                }]
                 Path(f"{source}.wayfinder.json").write_text(
-                    json.dumps(_reviewed_manifest(digest)), encoding="utf-8"
+                    json.dumps(manifest), encoding="utf-8"
                 )
 
             store = WayfinderStore(root / "wayfinder.sqlite3")
@@ -326,6 +338,7 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 service.run_batch(repeated["id"])
                 repeated = service.batch(repeated["id"])
                 self.assertEqual(repeated["status"], "completed")
+                self.assertEqual(repeated["sources"][0]["result"]["analysis"]["source_manifest_tactical_coverage"], manifest["tactical_coverage"])
                 self.assertEqual(len(repeated["map_games"]), 1)
                 self.assertEqual(
                     repeated["sources"][0]["result"]["analysis"]["observations"],
@@ -335,6 +348,79 @@ class WayfinderEndToEndTests(unittest.TestCase):
                     target_team="Fnatic", meta_window_id=meta_window_id
                 )
                 self.assertEqual(len(dossier["round_explorer"]["rounds"]), 2)
+                self.assertFalse(dossier["pattern_library"]["claims"])
+                self.assertFalse(dossier["emergency_brief"]["ranked_counterplay"])
+                outcome = dossier["round_explorer"]["rounds"][0]["outcome"]
+                claim = dossier["emergency_brief"]["strengths"][0]
+                self.assertIn(outcome["id"], claim["supporting_observation_ids"])
+                self.assertIn(outcome["evidence_ids"][0], claim["evidence_ids"])
+                clip, media_type = service.evidence_artifact(outcome["evidence_ids"][0])
+                self.assertTrue(clip.is_file())
+                self.assertTrue(media_type.startswith("video/"))
+                legacy = json.loads(json.dumps(dossier))
+                for round_ in legacy["round_explorer"]["rounds"]:
+                    round_.pop("outcome")
+                self.assertTrue(_valid_dossier_payload(legacy, "Fnatic", meta_window_id))
+                projected = _project_dossier_evidence(legacy)
+                self.assertFalse(projected["emergency_brief"]["strengths"])
+                self.assertFalse(projected["pattern_library"]["claims"])
+                self.assertEqual(len(projected["round_explorer"]["rounds"]), 2)
+                self.assertTrue(any("reprocess" in row for row in projected["unknowns"]))
+                service.runner.run_stage(
+                    job_key="legacy-dossier-test", stage_key="dossier", idempotency_key="legacy-dossier-test",
+                    input_json={"target_team": "Fnatic", "meta_window_id": meta_window_id},
+                    operation=lambda: service.artifacts.put_bytes(json.dumps(legacy).encode(), "application/json"),
+                )
+                latest = service.dossier(target_team="Fnatic", meta_window_id=meta_window_id)
+                self.assertFalse(latest["emergency_brief"]["strengths"])
+                self.assertFalse(latest["pattern_library"]["claims"])
+                self.assertTrue(any("reprocess" in row for row in latest["unknowns"]))
+                legacy_tactical = json.loads(json.dumps(dossier))
+                old_claim = {**legacy_tactical["emergency_brief"]["strengths"][0], "id": "legacy-tell", "claim_type": "tell", "status": "confirmed_tell"}
+                old_recommendation = {**old_claim, "record_type": "recommendation", "id": "legacy-rec", "inference_id": "legacy-tell", "trigger": "trigger", "proposed_response": "response", "expected_tradeoff": "tradeoff"}
+                fake_strength = {**old_claim, "id": "legacy-fake-strength", "claim_type": "strength", "supporting_observation_ids": ["pressure"]}
+                legacy_tactical["pattern_library"]["claims"] = [old_claim, legacy_tactical["emergency_brief"]["strengths"][0]]
+                legacy_tactical["emergency_brief"]["tells"] = [old_claim, legacy_tactical["emergency_brief"]["strengths"][0]]
+                legacy_tactical["emergency_brief"]["strengths"].append(fake_strength)
+                legacy_tactical["map_playbooks"][0]["claims"].append(fake_strength)
+                legacy_tactical["emergency_brief"]["ranked_counterplay"] = [old_recommendation]
+                legacy_tactical["map_playbooks"][0]["unknowns"] = ["no repeated map pattern supports counterplay"]
+                service.runner.run_stage(
+                    job_key="legacy-tactical-test", stage_key="dossier", idempotency_key="legacy-tactical-test",
+                    input_json={"target_team": "Fnatic", "meta_window_id": meta_window_id},
+                    operation=lambda: service.artifacts.put_bytes(json.dumps(legacy_tactical).encode(), "application/json"),
+                )
+                latest = service.dossier(target_team="Fnatic", meta_window_id=meta_window_id)
+                self.assertTrue(latest["emergency_brief"]["strengths"])
+                self.assertNotIn("legacy-fake-strength", {row["id"] for row in latest["emergency_brief"]["strengths"]})
+                self.assertNotIn("legacy-fake-strength", {row["id"] for row in latest["map_playbooks"][0]["claims"]})
+                self.assertNotIn("no repeated map pattern supports counterplay", latest["map_playbooks"][0]["unknowns"])
+                self.assertFalse(latest["pattern_library"]["claims"])
+                self.assertFalse(latest["emergency_brief"]["tells"])
+                self.assertFalse(latest["emergency_brief"]["ranked_counterplay"])
+                self.assertTrue(any("per-kind Round coverage" in row for row in latest["unknowns"]))
+                tampered = json.loads(json.dumps(dossier))
+                tampered["round_explorer"]["rounds"][0]["outcome"]["evidence_ids"] = ["a" * 64]
+                self.assertFalse(_project_dossier_evidence(tampered)["emergency_brief"]["strengths"])
+                tampered = json.loads(json.dumps(dossier))
+                tampered["emergency_brief"]["strengths"][0]["denominator"] = 100
+                tampered["emergency_brief"]["strengths"][0]["label"] = "tactical pressure"
+                self.assertNotIn(tampered["emergency_brief"]["strengths"][0]["id"],
+                                 {row["id"] for row in _project_dossier_evidence(tampered)["emergency_brief"]["strengths"]})
+                tampered = json.loads(json.dumps(dossier))
+                tampered["round_explorer"]["rounds"].append(tampered["round_explorer"]["rounds"][0].copy())
+                self.assertFalse(_project_dossier_evidence(tampered)["emergency_brief"]["strengths"])
+                tampered = json.loads(json.dumps(dossier))
+                self.assertTrue(tampered["map_playbooks"][0]["claims"])
+                self.assertTrue(_project_dossier_evidence(tampered)["map_playbooks"][0]["claims"])
+                tampered["map_playbooks"][0]["official_map"] = "Wrong map"
+                self.assertFalse(_project_dossier_evidence(tampered)["map_playbooks"][0]["claims"])
+                tampered["map_playbooks"][0].pop("official_map")
+                tampered["map_playbooks"][0]["claims"].append(tampered["emergency_brief"]["strengths"][0])
+                self.assertFalse(_project_dossier_evidence(tampered)["map_playbooks"][0]["claims"])
+                tampered = json.loads(json.dumps(dossier))
+                tampered["emergency_brief"]["strengths"][0]["contradictory_evidence_ids"] = ["a" * 64]
+                self.assertFalse(service._dossier_evidence_resolves(tampered))
 
                 conflicting_manifest = _reviewed_manifest(
                     hashlib.sha256(repeated_path.read_bytes()).hexdigest()
@@ -352,7 +438,7 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 conflicting = service.batch(conflicting["id"])
                 self.assertEqual(conflicting["status"], "partial")
                 self.assertIn(
-                    "conflicts with accepted canonical source truth",
+                    "correction-aware reconciliation: structural conflict",
                     conflicting["sources"][0]["error"],
                 )
                 self.assertEqual(len(conflicting["map_games"]), 0)
@@ -441,6 +527,15 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 lambda row: row["observations"][0].update(round_number=3),
             ),
             (
+                "coverage in replay",
+                lambda row: row.update(tactical_coverage=[{
+                    "series_key": "vct-emea-2025-stage2-fnatic-giantx", "ordinal": 1,
+                    "round_number": 1, "kind": "utility", "team_role": "target_team",
+                    "start_ms": 4400, "end_ms": 4500, "observation_ids": [],
+                    "review_references": ["review:coverage"], "reviewed": True, "status": "complete",
+                }]),
+            ),
+            (
                 "veto missing target team",
                 lambda row: row["veto"].update(team_a="Sentinels"),
             ),
@@ -523,6 +618,12 @@ class WayfinderEndToEndTests(unittest.TestCase):
             _video(source)
             source_sha256 = hashlib.sha256(source.read_bytes()).hexdigest()
             manifest = _reviewed_manifest(source_sha256)
+            manifest["tactical_coverage"] = [{
+                "series_key": "vct-emea-2025-stage2-fnatic-giantx", "ordinal": 1,
+                "round_number": 1, "kind": "utility", "team_role": "target_team",
+                "start_ms": 2500, "end_ms": 2600, "observation_ids": [],
+                "review_references": ["review:zero"], "reviewed": True, "status": "complete",
+            }]
             Path(f"{source}.wayfinder.json").write_text(
                 json.dumps(manifest), encoding="utf-8"
             )
@@ -539,6 +640,33 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 service.run_batch(batch["id"])
                 completed = service.batch(batch["id"])
                 self.assertEqual(completed["status"], "completed")
+                analysis = completed["sources"][0]["result"]["analysis"]
+                self.assertEqual(analysis["source_manifest_tactical_coverage"][0]["observation_ids"], [])
+                self.assertEqual(analysis["effective_tactical_coverage"], analysis["source_manifest_tactical_coverage"])
+                self.assertEqual(analysis["tactical_coverage_revision"],
+                                 {"status": "current", "basis_revision": 0, "current_revision": 0})
+                source_run = next(row for row in store.stage_runs_for_job(f'batch:{batch["id"]}') if row.stage_key == "source:0")
+                legacy = {"source_id": analysis["tactical_coverage_basis"]["source_id"],
+                          "analysis": {"source_manifest_tactical_coverage": manifest["tactical_coverage"]}}
+                with mock.patch.object(service, "_artifact_json", return_value=legacy):
+                    legacy_analysis = service._source_payload(batch["id"], source_run)["result"]["analysis"]
+                self.assertEqual(legacy_analysis["tactical_coverage_revision"]["status"], "unknown")
+                self.assertEqual(legacy_analysis["effective_tactical_coverage"], [])
+                saved_artifact = store.artifact(source_run.output_artifact_id)
+                saved_path = artifacts.resolve(ArtifactReference(saved_artifact.sha256, saved_artifact.relative_path,
+                                                                 saved_artifact.size_bytes, saved_artifact.media_type))
+                saved_bytes = saved_path.read_bytes()
+                try:
+                    saved_path.write_bytes(saved_bytes + b" ")
+                    self.assertIsNone(service._source_payload(batch["id"], source_run)["result"])
+                finally:
+                    saved_path.write_bytes(saved_bytes)
+                reopened_store = WayfinderStore(root / "wayfinder.sqlite3")
+                try:
+                    reopened = LocalWorkflowService(reopened_store, artifacts).batch(batch["id"])
+                    self.assertEqual(reopened["sources"][0]["result"]["analysis"]["tactical_coverage_revision"]["status"], "current")
+                finally:
+                    reopened_store.close()
                 self.assertEqual(completed["progress"], 100)
                 self.assertEqual(len(completed["map_games"]), 1)
                 self.assertTrue(completed["map_games"][0]["completed"])
@@ -555,8 +683,9 @@ class WayfinderEndToEndTests(unittest.TestCase):
                     [row["round_number"] for row in dossier["round_explorer"]["rounds"]],
                     [1, 2],
                 )
-                self.assertTrue(dossier["emergency_brief"]["tells"])
-                self.assertTrue(dossier["emergency_brief"]["ranked_counterplay"])
+                self.assertFalse(dossier["emergency_brief"]["tells"])
+                self.assertFalse(dossier["emergency_brief"]["ranked_counterplay"])
+                self.assertTrue(dossier["map_playbooks"][0]["site_pressure"])
                 self.assertIsNotNone(dossier["veto_forecast"])
                 displayed = [
                     *dossier["emergency_brief"]["tells"],
@@ -575,6 +704,8 @@ class WayfinderEndToEndTests(unittest.TestCase):
 
                 game_id = completed["map_games"][0]["id"]
                 with store.session() as session:
+                    second_round = session.scalar(select(Round).where(Round.map_game_id == game_id, Round.number == 2))
+                    second_round_id = second_round.id
                     interval = session.scalar(
                         select(StateInterval)
                         .join(Round, StateInterval.round_id == Round.id)
@@ -586,7 +717,7 @@ class WayfinderEndToEndTests(unittest.TestCase):
                     )
                     interval_id = interval.id
                     self.assertEqual(interval.broadcast_state, "live_observer_feed")
-                service.apply_correction(
+                replay_correction = service.apply_correction(
                     correction_kind="live_replay",
                     map_game_id=game_id,
                     target_id=interval_id,
@@ -594,6 +725,14 @@ class WayfinderEndToEndTests(unittest.TestCase):
                     reason="Reviewed replay contamination.",
                     author="analyst@example.com",
                 )
+                coverage = service.batch(batch["id"])["sources"][0]["result"]["analysis"]["tactical_coverage_revision"]
+                self.assertEqual(coverage, {"status": "stale", "basis_revision": 0, "current_revision": replay_correction["id"]})
+                reopened_store = WayfinderStore(root / "wayfinder.sqlite3")
+                try:
+                    reopened = LocalWorkflowService(reopened_store, artifacts).batch(batch["id"])
+                    self.assertEqual(reopened["sources"][0]["result"]["analysis"]["tactical_coverage_revision"], coverage)
+                finally:
+                    reopened_store.close()
                 corrected = service.dossier(
                     target_team="Fnatic", meta_window_id=meta_window_id
                 )
@@ -615,6 +754,7 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 service.run_batch(rerun["id"])
                 rerun_snapshot = service.batch(rerun["id"])
                 self.assertEqual(rerun_snapshot["status"], "completed", rerun_snapshot)
+                self.assertEqual(rerun_snapshot["sources"][0]["result"]["analysis"]["tactical_coverage_revision"]["status"], "stale")
                 rerun_dossier = service.dossier(
                     target_team="Fnatic", meta_window_id=meta_window_id
                 )
@@ -636,11 +776,34 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 )
                 service.run_batch(revised["id"])
                 revised = service.batch(revised["id"])
+                self.assertEqual(revised["status"], "completed")
+                self.assertIn("Reviewed companion revision", revised["sources"][0]["result"]["analysis"]["unknowns"])
                 self.assertEqual(len(revised["map_games"]), 1)
-                self.assertNotEqual(
+                self.assertEqual(
                     revised["map_games"][0]["id"],
                     completed["map_games"][0]["id"],
                 )
+                with store.session() as session:
+                    second_interval = session.scalar(select(StateInterval).where(
+                        StateInterval.round_id == second_round_id,
+                        StateInterval.end_ms - StateInterval.start_ms > 1).order_by(StateInterval.start_ms))
+                    second_interval_id, new_start = second_interval.id, second_interval.start_ms + 1
+                interval_correction = service.apply_correction(
+                    correction_kind="interval", map_game_id=game_id, target_id=second_interval_id,
+                    replacement={"start_ms": new_start}, reason="Reviewed interval boundary.", author="analyst@example.com")
+                self.assertEqual(service.batch(batch["id"])["sources"][0]["result"]["analysis"]["tactical_coverage_revision"]["current_revision"], interval_correction["id"])
+                second_observation = next(row for row in analysis["observations"] if row.get("local_id") == "pressure-r2")
+                observation_correction = service.apply_correction(
+                    correction_kind="round_observations", map_game_id=game_id, target_id=second_round_id,
+                    replacement={"observations": [{"id": "updated-pressure", "timestamp_ms": 6500,
+                        "kind": "pressure", "value": "reviewed update", "team_role": "target_team",
+                        "evidence_ids": second_observation["evidence_ids"], "attributes": {"source_sha256": source_sha256}}]},
+                    reason="Reviewed event update.", author="analyst@example.com")
+                updated = service.batch(batch["id"])["sources"][0]["result"]["analysis"]
+                self.assertEqual(updated["tactical_coverage_revision"]["current_revision"], observation_correction["id"])
+                self.assertEqual(updated["tactical_coverage_revision"]["status"], "stale")
+                self.assertEqual(updated["effective_tactical_coverage"], [])
+                self.assertIn("updated-pressure", json.dumps(service.dossier(target_team="Fnatic", meta_window_id=meta_window_id)))
             finally:
                 store.close()
 
@@ -683,6 +846,8 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 self.assertFalse(result["map_games"][0]["completed"])
                 analysis = result["sources"][0]["result"]["analysis"]
                 self.assertEqual(analysis["review_status"], "unavailable")
+                self.assertEqual(analysis["tactical_coverage_revision"]["status"], "unknown")
+                self.assertEqual(analysis["effective_tactical_coverage"], [])
                 self.assertEqual(analysis["rounds"], [])
                 self.assertGreater(analysis["decode"]["decoded_frames"], 0)
                 self.assertEqual(progressive["source_status"], "running")

@@ -74,6 +74,7 @@ class LayoutProfile:
     height: int
     source_sha256: Tuple[str, ...]
     regions: Tuple[LayoutRegion, ...]
+    source_only: bool = False
 
     def __post_init__(self) -> None:
         if not all(
@@ -94,6 +95,8 @@ class LayoutProfile:
             self.regions
         ):
             raise ContractError("layout regions must be non-empty and unique")
+        if type(self.source_only) is not bool or (self.source_only and not self.source_sha256):
+            raise ContractError("source-only layout requires explicit source hashes")
         for digest in self.source_sha256:
             if not is_sha256(digest):
                 raise ContractError("layout source_sha256 values must be SHA-256 digests")
@@ -189,14 +192,15 @@ def identify_layout(
         and layout.height == frame.height
         and (
             frame.source_id in layout.source_sha256
-            or (package_id is not None and package_id == layout.package_id)
+            or (not layout.source_only and package_id is not None and package_id == layout.package_id)
         )
     )
     if len(matches) != 1:
         return LayoutMatch(
             None, CoverageState.UNKNOWN_LAYOUT, "no unique reviewed layout match"
         )
-    return LayoutMatch(matches[0], CoverageState.VISIBLE, "reviewed layout match")
+    return LayoutMatch(matches[0], CoverageState.VISIBLE,
+        "source-bound candidate layout match" if matches[0].layout_version.startswith("candidate-") else "reviewed layout match")
 
 
 def crop_region(
@@ -297,6 +301,7 @@ def _load_profile(value: object) -> LayoutProfile:
         height,
         tuple(raw_sources),
         tuple(regions),
+        value.get("source_only", False),
     )
 
 

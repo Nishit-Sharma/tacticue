@@ -1,11 +1,12 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Mapping
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from wayfinder.analysis import (
     AnalysisObservation,
@@ -16,10 +17,18 @@ from wayfinder.analysis import (
     rank_counterplay,
     tactical_observations,
 )
+from wayfinder.analysis.aggregate import round_won
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.corrections import effective_replacement
 from wayfinder.domain import GroundTruthCorrection, MapGame, Round, StageRun, StateInterval
 from wayfinder.jobs import JobRunner
+from wayfinder.review import (
+    ReviewService,
+    published_maps,
+    report_scope_games,
+    tactical_baseline,
+    tactical_baseline_runs,
+)
 from wayfinder.store import WayfinderStore
 
 
@@ -30,22 +39,43 @@ def recompute_correction(
     runner: JobRunner,
     correction: GroundTruthCorrection,
     veto_trends: tuple[Any, ...] = (),
+    baselines: Mapping[int, Mapping[str, int]] | None = None,
 ) -> None:
+    """Rebuild the report from corrected state. baselines names the stages of a rerun not yet published."""
     if correction.map_game_id is None:
         return
-    game_id = correction.map_game_id
     with store.session() as session:
-        affected = session.get(MapGame, game_id)
+        affected = session.get(MapGame, correction.map_game_id)
         if affected is None:
-            raise ValueError(f"map game {game_id} does not exist")
+            raise ValueError(f"map game {correction.map_game_id} does not exist")
         target_team = affected.series.target_team
         meta_window_id = str(affected.metadata_json.get("meta_window_id", ""))
-        games = [
-            row
-            for row in session.scalars(select(MapGame).order_by(MapGame.id))
-            if row.series.target_team.casefold() == target_team.casefold()
-            and row.metadata_json.get("meta_window_id") == meta_window_id
-        ]
+    with store.report_lock(target_team, meta_window_id):
+        _recompute_locked(store, artifacts, runner, correction, veto_trends, baselines or {},
+                          target_team, meta_window_id)
+
+
+def _recompute_locked(
+    store: WayfinderStore,
+    artifacts: ArtifactStore,
+    runner: JobRunner,
+    correction: GroundTruthCorrection,
+    veto_trends: tuple[Any, ...],
+    baselines: Mapping[int, Mapping[str, int]],
+    target_team: str,
+    meta_window_id: str,
+) -> None:
+    game_id = correction.map_game_id
+    with store.session() as session:
+        scope = report_scope_games(session, target_team, meta_window_id)
+        # Unfinished analysis has nothing to report yet; its own batch rebuilds this report.
+        reportable = {*published_maps(session, scope), *baselines}
+        if game_id not in reportable:
+            raise ValueError("source publication is incomplete; its corrected report cannot be rebuilt")
+        games = [row for row in scope if row.id in reportable]
+        identities = [(row.series.segment.source_id, row.series.external_id, row.ordinal) for row in games]
+        if len(identities) != len(set(identities)):
+            raise ValueError("multiple Map Game versions for one source require correction-aware reconciliation")
         corrections = list(
             session.scalars(
                 select(GroundTruthCorrection)
@@ -63,13 +93,16 @@ def recompute_correction(
             row.id: list(
                 session.scalars(
                     select(StateInterval)
-                    .join(Round, StateInterval.round_id == Round.id)
-                    .where(Round.map_game_id == row.id)
+                    .outerjoin(Round, StateInterval.round_id == Round.id)
+                    .where(StateInterval.segment_id == row.series.segment_id,
+                           or_(StateInterval.round_id.is_(None), Round.map_game_id == row.id))
                     .order_by(StateInterval.start_ms)
                 )
             )
             for row in games
         }
+
+    ReviewService(store, artifacts).validate_round_evidence(row.id for row in games)
 
     all_contexts: list[RoundContext] = []
     all_observations: list[AnalysisObservation] = []
@@ -87,19 +120,27 @@ def recompute_correction(
     }
 
     for game in games:
+        unpublished = baselines.get(game.id, {}).get("tactical")
         stored_rounds = _source_stage_payload(
-            store, artifacts, game.id, "tactical_claims"
+            store, artifacts, game.id, "tactical_claims",
+            baseline_run_id=None if corrections_by_game[game.id] else unpublished,
         )
         if not isinstance(stored_rounds, list):
+            if round_models[game.id]:
+                raise ValueError("reviewed tactical baseline is missing or invalid")
             stored_rounds = []
+        if not stored_rounds and round_models[game.id]:
+            raise ValueError("reviewed tactical baseline has no round records")
         db_by_number = {row.number: row for row in round_models[game.id]}
+        seen_numbers = set()
         for stored in stored_rounds:
-            if not isinstance(stored, Mapping):
-                continue
-            original_number = int(stored["round_number"])
+            if not isinstance(stored, Mapping) or type(stored.get("round_number")) is not int:
+                raise ValueError("reviewed tactical baseline has an invalid round record")
+            original_number = stored["round_number"]
             model = db_by_number.get(original_number)
-            if model is None:
-                continue
+            if model is None or original_number in seen_numbers:
+                raise ValueError("reviewed tactical baseline has unknown or duplicate rounds")
+            seen_numbers.add(original_number)
             values = _effective_round(model, corrections_by_game[game.id])
             if game.id == game_id:
                 effective_rounds.append(values)
@@ -109,6 +150,13 @@ def recompute_correction(
                 game=effective_games[game.id],
                 target_team=target_team,
                 meta_window_id=meta_window_id,
+                outcome_changed=any(
+                    (c.target_type == "rounds" and c.target_id == model.id
+                     and bool(set(c.replacement_json) & {"winner", "number", "setup_start_ms", "live_start_ms", "resolution_ms", "score_before", "score_after"}))
+                    or (c.target_type == "state_intervals" and any(i.id == c.target_id and i.round_id == model.id for i in intervals_by_game[game.id]))
+                    or (c.target_type == "map_games" and bool(set(c.replacement_json) & {"target_team", "opponent"}))
+                    for c in corrections_by_game[game.id]
+                ),
             )
             observations = tuple(
                 _observation(row, context)
@@ -160,6 +208,12 @@ def recompute_correction(
             all_tactical.append(tactical)
             if game.id == game_id:
                 affected_observations.extend(observations)
+        corrected_round_ids = {c.target_id for c in corrections_by_game[game.id] if c.target_type == "rounds"}
+        corrected_interval_ids = {c.target_id for c in corrections_by_game[game.id] if c.target_type == "state_intervals"}
+        corrected_round_ids.update(row.round_id for row in intervals_by_game[game.id]
+                                   if row.id in corrected_interval_ids and row.round_id is not None)
+        if corrected_round_ids - {db_by_number[number].id for number in seen_numbers}:
+            raise ValueError("reviewed tactical baseline is missing a corrected round")
 
     claims = derive_tactical_claims(
         all_observations, all_contexts, meta_window_id=meta_window_id
@@ -212,7 +266,9 @@ def recompute_correction(
         )
         for key, value in payloads.items()
     }
-    for stage_key in correction.stale_stage_keys:
+    # The combined report below is this Map Game's dossier stage, so it is not ready before that is written.
+    required_stages = {key for row in corrections_by_game[game_id] for key in row.stale_stage_keys} - {"dossier"}
+    for stage_key in sorted(required_stages):
         reference = references[stage_key]
         runner.run_stage(
             job_key=f"map-game:{game_id}",
@@ -222,6 +278,7 @@ def recompute_correction(
             ),
             map_game_id=game_id,
             input_json={"correction_id": correction.id},
+            recover_abandoned=True,
             operation=lambda value=reference: _guarded_reference(
                 store, [row.id for row in games], correction_watermark, value
             ),
@@ -238,6 +295,7 @@ def recompute_correction(
             "correction_id": correction.id,
         },
         map_game_id=game_id,
+        recover_abandoned=True,
         operation=lambda: _guarded_reference(
             store, [row.id for row in games], correction_watermark, dossier_reference
         ),
@@ -305,28 +363,31 @@ def _context(
     game: Mapping[str, Any],
     target_team: str,
     meta_window_id: str,
+    outcome_changed: bool = False,
 ) -> RoundContext:
     winner = round_.get("winner")
+    opponent = str(game.get("opponent", stored.get("opponent", "Unknown")))
+    won = round_won(winner, target_team, opponent)
+    outcome = stored.get("outcome")
+    evidence = ()
+    if (not outcome_changed and isinstance(outcome, Mapping) and won is not None
+            and outcome.get("value") == ("won" if won else "lost")
+            and outcome.get("timestamp_ms") == (round_.get("resolution_ms") or stored.get("end_ms") or 0)
+            and isinstance(outcome.get("evidence_ids"), list)):
+        evidence = tuple(outcome["evidence_ids"])
     return RoundContext(
         meta_window_id=meta_window_id,
         map_game_id=str(game["id"]),
         round_number=int(round_["number"]),
         observed_at_ms=int(round_.get("resolution_ms") or stored.get("end_ms") or 0),
         official_map=str(game["official_map"]),
-        target_team=str(game.get("target_team", target_team)),
-        opponent=str(game.get("opponent", stored.get("opponent", "Unknown"))),
+        target_team=target_team,
+        opponent=opponent,
         side=str(round_.get("side") or stored.get("side") or "unknown"),
         composition=tuple(stored.get("composition", [])),
         roster_revision=str(stored.get("roster_revision", "unknown")),
-        won=(str(winner).casefold() == target_team.casefold() if winner else None),
-        evidence_ids=tuple(
-            dict.fromkeys(
-                evidence
-                for row in stored.get("observations", [])
-                if isinstance(row, Mapping)
-                for evidence in row.get("evidence_ids", [])
-            )
-        ),
+        won=won,
+        evidence_ids=evidence,
     )
 
 
@@ -357,7 +418,10 @@ def _reviewed_round_observations(
     return (
         tuple(
             AnalysisObservation(
-                id=str(value["id"]),
+                id="reviewed-observation-v1:" + hashlib.sha256(
+                    json.dumps([context.map_game_id, round_id, str(value["id"])], separators=(",", ":"), ensure_ascii=False).encode()
+                ).hexdigest(),
+                local_id=str(value["id"]),
                 context=context,
                 timestamp_ms=int(value["timestamp_ms"]),
                 kind=str(value["kind"]),
@@ -419,20 +483,29 @@ def _apply_vision_corrections(
             or observation.reviewed
         }
         for edit in (*detection_edits, observation_edit):
-            payload = edit.get("value_json", edit.get("output_json"))
-            if edit.get("decision") != "edit" or not isinstance(payload, Mapping):
+            if edit.get("decision") != "edit":
                 continue
-            raw_value = payload.get("value", payload)
-            changes["value"] = json.dumps(raw_value, sort_keys=True)
+            payload = edit.get("value_json", edit.get("output_json"))
             kind = edit.get(
                 "kind",
-                edit.get("label", payload.get("kind", payload.get("label"))),
+                edit.get("label", payload.get("kind", payload.get("label")) if isinstance(payload, Mapping) else None),
             )
-            changes["kind"] = {
-                "kill": "combat",
-                "trade": "combat",
-                "ability_use": "utility",
-            }.get(kind, kind or observation.kind)
+            if kind:
+                if kind != attributes.get("vision_kind"):
+                    for field in ("killer", "victim", "killer_role", "victim_role", "cause", "ordinary_kill"):
+                        attributes.pop(field, None)
+                    attributes["vision_value"] = {}
+                    changes["player"] = None
+                changes["kind"] = {"kill": "combat", "trade": "combat", "ability_use": "utility"}.get(kind, kind)
+                attributes["vision_kind"] = kind
+            if isinstance(payload, Mapping):
+                raw_value = payload.get("value", payload)
+                changes["value"] = json.dumps(raw_value, sort_keys=True)
+                fields = ("killer", "victim", "killer_role", "victim_role", "cause", "ordinary_kill")
+                for field in fields:
+                    attributes.pop(field, None)
+                attributes["vision_value"] = dict(raw_value) if isinstance(raw_value, Mapping) else {}
+                changes["player"] = raw_value.get("killer") if isinstance(raw_value, Mapping) and isinstance(raw_value.get("killer"), str) else None
             attributes["corrected_vision_fact"] = dict(edit)
         rows.append(replace(observation, attributes=attributes, **changes))
     return tuple(rows)
@@ -474,24 +547,21 @@ def _observation_is_live(
 
 
 def _source_stage_payload(
-    store: WayfinderStore, artifacts: ArtifactStore, map_game_id: int, stage_key: str
+    store: WayfinderStore, artifacts: ArtifactStore, map_game_id: int, stage_key: str,
+    *, baseline_run_id: int | None = None,
 ) -> Any:
+    if stage_key != "tactical_claims":
+        raise ValueError(f"{stage_key} has no recomputable baseline")
     with store.session() as session:
-        runs = list(
-            session.scalars(
-                select(StageRun)
-                .where(
-                    StageRun.map_game_id == map_game_id,
-                    StageRun.stage_key == stage_key,
-                    StageRun.status == "completed",
-                )
-                .order_by(StageRun.id.desc())
-            )
-        )
-    run = next(
-        (row for row in runs if "correction_id" not in (row.input_json or {})),
-        None,
-    )
+        if baseline_run_id is not None:
+            run = session.get(StageRun, baseline_run_id)
+        else:
+            try:
+                run = tactical_baseline(session, session.get(MapGame, map_game_id))
+            except ValueError:
+                if store.corrections_for_map_game(map_game_id):
+                    raise
+                run = tactical_baseline_runs(session, session.get(MapGame, map_game_id))[-1]
     return _artifact_json(store, artifacts, run.output_artifact_id) if run else None
 
 
@@ -538,6 +608,9 @@ def _artifact_json(
         )
     )
     try:
-        return json.loads(Path(path).read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        content = Path(path).read_bytes()
+        if len(content) != artifact.size_bytes or hashlib.sha256(content).hexdigest() != artifact.sha256:
+            return None
+        return json.loads(content)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None

@@ -81,7 +81,7 @@ class ReviewCorrectionTests(unittest.TestCase):
             root = Path(directory)
             store = WayfinderStore(root / "wayfinder.sqlite3")
             artifacts = ArtifactStore(root / "artifacts")
-            kill_evidence = artifacts.put_bytes(b"kill", "image/png")
+            kill_evidence = artifacts.put_bytes(b"kill", "video/mp4")
             spike_evidence = artifacts.put_bytes(b"spike", "video/mp4")
             store.register_artifact(kill_evidence)
             store.register_artifact(spike_evidence)
@@ -130,6 +130,10 @@ class ReviewCorrectionTests(unittest.TestCase):
                 session.flush()
                 game_id, round_id = game.id, round_obj.id
 
+            # Synthetic provenance fixtures; these bytes are not real video.
+            for evidence in (kill_evidence, spike_evidence):
+                store._record_source_clip(evidence, source_sha256="d" * 64, start_ms=9_000, end_ms=12_000)
+
             observations = [
                 {
                     "id": "reviewed:r1:kill",
@@ -163,7 +167,7 @@ class ReviewCorrectionTests(unittest.TestCase):
                     },
                 },
             ]
-            service = ReviewService(store)
+            service = ReviewService(store, artifacts)
             with self.assertRaisesRegex(ValueError, "unless the reviewed killfeed is complete"):
                 service.apply_correction(
                     correction_kind="round_observations",

@@ -2,14 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from sqlalchemy import select
 from sqlalchemy.orm import joinedload, selectinload
 
-from .artifacts import is_sha256
+from .artifacts import ArtifactReference, ArtifactStore, file_sha256, is_sha256
 
 from .domain import (
     Artifact,
@@ -21,6 +22,8 @@ from .domain import (
     Round,
     Series,
     Source,
+    SourceEvidence,
+    SourcePublication,
     StageRun,
     StateInterval,
 )
@@ -94,8 +97,9 @@ class MapGameReadiness:
 
 
 class ReviewService:
-    def __init__(self, store: WayfinderStore):
+    def __init__(self, store: WayfinderStore, artifacts: ArtifactStore | None = None):
         self.store = store
+        self.artifacts = artifacts
 
     def review_items(
         self, *, map_game_id: int | None = None, include_resolved: bool = False
@@ -106,6 +110,12 @@ class ReviewService:
             )
             items = _review_items(session, games, runs, corrections)
             return [item for item in items if include_resolved or not item.resolved]
+
+    def validate_round_evidence(self, map_game_ids: Iterable[int]) -> None:
+        with self.store.session() as session:
+            for game in session.scalars(select(MapGame).where(MapGame.id.in_(set(map_game_ids)))):
+                _validate_reviewed_rounds(session, game, list(session.scalars(select(GroundTruthCorrection).where(
+                    GroundTruthCorrection.map_game_id == game.id).order_by(GroundTruthCorrection.id))), self.artifacts)
 
     def apply_correction(
         self,
@@ -124,51 +134,62 @@ class ReviewService:
             raise ValueError("correction reason and author are required")
         replacement_json = dict(replacement)
         _validate_replacement(correction_kind, replacement_json)
-        with self.store.session() as session:
+
+        def validate_locked(session: Any) -> None:
             game = session.get(MapGame, map_game_id)
             if game is None:
                 raise ValueError(f"map game {map_game_id} does not exist")
+            scope = report_scope_games(session, game.series.target_team, game.metadata_json.get("meta_window_id"))
+            published = published_maps(session, [game, *scope])
+            if game.id not in published:
+                raise ValueError("source publication is incomplete; correction is not yet available")
             target = _load_target(session, target_type, target_id)
             _validate_scope(session, game, target_type, target)
-            corrections = list(
-                session.scalars(
-                    select(GroundTruthCorrection)
-                    .where(GroundTruthCorrection.map_game_id == map_game_id)
-                    .order_by(GroundTruthCorrection.id)
-                )
-            )
-            _validate_values(
-                correction_kind,
-                target,
-                replacement_json,
-                effective_replacement(
-                    corrections, target_type=target_type, target_id=target_id
-                ),
-                session=session,
-                game=game,
-            )
+            corrections = list(session.scalars(select(GroundTruthCorrection).where(
+                GroundTruthCorrection.map_game_id == map_game_id).order_by(GroundTruthCorrection.id)))
+            # The first correction settles which extraction every rerun must repeat.
+            if not corrections or correction_kind in {"detection", "observation"}:
+                extraction = published_extraction(published[game.id], session.scalars(
+                    select(StageRun).where(StageRun.map_game_id == game.id).order_by(StageRun.id)))
+                if correction_kind in {"detection", "observation"} and not _extracted_by(
+                        extraction, target if correction_kind == "detection" else target.detection):
+                    raise ValueError("this detection is not part of the published analysis; "
+                                     "reload the review page and review the detection shown there")
+            # Recomputation reads every corrected Map Game in the report, so none may be ambiguous.
+            for scoped in scope:
+                if scoped.id in published and (scoped.id == game.id or session.scalar(select(GroundTruthCorrection.id).where(
+                        GroundTruthCorrection.map_game_id == scoped.id).limit(1)) is not None):
+                    tactical_baseline(session, scoped)
             reviewed_replacement = replacement_for_revision(
-                corrections,
-                supersedes_id=supersedes_id,
-                replacement=replacement_json,
-            )
-        if review_item_key is not None:
-            review_item = next(
-                (
-                    item
-                    for item in self.review_items(
-                        map_game_id=map_game_id, include_resolved=True
-                    )
-                    if item.key == review_item_key
-                ),
-                None,
-            )
-            if review_item is None:
-                raise ValueError("review item does not belong to the affected Map Game")
-            if not _matches_review_fact(
-                review_item, correction_kind, target_id, reviewed_replacement
-            ):
-                raise ValueError("correction does not match a supported fact for the review item")
+                corrections, supersedes_id=supersedes_id, replacement=replacement_json)
+            if review_item_key is not None:
+                review_item = next((item for item in _review_items(session, *_review_scope(session, [map_game_id]))
+                                    if item.key == review_item_key), None)
+                if review_item is None:
+                    raise ValueError("this review item is no longer open for this Map Game; reload the review page")
+                if not _matches_review_fact(review_item, correction_kind, target_id, reviewed_replacement):
+                    raise ValueError("correction does not match a supported fact for the review item")
+            if (correction_kind == "round_observations" and any(
+                    isinstance(row, Mapping) and row.get("kind") == "spike_plant" and row.get("team_role") == "unknown"
+                    for row in replacement_json.get("observations", []))
+                    and _has_objective_vision_corrections(session, corrections, round_ids={target.id})):
+                raise ValueError("reviewed plant needs manual reconciliation with existing vision corrections")
+            if correction_kind in {"detection", "observation"} and replacement_json.get("decision") in {"accept", "edit"}:
+                detection = target if correction_kind == "detection" else target.detection
+                round_id = detection.raw_sample.state_interval.round_id
+                effective_round = effective_replacement(corrections, target_type="rounds", target_id=round_id)
+                has_reviewed_plant = any(isinstance(row, Mapping) and row.get("kind") == "spike_plant"
+                    and row.get("team_role") == "unknown" and isinstance(row.get("attributes"), Mapping)
+                    and row["attributes"].get("reviewed_label_objective") == "plant"
+                    for row in effective_round.get("observations", []))
+                effective_edit = {**effective_replacement(corrections, target_type=target_type, target_id=target_id), **replacement_json}
+                if effective_edit.get("decision") == "accept":
+                    effective_edit = {}
+                if has_reviewed_plant and _is_objective_vision_fact(target, detection, effective_edit):
+                    raise ValueError("objective vision correction needs manual reconciliation with the reviewed plant")
+            _validate_values(correction_kind, target, replacement_json,
+                effective_replacement(corrections, target_type=target_type, target_id=target_id),
+                session=session, game=game, artifacts=self.artifacts)
         return self.store.apply_correction(
             correction_kind=correction_kind,
             map_game_id=map_game_id,
@@ -180,6 +201,7 @@ class ReviewService:
             stale_stage_keys=downstream_stages_for_correction(correction_kind),
             review_item_key=review_item_key,
             supersedes_id=supersedes_id,
+            validate=validate_locked,
         )
 
     def corrections(self, map_game_id: int) -> list[dict[str, Any]]:
@@ -225,21 +247,42 @@ class ReviewService:
             if not games:
                 return []
             blocking = defaultdict(list)
-            for item in _review_items(session, games, runs, corrections):
+            published = published_maps(session, games)
+            for game in games:
+                if game.id not in published:
+                    blocking[game.id].append("source_publication_pending")
+                try:
+                    tactical_baseline(session, game, [run for run in runs if run.map_game_id == game.id])
+                except ValueError:
+                    blocking[game.id].append("tactical_baseline_ambiguous")
+                owned = [row for row in corrections if row.map_game_id == game.id]
+                try:
+                    _validate_reviewed_rounds(session, game, owned, self.artifacts)
+                    _validate_accepted_vision_clips(session, owned, self.artifacts)
+                except ValueError:
+                    blocking[game.id].append("correction_evidence_unverified")
+            for item in _review_items(session, games, runs, corrections, published):
                 if item.critical and not item.resolved:
                     blocking[item.map_game_id].append(item.key)
-            latest = defaultdict(dict)
+            # A later attempt that did not finish leaves the last completed stage in force.
+            completed = defaultdict(dict)
             for run in runs:
-                latest[run.map_game_id][run.stage_key] = run
-            required = defaultdict(set)
+                if run.status == "completed" and not run.stale:
+                    completed[run.map_game_id][run.stage_key] = run
+            required = defaultdict(dict)
             for correction in corrections:
-                required[correction.map_game_id].update(correction.stale_stage_keys)
+                for key in correction.stale_stage_keys:
+                    required[correction.map_game_id][key] = max(
+                        correction.id, required[correction.map_game_id].get(key, 0)
+                    )
             result = []
             for game in games:
-                stages = latest[game.id]
+                stages = completed[game.id]
                 stale = tuple(sorted(
-                    key for key in required[game.id]
-                    if key not in stages or stages[key].stale or stages[key].status != "completed"
+                    key for key, revision in required[game.id].items()
+                    if key not in stages
+                    or type((stages[key].input_json or {}).get("correction_id")) is not int
+                    or stages[key].input_json["correction_id"] < revision
                 ))
                 keys = tuple(blocking[game.id])
                 result.append(MapGameReadiness(
@@ -249,6 +292,175 @@ class ReviewService:
 
     def ready_map_games(self) -> list[int]:
         return [row.map_game_id for row in self.readiness_many() if row.ready]
+
+
+def _validate_reviewed_rounds(session: Any, game: MapGame, corrections: list[GroundTruthCorrection],
+                              artifacts: ArtifactStore | None) -> None:
+    """Recheck the evidence of every effective reviewed observation against the corrected Map Game."""
+    if not any("observations" in row.replacement_json for row in corrections):
+        return
+    for round_ in game.rounds:
+        replacement = effective_replacement(corrections, target_type="rounds", target_id=round_.id)
+        if "observations" not in replacement:
+            continue
+        values = {key: replacement[key] for key in ("observations", "reviewed_scope_complete_round_killfeed", "reviewed_labels_sha256") if key in replacement}
+        effective = {**round_.metadata_json, "setup_start_ms": round_.setup_start_ms,
+                     "live_start_ms": round_.live_start_ms, "resolution_ms": round_.resolution_ms, **replacement}
+        _validate_round_observations(session, game, round_, values, effective, artifacts)
+
+
+def _validate_accepted_vision_clips(session: Any, corrections: list[GroundTruthCorrection],
+                                    artifacts: ArtifactStore | None) -> None:
+    for row in effective_correction_leaves(corrections):
+        if (row.correction_kind not in {"detection", "observation"}
+                or row.replacement_json.get("decision") not in {"accept", "edit"}):
+            continue
+        target = _load_target(session, row.target_type, row.target_id)
+        detection = target if row.correction_kind == "detection" else target.detection
+        clip = (detection.raw_sample.payload_json or {}).get("clip_sha256")
+        artifact = session.scalar(select(Artifact).where(Artifact.sha256 == clip)) if clip else None
+        if clip and not _artifact_is_intact(artifacts, artifact):
+            raise ValueError("accepted vision evidence failed integrity verification")
+
+
+def _artifact_is_intact(store: ArtifactStore | None, artifact: Artifact | None) -> bool:
+    if store is None or artifact is None:
+        return False
+    try:
+        path = store.resolve(ArtifactReference(artifact.sha256, artifact.relative_path, artifact.size_bytes, artifact.media_type))
+        return path.is_file() and path.stat().st_size == artifact.size_bytes and file_sha256(path) == artifact.sha256
+    except (OSError, ValueError):
+        return False
+
+
+def published_maps(session: Any, games: Iterable[MapGame]) -> dict[int, dict[str, int]]:
+    """The given Map Games that are part of their source's verified published result.
+
+    Each value names the baseline stages the result was built from, and is empty when it recorded none. The answer
+    comes from the hash-verified result itself: source, team and Meta Window also match Map Games that only an
+    unfinished rerun has found.
+    """
+    games = list(games)
+    wanted = {_publication_scope(game) for game in games}
+    return _published_members(session, games, {
+        scope: _published_analysis(session, row)
+        for row in session.scalars(select(SourcePublication).where(
+            SourcePublication.source_id.in_({source_id for source_id, _, _ in wanted})))
+        if (scope := (row.source_id, row.target_team, row.meta_window_id)) in wanted})
+
+
+def report_publication(session: Any, target_team: str, meta_window_id: str) -> tuple[set[int], list[Source]]:
+    """The published Map Games of one report, and the sources it is still missing something from."""
+    games = report_scope_games(session, target_team, meta_window_id)
+    results = {(row.source_id, row.target_team, row.meta_window_id): _published_analysis(session, row)
+               for row in session.scalars(select(SourcePublication).where(
+                   SourcePublication.target_team == target_team.casefold(),
+                   SourcePublication.meta_window_id == meta_window_id))}
+    published = set(_published_members(session, games, results))
+    missing = {scope[0] for scope, analysis in results.items() if analysis is None}
+    missing.update(game.series.segment.source_id for game in games if game.id not in published)
+    return published, list(session.scalars(select(Source).where(Source.id.in_(missing)).order_by(Source.id)))
+
+
+def _published_members(session: Any, games: Iterable[MapGame],
+                       results: Mapping[tuple, Mapping[str, Any] | None]) -> dict[int, dict[str, int]]:
+    published = {}
+    for game in games:
+        manifest_id, scope = game.metadata_json.get("signal_manifest_artifact_id"), _publication_scope(game)
+        if manifest_id is None and scope not in results:
+            # Rows without a manifest identity were not made by the workflow and have no publication to wait for.
+            published[game.id] = {}
+            continue
+        analysis = results.get(scope) or {}
+        baselines = analysis.get("baselines")
+        if isinstance(baselines, Mapping):
+            stages = baselines.get(str(game.id))
+            if isinstance(stages, Mapping):
+                published[game.id] = dict(stages)
+        elif analysis and manifest_id == analysis.get("manifest_artifact_id") and _owns_game_state(
+                session, game, analysis.get("game_state_artifact_ids")):
+            published[game.id] = {}
+    return published
+
+
+def _publication_scope(game: MapGame) -> tuple[int, str, Any]:
+    return game.series.segment.source_id, game.series.target_team.casefold(), game.metadata_json.get("meta_window_id")
+
+
+def _published_analysis(session: Any, publication: SourcePublication) -> Mapping[str, Any] | None:
+    """The analysis in a complete publication's hash-verified result, or None when it cannot be trusted."""
+    if publication.status != "complete" or not publication.artifact_root or not publication.result_artifact_id:
+        return None
+    artifact = session.get(Artifact, publication.result_artifact_id)
+    if artifact is None:
+        return None
+    try:
+        root = Path(publication.artifact_root).resolve()
+        path = (root / artifact.relative_path).resolve()
+        content = path.read_bytes() if root in path.parents else b""
+        if len(content) != artifact.size_bytes or hashlib.sha256(content).hexdigest() != artifact.sha256:
+            return None
+        result = json.loads(content)
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(result, Mapping) or result.get("source_id") != publication.source_id
+            or result.get("meta_window_id") != publication.meta_window_id):
+        return None
+    analysis = result.get("analysis")
+    # Every release that publishes results records the companion revision. A result without one is older, and was
+    # only marked complete because a rerun of it failed.
+    if not isinstance(analysis, Mapping) or type(analysis.get("companion_revision_artifact_id")) is not int:
+        return None
+    return analysis
+
+
+def _owns_game_state(session: Any, game: MapGame, artifact_ids: Any) -> bool:
+    """Membership in a result from before baselines were recorded, which lists only its maps' game states."""
+    return isinstance(artifact_ids, list) and session.scalar(select(StageRun.id).where(
+        StageRun.map_game_id == game.id, StageRun.stage_key == "canonical_game_state",
+        StageRun.output_artifact_id.in_([value for value in artifact_ids if type(value) is int])).limit(1)) is not None
+
+
+def tactical_baseline_runs(session: Any, game: MapGame, runs: Iterable[StageRun] | None = None) -> list[StageRun]:
+    if runs is None:
+        runs = session.scalars(select(StageRun).where(StageRun.map_game_id == game.id).order_by(StageRun.id))
+    return [run for run in runs if run.stage_key in {"tactical_claims", "tactical_baseline"}
+            and run.status == "completed" and "correction_id" not in (run.input_json or {})]
+
+
+def tactical_baseline(session: Any, game: MapGame, runs: Iterable[StageRun] | None = None) -> StageRun | None:
+    """The one uncorrected tactical stage that corrections to this Map Game are recomputed from."""
+    rows = tactical_baseline_runs(session, game, runs)
+    if len({run.output_artifact_id for run in rows}) > 1:
+        published = published_maps(session, [game]).get(game.id, {}).get("tactical")
+        rows = [run for run in rows if run.id == published]
+        if not rows:
+            raise ValueError("ambiguous uncorrected baselines require review before recomputation")
+    return rows[-1] if rows else None
+
+
+def published_extraction(stages: Mapping[str, int], runs: Iterable[StageRun]) -> StageRun | None:
+    """The detector run that the review queue, corrections and reruns of one published Map Game all refer to.
+
+    stages is the Map Game's entry in published_maps, and runs are its own stages. A result that names no detector
+    run must leave only one choice, and a run in progress is a second one. None means the Map Game has no detector run.
+    """
+    named = stages.get("vision_detections")
+    rows = [run for run in runs if run.stage_key == "vision_detections" and (
+        run.id == named if named is not None else run.status in {"completed", "running"} and not run.stale)]
+    if len(rows) > 1 or (named is not None and not rows):
+        raise ValueError("this recording was analyzed again without being published; rerun it before correcting it")
+    return rows[0] if rows else None
+
+
+def _extracted_by(extraction: StageRun | None, detection: Detection) -> bool:
+    return extraction is None or (detection.raw_sample.payload_json or {}).get("provenance") == extraction.input_json
+
+
+def report_scope_games(session: Any, target_team: str, meta_window_id: Any) -> list[MapGame]:
+    return [game for game in session.scalars(select(MapGame).order_by(MapGame.id))
+            if game.series.target_team.casefold() == target_team.casefold()
+            and game.metadata_json.get("meta_window_id") == meta_window_id]
 
 
 def _review_scope(
@@ -279,20 +491,20 @@ def _review_items(
     games: list[MapGame],
     runs: list[StageRun],
     corrections: list[GroundTruthCorrection],
+    published: Mapping[int, Mapping[str, int]] | None = None,
 ) -> list[ReviewItem]:
     if not games:
         return []
+    if published is None:
+        published = published_maps(session, games)
     resolved = {
         correction.review_item_key: correction.id
         for correction in effective_correction_leaves(corrections)
         if correction.review_item_key is not None
     }
-    active_vision = {
-        run.map_game_id: run
-        for run in runs
-        if run.stage_key == "vision_detections" and run.status == "completed" and not run.stale
-    }
-    detections = defaultdict(list)
+    runs_by_game, detections = defaultdict(list), defaultdict(list)
+    for run in runs:
+        runs_by_game[run.map_game_id].append(run)
     rows = session.execute(
         select(Detection, Round.map_game_id)
         .join(RawSample, Detection.raw_sample_id == RawSample.id)
@@ -314,8 +526,18 @@ def _review_items(
         items.extend(_metadata_items(game.id, None, game.metadata_json, resolved))
         for round_obj in sorted(game.rounds, key=lambda row: row.number):
             items.extend(_metadata_items(game.id, round_obj.id, round_obj.metadata_json, resolved))
+        if game.id not in published:
+            continue
+        try:
+            extraction = published_extraction(published[game.id], runs_by_game[game.id])
+        except ValueError as error:
+            if detections[game.id]:
+                items.append(ReviewItem(_item_key(game.id, "vision_extraction"), game.id, None, "vision_extraction",
+                                        "analysis_unsettled", str(error), None, None, True))
+            continue
         items.extend(_vision_items(
-            game.id, resolved, active_vision.get(game.id), detections[game.id], artifact_sha256
+            game.id, resolved, extraction, [row for row in detections[game.id] if _extracted_by(extraction, row)],
+            artifact_sha256
         ))
     return items
 
@@ -398,16 +620,10 @@ def _mapping_rows(value: Any) -> tuple[dict[str, Any], ...]:
 def _vision_items(
     map_game_id: int,
     resolved: Mapping[str | None, int],
-    latest_run: StageRun | None,
+    extraction: StageRun | None,
     detections: list[Detection],
     artifact_sha256: set[str],
 ) -> list[ReviewItem]:
-    active_provenance = dict(latest_run.input_json) if latest_run else None
-    if active_provenance is not None:
-        detections = [
-            row for row in detections
-            if row.raw_sample.payload_json.get("provenance") == active_provenance
-        ]
     items = [
         ReviewItem(
             _item_key(
@@ -448,7 +664,7 @@ def _vision_items(
             effect="Coverage remains explicit and does not create a gameplay fact.",
         )
         for index, row in enumerate(
-            active_provenance.get("coverage", ()) if active_provenance else ()
+            extraction.input_json.get("coverage", ()) if extraction else ()
         )
         if isinstance(row, Mapping)
     ]
@@ -644,6 +860,48 @@ def _validate_replacement(correction_kind: str, replacement: Mapping[str, Any]) 
         raise ValueError(f"unsupported {correction_kind} fields: {', '.join(sorted(unknown))}")
 
 
+def _is_objective_vision_fact(target: Any, detection: Detection, replacement: Mapping[str, Any]) -> bool:
+    objective = {"objective", "objective_hud", "objective_terminal", "spike_plant", "spike_planted", "plant", "planted"}
+    def contains(value: Any) -> bool:
+        pending, visited = [value], set()
+        while pending:
+            row = pending.pop()
+            if isinstance(row, str) and row.casefold() in objective:
+                return True
+            if isinstance(row, Mapping) and id(row) not in visited:
+                visited.add(id(row))
+                pending.extend(row.get(key) for key in (
+                    "kind", "label", "event", "spike_state", "vision_kind", "channel", "value", "vision_value", "output_json", "value_json"))
+        return False
+    return any(contains(value) for value in (
+        getattr(target, "kind", None), detection.label, detection.output_json,
+        getattr(target, "value_json", None), replacement,
+    ))
+
+
+def _has_objective_vision_corrections(session: Any, corrections: Iterable[GroundTruthCorrection],
+                                      *, round_ids: set[int] | None = None) -> bool:
+    corrections = tuple(corrections)
+    for row in effective_correction_leaves(corrections):
+        if row.correction_kind not in {"detection", "observation"} or row.replacement_json.get("decision") not in {"accept", "edit"}:
+            continue
+        target = session.get(Detection if row.correction_kind == "detection" else Observation, row.target_id)
+        if target is None:
+            return True
+        detection = target if row.correction_kind == "detection" else target.detection
+        owner = detection.raw_sample.state_interval.round_id
+        if owner is None:
+            return True
+        if round_ids is not None and owner not in round_ids:
+            continue
+        effective_edit = effective_replacement(corrections, target_type=row.target_type, target_id=row.target_id)
+        if effective_edit.get("decision") == "accept":
+            effective_edit = {}
+        if _is_objective_vision_fact(target, detection, effective_edit):
+            return True
+    return False
+
+
 def _validate_values(
     correction_kind: str,
     target: Any,
@@ -652,6 +910,7 @@ def _validate_values(
     *,
     session: Any,
     game: MapGame,
+    artifacts: ArtifactStore | None,
 ) -> None:
     if correction_kind in {"detection", "observation"}:
         decision = replacement.get("decision")
@@ -679,6 +938,26 @@ def _validate_values(
         if not _is_non_negative_int(start) or not _is_non_negative_int(end) or end <= start:
             raise ValueError("corrected interval must have non-negative start_ms < end_ms")
         _validate_effective_intervals(session, target, replacement)
+        segment = target.segment
+        duration = segment.source.duration_ms
+        if (start < segment.start_ms or end > segment.end_ms
+                or (duration is not None and (not _is_non_negative_int(duration) or end > duration))):
+            raise ValueError("corrected interval exceeds owning footage bounds")
+        if target.round_id is not None:
+            rounds = list(session.scalars(select(Round).where(Round.map_game_id == game.id)))
+            corrections = list(session.scalars(select(GroundTruthCorrection).where(
+                GroundTruthCorrection.map_game_id == game.id).order_by(GroundTruthCorrection.id)))
+            round_start, round_end = _effective_round_span(rounds, corrections, target.round)
+            if not _is_non_negative_int(round_start):
+                raise ValueError("corrected interval requires known Round bounds")
+            declared_end = (target.round.metadata_json or {}).get("end_ms")
+            if declared_end is not None and (not _is_non_negative_int(declared_end) or declared_end <= round_start):
+                raise ValueError("corrected interval requires valid Round bounds")
+            if round_end is None:
+                # shortcut: no known final Round end, upgrade when reviewed bounds exist.
+                round_end = target.end_ms
+            if start < round_start or end > round_end:
+                raise ValueError("corrected interval exceeds owning Round bounds")
     elif correction_kind == "live_replay":
         if replacement.get("broadcast_state") not in {
             "live_observer_feed",
@@ -689,6 +968,9 @@ def _validate_values(
     elif correction_kind in {"identity", "map_revision"}:
         if any(not isinstance(value, str) or not value.strip() for value in replacement.values()):
             raise ValueError(f"{correction_kind} values must be non-empty strings")
+        if (correction_kind == "identity" and "target_team" in replacement
+                and replacement["target_team"].strip().casefold() != game.series.target_team.strip().casefold()):
+            raise ValueError("changing the target team requires a separate correction-aware dossier scope")
     elif correction_kind == "score":
         for key in ("score_before", "score_after"):
             value = replacement.get(key)
@@ -702,6 +984,8 @@ def _validate_values(
         if winner is not None and (not isinstance(winner, str) or not winner.strip()):
             raise ValueError("winner must be a non-empty string")
     elif correction_kind == "round":
+        if "live_start_ms" in replacement and replacement["live_start_ms"] is None:
+            raise ValueError("a corrected live Round boundary cannot be null")
         if "number" in replacement and (
             not _is_non_negative_int(replacement["number"]) or replacement["number"] < 1
         ):
@@ -754,6 +1038,7 @@ def _validate_values(
             target,
             replacement,
             effective,
+            artifacts,
         )
     elif correction_kind == "side" and replacement.get("side") not in {"attack", "defense"}:
         raise ValueError("side must be attack or defense")
@@ -765,6 +1050,7 @@ def _validate_round_observations(
     target: Round,
     replacement: Mapping[str, Any],
     effective: Mapping[str, Any],
+    artifact_store: ArtifactStore | None,
 ) -> None:
     values = replacement.get("observations")
     complete_killfeed = replacement.get("reviewed_scope_complete_round_killfeed")
@@ -775,6 +1061,8 @@ def _validate_round_observations(
         complete_killfeed is not True or not is_sha256(reviewed_labels_sha256)
     ):
         raise ValueError("complete reviewed killfeed requires its reviewed label hash")
+    if complete_killfeed is True:
+        _validate_reviewed_label_provenance(session, game, target, values, reviewed_labels_sha256, artifact_store, effective)
     allowed = {
         "id",
         "timestamp_ms",
@@ -791,6 +1079,8 @@ def _validate_round_observations(
         "end_ms", target.metadata_json.get("end_ms", target.resolution_ms)
     )
     intervals = _effective_interval_rows(session, game.series.segment_id)
+    clip_bounds = _round_clip_bounds(game.rounds, list(session.scalars(select(GroundTruthCorrection).where(
+        GroundTruthCorrection.map_game_id == game.id).order_by(GroundTruthCorrection.id))), target)
     source_sha256 = game.series.segment.source.content_sha256
     evidence_ids = {
         evidence_id
@@ -799,17 +1089,22 @@ def _validate_round_observations(
         for evidence_id in value.get("evidence_ids", [])
         if isinstance(evidence_id, str)
     }
-    artifacts = set(
-        session.scalars(select(Artifact.sha256).where(Artifact.sha256.in_(evidence_ids)))
-    )
+    artifacts = {row.sha256: row for row in session.scalars(select(Artifact).where(Artifact.sha256.in_(evidence_ids)))}
     source_artifacts = set(
         session.scalars(
             select(Source.content_sha256).where(Source.content_sha256.in_(evidence_ids))
         )
     )
-    if artifacts != evidence_ids or source_artifacts:
+    if set(artifacts) != evidence_ids or source_artifacts:
         raise ValueError("round observation evidence must resolve to non-source artifacts")
+    if evidence_ids and artifact_store is None:
+        raise ValueError("source-bound evidence verification requires an artifact store")
+    bindings = list(session.scalars(select(SourceEvidence).where(
+        SourceEvidence.source_id == game.series.segment.source_id,
+        SourceEvidence.source_sha256 == source_sha256,
+        SourceEvidence.artifact_id.in_([row.id for row in artifacts.values()])))) if evidence_ids else []
     ids = []
+    intact: set[str] = set()
     for value in values:
         if not isinstance(value, Mapping) or set(value) - allowed:
             raise ValueError("round observations contain unsupported fields")
@@ -829,8 +1124,15 @@ def _validate_round_observations(
             raise ValueError("round observations require a kind")
         if not isinstance(value.get("value"), str) or not value["value"].strip():
             raise ValueError("round observations require a value")
-        if value.get("team_role") not in {"target_team", "opponent"}:
-            raise ValueError("round observation team_role must be target_team or opponent")
+        if value.get("team_role") not in {"target_team", "opponent"} and not (
+                value.get("team_role") == "unknown" and kind == "spike_plant"
+                and complete_killfeed is True and value.get("player") is None and value.get("location") is None
+                and value.get("value") == "planted" and isinstance(value.get("attributes"), Mapping)
+                and set(value["attributes"]) == {"source_sha256", "reviewed_label_objective", "reviewed_labels_sha256", "source_timestamp_ms"}
+                and value["attributes"].get("reviewed_label_objective") == "plant"
+                and value["attributes"].get("reviewed_labels_sha256") == reviewed_labels_sha256
+                and _is_non_negative_int(value["attributes"].get("source_timestamp_ms"))):
+            raise ValueError("round observation team_role must be target_team, opponent, or a label-bound neutral spike plant")
         if not isinstance(evidence, list) or not evidence or any(
             not isinstance(row, str) or not row.strip() for row in evidence
         ):
@@ -838,10 +1140,22 @@ def _validate_round_observations(
         if not isinstance(value.get("attributes", {}), Mapping):
             raise ValueError("round observation attributes must be an object")
         attributes = value.get("attributes", {})
+        if "reviewed_label_objective" in attributes and not (
+                value.get("team_role") == "unknown" and kind == "spike_plant"):
+            raise ValueError("label-bound plant must remain team-neutral")
         if attributes.get("source_sha256") != source_sha256:
             raise ValueError("round observation evidence does not match its Map Game source")
         if not _timestamp_is_live(timestamp_ms, target.id, intervals):
             raise ValueError("round observation is outside effective live Round evidence")
+        for evidence_id in evidence:
+            artifact = artifacts[evidence_id]
+            matched = artifact.media_type == "video/mp4" and any(binding.artifact_id == artifact.id
+                and _clip_certifies(binding, timestamp_ms, target.id, clip_bounds, intervals) for binding in bindings)
+            if not matched:
+                raise ValueError("evidence is not bound to this source and live Round interval")
+            if evidence_id not in intact and not _artifact_is_intact(artifact_store, artifact):
+                raise ValueError("source-bound evidence failed integrity verification")
+            intact.add(evidence_id)
         spike_death = (
             kind == "spike_detonation_death"
             or attributes.get("cause") == "spike_detonation"
@@ -857,6 +1171,127 @@ def _validate_round_observations(
         ids.append(identifier)
     if len(ids) != len(set(ids)):
         raise ValueError("round observation ids must be unique")
+
+
+def _validate_reviewed_label_provenance(session: Any, game: MapGame, target: Round, values: list,
+                                        label_hash: str, artifact_store: ArtifactStore | None, effective: Mapping[str, Any]) -> None:
+    artifact = session.scalar(select(Artifact).where(Artifact.sha256 == label_hash))
+    if artifact_store is None or artifact is None or artifact.media_type not in {"application/vnd.wayfinder.reviewed-labels+json", "application/json"}:
+        raise ValueError("complete reviewed killfeed requires a stored source-bound reviewed label document")
+    try:
+        path = artifact_store.resolve(ArtifactReference(artifact.sha256, artifact.relative_path, artifact.size_bytes, artifact.media_type))
+        content = path.read_bytes()
+        if len(content) != artifact.size_bytes or hashlib.sha256(content).hexdigest() != artifact.sha256:
+            raise ValueError("label hash mismatch")
+        label = json.loads(content)
+        if not isinstance(label, Mapping):
+            raise ValueError("label must be an object")
+        scope = label.get("reviewed_round_scope", {})
+        round_number = str(effective.get("number", target.number))
+        kills = label.get("killfeed_events")
+        deaths = label.get("spike_detonation_deaths")
+        if (label.get("schema_version") != "candidate-1.1" or label.get("source_sha256") != game.series.segment.source.content_sha256
+                or label.get("map_game_ordinal") != game.ordinal or not isinstance(label.get("reviewer"), str)
+                or not label["reviewer"].strip() or not isinstance(scope, Mapping)
+                or scope.get("review_status") != "human_reviewed" or not isinstance(scope.get("round_ids"), list)
+                or any(not isinstance(value, str) or not value.isdigit() or value != str(int(value)) or int(value) < 1 for value in scope["round_ids"])
+                or len(scope["round_ids"]) != len(set(scope["round_ids"]))
+                or scope.get("round_count") != len(scope["round_ids"]) or round_number not in scope["round_ids"]
+                or not isinstance(kills, list) or not isinstance(deaths, list)
+                or any(not isinstance(row, Mapping) for row in (*kills, *deaths))):
+            raise ValueError("label scope mismatch")
+        counts = scope.get("killfeed_event_counts")
+        if (not isinstance(counts, Mapping) or set(counts) != set(scope["round_ids"])
+                or any(type(count) is not int or count < 0 for count in counts.values())
+                or Counter(row.get("round_id") for row in kills) != Counter({key: count for key, count in counts.items() if count})
+                or any(row.get("round_id") not in scope["round_ids"] for row in deaths)
+                or any(not isinstance(row, Mapping) or not isinstance(row.get("attributes", {}), Mapping)
+                       or type(row.get("timestamp_ms")) is not int for row in values)):
+            raise ValueError("label or correction rows are invalid")
+        if any(row.get("kind") == "combat" or (row.get("attributes", {}).get("vision_kind") == "kill" and row.get("kind") != "kill")
+               or (row.get("attributes", {}).get("cause") == "spike_detonation" and row.get("kind") != "spike_detonation_death") for row in values):
+            raise ValueError("complete labels require canonical combat kinds")
+        if (any(row.get("review_status") != "human_reviewed" or type(row.get("timestamp_ms")) is not int
+                or row["timestamp_ms"] < 0 or type(row.get("source_timestamp_ms")) is not int or row["source_timestamp_ms"] < 0
+                or not isinstance(row.get("evidence"), str) or not row["evidence"].startswith("crop-sha256:")
+                or not is_sha256(row["evidence"].removeprefix("crop-sha256:"))
+                or any(not isinstance(row.get(key), str) or not row[key].strip() for key in ("killer", "victim"))
+                for row in kills)
+                or any(row.get("review_status") != "human_reviewed" or row.get("cause") != "spike_detonation"
+                       or row.get("ordinary_kills") is not False or type(row.get("start_ms")) is not int
+                       or type(row.get("end_ms")) is not int or row["start_ms"] < 0 or row["end_ms"] <= row["start_ms"]
+                       or type(row.get("source_start_ms")) is not int or type(row.get("source_end_ms")) is not int
+                       or row["source_start_ms"] < 0 or row["source_end_ms"] <= row["source_start_ms"]
+                       or not isinstance(row.get("tactical_interpretation"), str) or not row["tactical_interpretation"].strip()
+                       or not isinstance(row.get("players"), list) or not row["players"]
+                       or any(not isinstance(player, str) or not player.strip() for player in row["players"])
+                       for row in deaths)):
+            raise ValueError("label events are not reviewed")
+        expected_kills = Counter((row["timestamp_ms"], row["killer"], row["victim"]) for row in kills if row.get("round_id") == round_number and row.get("review_status") == "human_reviewed")
+        actual_kills = Counter((row["timestamp_ms"], row.get("attributes", {}).get("killer"), row.get("attributes", {}).get("victim")) for row in values if isinstance(row, Mapping) and row.get("kind") == "kill")
+        expected_deaths = Counter((row["start_ms"], player) for row in deaths if row.get("round_id") == round_number and row.get("review_status") == "human_reviewed" and row.get("cause") == "spike_detonation" and row.get("ordinary_kills") is False for player in row["players"])
+        actual_deaths = Counter((row["timestamp_ms"], row.get("player")) for row in values if isinstance(row, Mapping) and row.get("kind") == "spike_detonation_death")
+        objectives = label.get("objective_events", [])
+        if not isinstance(objectives, list) or any(not isinstance(row, Mapping) for row in objectives):
+            raise ValueError("objective labels are invalid")
+        expected_plants = Counter((row.get("timestamp_ms"), row.get("source_timestamp_ms")) for row in objectives
+            if row.get("round_id") == round_number and row.get("event") == "plant" and row.get("review_status") == "human_reviewed"
+            and type(row.get("timestamp_ms")) is int and row["timestamp_ms"] >= 0
+            and type(row.get("source_timestamp_ms")) is int and row["source_timestamp_ms"] >= 0
+            and ("source_offset_ms" not in label or (type(label["source_offset_ms"]) is int
+                and label["source_offset_ms"] >= 0 and row["source_timestamp_ms"] == row["timestamp_ms"] + label["source_offset_ms"])))
+        actual_plants = Counter((row["timestamp_ms"], row.get("attributes", {}).get("source_timestamp_ms")) for row in values
+            if row.get("team_role") == "unknown" and row.get("kind") == "spike_plant")
+        if actual_plants - expected_plants:
+            raise ValueError("plant does not match its reviewed label")
+        if counts[round_number] != sum(expected_kills.values()) or expected_kills != actual_kills or expected_deaths != actual_deaths:
+            raise ValueError("label events do not match the correction")
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
+        raise ValueError("complete reviewed killfeed label provenance is invalid") from error
+
+
+def _effective_round_span(rounds: Iterable[Round], corrections: list[GroundTruthCorrection], round_: Round) -> tuple[Any, Any]:
+    """Corrected setup start and the end of a Round, which the next corrected setup may bring forward."""
+    starts = {row.id: effective_replacement(corrections, target_type="rounds", target_id=row.id).get(
+        "setup_start_ms", row.setup_start_ms) for row in rounds}
+    start, end = starts[round_.id], (round_.metadata_json or {}).get("end_ms")
+    later = [value for value in starts.values()
+             if _is_non_negative_int(start) and _is_non_negative_int(value) and value > start]
+    return start, min([*later, *([end] if _is_non_negative_int(end) else [])], default=end)
+
+
+def _round_clip_bounds(rounds: Iterable[Round], corrections: list[GroundTruthCorrection],
+                       round_: Round) -> tuple[int | None, int | None]:
+    """Footage a clip must stay inside to certify this Round; None where the Round has no known bound."""
+    start, end = _effective_round_span(rounds, corrections, round_)
+    effective = effective_replacement(corrections, target_type="rounds", target_id=round_.id)
+    if start is None:
+        start = effective.get("live_start_ms", round_.live_start_ms)
+    if not _is_non_negative_int((round_.metadata_json or {}).get("end_ms")):
+        resolution = effective.get("resolution_ms", round_.resolution_ms)
+        end = min((value for value in (end, resolution) if _is_non_negative_int(value)), default=None)
+    return start, end
+
+
+def _clip_certifies(binding: SourceEvidence, timestamp_ms: int, round_id: int,
+                    bounds: tuple[int | None, int | None], intervals: list[dict[str, Any]]) -> bool:
+    start, end = bounds
+    return ((start is None or binding.start_ms >= start) and (end is None or binding.end_ms <= end)
+            and binding.start_ms <= timestamp_ms < binding.end_ms
+            and _clip_is_live(binding.start_ms, binding.end_ms, round_id, intervals))
+
+
+def _clip_is_live(start: int, end: int, round_id: int, intervals: list[dict[str, Any]]) -> bool:
+    if any(row["broadcast_state"] != "live_observer_feed"
+           and row["start_ms"] < end and row["end_ms"] > start for row in intervals):
+        return False
+    cursor = start
+    for row in sorted(intervals, key=lambda item: item["start_ms"]):
+        if row["round_id"] == round_id and row["broadcast_state"] == "live_observer_feed" and row["start_ms"] <= cursor < row["end_ms"]:
+            cursor = max(cursor, row["end_ms"])
+            if cursor >= end:
+                return True
+    return False
 
 
 def _effective_interval_rows(

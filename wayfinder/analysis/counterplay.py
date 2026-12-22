@@ -117,7 +117,7 @@ def rank_counterplay(
                 confidence=round(max(0.0, min(1.0, confidence)), 6),
                 experimental=experimental,
                 requires_review=experimental or confidence < 0.65,
-                sample_size=len(claim.supporting_observation_ids),
+                sample_size=len(claim.supporting_rounds),
                 numerator=claim.numerator,
                 denominator=claim.denominator,
                 supporting_observation_ids=claim.supporting_observation_ids,

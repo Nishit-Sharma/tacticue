@@ -1,1 +1,3 @@
+# Reviewed files are bound by SHA-256, so every checkout must keep the committed bytes.
+* text=auto eol=lf
 data/maps/** -text

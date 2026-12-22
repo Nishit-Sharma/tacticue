@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Iterable, Optional, Sequence, Tuple
 
 from ..extraction.pressure import PressureSignal
@@ -12,6 +12,7 @@ from .aggregate import (
     aggregate_tendency,
     exact_meta_rows,
     useful_scopes,
+    _matches_scope,
 )
 
 
@@ -118,6 +119,7 @@ class TacticalRound:
             "roster_revision": self.context.roster_revision,
             "live_start_ms": self.live_start_ms,
             "end_ms": self.end_ms,
+            "outcome": _round_outcome(self.context),
             "observations": [row.to_dict() for row in self.observations],
             "stages": [row.to_dict() for row in self.stages],
             "reactions": [row.to_dict() for row in self.reactions],
@@ -334,7 +336,7 @@ def derive_tactical_claims(
 def _outcome_claims(rounds: Sequence[RoundContext], meta_window_id: str) -> list[Claim]:
     observations = tuple(
         AnalysisObservation(
-            id=f"outcome:{row.map_game_id}:{row.round_number}",
+            id=_round_outcome(row)["id"],
             context=row,
             timestamp_ms=row.observed_at_ms,
             kind="round_outcome",
@@ -346,6 +348,7 @@ def _outcome_claims(rounds: Sequence[RoundContext], meta_window_id: str) -> list
         if row.won is not None and row.evidence_ids
     )
     claims = []
+    known_rounds = tuple(row.context for row in observations)
     for scope in useful_scopes(observations, meta_window_id):
         scoped = [row for row in observations if _observation_in_scope(row, scope)]
         if not scoped:
@@ -359,7 +362,7 @@ def _outcome_claims(rounds: Sequence[RoundContext], meta_window_id: str) -> list
             continue
         claim = aggregate_tendency(
             observations,
-            rounds,
+            known_rounds,
             meta_window_id=meta_window_id,
             kind="round_outcome",
             value=value,
@@ -369,8 +372,22 @@ def _outcome_claims(rounds: Sequence[RoundContext], meta_window_id: str) -> list
             details={"outcome": value},
         )
         if claim:
+            missing = len({row.ref for row in rounds if _matches_scope(row, scope)}) - claim.denominator
+            if missing:
+                claim = replace(claim, unknowns=claim.unknowns + (f"outcome unavailable for {missing} Rounds in this scope",))
             claims.append(claim)
     return claims
+
+
+def _round_outcome(context: RoundContext) -> Optional[dict[str, object]]:
+    if context.won is None or not context.evidence_ids:
+        return None
+    return {
+        "id": f"outcome:{context.map_game_id}:{context.round_number}",
+        "value": "won" if context.won else "lost",
+        "timestamp_ms": context.observed_at_ms,
+        "evidence_ids": list(context.evidence_ids),
+    }
 
 
 def _commitment_timestamp(

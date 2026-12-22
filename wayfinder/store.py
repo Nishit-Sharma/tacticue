@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import fcntl
+import os
+import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import (
     TYPE_CHECKING,
     Any,
+    Callable,
     Dict,
     Iterable,
     Iterator,
@@ -17,7 +21,8 @@ from typing import (
     Type,
 )
 
-from sqlalchemy import Engine, create_engine, event, select, text, update
+from sqlalchemy import Engine, create_engine, delete, event, select, text, update
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
@@ -37,6 +42,8 @@ from .domain import (
     Segment,
     Series,
     Source,
+    SourceEvidence,
+    SourcePublication,
     StageRun,
     StateInterval,
     VetoForecastRecord,
@@ -66,6 +73,38 @@ _CORRECTABLE: Dict[str, Type[Base]] = {
         Recommendation,
     )
 }
+_PROCESS_LOCKS = threading.local()
+_LOCK_HANDLES: set[Any] = set()
+
+
+def _close_inherited_locks() -> None:
+    for handle in tuple(_LOCK_HANDLES):
+        handle.close()
+    _LOCK_HANDLES.clear()
+    _PROCESS_LOCKS.held = set()
+
+
+os.register_at_fork(after_in_child=_close_inherited_locks)
+
+
+def _merge_source(source: Source, kind: str, locator: str, metadata: Optional[Dict[str, Any]], duration_ms: Optional[int]) -> None:
+    incoming = dict(metadata or {})
+    merged = {**source.metadata_json, **incoming}
+    aliases = list(source.metadata_json.get("locators", []))
+    alias = {"kind": kind, "locator": locator}
+    if alias not in aliases:
+        aliases.append(alias)
+    merged["locators"] = aliases
+    for key in ("probes", "target_team_hints"):
+        values = list(source.metadata_json.get(key, []))
+        for value in incoming.get(key, []):
+            if value not in values:
+                values.append(value)
+        if values:
+            merged[key] = values
+    source.metadata_json = merged
+    if source.duration_ms is None and duration_ms is not None:
+        source.duration_ms = duration_ms
 
 
 class WayfinderStore:
@@ -93,24 +132,83 @@ class WayfinderStore:
         with self.engine.connect() as connection:
             return str(connection.exec_driver_sql("PRAGMA journal_mode").scalar_one()).lower()
 
+    @contextmanager
+    def process_lock(self, kind: str, key: str, *, blocking: bool = True):
+        lock_dir = self.database_path.parent / (self.database_path.name + ".locks")
+        lock_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = lock_dir / (hashlib.sha256(f"{kind}:{key}".encode()).hexdigest() + ".lock")
+        if lock_path in getattr(_PROCESS_LOCKS, "held", ()):
+            yield
+            return
+        with lock_path.open("a+b") as handle:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+            _LOCK_HANDLES.add(handle)
+            try:
+                _PROCESS_LOCKS.held = {*getattr(_PROCESS_LOCKS, "held", ()), lock_path}
+                yield
+            finally:
+                # A forked child unwinding this frame owns only what it acquired itself.
+                _PROCESS_LOCKS.held = _PROCESS_LOCKS.held - {lock_path}
+                _LOCK_HANDLES.discard(handle)
+                if not handle.closed:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+    def set_source_publication(self, source_id: int, target_team: str, meta_window_id: str,
+                               status: str, result_artifact_id: int | None = None,
+                               artifact_root: str | None = None,
+                               validate: Optional[Callable[[Session], None]] = None) -> None:
+        with self.session() as session:
+            if validate is not None:
+                session.execute(text("BEGIN IMMEDIATE"))
+                validate(session)
+            session.execute(sqlite_insert(SourcePublication).values(
+                source_id=source_id, target_team=target_team.casefold(), meta_window_id=meta_window_id,
+                status=status, result_artifact_id=result_artifact_id, artifact_root=artifact_root,
+            ).on_conflict_do_update(index_elements=["source_id", "target_team", "meta_window_id"],
+                set_={"status": status, "result_artifact_id": result_artifact_id, "artifact_root": artifact_root}))
+
+    def reset_abandoned_acquisition(self, acquire_key: str, probe_key: str) -> None:
+        self.reset_abandoned_stage("source_acquire", acquire_key)
+        self.reset_abandoned_stage("source_probe", probe_key)
+
+    def reset_abandoned_stage(self, stage_key: str, idempotency_key: str) -> None:
+        """Free a dead worker's stage. The caller must hold the process lock every writer of this stage holds."""
+        with self.session() as session:
+            row = session.scalar(select(StageRun).where(StageRun.stage_key == stage_key,
+                StageRun.idempotency_key == idempotency_key, StageRun.status == "running"))
+            if row is not None:
+                session.execute(update(StageRun).where(StageRun.id == row.id,
+                    StageRun.status == "running", StageRun.updated_at_ms == row.updated_at_ms).values(
+                        status="pending", error=None, updated_at_ms=max(now_ms(), row.updated_at_ms + 1)))
+
+    def report_lock(self, target_team: str, meta_window_id: str):
+        """Exclusive right to publish the per-map and corrected reports of one team and Meta Window."""
+        return self.process_lock("report", json.dumps([target_team.casefold(), meta_window_id]))
+
     def register_artifact(self, reference: ArtifactReference) -> Artifact:
         with self.session() as session:
-            artifact = session.scalar(select(Artifact).where(Artifact.sha256 == reference.sha256))
-            if artifact is not None:
-                return artifact
-            artifact = Artifact(
-                sha256=reference.sha256,
-                relative_path=reference.relative_path,
-                size_bytes=reference.size_bytes,
-                media_type=reference.media_type,
-            )
-            session.add(artifact)
-            session.flush()
-            return artifact
+            session.execute(sqlite_insert(Artifact).values(sha256=reference.sha256,
+                relative_path=reference.relative_path, size_bytes=reference.size_bytes,
+                media_type=reference.media_type).on_conflict_do_nothing(index_elements=["sha256"]))
+            return session.scalar(select(Artifact).where(Artifact.sha256 == reference.sha256))
 
     def artifact(self, artifact_id: int) -> Optional[Artifact]:
         with self.session() as session:
             return session.get(Artifact, artifact_id)
+
+    def _record_source_clip(self, reference: ArtifactReference, *, source_sha256: str, start_ms: int, end_ms: int) -> None:
+        with self.session() as session:
+            source = session.scalar(select(Source).where(Source.content_sha256 == source_sha256))
+            artifact = session.scalar(select(Artifact).where(Artifact.sha256 == reference.sha256))
+            if source is None or artifact is None or artifact.media_type != "video/mp4":
+                raise ValueError("source-bound clip requires a registered source and MP4 artifact")
+            session.execute(sqlite_insert(SourceEvidence).values(source_id=source.id, artifact_id=artifact.id,
+                source_sha256=source_sha256, start_ms=start_ms, end_ms=end_ms).on_conflict_do_nothing())
+            # The same bytes always show the same length of footage, so a wider claim for them is false.
+            session.execute(delete(SourceEvidence).where(SourceEvidence.source_id == source.id,
+                SourceEvidence.artifact_id == artifact.id, SourceEvidence.start_ms <= start_ms,
+                SourceEvidence.end_ms >= end_ms,
+                SourceEvidence.end_ms - SourceEvidence.start_ms > end_ms - start_ms))
 
     def get_or_create_source(
         self,
@@ -126,23 +224,7 @@ class WayfinderStore:
                 select(Source).where(Source.content_sha256 == content_sha256)
             )
             if source is not None:
-                incoming = dict(metadata_json or {})
-                merged = {**source.metadata_json, **incoming}
-                aliases = list(source.metadata_json.get("locators", []))
-                alias = {"kind": kind, "locator": locator}
-                if alias not in aliases:
-                    aliases.append(alias)
-                merged["locators"] = aliases
-                for key in ("probes", "target_team_hints"):
-                    values = list(source.metadata_json.get(key, []))
-                    for value in incoming.get(key, []):
-                        if value not in values:
-                            values.append(value)
-                    if values:
-                        merged[key] = values
-                source.metadata_json = merged
-                if source.duration_ms is None and duration_ms is not None:
-                    source.duration_ms = duration_ms
+                _merge_source(source, kind, locator, metadata_json, duration_ms)
                 return source, False
 
             metadata = dict(metadata_json or {})
@@ -164,6 +246,7 @@ class WayfinderStore:
                 )
                 if source is None:
                     raise
+                _merge_source(source, kind, locator, metadata_json, duration_ms)
                 return source, False
             return source, True
 
@@ -222,6 +305,7 @@ class WayfinderStore:
         review_item_key: Optional[str] = None,
         idempotency_key: Optional[str] = None,
         supersedes_id: Optional[int] = None,
+        validate: Optional[Callable[[Session], None]] = None,
     ) -> GroundTruthCorrection:
         model = _CORRECTABLE.get(target_type)
         if model is None:
@@ -249,6 +333,8 @@ class WayfinderStore:
             )
             if existing is not None:
                 return existing
+            if validate is not None:
+                validate(session)
             if supersedes_id is not None:
                 previous = session.get(GroundTruthCorrection, supersedes_id)
                 if previous is None:
