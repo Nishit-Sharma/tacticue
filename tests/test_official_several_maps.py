@@ -64,6 +64,24 @@ def add(built, *starts, **event):
     return built.series[-1]
 
 
+@contextmanager
+def choice_and_another_event():
+    """A person chose the first map of the second series. Then only another event has a match for the second map."""
+
+    with recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
+        twin = add(built, STARTS[0], (0, 0))
+        nowhere = choose(built, built.run(), 0, twin, 1)["meta_window_id"]
+        there = add(built, (0, 0), STARTS[1], **ELSEWHERE)
+        # Another recording makes the other event known.
+        second, _digest = second_recording(built)
+        (built.root / "official" / "answers").rename(built.root / "official" / "old answers")
+        elsewhere = choose(built, built.run(second), 1, there, 2)["meta_window_id"]
+        assert nowhere != elsewhere
+        built.grid.states[built.series[0]]["games"].pop()
+        (built.root / "official" / "answers").rename(built.root / "official" / "older answers")
+        yield built, twin, there, nowhere, elsewhere
+
+
 def maps_of(batch):
     source, = batch["sources"]
     assert source["official_match"], batch["error"]
@@ -222,25 +240,41 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
                 self.assertRegex(said, r"The match that a person chose for the map from 0:01:\d\d to 0:02:\d\d, Lotus of Movistar "
                                        r"KOI against Fnatic on 2031-07-25, could not be kept")
 
-    def test_a_report_for_another_event_names_the_choice_it_cannot_keep(self):
-        with recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
-            twin = add(built, STARTS[0], (0, 0))
-            nowhere = choose(built, built.run(), 0, twin, 1)["meta_window_id"]
-            there = add(built, (0, 0), STARTS[1], **ELSEWHERE)
-            # Another recording makes the other event known.
-            second, _digest = second_recording(built)
-            (built.root / "official" / "answers").rename(built.root / "official" / "old answers")
-            built.window = choose(built, built.run(second), 1, there, 2)["meta_window_id"]
-            self.assertNotEqual(nowhere, built.window)
-            # Only the other event has a match for the second map now.
-            built.grid.states[built.series[0]]["games"].pop()
-            (built.root / "official" / "answers").rename(built.root / "official" / "older answers")
+    def test_a_choice_for_one_event_waits_while_a_report_covers_another(self):
+        with choice_and_another_event() as (built, twin, there, nowhere, elsewhere):
+            for built.window in (elsewhere, ""):
+                batch = built.run()
+                self.assertEqual(matched(batch), [None, (there, 2)])
+                reason, said = maps_of(batch)[0]["reason"], " ".join(notes(built, batch))
+                self.assertRegex(reason, "^The match that a person chose for this map, Ascent of Movistar KOI against Fnatic on "
+                                         "2031-07-25, is from VCT Nowhere .*, and this report covers another event$")
+                self.assertIn(reason, said)
+                self.assertNotIn("could not be kept", said)
+                self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Bind"})
+            built.window = nowhere
             batch = built.run()
-            self.assertEqual(matched(batch), [None, (there, 2)])
-            lost = (r"The match that a person chose for the map from 0:00:\d\d to 0:00:\d\d, Ascent of Movistar KOI against Fnatic "
-                    r"on 2031-07-25, could not be kept, because this report covers another event\.")
+            self.assertEqual(matched(batch)[0], (twin, 1))
+            self.assertEqual(maps_of(batch)[0]["match"]["chosen_by"], "person")
+            self.assertIn("Ascent", {row["official_map"] for row in rounds(built, batch)["rounds"]})
+
+    def test_a_waiting_choice_gives_way_to_a_newer_one_only_with_a_notice(self):
+        with choice_and_another_event() as (built, twin, there, _nowhere, elsewhere):
+            built.window = elsewhere
+            batch, before = built.run(), built.saved.read_bytes()
+            place = maps_of(batch)[1]["start_ms"]
+            with self.assertRaisesRegex(ValueError, "another event than the one you chose|outside the event you chose"):
+                built.service().pick_match(batch["id"], 0, twin, 1, place)
+            self.assertEqual(built.saved.read_bytes(), before)
+            built.window = ""
+            batch, service = built.run(), built.service()
+            answer = service.pick_match(batch["id"], 0, twin, 1, place)
+            lost = (r"The map from 0:00:\d\d to 0:00:\d\d lost its match, Ascent of Movistar KOI against Fnatic on 2031-07-25\. "
+                    r"A person now chose its official map for another map of this recording\.")
+            self.assertRegex(answer["notice"], lost)
+            service.run_batch(answer["id"])
+            batch = service.batch(answer["id"])
+            self.assertEqual(matched(batch)[1], (twin, 1))
             self.assertRegex(" ".join(notes(built, batch)), lost)
-            self.assertNotIn("could not be kept", " ".join(notes(built, built.run())), "it is named once")
 
     def test_a_choice_names_the_other_choices_that_the_recording_no_longer_shows(self):
         with recording(*STARTS, listed=(STARTS,)) as built:

@@ -26,7 +26,7 @@ from wayfinder.official_match import (
     event_facts, official_maps, one_event, picked, settle, shown_maps,
 )
 from wayfinder.scoreboard_maps import OVERTIME_LABEL
-from wayfinder.recorded_context import default_recorded_context
+from wayfinder.recorded_context import default_recorded_context, waiting_choices
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -593,7 +593,25 @@ class SeveralSavedMatchesTests(unittest.TestCase):
             change(saved)
             return saved
 
+        # What a person chose for another event waits beside the matches of this one.
+        choice, snapshot = self.part(3, elsewhere, 1)
+        choice["record"]["chosen_by"] = "person"
+        waiting = {**good, "snapshots": [*good["snapshots"], snapshot], "left_out": [
+            {"start_ms": choice.pop("start_ms"), "end_ms": choice.pop("end_ms"), "reason": "x", "closest": [], "choice": choice}]}
+        context = self.context.reloaded(waiting)
+        self.assertEqual(waiting_choices(context.several_official(self.sha))[0]["record"], choice["record"])
+        self.assertEqual(len(context.source_maps(self.sha)), 2)
+
+        def waits(**change):
+            saved = json.loads(json.dumps(waiting))
+            saved["left_out"][0]["choice"]["record"].update(change)
+            return saved
+
         damaged = {
+            "a waiting choice that no person made": waits(chosen_by="app"),
+            "a waiting choice for a map that has its match": waits(series_id=self.series[0]),
+            "a waiting choice without a team name": waits(teams=[None, "Fnatic"]),
+            "a waiting choice of a series nobody knows": {**waiting, "snapshots": good["snapshots"]},
             "a team without a name": changed(lambda row: row["maps"][1]["record"].update(teams=[None, "Fnatic"])),
             "a map without rounds": changed(lambda row: row["maps"][1]["record"].update(rounds=[])),
             "no maps": changed(lambda row: row.update(maps=[])),

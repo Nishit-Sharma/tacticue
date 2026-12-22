@@ -516,8 +516,9 @@ def matches_file(source_sha256: str, maps: Iterable[Mapping[str, Any]], left_out
 
     A series can come more than once in snapshots. The last one counts, with the team tags of all of them."""
 
-    maps = sorted(maps, key=lambda row: row["start_ms"])
-    used, series = {row["binding"]["series_key"] for row in maps}, {}
+    maps, left_out = (sorted(rows, key=lambda row: row["start_ms"]) for rows in (maps, left_out))
+    used = {row["binding"]["series_key"] for row in (*maps, *(row["choice"] for row in left_out if "choice" in row))}
+    series: dict[str, Any] = {}
     for snapshot in snapshots:
         match = snapshot["match"]
         earlier = {team["id"]: team["aliases"] for team in series.get(match["series_key"], {}).get("match", {}).get("teams", ())}
@@ -526,7 +527,7 @@ def matches_file(source_sha256: str, maps: Iterable[Mapping[str, Any]], left_out
         if match["series_key"] in used:
             series[match["series_key"]] = {**snapshot, "match": {**match, "teams": teams}}
     return {"schema_version": SEVERAL_MAPS, "source_sha256": source_sha256, "maps": maps,
-            "left_out": sorted(left_out, key=lambda row: row["start_ms"]), "snapshots": list(series.values())}
+            "left_out": left_out, "snapshots": list(series.values())}
 
 
 def _record(match: Match, *, context: RecordedContext, closest: Sequence[Mapping[str, Any]]) -> dict[str, Any]:

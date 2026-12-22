@@ -103,11 +103,11 @@ class RecordedContext:
             if not any((row.patch_window_id, row.competition_phase_id) == (patch, phase) for row in windows):
                 dates = TimeWindow.from_iso(phase, event["phase"]["start"], event["phase"]["end"])
                 windows = (*windows, MetaWindow(patch, phase, dates.start, dates.end, ()))
-        found = [{**row["binding"], "source_sha256": source_sha256, "start_ms": row["start_ms"], "end_ms": row["end_ms"],
-                  "segment_review_status": "unreviewed_candidate"} for row in maps] if several else [
-                      row["binding"] for row in maps if row.get("binding")]
-        bindings = _bindings(found, metadata)
+        parts = lambda rows: [{**row["binding"], "source_sha256": source_sha256, "start_ms": row["start_ms"],
+                               "end_ms": row["end_ms"], "segment_review_status": "unreviewed_candidate"} for row in rows]
+        bindings = _bindings(parts(maps) if several else [row["binding"] for row in maps if row.get("binding")], metadata)
         if several:
+            _bindings(parts(waiting_choices(saved)), metadata)
             _check_several(saved, self._source_bindings.get(source_sha256) or bindings[source_sha256],
                            lambda series_key: _window_of(context, windows, series_key))
         if source_sha256 not in self._source_bindings:
@@ -350,25 +350,35 @@ def _map_key(row: Mapping[str, Any]) -> tuple[str, int]:
     return row["binding"]["series_key"], row["binding"]["map_ordinal"]
 
 
+def waiting_choices(saved: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """What a person chose for the maps that are left out because the report covers another event."""
+
+    return [{**row["choice"], "start_ms": row["start_ms"], "end_ms": row["end_ms"]}
+            for row in saved["left_out"] if "choice" in row]
+
+
 def _check_several(saved: Mapping[str, Any], bindings: Iterable[SourceBinding],
                    window_of: Callable[[str], MetaWindow | None]) -> None:
     """Refuse the saved matches of a recording as a whole when any of its maps cannot be right."""
 
-    maps, left_out = saved["maps"], saved["left_out"]
+    maps, left_out, waiting = saved["maps"], saved["left_out"], waiting_choices(saved)
+    known = [*maps, *waiting]
     parts = sorted((row["start_ms"], row["end_ms"]) for row in (*maps, *left_out))
-    records = [row["record"] for row in maps]
+    records = [row["record"] for row in known]
     windows = {window_of(series_key) for series_key, _ordinal in map(_map_key, maps)}
     if (
         any(later[0] < end for (_start, end), later in zip(parts, parts[1:]))
         or not all(start < end for start, end in parts)
         # Two parts of a recording never show the same official map.
-        or len({_map_key(row) for row in maps}) < len(maps)
-        or len({(row["series_id"], row["ordinal"]) for row in records}) < len(maps)
+        or len({_map_key(row) for row in known}) < len(known)
+        or len({(row["series_id"], row["ordinal"]) for row in records}) < len(known)
         or not {_map_key(row) for row in maps} <= {(row.series_key, row.map_ordinal) for row in bindings}
         or not all(row.keys() >= _RECORD_FIELDS and all(map(_is_round, row["rounds"]))
                    and (row["left"] in (0, 1) or row["left"] is None and row["chosen_by"] == "person") for row in records)
         or not all(isinstance(value, str) for row in records
                    for value in (row["official_map"], row["date"], row["event"], *row["teams"]))
+        or not all(row["record"]["chosen_by"] == "person" and row["record"]["rounds"]
+                   and window_of(row["binding"]["series_key"]) for row in waiting)
         or not all(isinstance(row["reason"], str) and isinstance(row["closest"], list) for row in left_out)
         # A report covers one event.
         or len(windows) != 1 or None in windows

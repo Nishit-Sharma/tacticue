@@ -149,7 +149,7 @@ from wayfinder.official_match import (
     shown_again,
     shown_maps,
 )
-from wayfinder.recorded_context import RecordedContext, default_recorded_context
+from wayfinder.recorded_context import RecordedContext, default_recorded_context, waiting_choices
 from backend.machine_read import machine_read_report, opponent_name
 from backend.recompute import list_map_games, recompute_correction
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
@@ -520,12 +520,13 @@ class LocalWorkflowService:
         saved, lost, refused = [None] * len(shown), [], None
         # The app can know the chosen event only from the matches that are refused now.
         window = context.resolve_window(window_id) if window_id else None
-        if file and (again := shown_again(shown, file["maps"])):
-            saved = again
-        elif file:
-            refused = "The saved official matches of this recording do not agree with the maps it shows"
-            saved, gone = chosen_again(shown, file["maps"])
-            lost = [(_lost_choice(row), False) for row in gone]
+        if file:
+            again = shown_again(shown, file["maps"])
+            chosen, gone = chosen_again(shown, (*file["maps"], *waiting_choices(file)))
+            saved = [row or choice_kept for row, choice_kept in zip(again or chosen, chosen)]
+            if not again:
+                refused = "The saved official matches of this recording do not agree with the maps it shows"
+                lost = [(_lost_choice(row), False) for row in gone]
         elif record and len(shown) > 1 and context.is_official(sha256):
             refused = "The saved official match of this recording is for one map, but it shows several"
             again = choice and choice[:2] == (record["series_id"], record["ordinal"])
@@ -610,9 +611,14 @@ class LocalWorkflowService:
         file = context.several_official(sha256)
         if reviewed:
             window = context.source_window(sha256)
-        elif file and window is not None and window.id != context.source_window(sha256).id:
-            # The person chose another event than the one of the saved matches, so every map is looked at for that one.
-            saved = [None] * len(maps)
+        # The matches of another event do not count now, but what a person chose for it stays saved.
+        events = [row and context.series_window(row["binding"]["series_key"]) for row in saved]
+        event_now = window or context.source_window(sha256)
+        if window is None and event_now not in events:
+            event_now = next(filter(None, events), None)
+        waiting = [row if row and not reviewed and event != event_now else None for row, event in zip(saved, events)]
+        saved = [None if other else row for row, other in zip(saved, waiting)]
+        waiting = [row if row and row["record"]["chosen_by"] == "person" else None for row in waiting]
         earlier = {row["start_ms"]: row for row in before.get("maps") or ()}
         place = None
         if choice:
@@ -627,6 +633,9 @@ class LocalWorkflowService:
                 match = picked(self.official, shown, *choice[:2], names)
             elif row := saved[number]:
                 match = SavedMatch(row["record"]["series_id"], row["record"]["ordinal"], row["record"]["chosen_by"])
+            elif row := waiting[number]:
+                match = NoMatch(f"The match that a person chose for this map, {_match_text(row['record'])}, is from "
+                                f"{row['record']['event']}, and this report covers another event")
             elif choice or trouble:
                 # The batch starts again after a choice, and then it looks for the others.
                 match = NoMatch(trouble or before_text(shown))
@@ -655,7 +664,7 @@ class LocalWorkflowService:
         new = [row.official for row in found if isinstance(row, Match)]
         event = cache(lambda: event_facts(self.official, new, window))
         parts, snapshots = [], list(file["snapshots"]) if file else []
-        for number, (shown, row, old) in enumerate(zip(maps, found, saved)):
+        for number, (shown, row, old) in enumerate(zip(maps, found, (row or other for row, other in zip(saved, waiting)))):
             offered = old["record"]["closest"] if old else earlier.get(shown.start_ms, {}).get("closest", ())
             if isinstance(row, Match):
                 try:
@@ -670,9 +679,17 @@ class LocalWorkflowService:
             if isinstance(row, SavedMatch):
                 parts.append({**old, "start_ms": shown.start_ms, "end_ms": shown.end_ms})
             else:
+                kept = {"choice": {name: old[name] for name in ("binding", "record")}} if (
+                    old and number != place and old["record"]["chosen_by"] == "person") else {}
                 parts.append({"start_ms": shown.start_ms, "end_ms": shown.end_ms, "reason": row.reason,
-                              "closest": [match.to_dict() for match in row.closest] or list(offered)})
+                              "closest": [match.to_dict() for match in row.closest] or list(offered), **kept})
         matched, others = ([row for row in parts if ("record" in row) == wanted] for wanted in (True, False))
+        taken = {_official_id(row) for row in matched}
+        for row in others:
+            if "choice" in row and _official_id(row["choice"]) in taken:
+                # A person's newest choice took this official map for another map of the recording.
+                del row["choice"]
+                row["reason"] = "A person now chose its official map for another map of this recording"
         result = {"reason": None if matched else _one_reason(others), "closest": [], "maps": [
             {"start_ms": row["start_ms"], "end_ms": row["end_ms"], "reason": row.get("reason"),
              "closest": row["closest"] if "reason" in row else []} for row in parts]}
@@ -687,9 +704,7 @@ class LocalWorkflowService:
         except _MatchInUse as error:
             return {**result, "reason": str(error), "maps": [
                 {**row, "reason": row["reason"] or str(error)} for row in result["maps"]]}
-        event = changed.source_window(sha256)
-        lost = _lost_matches(file["maps"] if file else (), matched, others, maps, maps[place] if choice else None,
-                             lambda row: changed.series_window(row["binding"]["series_key"]) != event)
+        lost = _lost_matches(file, payload, maps, maps[place] if choice else None) if file else []
         return {**result, "lost": lost} if lost else result
 
     def _of_one_event(self, found: list[Any], saved: Sequence[Mapping[str, Any] | None], window: Any,
@@ -3845,33 +3860,33 @@ def _nothing_found(reason: str | None, closest: Iterable[Any] = ()) -> dict[str,
     return {"reason": reason, "closest": [row.to_dict() for row in closest]}
 
 
-def _lost_choice(row: Mapping[str, Any], why: str = "that part is not shown as one map anymore") -> str:
+def _lost_choice(row: Mapping[str, Any]) -> str:
     """Names a match that a person chose and that no map of the recording can keep."""
 
     where = f"the map {_part_text(row)}" if "start_ms" in row else "the whole recording"
-    return f"The match that a person chose for {where}, {_match_text(row['record'])}, could not be kept, because {why}"
+    return (f"The match that a person chose for {where}, {_match_text(row['record'])}, could not be kept, because that part "
+            "is not shown as one map anymore")
 
 
-def _lost_matches(before: Iterable[Mapping[str, Any]], now: Sequence[Mapping[str, Any]], left: Sequence[Mapping[str, Any]],
-                  shown: Sequence[Any], new: Any, elsewhere: Callable[[Mapping[str, Any]], bool]) -> list[tuple[str, bool]]:
-    """Name the saved matches before that are not among those of now, and whether the app looks for another one.
+def _lost_matches(before: Mapping[str, Any], now: Mapping[str, Any], shown: Iterable[Any], new: Any) -> list[tuple[str, bool]]:
+    """Name the matches in the saved file before that are not in the new one, and whether the app looks for another.
 
-    left are the maps that are left out now, and elsewhere tells whether a match is from another event. new is the map a
-    person just chose a match for. Without it, only the matches that a person chose are named."""
+    new is the map a person just chose a match for. Without it, only the matches that a person chose are named."""
 
+    rows = lambda file: (*file["maps"], *waiting_choices(file))
     key = lambda row: (*_official_id(row), row["record"]["chosen_by"] == "person")
-    kept = {key(row) for row in now if new is None or row["start_ms"] != new.start_ms}
-    taken, lost = {_official_id(row) for row in now}, []
-    for row in before:
+    kept = {key(row) for row in rows(now) if new is None or row["start_ms"] != new.start_ms}
+    taken, lost = {_official_id(row) for row in now["maps"]}, []
+    for row in rows(before):
         chosen = row["record"]["chosen_by"] == "person"
         if key(row) in kept or new is not None and same_part(new, row["start_ms"], row["end_ms"]):
             continue
         starts = {part.start_ms for part in shown if same_part(part, row["start_ms"], row["end_ms"])}
-        reason = next((part["reason"] for part in left if part["start_ms"] in starts), None)
+        reason = next((part["reason"] for part in now["left_out"] if part["start_ms"] in starts), None)
         if new is not None and reason and (not chosen or _official_id(row) in taken):
             lost.append((f"The map {_part_text(row)} lost its match, {_match_text(row['record'])}. {reason.rstrip('.')}", True))
         elif chosen:
-            lost.append((_lost_choice(row, "this report covers another event") if elsewhere(row) else _lost_choice(row), False))
+            lost.append((_lost_choice(row), False))
     return lost
 
 
