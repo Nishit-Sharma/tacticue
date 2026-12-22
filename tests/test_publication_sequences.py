@@ -365,6 +365,7 @@ class History:
                     if not at_once:
                         self.unfinished.add(game)
                     self.record_saved(saved[0])
+                    self.withheld = self.withheld or at_once and not self.corrected() <= self.current_maps()
         self.analyze(names, save, at)
         if saved and not at_once:
             try:
@@ -374,6 +375,7 @@ class History:
                     raise
             else:
                 self.unfinished.discard(saved[0]['map_game_id'])
+                self.withheld = not self.corrected() <= self.current_maps()
 
     def alter(self, path):
         if path in self.altered or not path.is_file():
