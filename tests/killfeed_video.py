@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from backend.workflow import LocalWorkflowService
+from tests.generated import made_once
 from tests.test_end_to_end import _reviewed_manifest, _sample, _signal
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.extraction import killfeed
@@ -62,6 +63,7 @@ def text_reader(pairs):
     return recognize
 
 
+@made_once
 def write_video(path: Path, *, rows, failed=()) -> None:
     """Draw row `i` at slot `i` between its (start, end) seconds, and mark the failed spans."""
 

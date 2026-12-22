@@ -1,7 +1,24 @@
 """Seeded generated checks: a few fixed seeds in the suite, any number of fresh ones from the command line."""
 import argparse
+import functools
 import random
 import time
+
+
+def made_once(write):
+    """Draw a recording once in each test process. Every test still gets a file of its own."""
+    made = {}
+
+    @functools.wraps(write)
+    def copy(path, *args, **kwargs):
+        key = repr((args, sorted(kwargs.items())))
+        if key not in made:
+            write(path, *args, **kwargs)
+            made[key] = path.read_bytes()
+        else:
+            path.write_bytes(made[key])
+
+    return copy
 
 
 class GeneratedFailure(AssertionError):
