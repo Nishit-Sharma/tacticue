@@ -25,8 +25,14 @@ function isOfficialMatch(value) {
     isPair(row.teams, isText) &&
     isPair(row.score, Number.isInteger)
   );
-  return isRecord(value) && orNull(isText)(value.reason) && Array.isArray(value.closest) && value.closest.every(isMatch) &&
-    (value.match == null || (isMatch(value.match) && ["app", "person"].includes(value.match.chosen_by)));
+  const isPart = (row) => (
+    isRecord(row) && orNull(isText)(row.reason) && Array.isArray(row.closest) && row.closest.every(isMatch) &&
+    (row.match == null || (isMatch(row.match) && ["app", "person"].includes(row.match.chosen_by)))
+  );
+  return isPart(value) && (value.refused == null || isText(value.refused)) && (value.maps == null || (
+    Array.isArray(value.maps) &&
+    value.maps.every((row) => isPart(row) && Number.isInteger(row.start_ms) && Number.isInteger(row.end_ms))
+  ));
 }
 
 export function isReviewQueue(value) {

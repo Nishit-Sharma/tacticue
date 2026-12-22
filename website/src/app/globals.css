@@ -789,6 +789,25 @@ button:disabled {
   max-width: 30rem;
 }
 
+.map-matches {
+  display: grid;
+  gap: 1rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.map-matches > li {
+  min-width: 0;
+  padding-top: 1rem;
+  border-top: 1px solid var(--v-line);
+}
+
+.map-span {
+  margin: 0;
+  font-size: 1rem;
+}
+
 .match-choice {
   display: grid;
   gap: 0.4rem;

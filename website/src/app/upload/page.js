@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import React from "react";
 import { MatchChoice, OfficialDataPanel } from "@/components/official-data";
-import { searchStep } from "@/lib/official-search";
+import { needsChoice, searchStep } from "@/lib/official-search";
 import { isWorkflowBatch } from "@/lib/schema";
 
 const TERMINAL = new Set(["completed", "partial", "failed"]);
@@ -25,7 +25,7 @@ function SourceProgress({ row, batch, onChosen }) {
   const finished = TERMINAL.has(batch.status);
   const search = searchStep(row);
   return (
-    <details className="source-row" open={finished && Boolean(row.official_match?.closest.length) && !row.official_match.match ? true : undefined}>
+    <details className="source-row" open={finished && needsChoice(row.official_match) ? true : undefined}>
       <summary>
         <span className="status-line">
           <StatusBadge status={search ? "running" : row.status} />
@@ -66,6 +66,7 @@ function UploadWorkflow() {
   const [metaWindows, setMetaWindows] = React.useState([]);
   const [batchState, setBatch] = React.useState(null);
   const batch = batchState?.id === batchId ? batchState : null;
+  const [notice, setNotice] = React.useState({});
   const [progressError, setProgressError] = React.useState("");
   const [retryKey, setRetryKey] = React.useState(0);
   const [submitting, setSubmitting] = React.useState(false);
@@ -168,6 +169,11 @@ function UploadWorkflow() {
     if (!isWorkflowBatch(payload)) return;
     setBatch(payload);
     router.push(`/upload?batch=${encodeURIComponent(payload.id)}`, { scroll: false });
+  }
+
+  function openChosen(payload) {
+    setNotice({ batch: payload.id, text: payload.notice });
+    open(payload);
   }
 
   function reset() {
@@ -289,7 +295,10 @@ function UploadWorkflow() {
                 <span style={{ width: `${batch.progress}%` }} />
               </div>
               <div className="stack">
-                {(batch.sources || []).map((row) => <SourceProgress key={row.index} row={row} batch={batch} onChosen={open} />)}
+                {(batch.sources || []).map((row) => <SourceProgress key={row.index} row={row} batch={batch} onChosen={openChosen} />)}
+              </div>
+              <div role="status">
+                {notice.text && notice.batch === batch.id ? <div className="alert" data-tone="warning">{notice.text}</div> : null}
               </div>
               {batch.status === "partial" ? <div className="alert" data-tone="warning">Some sources failed. Available Map Games and dossiers remain usable.</div> : null}
               {batch.error ? <div role="alert" className="alert" data-tone="error">{batch.error}</div> : null}

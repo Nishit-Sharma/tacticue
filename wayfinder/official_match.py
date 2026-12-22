@@ -2,13 +2,16 @@
 
 A map is found by its whole run of scores. The scores the recording shows must fit exactly one official map
 of the two teams. When none or several fit, or the other team is not known, a person decides.
+
+A recording can show several maps. Each one is matched on its own, and then they are looked at together: the other
+maps of the same series can settle which of several fitting maps it is, or show that a match is doubtful.
 """
 
 from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from functools import cached_property, lru_cache
@@ -21,9 +24,10 @@ from .extraction.contract import ContractError, Frame
 from .extraction.decode import DecodePlan, visit_selective
 from .extraction.hud import HUDSignal
 from .extraction.layouts import LayoutProfile
+from .indexer import SourceBinding
 from .meta import MetaWindow
 from .official_data import OfficialData, OfficialDataUnavailable, readable_map
-from .recorded_context import RecordedContext
+from .recorded_context import ONE_MAP, SEVERAL_MAPS, RecordedContext
 from .scoreboard_maps import find_maps, is_final_score, only_this_map
 
 
@@ -42,6 +46,8 @@ MIN_PLAYERS_NAMED = 2
 # A kill stays in the killfeed for about five seconds, so frames over the whole map show every player often.
 NAME_FRAMES = 60
 CLOSEST = 5
+# So much of the recording around a map still belongs to it, for the start before its first readable score and the last kills.
+EDGE_MS = 15_000
 WORTH_SHOWING = 4
 _NUMBERED = re.compile(r"\s*\(\d+\)$")
 _TOKEN = re.compile(r"[\W_]+")
@@ -62,10 +68,11 @@ class ShownMap:
     scores: Mapping[int, Score]
     tags: tuple[str | None, str | None] = (None, None)
     names: tuple[str, ...] = ()
-    # The recording has more than one map.
-    several: bool = False
     # The moments that show the scoreboard of this map.
     seen_ms: tuple[int, ...] = ()
+    # The part of the recording that belongs to this map, when it has several.
+    start_ms: int = 0
+    end_ms: int = 0
 
     @property
     def finished(self) -> bool:
@@ -126,14 +133,40 @@ class NoMatch:
     closest: tuple[OfficialMap, ...] = ()
     # The names in the killfeed can settle this.
     needs_names: bool = False
+    # The maps that fit equally well, each with the official team on the left of the scoreboard.
+    fitting: tuple[tuple[OfficialMap, int], ...] = ()
 
 
-def shown_map(readings: Sequence[HUDSignal]) -> ShownMap:
-    """What the readings of a recording say about its one map, without recaps of other maps and replays."""
+@dataclass(frozen=True)
+class SavedMatch:
+    """The match that a map of the recording got in an earlier run."""
 
-    found_maps = find_maps(readings)
-    if len(found_maps.maps) == 1:
-        readings = only_this_map(readings, found_maps, found_maps.maps[0])
+    series_id: str
+    ordinal: int
+    chosen_by: str
+
+
+Found = Match | NoMatch | SavedMatch
+
+
+def shown_maps(readings: Sequence[HUDSignal]) -> tuple[ShownMap, ...]:
+    """What the readings say about every map of a recording, without recaps of other maps and replays.
+
+    Never empty. Without one clear map, all readings count together."""
+
+    found = find_maps(readings)
+    if len(found.maps) < 2:
+        return _shown(only_this_map(readings, found, found.maps[0]) if found.maps else readings),
+    # Where two maps are close, the moment between them divides what belongs to each.
+    between = [(before.end_ms + after.start_ms + 1) // 2 for before, after in zip(found.maps, found.maps[1:])]
+    first, last = readings[0].timestamp_ms, readings[-1].timestamp_ms + 1
+    return tuple(
+        replace(_shown(only_this_map(readings, found, row)), start_ms=max(since, row.start_ms - EDGE_MS),
+                end_ms=min(until, row.end_ms + EDGE_MS))
+        for row, since, until in zip(found.maps, (first, *between), (*between, last)))
+
+
+def _shown(readings: Iterable[HUDSignal]) -> ShownMap:
     readings = [row for row in readings if row.overlay_present]
     seen: dict[int, Counter[Score]] = defaultdict(Counter)
     tags: tuple[Counter[str], Counter[str]] = Counter(), Counter()
@@ -154,7 +187,7 @@ def shown_map(readings: Sequence[HUDSignal]) -> ShownMap:
     return ShownMap(
         dict(sorted(scores.items())),
         tuple(found.most_common(1)[0][0] if found else None for found in tags),
-        several=len(found_maps.maps) > 1, seen_ms=tuple(row.timestamp_ms for row in readings),
+        seen_ms=tuple(row.timestamp_ms for row in readings),
     )
 
 
@@ -214,11 +247,14 @@ def official_maps(series: Mapping[str, Any], state: Mapping[str, Any] | None) ->
 
 
 def find_match(data: OfficialData, shown: ShownMap, team_names: Sequence[str],
-               checked: Callable[[int, int], None] = lambda done, total: None) -> Match | NoMatch:
+               checked: Callable[[int, int], None] = lambda done, total: None,
+               known: dict[str, tuple[OfficialMap, ...]] | None = None) -> Match | NoMatch:
     """Find the one official map of this team that fits what the recording shows.
 
-    checked is told how many matches were looked at so far, and how many there are to look at."""
+    checked is told how many matches were looked at so far, and how many there are to look at. known holds the maps of
+    the matches that were looked at for another map of the recording, so that none is asked for twice."""
 
+    known = {} if known is None else known
     team_ids = _team_ids(data, team_names)
     if not team_ids:
         return NoMatch(f"GRID has no team named {team_names[0]}")
@@ -233,7 +269,9 @@ def find_match(data: OfficialData, shown: ShownMap, team_names: Sequence[str],
             total, maps = done + len(rows), []
             for one in rows:
                 checked(done, total)
-                maps.extend(official_maps(one, data.rounds(one["id"])))
+                if one["id"] not in known:
+                    known[one["id"]] = official_maps(one, data.rounds(one["id"]))
+                maps.extend(known[one["id"]])
                 done += 1
             checked(done, total)
             result = choose(shown, maps)
@@ -245,8 +283,6 @@ def find_match(data: OfficialData, shown: ShownMap, team_names: Sequence[str],
 def choose(shown: ShownMap, maps: Sequence[OfficialMap]) -> Match | NoMatch:
     """The only map that fits, or why there is none and the closest ones."""
 
-    if shown.several:
-        return NoMatch("This recording has more than one map, and the app can only find the match of a recording with one map")
     ranked = sorted(((fit(shown, row, left), row, left) for row in maps for left in _places(shown.tags, row)),
                     key=lambda value: (value[0], value[1].series_id, value[1].ordinal))
     closest = tuple(dict.fromkeys(row for wrong, row, _left in ranked if wrong <= WORTH_SHOWING))[:CLOSEST]
@@ -254,11 +290,11 @@ def choose(shown: ShownMap, maps: Sequence[OfficialMap]) -> Match | NoMatch:
     if read < MIN_SCORES:
         return NoMatch(f"The app read the score after {read} rounds. It needs {MIN_SCORES} to be sure which official map "
                        "this is", closest)
-    fitting = [(row, left) for wrong, row, left in ranked if wrong <= (read >= MIN_SCORES_WITH_ONE_WRONG)]
+    fitting = [(row, left) for wrong, row, left in ranked if wrong <= _wrong_allowed(shown)]
     if not fitting:
         return NoMatch("No official map fits the scores in this recording", closest)
     if len(fitting) > 1:
-        return NoMatch("Several official maps fit the scores in this recording", closest)
+        return NoMatch("Several official maps fit the scores in this recording", closest, fitting=tuple(fitting))
     row, left = fitting[0]
     if not _teams_known(shown, row):
         return NoMatch("The scores fit one official map, but the app could not read enough names to be sure of both teams",
@@ -266,13 +302,168 @@ def choose(shown: ShownMap, maps: Sequence[OfficialMap]) -> Match | NoMatch:
     return Match(row, left, closest=tuple(dict.fromkeys(official for _wrong, official, _left in ranked))[:CLOSEST])
 
 
+def _wrong_allowed(shown: ShownMap) -> int:
+    # The score before the first round is known, not read.
+    return int(len(shown.scores) - 1 >= MIN_SCORES_WITH_ONE_WRONG)
+
+
 def fit(shown: ShownMap, official: OfficialMap, left: int) -> int:
     """How many of the shown scores are wrong for this map."""
 
-    played = len(official.rounds)
+    return _wrong_scores(shown, official.scores, left)
+
+
+def _wrong_scores(shown: ShownMap, official: Sequence[Score], left: int) -> int:
+    played = len(official) - 1
     if shown.finished and max(shown.scores) != played:
         return len(shown.scores)
-    return sum(finished > played or score[0] != official.scores[finished][left] for finished, score in shown.scores.items())
+    return sum(finished > played or score[0] != official[finished][left] for finished, score in shown.scores.items())
+
+
+def shown_again(maps: Sequence[ShownMap], saved: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any] | None] | None:
+    """The saved match of every map a recording shows, or None when the saved ones no longer agree with the recording."""
+
+    result: list[Mapping[str, Any] | None] = [None] * len(maps)
+    for row in saved:
+        places = [place for place, shown in enumerate(maps) if same_part(shown, row["start_ms"], row["end_ms"])]
+        if len(places) != 1 or result[places[0]] is not None or not _still_fits(maps[places[0]], row["record"]):
+            return None
+        result[places[0]] = row
+    return result
+
+
+def chosen_again(maps: Sequence[ShownMap], saved: Iterable[Mapping[str, Any]]
+                 ) -> tuple[list[Mapping[str, Any] | None], list[Mapping[str, Any]]]:
+    """What a person chose, when the other saved matches no longer agree with the recording.
+
+    Gives the choice for every map whose part is still shown exactly once, and the choices that no map can keep."""
+
+    chosen = [row for row in saved if row["record"]["chosen_by"] == "person"]
+    places = [[place for place, shown in enumerate(maps) if same_part(shown, row["start_ms"], row["end_ms"])] for row in chosen]
+    kept: list[Mapping[str, Any] | None] = [None] * len(maps)
+    lost = []
+    for row, found in zip(chosen, places):
+        if len(found) == 1 and places.count(found) == 1:
+            kept[found[0]] = row
+        else:
+            lost.append(row)
+    return kept, lost
+
+
+def same_part(shown: ShownMap, start_ms: int, end_ms: int) -> bool:
+    """Whether this map and this part of the recording share more than half of the shorter one."""
+
+    shared = min(shown.end_ms, end_ms) - max(shown.start_ms, start_ms)
+    return 2 * shared > min(shown.end_ms - shown.start_ms, end_ms - start_ms)
+
+
+def _still_fits(shown: ShownMap, record: Mapping[str, Any]) -> bool:
+    # A person can choose a map that the app read wrong.
+    return record["chosen_by"] == "person" or _wrong_scores(
+        shown, _scores(record["rounds"]), record["left"]) <= _wrong_allowed(shown)
+
+
+def _scores(rounds: Iterable[Mapping[str, Any]]) -> list[Score]:
+    """The score of a saved match after every number of finished rounds."""
+
+    scores = [(0, 0)]
+    for row in rounds:
+        scores.append((scores[-1][0] + (row["winner"] == 0), scores[-1][1] + (row["winner"] == 1)))
+    return scores
+
+
+def settle(maps: Sequence[ShownMap], found: Sequence[Found]) -> list[Found]:
+    """Look at the maps of one recording together, in the order it shows them.
+
+    Where several official maps fit, the one that follows the sure ones of the same series is taken. Matches that cannot
+    all be right are left out: the same official map twice, or another order than the official one. A match that a person
+    chose stays, and so does one from an earlier run beside a new one. Only a newer choice of a person takes its official
+    map away from an older one."""
+
+    # Only a match that stays can say which of several official maps its neighbor is.
+    staying = _without_contradictions(found)
+    return _without_contradictions([_beside_the_others(maps[place], staying, place) for place in range(len(found))])
+
+
+def _without_contradictions(rows: Sequence[Found]) -> list[Found]:
+    settled = list(rows)
+    for place, row in enumerate(rows):
+        for other_place, other in enumerate(rows):
+            if place == other_place or not (doubt := _contradiction(row, other, place < other_place)):
+                continue
+            settled[place] = left_out(row, doubt)
+            break
+    return settled
+
+
+def _beside_the_others(shown: ShownMap, found: Sequence[Found], place: int) -> Found:
+    """The match of a map that several official maps fit, when only one of them goes with its neighbors."""
+
+    row = found[place]
+    if not isinstance(row, NoMatch) or not row.fitting:
+        return row
+    sure = [(number, *_identity(other)) for number, other in enumerate(found) if not isinstance(other, NoMatch)]
+    possible = []
+    for official, left in row.fitting:
+        series = [(number, ordinal) for number, series_id, ordinal in sure if series_id == official.series_id]
+        if series and _teams_known(shown, official) and all(
+                (number < place) == (ordinal < official.ordinal) and ordinal != official.ordinal for number, ordinal in series):
+            possible.append(Match(official, left, closest=row.closest))
+    return possible[0] if len(possible) == 1 else row
+
+
+def _contradiction(row: Found, other: Found, comes_first: bool) -> str | None:
+    """Why this match cannot stay beside the other one, or None when it can."""
+
+    if isinstance(row, NoMatch) or isinstance(other, NoMatch) or _trust(row) > _trust(other):
+        return None
+    (series_id, ordinal), (other_series, other_ordinal) = _identity(row), _identity(other)
+    if _trust(row) == 2:
+        return ("A person now chose its official map for another map of this recording"
+                if isinstance(other, Match) and (series_id, ordinal) == (other_series, other_ordinal) else None)
+    if series_id != other_series or ordinal != other_ordinal and comes_first == (ordinal < other_ordinal):
+        return None
+    if ordinal != other_ordinal:
+        return "The maps of this match come in another order here than in the official record"
+    if _trust(other) == 2:
+        return "A person chose the official map that fits this one for another map of this recording"
+    return "Two maps of this recording fit the same official map"
+
+
+def _identity(row: Match | SavedMatch) -> tuple[str, int]:
+    match = row.official if isinstance(row, Match) else row
+    return match.series_id, match.ordinal
+
+
+def _trust(row: Match | SavedMatch) -> int:
+    return 2 if row.chosen_by == "person" else int(isinstance(row, SavedMatch))
+
+
+def one_event(found: Sequence[Found], chosen: Iterable[str], events: Sequence[str | None]) -> list[Found]:
+    """Leave out the maps of every other event, because a report covers one event.
+
+    events names the event of each match. The chosen ones count, or else the one with the most maps. When two have as
+    many, all are left out, and a person has to choose."""
+
+    chosen, tie = set(chosen), ""
+    if not chosen:
+        counts = Counter(event for row, event in zip(found, events) if not isinstance(row, NoMatch))
+        chosen = {event for event, count in counts.items() if count == max(counts.values())}
+        tie = " as from ".join(sorted(chosen)) if len(chosen) > 1 else ""
+    result = []
+    for row, event in zip(found, events):
+        if not isinstance(row, NoMatch) and (tie or event not in chosen):
+            row = left_out(row, (f"This recording has as many maps from {tie}. Choose the match of one map, and the app uses "
+                                 "its event") if tie else
+                           f"This map is from {event}, and the report of this recording covers {' and '.join(sorted(chosen))}")
+        result.append(row)
+    return result
+
+
+def left_out(row: Match | SavedMatch, reason: str) -> NoMatch:
+    """Why a match is not used, with the match itself first among those a person can choose."""
+
+    return NoMatch(reason, tuple(dict.fromkeys((row.official, *row.closest)))[:CLOSEST] if isinstance(row, Match) else ())
 
 
 def picked(data: OfficialData, shown: ShownMap, series_id: str, ordinal: int, team_names: Sequence[str]) -> Match:
@@ -293,30 +484,89 @@ def match_file(source_sha256: str, match: Match, shown: ShownMap, *, data: Offic
                window: MetaWindow | None, closest: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """The match of a recording in the form RecordedContext reads. closest is what a person can choose instead."""
 
+    saved: dict[str, Any] = {"schema_version": ONE_MAP, "source_sha256": source_sha256,
+                             "record": _record(match, context=context, closest=closest)}
+    if context.source_binding(source_sha256) is None or context.is_official(source_sha256):
+        binding, snapshot = _series(match, shown, data=data, context=context,
+                                    event=lambda: event_facts(data, [match.official], window))
+        if snapshot:
+            saved["snapshot"] = snapshot
+        saved["binding"] = {"source_sha256": source_sha256, **binding}
+    return saved
+
+
+def map_part(match: Match, shown: ShownMap, *, data: OfficialData, context: RecordedContext,
+             event: Callable[[], Mapping[str, Any]], closest: Sequence[Mapping[str, Any]],
+             reviewed: SourceBinding | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """One map of a recording with several, and its series as recorded match data when the app does not know it yet.
+
+    event gives the event_facts that all maps of the recording share. reviewed is the map that a reviewed file names for
+    this part of the recording."""
+
+    binding, snapshot = _series(match, shown, data=data, context=context, event=event)
+    if reviewed is not None:
+        binding, snapshot = {**binding, "series_key": reviewed.series_key, "map_ordinal": reviewed.map_ordinal}, None
+    return {"start_ms": shown.start_ms, "end_ms": shown.end_ms, "binding": binding,
+            "record": _record(match, context=context, closest=closest)}, snapshot
+
+
+def matches_file(source_sha256: str, maps: Iterable[Mapping[str, Any]], left_out: Iterable[Mapping[str, Any]],
+                 snapshots: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """The matches of a recording with several maps in the form RecordedContext reads.
+
+    A series can come more than once in snapshots. The last one counts, with the team tags of all of them."""
+
+    maps, left_out = (sorted(rows, key=lambda row: row["start_ms"]) for rows in (maps, left_out))
+    used = {row["binding"]["series_key"] for row in (*maps, *(row["choice"] for row in left_out if "choice" in row))}
+    series: dict[str, Any] = {}
+    for snapshot in snapshots:
+        match = snapshot["match"]
+        earlier = {team["id"]: team["aliases"] for team in series.get(match["series_key"], {}).get("match", {}).get("teams", ())}
+        teams = [{**team, "aliases": list(dict.fromkeys((*earlier.get(team["id"], ()), *team["aliases"])))}
+                 for team in match["teams"]]
+        if match["series_key"] in used:
+            series[match["series_key"]] = {**snapshot, "match": {**match, "teams": teams}}
+    return {"schema_version": SEVERAL_MAPS, "source_sha256": source_sha256, "maps": maps,
+            "left_out": left_out, "snapshots": list(series.values())}
+
+
+def _record(match: Match, *, context: RecordedContext, closest: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     official = match.official
-    keys = [context.metadata.resolve_team(name) or name.casefold() for name in official.teams]
-    record = {
-        **official.to_dict(), "team_keys": keys, "left": match.left, "chosen_by": match.chosen_by,
+    return {
+        **official.to_dict(), "team_keys": _team_keys(official, context), "left": match.left, "chosen_by": match.chosen_by,
         "closest": [official.to_dict(), *(row for row in closest if row != official.to_dict())],
         "rounds": [{"winner": row.winner, "sides": list(row.sides), "kills": dict(row.kills), "deaths": dict(row.deaths)}
                    for row in official.rounds],
     }
-    saved: dict[str, Any] = {"schema_version": "1.0", "source_sha256": source_sha256, "record": record}
-    if context.source_binding(source_sha256) is None or context.is_official(source_sha256):
-        series_key = context.recorded_series(keys, official.ordinal, official.official_map, official.scores[-1], official.date)
-        if series_key is None:
-            series_key = f"{PROVIDER}-{official.series_id}"
-            saved["snapshot"] = _snapshot(match, shown, keys, series_key, data=data, window=window)
-        saved["binding"] = {
-            "source_sha256": source_sha256, "series_key": series_key, "map_ordinal": official.ordinal, "provider": PROVIDER,
+
+
+def _team_keys(official: OfficialMap, context: RecordedContext) -> list[str]:
+    return [context.metadata.resolve_team(name) or name.casefold() for name in official.teams]
+
+
+def _series(match: Match, shown: ShownMap, *, data: OfficialData, context: RecordedContext,
+            event: Callable[[], Mapping[str, Any]]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Which recorded map this official map is, and its series as recorded match data unless a reviewed file has it."""
+
+    official, keys = match.official, _team_keys(match.official, context)
+    series_key, snapshot = recorded_series(official, context), None
+    if series_key is None:
+        series_key = f"{PROVIDER}-{official.series_id}"
+        snapshot = _snapshot(match, shown, keys, series_key, data=data, event=event())
+    return {"series_key": series_key, "map_ordinal": official.ordinal, "provider": PROVIDER,
             "provider_match_id": official.series_id, "provider_game_id": f"{official.series_id}:{official.ordinal}",
-            "source_url": SOURCE_URL,
-        }
-    return saved
+            "source_url": SOURCE_URL}, snapshot
+
+
+def recorded_series(official: OfficialMap, context: RecordedContext) -> str | None:
+    """The reviewed series with this official map, or None."""
+
+    return context.recorded_series(_team_keys(official, context), official.ordinal, official.official_map,
+                                   official.scores[-1], official.date)
 
 
 def _snapshot(match: Match, shown: ShownMap, keys: Sequence[str], series_key: str, *, data: OfficialData,
-              window: MetaWindow | None) -> dict[str, Any]:
+              event: Mapping[str, Any]) -> dict[str, Any]:
     """The whole series as recorded match data. Its teams get the tags that the scoreboard shows."""
 
     official = match.official
@@ -347,25 +597,40 @@ def _snapshot(match: Match, shown: ShownMap, keys: Sequence[str], series_key: st
         "capture": {"provider": PROVIDER, "upstream_lineage": "Riot Games via GRID", "source_url": SOURCE_URL,
                     "retrieved_at": official.date, "schema_version": "recorded-v1"},
         "match": {"id": official.series_id, "series_key": series_key, "best_of": len(games),
-                  "event": _event(official, data, window), "teams": teams, "maps": maps, "vetoes": []},
+                  "event": {"name": official.event, **event}, "teams": teams, "maps": maps, "vetoes": []},
     }
 
 
-def _event(official: OfficialMap, data: OfficialData, window: MetaWindow | None) -> dict[str, Any]:
+def event_name(event: str) -> str:
+    """The event and stage of a match, without its group or bracket."""
+
+    name, _, stage = event.partition("(")
+    name = name.strip()
+    return f"{name} ({stage.rstrip(')').partition(':')[0].strip()})" if stage and not _ONE_PHASE.search(name) else name
+
+
+def of_event(official: OfficialMap, window: MetaWindow) -> bool:
+    """Whether this map belongs to the event of a window that was made from official matches."""
+
+    return _slug(event_name(official.event)) == window.competition_phase_id
+
+
+def event_facts(data: OfficialData, officials: Sequence[OfficialMap], window: MetaWindow | None) -> dict[str, Any]:
+    """The patch and phase of these maps of one event. A known window keeps its own."""
+
     if window is not None:
         dates = {"start": window.start.isoformat(), "end": window.end.isoformat()}
-        return {"name": official.event, "patch": {"id": window.patch_window_id, "name": window.patch_window_id, **dates},
+        return {"patch": {"id": window.patch_window_id, "name": window.patch_window_id, **dates},
                 "phase": {"id": window.competition_phase_id, "name": window.competition_phase_id, **dates}}
-    event, _, stage = official.event.partition("(")
-    name = event.strip()
-    if stage and not _ONE_PHASE.search(name):
-        name = f"{name} ({stage.rstrip(')').partition(':')[0].strip()}"
-    first, last = data.event_dates(name) or (official.date, official.date)
-    dates = {"start": first, "end": _day_after(max(last, official.date))}
-    patch = data.patch(official.series_id) or "unknown"
-    label = f"{name})" if "(" in name else name
-    return {"name": official.event, "patch": {"id": f"patch-{_slug(patch)}", "name": f"Patch {patch}", **dates},
-            "phase": {"id": _slug(label), "name": label, **dates}}
+    played = sorted(officials, key=lambda row: row.date)
+    first, last = played[0], played[-1]
+    name = event_name(last.event)
+    # GRID is asked for the names that begin like this, whatever their group.
+    start, end = data.event_dates(name.removesuffix(")")) or (first.date, last.date)
+    dates = {"start": start, "end": _day_after(max(end, last.date))}
+    patch = data.patch(last.series_id) or "unknown"
+    return {"patch": {"id": f"patch-{_slug(patch)}", "name": f"Patch {patch}", **dates},
+            "phase": {"id": _slug(name), "name": name, **dates}}
 
 
 def _day_after(moment: str) -> str:
@@ -387,9 +652,7 @@ def check_rounds(rows: Iterable[Mapping[str, Any]], record: Mapping[str, Any], t
     rows = list(rows)
     kills_read = kills_read and any(_kills(row["observations"]) for row in rows)
     keys, rounds, left = record["team_keys"], record["rounds"], record["left"]
-    scores = [(0, 0)]
-    for row in rounds:
-        scores.append((scores[-1][0] + (row["winner"] == 0), scores[-1][1] + (row["winner"] == 1)))
+    scores = _scores(rounds)
     checked, numbers = [], {"agreed": [], "differ": [], "filled": [], "partly_read": []}
     for row in rows:
         number, taken = row["number"], {"winner": None, "score_before": None, "score_after": None}
