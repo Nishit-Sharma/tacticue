@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import React from "react";
 import { evidenceArtifactHref, isDossier } from "@/lib/schema";
-import { emptyPatternText, patternState, roundIdFromHash } from "./page-state";
+import { emptyPatternText, isPlainClick, patternState, roundIdFromHash } from "./page-state";
 
 const STAGE_ORDER = ["setup", "opening", "mid_round", "commitment", "resolution"];
 
@@ -54,7 +54,7 @@ function SupportingRounds({ rows }) {
               <a
                 href={`#${id}`}
                 onClick={(event) => {
-                  if (!openRoundCard(id)) return;
+                  if (!isPlainClick(event) || !openRoundCard(id)) return;
                   event.preventDefault();
                   window.history.pushState(null, "", `#${id}`);
                 }}
