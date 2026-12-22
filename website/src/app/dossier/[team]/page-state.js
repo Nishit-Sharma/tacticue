@@ -20,6 +20,15 @@ export function emptyPatternText(state, subject, nothingFound) {
   return `${subject}: not checked yet. There are no finished round reviews to compare.`;
 }
 
+// The router hands over the name as it stands in the address, still encoded. Null means that nobody can read it.
+export function teamFromAddress(segment) {
+  try {
+    return typeof segment === "string" ? decodeURIComponent(segment) : "";
+  } catch {
+    return null;
+  }
+}
+
 export function roundIdFromHash(hash) {
   const id = String(hash).slice(1);
   return /^round-[0-9a-f-]+$/.test(id) ? id : null;
