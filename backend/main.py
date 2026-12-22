@@ -8,10 +8,11 @@ from typing import Any, List, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select, text
 from sqlalchemy.orm import Session
+from starlette.datastructures import Headers
 
 try:
     from .database import DATABASE_PATH, artifact_store, engine, Base, SessionLocal, store
@@ -94,6 +95,28 @@ app.add_middleware(
 )
 
 # Dependencies
+_LOCAL_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d+)?", re.IGNORECASE)
+
+
+class LocalHostOnly:
+    """Refuse a request for any other host name.
+
+    A foreign website can point its own name at this computer. Its page then counts as this app's own page."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] in {"http", "websocket"} and not _LOCAL_HOST.fullmatch(Headers(scope=scope).get("host", "")):
+            refusal = JSONResponse({"detail": "Open TactiCue at localhost or 127.0.0.1"}, status_code=403)
+            await refusal(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+# Added last, so that it comes before everything else.
+app.add_middleware(LocalHostOnly)
+
 def get_db():
     db = SessionLocal()
     try:

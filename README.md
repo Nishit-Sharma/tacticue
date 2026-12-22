@@ -195,6 +195,8 @@ systems. Everything else works without a key.
 ## Local API
 
 Every request that changes something must be sent as `application/json`.
+The API and the website answer only when they are opened as `localhost`, `127.0.0.1` or
+`[::1]`, on any port.
 
 | Method | Path | Description |
 | --- | --- | --- |

@@ -1,4 +1,4 @@
-import { backendUrl, forwardJson } from "../../_utils";
+import { backendUrl, forwardJson, refuseUnlessJson } from "../../_utils.js";
 
 export async function GET(request) {
   try {
@@ -14,6 +14,8 @@ export async function GET(request) {
 }
 
 export async function POST(request) {
+  const refused = refuseUnlessJson(request);
+  if (refused) return refused;
   try {
     return forwardJson(await fetch(backendUrl("/workflow/review/corrections"), {
       method: "POST",

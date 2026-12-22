@@ -316,7 +316,7 @@ class KeyRouteTests(unittest.TestCase):
         main, service, body = self.app(), Service(), json.dumps({"key": KEY})
         with tempfile.TemporaryDirectory() as folder, mock.patch("backend.workflow.save_key") as save, \
                 mock.patch.object(main.workflow, "official", service.data(folder, key=None)):
-            client = TestClient(main.app)
+            client = TestClient(main.app, base_url="http://localhost")
             paths = [route.path for route in main.app.routes if "POST" in (getattr(route, "methods", None) or ())]
             self.assertIn("/workflow/official-data/key", paths)
             for path in paths:
@@ -332,6 +332,25 @@ class KeyRouteTests(unittest.TestCase):
             answer = client.post("/workflow/official-data/key", content=body, headers={"Content-Type": "application/json; charset=utf-8"})
             self.assertEqual(answer.status_code, 200)
 
+    def test_only_this_computers_own_names_are_answered(self):
+        from fastapi.testclient import TestClient
+
+        main, service, ask = self.app(), Service(), {"json": {"key": KEY}}
+        with tempfile.TemporaryDirectory() as folder, mock.patch("backend.workflow.save_key") as save, \
+                mock.patch.object(main.workflow, "official", service.data(folder, key=None)):
+            client = TestClient(main.app)
+            for host in ("evil.example", "evil.example:8000", "localhost.evil.example", "127.0.0.1.evil.example:8000",
+                         "evil.example@localhost", "localhost:8000.evil.example", "192.168.0.7:8000", ""):
+                with self.subTest(host=host):
+                    self.assertEqual(client.post("/workflow/official-data/key", headers={"Host": host}, **ask).status_code, 403)
+                    self.assertEqual(client.get("/workflow/official-data", headers={"Host": host}).status_code, 403)
+            save.assert_not_called()
+            self.assertEqual(service.asked, 0)
+            # Any port, because a person can start the app on another one.
+            for host in ("localhost", "localhost:8000", "127.0.0.1:8000", "127.0.0.1:8123", "[::1]:8000", "LocalHost:3000"):
+                with self.subTest(host=host):
+                    self.assertEqual(client.post("/workflow/official-data/key", headers={"Host": host}, **ask).status_code, 200)
+
     def test_text_that_cannot_be_a_key_is_refused_before_anything_is_sent(self):
         main, service = self.app(), Service()
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(main.workflow, "official", service.data(folder)):
@@ -346,7 +365,7 @@ class KeyRouteTests(unittest.TestCase):
         main = self.app()
         service = Service()
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(main.workflow, "official", service.data(folder, key=None)):
-            client, out = TestClient(main.app), io.StringIO()
+            client, out = TestClient(main.app, base_url="http://localhost"), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
                     mock.patch("backend.workflow.save_key") as save, self.assertNoLogs(level="WARNING"):
                 self.assertEqual(client.get("/workflow/official-data").json(), {"key_saved": False})
