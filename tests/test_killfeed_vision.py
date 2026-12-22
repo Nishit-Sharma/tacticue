@@ -211,8 +211,8 @@ class KillfeedVisionTests(unittest.TestCase):
         sample = reader.read(frame, _layout(), ROSTER, round_id="round-1")
         return [(row.killer.player, row.victim.player) for row in sample.rows]
 
-    def test_the_left_name_is_the_killer_wherever_the_two_names_stand(self):
-        for left, right in ((0.30, 0.80), (0.56, 0.80), (0.20, 0.50)):
+    def test_the_left_name_is_the_killer_even_when_it_reaches_past_the_middle(self):
+        for left, right in ((0.30, 0.80), (0.56, 0.80), (0.20, 0.60)):
             with self.subTest(left=left, right=right):
                 self.assertEqual(
                     self._names_on_one_row(("Alpha", left), ("Charlie", right)), [("Alpha", "Charlie")]
@@ -234,6 +234,49 @@ class KillfeedVisionTests(unittest.TestCase):
             with self.subTest(boxes=boxes):
                 self.assertEqual(self._names_on_one_row(*boxes), [])
 
+    def test_a_half_read_row_does_not_take_a_name_from_elsewhere(self):
+        """A stray name left of the row, or two rows that run together in one band of color."""
+        first, second = 0.09, 0.23
+        for case, *boxes in (
+            ("a stray name and the killer", ("Charlie", 0.08, first), ("Alpha", 0.45, first)),
+            ("the victims of two rows", ("Charlie", 0.78, first), ("Alpha", 0.80, second)),
+            ("the killers of two rows", ("Charlie", 0.45, first), ("Alpha", 0.48, second)),
+            ("the killer of one row and the victim of the next", ("Charlie", 0.45, first), ("Alpha", 0.78, second)),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self._names_in_one_band(*boxes), [])
+        self.assertEqual(
+            self._names_in_one_band(("Charlie", 0.45, first), ("Alpha", 0.78, first + 0.03)),
+            [("Charlie", "Alpha")],
+        )
+
+    def _names_in_one_band(self, *boxes):
+        """Read one band of color, one and a half rows high, with names at the given (x, y) middles."""
+        pixels = np.zeros((240, 480, 3), dtype=np.uint8)
+        pixels[4:62, 240:360] = (80, 80, 210)
+        pixels[4:62, 360:] = (160, 180, 100)
+        reader = KillfeedReader(
+            ocr=lambda *_args: OCRRead("", 0.0),
+            roi_ocr=lambda *_args: tuple(
+                OCRBox(text, 0.99, x - 0.05, y - 0.03, 0.10, 0.06) for text, x, y in boxes
+            ),
+        )
+        layout = replace(_layout(), width=480, height=240)
+        sample = reader.read(Frame("source", 1_000, 10, 480, 240, pixels), layout, ROSTER, round_id="round-1")
+        return [(row.killer.player, row.victim.player) for row in sample.rows]
+
+    def test_two_teammates_on_a_row_are_no_kill_without_text_positions(self):
+        for victim, rows in (("Bravo", []), ("Charlie", [("Alpha", "Charlie")])):
+            with self.subTest(victim=victim):
+                reader = KillfeedReader(
+                    ocr=lambda _pixels, field: OCRRead("Alpha" if field == "killer" else victim, 0.99),
+                    roi_ocr=lambda *_args: None,
+                    row_presence=lambda _pixels: 1.0,
+                    row_count=1,
+                )
+                sample = reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1")
+                self.assertEqual([(row.killer.player, row.victim.player) for row in sample.rows], rows)
+
     def test_a_name_with_one_or_two_look_alike_letters_wrong_is_read(self):
         roster = tuple(
             RosterPlayer(name, TeamRole.TARGET) for name in ("flomi", "Quenche", "Marnod", "Tessik", "Bo1t")
@@ -246,6 +289,10 @@ class KillfeedVisionTests(unittest.TestCase):
             ("Mamod", "Marnod"),
             ("Te55ik", "Tessik"),
             ("TEAM Ilomi", "flomi"),
+            # One letter of any kind wrong in a long name.
+            ("Quenchx", "Quenche"),
+            # Two letters that look like one count as two wrong letters.
+            ("Mam0d", None),
             ("fxomi", None),
             ("IIoml", None),
             ("Bolt", "Bo1t"),

@@ -35,6 +35,8 @@ _LOOKALIKES = frozenset(
 # How many letters of a name may be wrong, and how many must be right.
 MAX_WRONG_LETTERS = 2
 MIN_RIGHT_LETTERS = 3
+# The victim's name stands right of this part of the row. A long killer's name can reach past it.
+VICTIM_MIN_X = 0.55
 _NAME_OCR = "--psm 7 --oem 3"
 _ADAPTER_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
 # The one agent whose ultimate lets a killed player be revived: the row carries a ring icon.
@@ -435,7 +437,7 @@ class KillfeedReader:
                 for read in reads
                 if start <= (read.y + read.height / 2) * roi_height < end
             )
-            named = _killer_and_victim(matching, roster)
+            named = _killer_and_victim(matching, roster, row_height=1 / self.row_count)
             if named is None:
                 continue
             presence = float(self._presence(pixels))
@@ -963,11 +965,13 @@ def _wrong_letters(text: str, name: str, *, unlike: float) -> float:
 
 
 def _killer_and_victim(
-    reads: Iterable[OCRBox], roster: tuple[RosterPlayer, ...]
+    reads: Iterable[OCRBox], roster: tuple[RosterPlayer, ...], *, row_height: float
 ) -> tuple[tuple[OCRBox, RosterPlayer], tuple[OCRBox, RosterPlayer]] | None:
     """Return the two players a row names, the killer on the left, or None when it is no clear kill.
 
-    A row with two teammates shows one bringing the other back, as Sage does.
+    With one name unread, a stray name nearby or a name of the next row could take its place. So the
+    victim must stand in the right part of the row, and both names at the same height. A row with two
+    teammates usually shows one bringing the other back, as Sage does.
     """
 
     named: dict[str, list[tuple[OCRBox, RosterPlayer]]] = {}
@@ -981,9 +985,13 @@ def _killer_and_victim(
         return [read.x + read.width / 2 for read, _ in matches]
 
     left, right = sorted(named.values(), key=lambda matches: min(middles(matches)))
-    if max(middles(left)) >= min(middles(right)) or left[0][1].team_role == right[0][1].team_role:
+    if max(middles(left)) >= min(middles(right)) or min(middles(right)) < VICTIM_MIN_X:
         return None
-    return tuple(max(matches, key=lambda row: row[0].confidence) for matches in (left, right))
+    killer, victim = (max(matches, key=lambda row: row[0].confidence) for matches in (left, right))
+    heights = [read.y + read.height / 2 for read, _ in (killer, victim)]
+    if abs(heights[0] - heights[1]) > row_height / 2 or killer[1].team_role == victim[1].team_role:
+        return None
+    return killer, victim
 
 
 def _box_player(
