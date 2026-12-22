@@ -72,7 +72,11 @@ class ScoreboardWorkflowTests(unittest.TestCase):
             # Unreviewed rounds stay out of everything that counts as reviewed.
             for key in ("rounds", "observations"):
                 self.assertEqual(analysis[key], [])
-            self.assertFalse(any("round 1" in text or "round 2" in text for text in analysis["unknowns"]))
+            # The scoreboard leaves about 4 s after each round, while kills still count.
+            said = [text for text in analysis["unknowns"] if text.startswith("Ascent round ")]
+            self.assertEqual(len(said), 2, said)
+            for number, text in enumerate(said, 1):
+                self.assertIn(f"round {number}: The scoreboard is not on screen right after this round", text)
 
     def test_the_slow_identity_pass_is_skipped_when_the_scoreboard_was_read(self):
         with app() as built, mock.patch(
@@ -90,10 +94,13 @@ class ScoreboardWorkflowTests(unittest.TestCase):
             first, second = analysis["machine_read_rounds"]
             self.assertIsNone(first["live_start_ms"])
             self.assertIsNotNone(second["live_start_ms"])
-            said = [text for text in analysis["unknowns"] if text.startswith("Ascent round 1: ")]
+            said = [
+                text for text in analysis["unknowns"]
+                if text.startswith("Ascent round ") and "right after this round" not in text
+            ]
             self.assertEqual(len(said), 1, analysis["unknowns"])
+            self.assertTrue(said[0].startswith("Ascent round 1: "))
             self.assertIn("so the moment this round went live is unknown.", said[0])
-            self.assertFalse(any(text.startswith("Ascent round 2: ") for text in analysis["unknowns"]))
 
     def test_a_kill_beside_a_hidden_scoreboard_has_its_true_time_or_is_said_to_be_missing(self):
         pairs = list(zip(*players()))
