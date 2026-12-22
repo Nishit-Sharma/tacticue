@@ -59,6 +59,8 @@ test("a map without any kills shows its own reason, and only when the reason can
   assert.equal(noKillsReason(part(read), read), null);
   const bind = [appRound({ map_game_id: "2", official_map: "Bind" })];
   assert.equal(noKillsReason(part([...ascent, ...bind]), bind), null);
+  const elsewhere = reason.replace("Ascent:", "Ascent in other.mp4:");
+  assert.equal(noKillsReason(part(ascent, [elsewhere]), ascent), null);
   const second = [appRound({ map_game_id: "2" })];
   assert.equal(noKillsReason(part([...ascent, ...second]), ascent), null);
 });

@@ -86,8 +86,10 @@ NO_KILLS = "no kills were read"
 NOT_LOOKED_AT = f"{NO_KILLS}, because"
 _NO_ROUND_SHOWN = ("the app found no round of this map being played in the recording. Use a recording of the full map, in "
                    "the original full picture, then run it again.")
-_VIDEO_UNREADABLE = ("the video could not be read to the end. Check that it plays to the end, or get it again, then run it "
-                     "again.")
+_VIDEO_UNREADABLE = ("the video could not be read to the end, or the app failed while reading it. Run it again. If it says "
+                     "the same, check that the video plays to the end, or get it again.")
+# Only a recording without a companion file is looked up.
+_SAVE_KEY = " If no GRID key is saved, save one so that the app can look up the official match, then run it again."
 # Every frame of a lane says this when the app has nothing to read the lane with.
 NO_READER_REASONS = frozenset({NO_ABILITY_READER, NO_OBJECTIVE_REGION, NO_OBJECTIVE_READER})
 _CHAMPIONS_SOURCE = "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc"
@@ -570,9 +572,8 @@ def extract_candidate(
         revision = recorded_context.maps.resolve(official_map, source_date=window.start.date(), patch_window_id=window.patch_window_id)
         registry = load_layout_registry(layout_path)
     except (OSError, ValueError) as error:
-        cause = ("the app does not know this map in the chosen Meta Window. Check the Meta Window. If it is right, save a GRID "
-                 "key so that the app can look up the official match, then run it again."
-                 if isinstance(error, UnknownMapRevision) else
+        cause = ("the app does not know this map in the chosen Meta Window. Check the Meta Window."
+                 + _SAVE_KEY * bool(game_state.machine_read_rounds) if isinstance(error, UnknownMapRevision) else
                  "the app's own list of scoreboard layouts is missing or damaged. Install the app again, then run it again.")
         return unavailable(source_sha256, provenance_value, candidate.start_ms,
                            f"reviewed layout or map revision is unavailable: {error}", official_map, cause)
@@ -949,8 +950,8 @@ class VisionAccumulator:
 
         live = [row for row in self.coverage if row["lane"] == "killfeed" and row["_scope"][0] is not None]
         if not self.killfeed_reader:
-            cause = ("the ten players of this map are not known. If no GRID key is saved, save one so that the app can look up "
-                     "the official match, then run it again." if len(self.roster) != 10 else
+            cause = ("the ten players of this map are not known." + _SAVE_KEY * bool(self.game_state.machine_read_rounds)
+                     if len(self.roster) != 10 else
                      "the part of the app that reads the killfeed is missing. Install the app again, then run it again.")
         elif not live:
             cause = _NO_ROUND_SHOWN

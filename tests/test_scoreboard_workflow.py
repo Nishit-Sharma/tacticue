@@ -244,16 +244,19 @@ class UnreadableScoreboardTests(unittest.TestCase):
         with app() as built, mock.patch(
             "wayfinder.extraction.scoreboard._apple_vision_ocr", return_value=None
         ):
-            self.assert_unread(built, (
+            analysis = self.assert_unread(built, (
                 "No rounds or kills were read: this computer has no text recognition that can read a scoreboard."
             ))
+            self.assertFalse([text for text in analysis["unknowns"] if "no kills were read" in text])
 
     def test_text_recognition_that_does_not_start(self):
         with app() as built, mock.patch(
             "wayfinder.extraction.scoreboard.prove_text_recognition",
             side_effect=TextRecognitionUnavailable("Text recognition is not working on this computer."),
         ):
-            self.assert_unread(built, "No rounds or kills were read: Text recognition is not working on this computer.")
+            analysis = self.assert_unread(
+                built, "No rounds or kills were read: Text recognition is not working on this computer.")
+            self.assertFalse([text for text in analysis["unknowns"] if "no kills were read" in text])
 
     def test_some_frames_that_text_recognition_failed_on(self):
         with app() as built:

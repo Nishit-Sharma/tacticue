@@ -1973,9 +1973,9 @@ class LocalWorkflowService:
                 vision_unknowns.extend(gaps)
             else:
                 vision_observations.extend(candidate_observations)
-            told = (*scoreboard.unknowns, *map_unknowns.get(candidate.deep_queue_key, ()))
-            # A map without any round may have this reason already.
-            if state.rounds or not any("no rounds or kills were" in text for text in told):
+            # Without any round, the scoreboard's own reason says that no kills were read either.
+            told = map_unknowns.get(candidate.deep_queue_key) if scoreboard.seen else scoreboard.unknowns
+            if state.rounds or not told:
                 vision_unknowns.extend(unread)
             vision_unknowns.extend(
                 f"{candidate.official_map}: {text}" for text in map_unknowns.get(candidate.deep_queue_key, ())

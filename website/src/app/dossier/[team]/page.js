@@ -435,8 +435,8 @@ function AppRounds({ part }) {
               <div>
                 <h3>{first.official_map}: {first.target_team} vs {first.opponent}</h3>
                 <p className="muted">{rounds.length} {rounds.length === 1 ? "round" : "rounds"}, {killCountText(Array(kills).fill(null)).toLowerCase()}. Times are positions in {first.recording}.</p>
-                {noKills ? <div className="alert" data-tone="warning">{noKills}</div> : null}
               </div>
+              {noKills ? <div className="alert" data-tone="warning">{noKills}</div> : null}
               {official ? (
                 <div className="alert" data-tone={official.complete ? undefined : "warning"}>
                   <strong>{official.text}</strong>

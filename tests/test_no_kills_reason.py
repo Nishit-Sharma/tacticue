@@ -5,8 +5,10 @@ import unittest
 from contextlib import ExitStack
 from unittest import mock
 
+from backend import machine_read
 from tests.killfeed_video import analyzed
 from tests.scoreboard_video import KILL_ROWS, app, recognize, show_rows
+from tests.test_official_workflow import second_recording, setup
 from wayfinder.extraction.contract import ContractError, CoverageState
 from wayfinder.extraction.killfeed import _UnreadableOCR
 from wayfinder.extraction.scoreboard import _SHEET
@@ -16,7 +18,7 @@ VISION = "wayfinder.extraction.vision."
 # The scoreboard is away during play of round 1, so that round has a notice about kills of its own.
 CUT = ((8.5, 11.5),)
 MAY_BE_MISSING = "Kills there or in the two seconds before may be missing."
-KEY = "save a GRID key"
+KEY = "If no GRID key is saved, save one"
 
 
 def fails(name, error):
@@ -51,10 +53,10 @@ NOT_LOOKED_AT = {
     "no live round and nothing to look at": ((gives("timestamps", ()), gives("review_timestamps", ())),
                                              ("found no round of this map being played",)),
     "no live round in an unreadable video": ((gives("timestamps", ()), fails("visit_selective", ContractError("cut off"))),
-                                             ("video could not be read to the end",)),
+                                             ("video could not be read to the end", "or the app failed", "Run it again")),
     "unreadable video": ((fails("visit_selective", ContractError("cut off")),), ("video could not be read to the end",)),
     "unknown players": ((gives("roster", ((), None)), mock.patch("backend.workflow.roster", return_value=((), None))),
-                        ("ten players of this map are not known", "save one")),
+                        ("ten players of this map are not known", KEY)),
     "no killfeed reader": ((mock.patch("tests.scoreboard_video.load_production_vision_adapters",
                                        return_value={"template_hashes": {}, "model_hashes": {}}),),
                            ("part of the app that reads the killfeed is missing",)),
@@ -133,7 +135,32 @@ class NoKillsReasonTests(unittest.TestCase):
         ):
             with self.subTest(way=way), analyzed(rows=rows, patches=patches) as (_service, batch, dossier):
                 self.assertEqual(batch["sources"][0]["status"], "completed", batch["sources"][0]["error"])
-                self.assertIn(words, self.only_reason(dossier["unknowns"]))
+                reason = self.only_reason(dossier["unknowns"])
+                self.assertIn(words, reason)
+                # The app looks up no match for such a recording.
+                self.assertNotIn("GRID", reason)
+
+    def test_maps_with_one_name_say_which_recording_has_no_kills(self):
+        with setup() as built:
+            second, _digest = second_recording(built)
+            with fails("visit_selective", ContractError("cut off")):
+                window = built.run()["meta_window_id"]
+            self.assertEqual(built.run(second)["sources"][0]["status"], "completed")
+            texts = built.service().dossier(target_team="Fnatic", meta_window_id=window)["machine_read_rounds"]["unknowns"]
+            self.assertTrue(self.only_reason(texts).startswith("Ascent in map.mp4: no kills were read, because the video"), texts)
+
+            # The first recording has no round at all, so only its reason names the map.
+            read = machine_read._published_analysis
+
+            def no_rounds(session, publication):
+                analysis = read(session, publication)
+                first = any("no kills were read" in text for text in analysis["unknowns"])
+                return {**analysis, "machine_read_rounds": [], "official_record": []} if first else analysis
+
+            with mock.patch.object(machine_read, "_published_analysis", no_rounds):
+                part = built.service().dossier(target_team="Fnatic", meta_window_id=window)["machine_read_rounds"]
+            self.assertEqual({row["recording"] for row in part["rounds"]}, {"second.mp4"})
+            self.assertTrue(self.only_reason(part["unknowns"]).startswith("Ascent in map.mp4: no kills were read"), part["unknowns"])
 
 
 if __name__ == "__main__":

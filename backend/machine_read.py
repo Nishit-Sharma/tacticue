@@ -11,8 +11,8 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from sqlalchemy import select
 
 from wayfinder.corrections import effective_replacement
-from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, SourceEvidence, SourcePublication
-from wayfinder.extraction.vision import NOT_LOOKED_AT
+from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Source, SourceEvidence, SourcePublication
+from wayfinder.extraction.vision import NO_KILLS, NOT_LOOKED_AT
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
@@ -41,6 +41,8 @@ def machine_read_report(
     reviewed_maps = {key for game_id in reviewed_ids if (key := _map_key(session.get(MapGame, game_id)))}
     rounds: list[dict[str, Any]] = []
     unknowns: list[str] = []
+    recordings: list[str] = []
+    same_name: Counter[str] = Counter()
     official: list[dict[str, Any]] = []
     compared = False
     moved: set[str] = set()
@@ -54,6 +56,7 @@ def machine_read_report(
         moved.update(reasons)
         compared = compared or bool(analysis.get("official_record"))
         records = {str(row["map_game_id"]): row for row in analysis.get("official_record", ())}
+        earlier = len(rounds)
         by_game: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
         for row in analysis["machine_read_rounds"]:
             by_game[int(row["context"]["map_game_id"])].append(row)
@@ -89,10 +92,24 @@ def machine_read_report(
             rounds.extend(shown)
             unknowns.extend(gaps)
         unknowns.extend(reasons)
+        new = unknowns[len(recordings):]
+        recordings.extend([recording_name(session.get(Source, publication.source_id))] * len(new))
+        read = dict.fromkeys((row["map_game_id"], row["official_map"]) for row in rounds[earlier:])
+        same_name.update(name for _game, name in read)
+        same_name.update({name for text in new if (name := _without_kills(text))} - {name for _game, name in read})
+    # Maps with one name need the recording, so that no map takes the reason of another.
+    unknowns = [text.replace(":", f" in {recording}:", 1) if same_name[_without_kills(text)] > 1 else text
+                for text, recording in zip(unknowns, recordings)]
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns))}
     if compared:
         part["official_record"] = official
     return part, moved
+
+
+def _without_kills(text: str) -> str:
+    """The map that this text gives as one without any kills, or nothing."""
+    name, found, _cause = text.partition(f": {NO_KILLS}")
+    return name if found else ""
 
 
 def _agreement(record: Mapping[str, Any]) -> str:

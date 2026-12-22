@@ -73,7 +73,7 @@ export function killCountText(kills) {
   return kills.length ? `${kills.length} ${kills.length === 1 ? "kill" : "kills"}` : "No kills read";
 }
 
-// Why a map has no kills at all. The reason names its map in words, so two maps with one name keep it in the list.
+// Why a map has no kills at all. Where several maps have one name, the reason names its recording and stays in the list.
 export function noKillsReason(part, rounds) {
   const name = rounds[0].official_map;
   const same = roundsByMap(part.rounds).filter(([round]) => round.official_map === name);
