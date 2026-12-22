@@ -244,6 +244,23 @@ class CorrectedReportTests(unittest.TestCase):
             self.assertEqual((report["partial"], report["blocking_map_game_ids"]), (True, [game_id]))
 
 
+class KillListTests(unittest.TestCase):
+    def test_only_kills_are_listed_in_order_and_an_unread_team_stays_unknown(self):
+        from backend.machine_read import _kills
+
+        def seen(id_, timestamp_ms, kind, **value):
+            return {"id": id_, "timestamp_ms": timestamp_ms, "evidence_ids": [id_ * 64],
+                    "attributes": {"vision_kind": kind, "vision_value": value}}
+
+        rows = _kills({"observations": [
+            seen("c", 9_000, "kill", killer="Boaster", victim="Filu", killer_role="target_team", victim_role="opponent"),
+            seen("b", 9_000, "trade", killer="Boaster", victim="Filu"),
+            seen("a", 4_000, "kill", killer="flyuh", victim="kaajak", killer_role="unknown", victim_role=None),
+        ]})
+        self.assertEqual([(row["id"], row["killer"], row["killer_team"], row["victim_team"]) for row in rows],
+                         [("a", "flyuh", None, None), ("c", "Boaster", "target_team", "opponent")])
+
+
 class ScoreNameTests(unittest.TestCase):
     """Scores are saved left then right. The report may name them only when the picture proves the order."""
 
