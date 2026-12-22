@@ -167,10 +167,21 @@ def any_kind(rng, log):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs FFmpeg")
 class PictureTimeTests(unittest.TestCase):
-    def test_every_picture_is_labeled_with_the_time_it_is_shown(self):
-        for kind in KINDS:
-            with self.subTest(kind=kind):
-                check_seeds(lambda rng, log: check_recording(rng, log, kind), range(2))
+    # Every picture is labeled with the time it is shown. Each kind of recording is a test that any process can run.
+    def check_kind(self, kind):
+        check_seeds(lambda rng, log: check_recording(rng, log, kind), range(2))
+
+    def test_steady_recordings(self):
+        self.check_kind("steady")
+
+    def test_recordings_with_dropped_pictures(self):
+        self.check_kind("dropped")
+
+    def test_stuttering_recordings(self):
+        self.check_kind("stuttering")
+
+    def test_recordings_that_start_late(self):
+        self.check_kind("late")
 
     def test_opencv_seeks_only_where_reading_on_would_decode_more(self):
         with tempfile.TemporaryDirectory() as directory:
