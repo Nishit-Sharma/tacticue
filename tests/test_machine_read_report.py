@@ -231,6 +231,18 @@ class CorrectedReportTests(unittest.TestCase):
                 "Ascent: the app also read this map from map.mp4. Those rounds are not shown, "
                 "because a person has reviewed this map."]})
 
+    def test_a_finished_map_nobody_reviewed_is_not_ready(self):
+        with app() as built:
+            built.analysis()
+            game_id, = games(built).values()
+            with built.store.session() as session:
+                session.get(MapGame, game_id).completed = True
+            readiness = ReviewService(built.store, built.artifacts).readiness(game_id)
+            self.assertEqual((readiness.ready, readiness.blocking_review_item_keys), (False, ()))
+            report = built.dossier()
+            self.assertIn(NOT_REVIEWED, report["unknowns"])
+            self.assertEqual((report["partial"], report["blocking_map_game_ids"]), (True, [game_id]))
+
 
 class ScoreNameTests(unittest.TestCase):
     """Scores are saved left then right. The report may name them only when the picture proves the order."""
