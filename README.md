@@ -142,6 +142,12 @@ seconds; a slower one counts as a failed frame.
   the report names it with the span its kill must be from. When the scoreboard leaves
   while kills still count, the report says that kills there may be missing. After a
   restart, only play after the last start counts.
+- **One map at a time:** a scoreboard of another match, or of an old round, does not
+  change the map being read. When a recording shows more than one map, the report names
+  each with its times. The app reads the one between the two registered teams if there is
+  only one; otherwise it reads none and says why. When the last score read is not a final
+  score, the report says the map is not finished in the recording. Overtime rounds are read
+  like the others.
 - **Replays:** broadcasts replay kills after a round, and the same rows show again.
   A row that repeats a kill already counted in that round is left out if it appears
   three seconds or more after the outcome. Before that it counts, because a revived

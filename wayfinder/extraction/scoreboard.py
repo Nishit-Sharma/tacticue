@@ -8,6 +8,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
+from ..scoreboard_maps import OVERTIME_LABEL
 from ..scoreboard_rounds import SAMPLE_MS, edge_timestamps
 from .contract import ContractError, Frame
 from .decode import DecodePlan, visit_selective
@@ -16,7 +17,7 @@ from .killfeed import OCRBox, _apple_vision_ocr, _UnreadableOCR, prove_text_reco
 from .layouts import Crop, LayoutProfile, crop_region
 
 
-SCOREBOARD_READER_VERSION = "scoreboard@1.3"
+SCOREBOARD_READER_VERSION = "scoreboard@1.4"
 TEXT_FAILED = "scoreboard_text_recognition_failed"
 _SCORES = ("scoreboard_left_score", "scoreboard_right_score")
 _TEAMS = ("scoreboard_left_team", "scoreboard_right_team")
@@ -37,7 +38,7 @@ _LOWER_NAME = 0.009
 _CUT_LETTER = 0.8
 
 # Text recognition sometimes answers with a Cyrillic letter of the same shape.
-_LOOKALIKES = str.maketrans("\u041e\u0422\u0421\u0415\u0420\u0417", "OTCEP3")
+_LOOKALIKES = str.maketrans("\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0423\u0425", "ABEKMHOPCTYX")
 
 OCRFunction = Callable[[Any], "tuple[OCRBox, ...] | None"]
 
@@ -63,7 +64,10 @@ class ScoreboardReader:
         self._ocr = ocr or (lambda pixels: _apple_vision_ocr(pixels, ()))
 
     def read(self, frame: Frame) -> HUDSignal:
-        """Read one frame. A board without its round label, as in a replay, is no scoreboard."""
+        """Read one frame. A board without its round label, as in a replay, is no scoreboard.
+
+        In overtime the label holds no number. The frame then has none either, and is marked OVERTIME_LABEL.
+        """
 
         import cv2
 
@@ -80,8 +84,9 @@ class ScoreboardReader:
         except _UnreadableOCR:
             return HUDSignal(frame.timestamp_ms, conflicts=(TEXT_FAILED,))
         teams, label, scores = (_row(boxes, row) for row in (_TEAM_ROW, _ROUND_ROW, _SCORE_ROW))
-        shown = _ROUND.search(_digits(" ".join(box.text for box in label)))
-        if shown is None:
+        text = _digits(" ".join(box.text for box in label))
+        shown, overtime = _ROUND.search(text), _is_overtime(text)
+        if shown is None and not overtime:
             return HUDSignal(frame.timestamp_ms, overlay_present=False)
         clock = next((match for box in label if (match := _CLOCK.match(_digits(box.text)))), None)
         score = _score(scores)
@@ -92,8 +97,8 @@ class ScoreboardReader:
             except _UnreadableOCR:
                 pass
         middle = 0.5
-        left = [box.text for box in teams if box.x + box.width / 2 < middle]
-        right = [box.text for box in teams if box.x + box.width / 2 >= middle]
+        left = [box.text.translate(_LOOKALIKES) for box in teams if box.x + box.width / 2 < middle]
+        right = [box.text.translate(_LOOKALIKES) for box in teams if box.x + box.width / 2 >= middle]
         return HUDSignal(
             frame.timestamp_ms,
             overlay_present=True,
@@ -105,9 +110,9 @@ class ScoreboardReader:
             right_team_name=" ".join(right) or None,
             left_team_color=_color(cells[_SCORES[0]]),
             right_team_color=_color(cells[_SCORES[1]]),
-            round_number=int(shown[1] or 0) or None,
+            round_number=int(shown[1] or 0) or None if shown else None,
             confidence=0.85,
-            evidence=("scoreboard_ocr",),
+            evidence=("scoreboard_ocr", OVERTIME_LABEL) if overtime else ("scoreboard_ocr",),
         )
 
     def _text(self, pixels: Any) -> tuple[OCRBox, ...]:
@@ -194,6 +199,14 @@ def _row(boxes: Iterable[OCRBox], row: tuple[int, int]) -> list[OCRBox]:
     )
 
 
+def _is_overtime(text: str) -> bool:
+    """Whether a word is OVERTIME, with up to three letters misread. HALFTIME shares only four."""
+
+    return any(
+        len(word) == len("OVERTIME") and sum(a == b for a, b in zip(word, "OVERTIME")) >= 5 for word in text.split()
+    )
+
+
 def _score(boxes: Iterable[OCRBox]) -> tuple[int, int] | None:
     shown = _SCORE.match(_digits(" ".join(box.text for box in boxes)))
     return (int(shown[1]), int(shown[2])) if shown else None
@@ -202,7 +215,7 @@ def _score(boxes: Iterable[OCRBox]) -> tuple[int, int] | None:
 def _digits(text: str) -> str:
     """Drop stray marks, and read a lone letter O as the zero it stands for on a scoreboard."""
 
-    text = re.sub(r"[^A-Z0-9: ]", " ", text.upper().translate(_LOOKALIKES))
+    text = re.sub(r"[^A-Z0-9: ]", " ", text.upper().translate(_LOOKALIKES).replace("\u0417", "3"))
     return " ".join(re.sub(r"(?<![A-Z])O(?![A-Z])", "0", text).split())
 
 

@@ -118,6 +118,7 @@ class ReportTests(unittest.TestCase):
         content = path.read_bytes()
         reason = ("Ascent round 2 is not shown, because the clip of a kill in it is missing or was changed "
                   "after it was saved.")
+        others = report()["unknowns"]
         for name, damage in (
             ("same size", lambda: path.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))), ("missing", path.unlink),
         ):
@@ -128,7 +129,7 @@ class ReportTests(unittest.TestCase):
                 finally:
                     path.write_bytes(content)
                 self.assertEqual([row["round_number"] for row in damaged["rounds"]], [1])
-                self.assertEqual(damaged["unknowns"], [reason])
+                self.assertEqual(damaged["unknowns"], [reason, *others])
                 self.assertEqual([row["round_number"] for row in report()["rounds"]], [1, 2])
 
     def test_unchanged_clips_are_read_once(self):

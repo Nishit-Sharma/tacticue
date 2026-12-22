@@ -1437,6 +1437,7 @@ class LocalWorkflowService:
                 yield row
 
         candidate_states: dict[str, tuple[Any, MapGameState, int]] = {}
+        map_unknowns: dict[str, tuple[str, ...]] = {}
         # Maps whose saved Rounds differ from this analysis. They change only once the new kills are ready to be saved.
         replacements: dict[int, tuple[ArtifactReference, int]] = {}
 
@@ -1455,8 +1456,10 @@ class LocalWorkflowService:
                     end_ms=candidate.end_ms,
                     side_colors=dict(scoreboard.layout.side_colors),
                     resolve_team=catalog.resolve_team,
+                    match_teams=candidate.team_keys,
                     target=catalog.resolve_team(target_team),
                 )
+                map_unknowns[candidate.deep_queue_key] = timeline.unknowns
                 state = reconstruct_game_state(timeline.intervals, timeline.signals, gaps=timeline.gaps)
             else:
                 intervals = extract_broadcast_intervals(
@@ -1605,6 +1608,9 @@ class LocalWorkflowService:
             else:
                 vision_observations.extend(candidate_observations)
             vision_unknowns.extend(unread)
+            vision_unknowns.extend(
+                f"{candidate.official_map}: {text}" for text in map_unknowns.get(candidate.deep_queue_key, ())
+            )
         self._remove_games(leftovers, source_sha256)
         game_state_artifact_ids = []
         for candidate in index_result.index.selected_map_games:

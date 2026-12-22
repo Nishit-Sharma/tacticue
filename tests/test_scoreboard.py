@@ -12,6 +12,7 @@ import numpy as np
 from wayfinder.extraction.contract import Frame
 from wayfinder.extraction.killfeed import OCRBox, _UnreadableOCR
 from wayfinder.extraction.layouts import load_layout_registry
+from wayfinder.scoreboard_maps import OVERTIME_LABEL
 from wayfinder.extraction.scoreboard import ScoreboardReader, ScoreboardUnavailable, TEXT_FAILED, supports_scoreboard
 
 
@@ -63,6 +64,16 @@ class ScoreboardReaderTest(unittest.TestCase):
     def test_a_board_without_its_round_label_is_not_live(self):
         self.assertIs(False, read(*TEAMS, box("1:20", 0.56, "round"), box("SCORE 3 TO 3", 0.02, "score")).overlay_present)
 
+    def test_an_overtime_label_marks_the_frame_and_invents_no_number(self):
+        for text in ("OVERTIME", "OVESTIME", "DVERTINE"):
+            for score, expected in (("SCORE 13 TO 12", (13, 12)), ("SCORE", None)):
+                with self.subTest(text=text, score=score):
+                    row = read(*TEAMS, box(text, 0.07, "round"), box("0:28", 0.56, "round"), box(score, 0.02, "score"))
+                    self.assertEqual((True, None, expected, 28), (row.overlay_present, row.round_number, row.score, row.timer_seconds))
+                    self.assertIn(OVERTIME_LABEL, row.evidence)
+        for text in ("HALFTIME", "TIMEOUT", "REPLAY"):
+            self.assertIs(False, read(*TEAMS, box(text, 0.07, "round"), box("SCORE 6 TO 6", 0.02, "score")).overlay_present)
+
     def test_a_lost_round_digit_keeps_the_board_on_screen(self):
         for text in ("ROUND", "ROUND h", "ROUND 1B"):
             with self.subTest(text=text):
@@ -112,6 +123,10 @@ class ScoreboardReaderTest(unittest.TestCase):
                         self.assertGreater(letters[0], 4)
                         self.assertLess(letters[-1], 70)
                         self.assertGreater(len(letters), 40)
+
+    def test_a_team_name_read_with_lookalike_letters_is_the_same_name(self):
+        row = read(box("MKOI", 0.06, "team"), box("K\u0421", 0.57, "team"), box("ROUND 7", 0.09, "round"))
+        self.assertEqual(("MKOI", "KC"), (row.left_team_name, row.right_team_name))
 
     def test_gray_cells_have_no_side_color(self):
         row = read(box("ROUND 7", 0.09, "round"), left=(90, 90, 90), right=(90, 90, 90))
