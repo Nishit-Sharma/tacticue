@@ -10,12 +10,12 @@ function formatTime(value) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-function EvidenceSource({ row, index }) {
+function EvidenceSource({ row, index, opened }) {
   const href = safeEvidenceHref(row.clip_url) || safeEvidenceHref(row.frame_url);
   return (
     <li className="evidence-source">
       <div><strong>{row.label || `Source evidence ${index + 1}`}</strong>{Number.isFinite(row.timestamp_ms) ? <span className="muted"> · {formatTime(row.timestamp_ms)}</span> : null}</div>
-      {href && row.role === "clip" ? <video src={href} controls muted playsInline preload="metadata" aria-label={row.label || `Evidence clip ${index + 1}`} /> : null}
+      {href && row.role === "clip" && opened ? <video src={href} controls muted playsInline preload="metadata" aria-label={row.label || `Evidence clip ${index + 1}`} /> : null}
       {href && row.role !== "clip" ? <img src={href} loading="lazy" alt={row.label || `Evidence crop ${index + 1}`} /> : null}
       {row.observation ? <div>{row.observation}</div> : null}
       {href ? <a href={href} target="_blank" rel="noreferrer">Open source evidence</a> : <div className="muted">Clip or frame unavailable</div>}
@@ -31,6 +31,8 @@ function ReviewItem({ item, onSaved }) {
   const [author, setAuthor] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [message, setMessage] = React.useState("");
+  // A closed item still loads its clip, and a map has hundreds of them.
+  const [opened, setOpened] = React.useState(item.critical);
   const statusRef = React.useRef(null);
   const choiceRef = React.useRef(null);
   const reasonRef = React.useRef(null);
@@ -113,7 +115,7 @@ function ReviewItem({ item, onSaved }) {
   }
 
   return (
-    <details className="review-item" open={item.critical}>
+    <details className="review-item" open={item.critical} onToggle={(event) => { if (event.currentTarget.open) setOpened(true); }}>
       <summary>
         <span className="status-line">
           <span className="status-badge" data-status={item.critical ? "critical" : "unknown"}>{item.critical ? "Critical" : item.not_correctable ? "View only" : "Review"}</span>
@@ -133,7 +135,7 @@ function ReviewItem({ item, onSaved }) {
         <section aria-labelledby={`evidence-${item.key}`}>
           <h3 id={`evidence-${item.key}`}>Source evidence</h3>
           {item.source_evidence?.length ? (
-            <ul className="evidence-list evidence-grid">{item.source_evidence.map((row, index) => <EvidenceSource key={row.id || index} row={row} index={index} />)}</ul>
+            <ul className="evidence-list evidence-grid">{item.source_evidence.map((row, index) => <EvidenceSource key={row.id || index} row={row} index={index} opened={opened} />)}</ul>
           ) : (
             <div className="empty-state">No source frame or clip was attached. Treat this boundary as unknown until it is reviewed in the VOD.</div>
           )}

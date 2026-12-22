@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -55,6 +56,42 @@ from wayfinder.reviewed_manifest import (
     round_signals,
 )
 from wayfinder.store import WayfinderStore
+
+
+NOT_READ = {"abilities_not_read", "spike_not_read"}
+
+
+def _coverage_row(timestamp_ms, lane, coverage, reason, **extra):
+    return {"timestamp_ms": timestamp_ms, "end_ms": timestamp_ms + 1, "lane": lane,
+            "coverage": coverage, "reason": reason, **extra}
+
+
+@contextmanager
+def _map_with_coverage(rows, metadata=None, round_metadata=None):
+    """Save a map whose detector found nothing and left these coverage rows. It has a Round if round_metadata is given."""
+    provenance = {
+        "source_sha256": "a" * 64, "contract_version": "1.0", "contract_hash": "c" * 64,
+        "layout_registry_hash": "d" * 64, "detector_hashes": {}, "template_hashes": {},
+        "model_hashes": {}, "temporal_rule_versions": {},
+    }
+    with tempfile.TemporaryDirectory() as directory:
+        store = WayfinderStore(Path(directory) / "wayfinder.sqlite3")
+        with store.session() as session:
+            segment = Segment(source=Source(kind="local_file", locator="source.mp4", content_sha256="a" * 64),
+                              start_ms=0, end_ms=10_000)
+            game = MapGame(series=Series(segment=segment, target_team="Fnatic", opponent="MKOI"),
+                           ordinal=1, official_map="Ascent", metadata_json=metadata or {})
+            if round_metadata is not None:
+                game.rounds.append(Round(number=1, setup_start_ms=0, metadata_json=round_metadata))
+            session.add(game)
+            session.flush()
+            game_id = game.id
+        LocalWorkflowService(store, ArtifactStore(Path(directory) / "artifacts")).persist_vision_result(
+            game_id, VisionExtractionResult((), (), tuple(rows), provenance))
+        try:
+            yield store, game_id
+        finally:
+            store.close()
 
 
 class VisionWorkflowTests(unittest.TestCase):
@@ -417,7 +454,7 @@ class VisionWorkflowTests(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertEqual(
                 [row.kind for row in ReviewService(store).review_items(map_game_id=game_id)],
-                ["vision_coverage", "vision_coverage", "vision_detection", "vision_observation"],
+                ["vision_detection", "vision_observation"],
             )
             next_provenance = {
                 **provenance,
@@ -474,6 +511,85 @@ class VisionWorkflowTests(unittest.TestCase):
             self.assertEqual([(row.kind, row.critical) for row in active], [("vision_extraction", True)])
             self.assertIn("rerun it", active[0].message)
             store.close()
+
+    def test_the_review_list_leaves_out_frames_that_only_say_nothing_was_found(self):
+        left_out = (
+            _coverage_row(1_000, "killfeed", "visible", "reviewed killfeed ROI sampled"),
+            _coverage_row(1_000, "objective", "unreadable", "reviewed objective region unavailable"),
+            _coverage_row(2_000, "objective", "unreadable", "reviewed objective assets unavailable"),
+            _coverage_row(1_000, "side_rail", "unreadable", "reviewed ability assets unavailable"),
+        )
+        listed = (
+            _coverage_row(3_000, "killfeed", "unreadable", "killfeed ROI or OCR unreadable"),
+            _coverage_row(4_000, "killfeed", "unreadable", "one or more localized killfeed rows could not be resolved"),
+            _coverage_row(5_000, "killfeed", "unreadable", "roster OCR unavailable"),
+            _coverage_row(6_000, "side_rail", "unknown_layout", "no unique reviewed layout match"),
+            _coverage_row(7_000, "objective", "unreadable", "reviewed objective ROI sampled"),
+            _coverage_row(8_000, "round_ownership", "visible", "review only", review_candidate=True),
+            {"timestamp_ms": 9_000, "end_ms": 9_001, "lane": "killfeed"},
+        )
+        with _map_with_coverage((*left_out, *listed)) as (store, game_id):
+            items = [item for item in ReviewService(store).review_items(map_game_id=game_id)
+                     if item.code not in NOT_READ]
+            self.assertEqual([(item.start_ms, item.code) for item in items],
+                             [(item["timestamp_ms"], item["lane"]) for item in listed])
+            with store.session() as session:
+                saved = next(row.input_json["coverage"] for row in session.scalars(select(StageRun))
+                             if "coverage" in row.input_json)
+            self.assertEqual(len(saved), len(left_out) + len(listed))
+
+    def test_each_lane_without_a_reader_is_named_once_and_holds_nothing_back(self):
+        for region_reason in ("reviewed objective region unavailable", "reviewed objective assets unavailable"):
+            rows = [row for start_ms in (1_000, 2_000, 3_000) for row in (
+                _coverage_row(start_ms, "killfeed", "visible", "reviewed killfeed ROI sampled"),
+                _coverage_row(start_ms, "objective", "unreadable", region_reason),
+                _coverage_row(start_ms, "side_rail", "unreadable", "reviewed ability assets unavailable"),
+            )]
+            with self.subTest(region_reason), _map_with_coverage(rows) as (store, game_id):
+                service = ReviewService(store)
+                items = service.review_items(map_game_id=game_id)
+                self.assertEqual([item.message for item in items], [
+                    "Abilities were not read on this map, so the app can't say which were used.",
+                    "The spike was not read on this map."])
+                self.assertEqual([(item.start_ms, item.end_ms) for item in items], [(1_000, 3_001)] * 2)
+                self.assertEqual(service.readiness(game_id).blocking_review_item_keys, ())
+                for item in items:
+                    self.assertFalse(item.critical)
+                    self.assertTrue(item.not_correctable)
+                    with self.assertRaisesRegex(ValueError, "does not match a supported fact"):
+                        service.apply_correction(
+                            correction_kind="map_revision", map_game_id=game_id, target_id=game_id,
+                            replacement={"official_map": "Bind"}, reason="r", author="a", review_item_key=item.key)
+
+    def test_a_lane_read_on_some_frames_is_not_said_to_be_unread_on_the_whole_map(self):
+        rows = (
+            _coverage_row(1_000, "side_rail", "visible", "reviewed side-rail ROI sampled"),
+            _coverage_row(2_000, "side_rail", "unreadable", "reviewed ability assets unavailable"),
+            _coverage_row(1_000, "objective", "unreadable", "reviewed objective region unavailable"),
+            _coverage_row(2_000, "objective", "visible", "reviewed objective ROI sampled"),
+        )
+        with _map_with_coverage(rows) as (store, game_id):
+            self.assertEqual([item.message for item in ReviewService(store).review_items(map_game_id=game_id)], [
+                "Abilities were read on only part of this map, so some that were used may be missing.",
+                "The spike was read on only part of this map, so plants and defuses may be missing."])
+
+    def test_a_reviewed_map_is_not_said_to_lack_what_a_person_may_have_entered(self):
+        rows = (_coverage_row(1_000, "side_rail", "unreadable", "reviewed ability assets unavailable"),)
+        cases = (
+            ("the app read it", {}, {"machine_read": True}, 1),
+            ("reviewed file", {"reviewed_override_artifact_id": 1}, {"machine_read": True}, 0),
+            ("reviewed round", {}, {}, 0),
+        )
+        for name, metadata, round_metadata, expected in cases:
+            with self.subTest(name), _map_with_coverage(rows, metadata, round_metadata) as (store, game_id):
+                self.assertEqual(len(ReviewService(store).review_items(map_game_id=game_id)), expected)
+
+    def test_a_coverage_row_whose_reason_is_not_text_stays_listed(self):
+        rows = tuple(_coverage_row(1_000 * number, "killfeed", "unreadable", reason)
+                     for number, reason in enumerate((["x"], {"x": 1}, 7, None), 1))
+        with _map_with_coverage(rows) as (store, game_id):
+            items = ReviewService(store).review_items(map_game_id=game_id)
+            self.assertEqual([item.message for item in items], ["Vision coverage is unreadable"] * len(rows))
 
     def test_review_crops_materialize_before_and_after_ability_evidence(self):
         with tempfile.TemporaryDirectory() as directory:

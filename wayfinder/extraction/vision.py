@@ -76,6 +76,11 @@ PROVENANCE_KEYS = frozenset(
     }
 )
 KILLFEED_UNREADABLE = "killfeed ROI or OCR unreadable"
+NO_ABILITY_READER = "reviewed ability assets unavailable"
+NO_OBJECTIVE_REGION = "reviewed objective region unavailable"
+NO_OBJECTIVE_READER = "reviewed objective assets unavailable"
+# Every frame of a lane says this when the app has nothing to read the lane with.
+NO_READER_REASONS = frozenset({NO_ABILITY_READER, NO_OBJECTIVE_REGION, NO_OBJECTIVE_READER})
 _CHAMPIONS_SOURCE = "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc"
 
 
@@ -744,7 +749,7 @@ class VisionAccumulator:
             self.ability_samples.append(AbilityTimelineSample(round_id, read))
             self._cover(frame, "side_rail", read.coverage, "reviewed side-rail ROI sampled", layout)
         else:
-            self._cover(frame, "side_rail", CoverageState.UNREADABLE, "reviewed ability assets unavailable", layout)
+            self._cover(frame, "side_rail", CoverageState.UNREADABLE, NO_ABILITY_READER, layout)
 
         kill = (
             self.killfeed_reader.read(frame, layout, self.roster, round_id=round_id)
@@ -769,8 +774,8 @@ class VisionAccumulator:
             else ObjectiveSample(frame.source_id, frame.timestamp_ms, round_id, CoverageState.UNREADABLE, layout.layout_id, layout.layout_version, None, 0.0)
         )
         objective_reason = ("reviewed objective ROI sampled" if self.objective_reader and "objective" in regions else
-                            "reviewed objective region unavailable" if "objective" not in regions else
-                            "reviewed objective assets unavailable")
+                            NO_OBJECTIVE_REGION if "objective" not in regions else
+                            NO_OBJECTIVE_READER)
         self._cover(frame, "objective", objective.coverage, objective_reason, layout)
         self.facts.extend(self.objective.observe(objective))
 
