@@ -5,12 +5,14 @@ many scores are enough. tests/test_official_match.py covers the real number.
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import json
 import os
 import random
 import shutil
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -418,6 +420,33 @@ class OfficialWorkflowTests(unittest.TestCase):
                 again = built.run()
                 self.assertEqual((again["status"], again["sources"][0]["official_match"]["match"]["series_id"]),
                                  ("completed", built.series[1]))
+
+    def test_a_start_waits_only_once_for_a_locked_database(self):
+        with setup() as built:
+            built.run()
+            service, asked = built.service(), []
+            keep = service._keep_one_match
+            for sha256 in ("aa" * 32, "ff" * 32):
+                service.official.save(service.official.matches / f"{sha256}.json", {})
+
+            def count(sha256, context):
+                asked.append(sha256)
+                if len(asked) == 1 and not locked:
+                    raise ValueError("only this match has a problem")
+                keep(sha256, context)
+
+            other = sqlite3.connect(built.store.database_path)
+            with (mock.patch.object(service.recorded_context, "is_official", lambda sha256: True),
+                  mock.patch.object(service, "_keep_one_match", count), contextlib.closing(other)):
+                for locked, matches in ((True, 1), (False, 3)):
+                    with self.subTest(locked=locked), self.assertLogs("backend.workflow", "WARNING") as logged:
+                        asked.clear()
+                        if locked:
+                            other.execute("BEGIN IMMEDIATE")
+                        service.finish_match_changes()
+                        other.rollback()
+                        self.assertEqual(len(asked), matches)
+                        self.assertIn("database is locked" if locked else "only this match", logged.output[0])
 
     def test_an_unreadable_earlier_map_says_when_to_try_again(self):
         with setup() as built:

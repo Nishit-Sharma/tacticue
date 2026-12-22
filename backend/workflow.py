@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
 from sqlalchemy import delete, func, select, text, update
+from sqlalchemy.exc import OperationalError
 
 from wayfinder.analysis import (
     AnalysisObservation,
@@ -568,6 +569,9 @@ class LocalWorkflowService:
                         self._keep_one_match(path.stem, self.recorded_context)
             except Exception as error:
                 logger.warning("an earlier match of a recording was not taken out of its reports: %s", error)
+                if isinstance(error, OperationalError) and "database is locked" in str(error.orig):
+                    # Every other match would wait as long for the same program. The next start goes through them all.
+                    return
 
     def _reported_maps(self, run: StageRun) -> list[int]:
         payload = self._artifact_json(run.output_artifact_id)
