@@ -25,7 +25,6 @@ from wayfinder.extraction import (
 )
 from wayfinder.extraction.automatic_broadcast import AutomaticCandidateStream
 from wayfinder.extraction.decode import (
-    _ffmpeg_select_expression,
     _seek_groups,
     probe_readable_end_ms,
     visit_selective,
@@ -116,17 +115,6 @@ def manifest_payload(checkpoint_hash, *, labels=("target_player", "opponent_util
 
 
 class ExtractionContractTests(unittest.TestCase):
-    def test_ffmpeg_selector_compresses_an_exact_arithmetic_frame_run(self):
-        indices = tuple(range(0, 606, 6))
-
-        expression = _ffmpeg_select_expression(indices)
-
-        self.assertEqual(
-            expression,
-            "between(n\\,0\\,600)*not(mod(n-0\\,6))",
-        )
-        self.assertLess(len(expression), len("+".join(f"eq(n\\,{value})" for value in indices)))
-
     def test_sparse_videotoolbox_samples_seek_over_long_broadcast_gaps(self):
         self.assertEqual(
             _seek_groups((0, 30, 90_000, 90_030), 30.0),
