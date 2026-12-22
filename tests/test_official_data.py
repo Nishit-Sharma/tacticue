@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+import http.client
 import importlib
 import io
 import json
@@ -209,8 +210,11 @@ class ReplyTests(unittest.TestCase):
         def serve():
             connection, _address = server.accept()
             with connection:
-                connection.recv(65_536)
                 try:
+                    # Closing with a part of the request unread would reset the connection, and the reply could be lost.
+                    with connection.makefile("rb") as request:
+                        request.readline()
+                        request.read(int(http.client.parse_headers(request)["Content-Length"]))
                     for part in parts:
                         connection.sendall(part)
                         time.sleep(pause)
