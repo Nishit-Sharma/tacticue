@@ -226,7 +226,7 @@ class KillfeedVisionTests(unittest.TestCase):
             (("Alpha", 0.30),),
             (("Alpha", 0.30), ("Alpha", 0.80)),
             (("Alpha", 0.30), ("Bravo", 0.50), ("Charlie", 0.80)),
-            (("Alpha", 0.30), ("Charlie", 0.50), ("Alpha", 0.80)),
+            (("Alpha", 0.30), ("Charlie", 0.60), ("Alpha", 0.80)),
             # Two teammates: one brings the other back.
             (("Alpha", 0.56), ("Bravo", 0.80)),
             (("Alpha", 0.30), ("Bravo", 0.80)),
