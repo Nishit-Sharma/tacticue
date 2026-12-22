@@ -27,7 +27,7 @@ def made_once(write):
 
 
 def hold_hardware_decoder(test):
-    """Let one test at a time use the hardware decoder of this machine. On the virtual Macs of GitHub it fails or hangs under several."""
+    """Let one test at a time use the hardware decoder of this machine. On the virtual Macs of GitHub it fails when several do."""
     lock = open(Path(tempfile.gettempdir()) / "tacticue-hardware-decoder.lock", "w")
     test.addCleanup(lock.close)
     fcntl.flock(lock, fcntl.LOCK_EX)
