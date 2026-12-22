@@ -448,7 +448,7 @@ class FirstIngestionTests(unittest.TestCase):
         self.service.run_batch(retried['id'])
         result = self.service.batch(retried['id'])
         self.assertEqual(result['status'], 'partial', result)
-        self.assertIn('changed vision extraction requires correction-aware reanalysis', result['sources'][0]['error'])
+        self.assertIn('this recording has saved corrections', result['sources'][0]['error'])
         with self.store.session() as session:
             self.assertEqual(list(session.scalars(select(GroundTruthCorrection.id))), [correction_id])
         self.assertFalse(ReviewService(self.store, self.artifacts).readiness(game_id).ready)

@@ -461,6 +461,7 @@ class ObservationExtractionTests(unittest.TestCase):
             def fake_ffmpeg(command, check):
                 self.assertTrue(check)
                 Path(command[-1]).write_bytes(b"regenerated evidence clip")
+                Path(command[command.index("framecrc") + 1]).write_text("0, 0, 0, 1, 1, 0x00000000\n")
 
             with unittest.mock.patch(
                 "wayfinder.extraction.clips.file_sha256",
