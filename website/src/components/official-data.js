@@ -2,10 +2,12 @@
 
 import React from "react";
 
-/** Enter the GRID key once. It goes to the local analyzer, which keeps it in this computer's private place. */
+/** Enter the GRID key once, or remove it. The local analyzer keeps it in this computer's private place. */
 export function OfficialDataPanel() {
   const [saved, setSaved] = React.useState(null);
+  const [fromFile, setFromFile] = React.useState(false);
   const [editing, setEditing] = React.useState(false);
+  const [removal, setRemoval] = React.useState("");
   const [key, setKey] = React.useState("");
   const [saving, setSaving] = React.useState(false);
   const [error, setError] = React.useState("");
@@ -13,6 +15,9 @@ export function OfficialDataPanel() {
   const inputRef = React.useRef(null);
   const changeRef = React.useRef(null);
   const focusChange = React.useRef(false);
+  const removeRef = React.useRef(null);
+  const keepRef = React.useRef(null);
+  const statusRef = React.useRef(null);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -20,7 +25,9 @@ export function OfficialDataPanel() {
       .then(async (response) => {
         const payload = await response.json();
         if (!response.ok) throw new Error(payload.detail);
-        if (!cancelled) setSaved(payload.key_saved === true);
+        if (cancelled) return;
+        setFromFile(payload.key_file === true);
+        setSaved(payload.key_saved === true);
       })
       .catch(() => { if (!cancelled) setError("Unable to check whether a GRID key is saved. Start the local analyzer and reload this page."); });
     return () => { cancelled = true; };
@@ -34,6 +41,32 @@ export function OfficialDataPanel() {
     focusChange.current = false;
     changeRef.current?.focus();
   }, [saved, editing]);
+
+  React.useEffect(() => { if (removal === "asking") keepRef.current?.focus(); }, [removal]);
+
+  function keep() {
+    setRemoval("");
+    setError("");
+    removeRef.current?.focus();
+  }
+
+  async function remove() {
+    if (removal === "removing") return;
+    setError("");
+    setRemoval("removing");
+    try {
+      const response = await fetch("/api/workflow/official-data/key", { method: "DELETE", headers: { "Content-Type": "application/json" } });
+      const payload = await response.json();
+      if (!response.ok || payload.key_saved !== false) throw new Error(payload.detail || "The key may still be saved. Try again.");
+      setSaved(false);
+      setRemoval("");
+      setStatus(`${payload.removed ? "The GRID key was removed." : "There was no saved GRID key to remove."} No key is saved now. Matches found earlier stay in your reports, and you can still analyze a recording when you choose its event yourself.`);
+      statusRef.current?.focus();
+    } catch (caught) {
+      setError(caught.message);
+      setRemoval("asking");
+    }
+  }
 
   async function save(event) {
     event.preventDefault();
@@ -72,13 +105,29 @@ export function OfficialDataPanel() {
       <div className="panel-header"><h2 id="official-heading">Official match data</h2></div>
       <div className="panel-body stack">
         <p className="muted">With your own free GRID key, the app finds the match in a recording and compares its readings with the official record. Everything else works without one.</p>
-        {saved && !editing ? (
+        {saved !== null && fromFile ? (
+          <p><strong>{saved ? "The GRID key comes from a file." : "No GRID key could be read from its file."}</strong> The setting GRID_KEY_FILE names that file. The app only reads it, so change or remove the key there.</p>
+        ) : null}
+        {saved && !fromFile && !editing ? (
           <div className="status-line">
             <strong>A GRID key is saved.</strong>
-            <button ref={changeRef} type="button" className="secondary-button" onClick={() => { setStatus(""); setEditing(true); }}>Change key</button>
+            <button ref={changeRef} type="button" className="secondary-button" aria-disabled={removal === "removing"} onClick={() => { if (removal === "removing") return; setStatus(""); setRemoval(""); setError(""); setEditing(true); }}>Change key</button>
+            <button ref={removeRef} type="button" className="secondary-button" aria-expanded={Boolean(removal)} aria-controls="grid-key-removal" aria-disabled={removal === "removing"} onClick={() => { if (removal === "removing") return; if (removal) { keep(); return; } setStatus(""); setRemoval("asking"); }}>Remove key</button>
           </div>
         ) : null}
-        {saved === false || editing ? (
+        <div id="grid-key-removal" hidden={!removal}>
+          {removal ? (
+            <div className="stack" role="group" aria-labelledby="grid-key-question" aria-describedby="grid-key-effect" onKeyDown={(event) => { if (event.key === "Escape" && removal === "asking") keep(); }}>
+              <strong id="grid-key-question">Remove the GRID key from this computer?</strong>
+              <p id="grid-key-effect" className="muted">The app can then no longer look for new matches. Matches it has found stay in your reports.</p>
+              <div className="status-line">
+                <button ref={keepRef} type="button" className="secondary-button" aria-disabled={removal === "removing"} onClick={() => { if (removal === "asking") keep(); }}>Keep the key</button>
+                <button type="button" className="secondary-button" data-tone="danger" aria-disabled={removal === "removing"} onClick={remove}>{removal === "removing" ? "Removing key…" : "Yes, remove the key"}</button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+        {(saved === false && !fromFile) || editing ? (
           <form className="stack" onSubmit={save} noValidate>
             <label className="field" htmlFor="grid-key">
               <span className="field-label">GRID key</span>
@@ -103,7 +152,7 @@ export function OfficialDataPanel() {
           </form>
         ) : null}
         <div id="grid-key-error" role={error ? "alert" : undefined} className={error ? "alert" : undefined} data-tone="error">{error}</div>
-        <div role="status" className="muted">{status}</div>
+        <div ref={statusRef} tabIndex={-1} role="status" className="muted">{status}</div>
       </div>
     </section>
   );

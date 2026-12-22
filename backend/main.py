@@ -20,7 +20,7 @@ except ImportError:  # Support running the backend directory as a script.
     from database import DATABASE_PATH, artifact_store, engine, store
     from workflow import LocalWorkflowService
 
-from wayfinder.official_data import OfficialData
+from wayfinder.official_data import OfficialData, key_file
 from wayfinder.review import ReviewService
 
 _root = Path(__file__).resolve().parents[1]
@@ -217,7 +217,7 @@ def choose_official_match(batch_id: str, payload: MatchChoice, background_tasks:
 
 @app.get("/workflow/official-data")
 def official_data_status():
-    return {"key_saved": workflow.official.has_key()}
+    return {"key_saved": workflow.official.has_key(), "key_file": key_file()}
 
 
 @app.get("/workflow/official-data/credit")
@@ -240,6 +240,14 @@ async def enter_official_data_key(request: Request):
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from None
     return {"key_saved": True}
+
+
+@app.delete("/workflow/official-data/key")
+def remove_official_data_key():
+    try:
+        return {"key_saved": False, "removed": workflow.remove_key()}
+    except ValueError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from None
 
 
 @app.get("/workflow/review")
