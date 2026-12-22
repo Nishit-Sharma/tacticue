@@ -11,9 +11,16 @@
         "f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64",
         "9542b6e75ad52c81812a2a8d860b1b3ef9fbd61cec14e972b4b94c2b587134b6"
       ],
+      "side_colors": {"attack": "red", "defense": "green"},
       "regions": {
         "minimap": [0.0, 0.035, 0.225, 0.355],
         "scoreboard": [0.337, 0.0, 0.326, 0.115],
+        "scoreboard_left_team": [0.37292, 0.01667, 0.03646, 0.02963],
+        "scoreboard_left_score": [0.41823, 0.02037, 0.02292, 0.03889],
+        "scoreboard_round": [0.47396, 0.0037, 0.05208, 0.02037],
+        "scoreboard_clock": [0.47917, 0.02222, 0.04167, 0.04259],
+        "scoreboard_right_score": [0.55729, 0.02037, 0.02292, 0.03889],
+        "scoreboard_right_team": [0.59375, 0.01667, 0.03125, 0.02963],
         "objective": [0.445, 0.0, 0.11, 0.14],
         "killfeed": [0.7, 0.09, 0.295, 0.212],
         "selected_player_hud": [0.24, 0.69, 0.57, 0.31],

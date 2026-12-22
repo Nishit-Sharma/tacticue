@@ -35,6 +35,10 @@ class RoundSignalKind(str, Enum):
     ROUND_OUTCOME = "round_outcome"
     FINAL_ROUND_OUTCOME = "final_round_outcome"
     TERMINAL_SCORE = "terminal_score"
+    # Only the scoreboard reader states these. A reviewed companion states edges instead.
+    IN_VIEW = "in_view"
+    LIVE_PLAY = "live_play"
+    LAST_VIEW = "last_view"
 
 
 class CompletionStatus(str, Enum):

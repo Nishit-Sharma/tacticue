@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import Sequence, Tuple
+from typing import Any, Mapping, Sequence, Tuple
 
 from .contract import ContractError
 
@@ -31,6 +31,7 @@ class HUDSignal:
     left_team_color: str | None = None
     right_team_color: str | None = None
     slate: str | None = None
+    round_number: int | None = None
     confidence: float = 0.0
     evidence: Tuple[str, ...] = ()
     conflicts: Tuple[str, ...] = ()
@@ -47,6 +48,12 @@ class HUDSignal:
                 not isinstance(value, int) or isinstance(value, bool) or value < 0
             ):
                 raise ContractError("HUD numeric candidates must be non-negative integers or None")
+        if self.round_number is not None and (
+            isinstance(self.round_number, bool)
+            or not isinstance(self.round_number, int)
+            or self.round_number < 1
+        ):
+            raise ContractError("HUD round number must be a positive integer or None")
         if self.timer_mode is not None and not isinstance(self.timer_mode, TimerMode):
             try:
                 object.__setattr__(self, "timer_mode", TimerMode(self.timer_mode))
@@ -73,10 +80,21 @@ class HUDSignal:
             "left_team_color": self.left_team_color,
             "right_team_color": self.right_team_color,
             "slate": self.slate,
+            "round_number": self.round_number,
             "confidence": self.confidence,
             "evidence": list(self.evidence),
             "conflicts": list(self.conflicts),
         }
+
+    @classmethod
+    def from_dict(cls, value: Mapping[str, Any]) -> HUDSignal:
+        return cls(
+            **{
+                **value,
+                "evidence": tuple(value.get("evidence", ())),
+                "conflicts": tuple(value.get("conflicts", ())),
+            }
+        )
 
 
 def annotate_hud_sequence(signals: Sequence[HUDSignal]) -> tuple[HUDSignal, ...]:
