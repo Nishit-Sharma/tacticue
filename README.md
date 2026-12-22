@@ -105,6 +105,15 @@ store to generate new clips; existing artifacts are not automatically replaced.
 
 The Round explorer uses live stage intervals only. Replay and replay-transition wall time is excluded, and Setup through Resolution remains visible alongside Reaction and Pivot evidence.
 
+### Recognizing the broadcast
+
+The app knows the two scoreboards of most official VCT broadcasts since 2023, but not
+the Chinese league's own. It looks at up to one picture every ten seconds and uses a
+scoreboard only when it is certain. Otherwise it reads no rounds or kills, and the report
+says why. The picture must be 1920 by 1080 or 1280 by 720 and must not be moved, cropped
+or shrunk. Choose 1080p where you can. The decision is saved with the recording and used
+again until the rule changes.
+
 ### Reading kills from the video
 
 Player names in the killfeed are read with the text recognition built into macOS,

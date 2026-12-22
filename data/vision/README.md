@@ -6,6 +6,16 @@ complete map it was cut from, and the 1920x1080 package geometry inspected at 60
 seconds. Geometry alone never selects
 that profile; an exact reviewed source hash or package ID is required.
 
+`scoreboard-types.json` holds the two scoreboard types of the official VCT broadcasts.
+They differ in how high the score is printed. A recording whose hash is not listed in
+`layouts.json` is compared with both, and one is used only when many pictures follow
+the rules of the game: the Round number fits the score, the clock runs down, the side
+colors differ, the teams stay the same, and both score digits sit fully inside their
+cells. The rule is in `wayfinder/extraction/layout_recognition.py`. Each type has
+regions for the scoreboard and the killfeed only, because the other panels differ
+between seasons. To add a type, add its regions here and check it on recordings of
+every known type: none may be accepted as another.
+
 `annotation.schema.json` documents each JSONL row accepted by
 `wayfinder.extraction.load_annotations`. The Python validator is authoritative
 for cross-row rules: a broadcast, Series, or package may belong to only one
