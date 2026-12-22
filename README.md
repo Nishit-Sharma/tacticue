@@ -201,7 +201,7 @@ A test that is not in that file still runs; it counts as one second. The file is
 renewing when one Mac takes much longer than the others: each report lists the seconds.
 Python, FFmpeg and Tesseract come from a cache that the run on main saves
 (`.github/mac-tools.sh`). A pull request that changes only Markdown files does not run
-the backend tests, so a backend test that reads a Markdown file of this repository fails.
+the backend tests. So that no test can depend on one, the other runs delete them first.
 
 The verification tool runs Python/API/end-to-end tests, Ground Truth validation, the
 website tests, ESLint, the production build, and `npm audit`. Core ML and ONNX

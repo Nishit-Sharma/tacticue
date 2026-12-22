@@ -39,7 +39,7 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      # tools/verify.py fails a test that reads a Markdown file. When this step fails, the tests run.
+      # When this step fails, the tests run. The step after it removes the documents, so no test or tool can depend on one.
       - id: changes
         if: github.event_name == 'pull_request'
         continue-on-error: true
@@ -50,6 +50,7 @@ jobs:
             echo "Only documents changed, so the backend tests are not run."
             echo "documents-only=true" >> "$GITHUB_OUTPUT"
           fi
+      - run: git ls-files -z '*.md' | xargs -0 rm
       # A cache saved by a pull request serves only that one. The one from main serves all.
       - id: tools
         if: steps.changes.outputs.documents-only != 'true'
