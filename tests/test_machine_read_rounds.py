@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import random
 import unittest
 from types import SimpleNamespace
 
 from tests.test_killfeed_round_window import ALPHA, BRAVO, CHARLIE, DELTA, FIRST, SECOND, SOURCE
-from tests.test_scoreboard_rounds import COLORS, absent, board, hide, play
+from tests.test_scoreboard_rounds import COLORS, SETUP_S, absent, board, hide, play
 from wayfinder.extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from wayfinder.extraction.contract import ContractError, CoverageState, Frame
 from wayfinder.extraction.killfeed import KillfeedRow, KillfeedSample
@@ -150,7 +151,50 @@ class MachineReadKillTests(unittest.TestCase):
     def test_a_kill_counts_from_the_moment_live_play_is_proven(self):
         rows = hide(play(0, [0]), 6, 15)
         self.assertEqual(15_000, state(rows).rounds[0].live_play_ms)
-        self.assertEqual([("Alpha", 1, 15_000)], kills(rows, (FIRST, 15_000, 20_000))[0])
+        self.assertEqual([("Alpha", 1, 15_500)], kills(rows, (FIRST, 15_500, 20_000))[0])
+
+    def test_a_row_already_shown_when_the_scoreboard_returns_is_named_with_the_time_it_must_be_from(self):
+        for name, hidden, onset_ms in (("cut", (16, 22), 19_000), ("hidden start", (6, 15), 12_000)):
+            with self.subTest(name=name):
+                rows, back_ms = hide(play(0, [0]), *hidden), hidden[1] * 1_000
+                found, _observations, unknowns = report(rows, (FIRST, onset_ms, onset_ms + 5_000))
+                self.assertEqual([], found)
+                self.assertEqual(1, len(unknowns), unknowns)
+                self.assertIn("Alpha killing Charlie", unknowns[0])
+                self.assertIn("already on screen when the scoreboard came into view", unknowns[0])
+                self.assertIn(f"between 0:00:{(back_ms - 5_100) / 1_000:06.3f} and 0:00:{back_ms / 1_000:06.3f}", unknowns[0])
+
+    def test_any_hidden_part_leaves_no_wrong_time_and_no_silent_loss(self):
+        pairs = [(killer, victim) for killer in (ALPHA, BRAVO) for victim in (CHARLIE, DELTA)]
+        for seed in range(150):
+            pick = random.Random(seed)
+            start = pick.randrange(4, 30)
+            hidden = start, start + pick.randrange(1, 10)
+            onsets = sorted(pick.sample(range(10_500, 30_000, 500), len(pairs)))
+            shown = [(pair, onset, onset + 5_000) for pair, onset in zip(pairs, onsets)]
+            with self.subTest(seed=seed, hidden=hidden, onsets=onsets):
+                rows = hide(play(0, [0, 1]), *hidden)
+                _found, observations, unknowns = report(rows, *shown)
+                listed = {(row.value.killer, row.value.victim): row.start_ms for row in observations}
+                self.assertEqual(len(listed), len(observations))
+                gaps = [gap for gap in state(rows).rounds[0].ambiguities if "missing" in gap.message or "not counted" in gap.message
+                        or "not read" in gap.message]
+                for (killer, victim), onset, _end in shown:
+                    if (killer.player, victim.player) in listed:
+                        self.assertEqual(onset, listed[killer.player, victim.player])
+                        continue
+                    self.assertTrue(
+                        any(f"{killer.player} killing {victim.player}" in text for text in unknowns)
+                        or any(gap.start_ms - 1_000 <= onset < gap.end_ms for gap in gaps),
+                        (killer.player, victim.player, onset, unknowns, gaps),
+                    )
+
+    def test_a_kill_before_a_restart_is_left_out_with_that_reason(self):
+        rows = play(0, [0])[: SETUP_S + 8] + play(18, [0])
+        found, _observations, unknowns = report(rows, (FIRST, 13_000, 18_000), (SECOND, 31_000, 36_000))
+        self.assertEqual([("Bravo", 1, 31_000)], found)
+        self.assertEqual(1, len(unknowns), unknowns)
+        self.assertIn("before the last start of the restarted round", unknowns[0])
 
     def test_a_round_seen_only_in_setup_gives_no_kills_and_says_so(self):
         rows = hide(play(0, [0, 1]), 45, 70)
@@ -159,7 +203,7 @@ class MachineReadKillTests(unittest.TestCase):
 
     def test_a_hidden_start_says_which_kills_were_not_counted(self):
         round_ = state(hide(play(0, [0]), 6, 15)).rounds[0]
-        self.assertIn("Kills before 0:00:15 were not counted", round_.ambiguities[0].message)
+        self.assertIn("Kills before 0:00:15.000 were not counted", round_.ambiguities[0].message)
 
     def test_a_kill_row_that_outlasts_a_cut_counts_once_and_stays_in_view(self):
         rows = hide(play(0, [0]), 16, 19)

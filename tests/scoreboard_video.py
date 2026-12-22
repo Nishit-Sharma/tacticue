@@ -37,9 +37,17 @@ _CELLS = {
     "scoreboard_left_score": (400, 140, 40, 20),
     "scoreboard_right_score": (500, 140, 40, 20),
 }
-# Round 1 is live from 6 s to 14 s, round 2 from 22 s to 30 s. The feed is cut from 16 s to 18 s.
-ROUNDS = ((1, 2, 6, 14, 16, (0, 0), (0, 1)), (2, 18, 22, 30, 32, (0, 1), (1, 1)))
+# Round 1 is live from 6 s to 14 s, round 2 from 22 s to 30 s. The feed is cut from 18.1 s to 20.5 s.
+ROUNDS = ((1, 2, 6, 14, 18.1, (0, 0), (0, 1)), (2, 20.5, 22, 30, 34.1, (0, 1), (1, 1)))
 KILL_ROWS = ((8, 12), (25, 29))
+# Rows that cross the edges of a hidden scoreboard: (hidden spans, killfeed rows, rows that must be listed).
+# Each set has rows that begin before, inside and at the end of the hidden part, and right after it.
+EDGE_ROWS = {
+    "cut in play": (((8.5, 11.5),), ((7.4, 12.3), (9.5, 14.4), (11.4, 15.9), (12.1, 15.9), (8.7, 11.2)), (0, 3)),
+    "hidden start": (((4, 7.5),), ((2.5, 7.4), (6.5, 11.4), (7.3, 12.2), (8.1, 13.0)), (3,)),
+    "hidden end": (((11.5, 18.2),), ((9.5, 14.4), (12.2, 17.1), (13.8, 18.0)), (0,)),
+    "hidden end, seen again": (((11.5, 14.5),), ((10.5, 15.4), (12.2, 17.1), (13.8, 18.0)), (0,)),
+}
 
 
 def board_at(second: float):
@@ -107,6 +115,15 @@ def write_video(path: Path, rows=KILL_ROWS) -> None:
             writer.write(frame)
     finally:
         writer.release()
+
+
+def show_rows(built, rows, **read) -> None:
+    """Replace the recording of `built` by one with these killfeed rows."""
+
+    write_video(built.source, rows)
+    built.digest = hashlib.sha256(built.source.read_bytes()).hexdigest()
+    layout_file(built.layouts, built.digest)
+    built.recognize = recognize(rows, **read)
 
 
 def layout_file(path: Path, digest: str, *, cells=True) -> None:

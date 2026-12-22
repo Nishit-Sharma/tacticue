@@ -6,7 +6,8 @@ from unittest import mock
 
 from sqlalchemy import select, update
 
-from tests.scoreboard_video import KILL_ROWS, app, layout_file, recognize
+from tests.killfeed_video import players
+from tests.scoreboard_video import EDGE_ROWS, KILL_ROWS, app, layout_file, recognize, show_rows
 from wayfinder.domain import (
     Detection,
     GroundTruthCorrection,
@@ -93,6 +94,27 @@ class ScoreboardWorkflowTests(unittest.TestCase):
             self.assertEqual(len(said), 1, analysis["unknowns"])
             self.assertIn("so the moment this round went live is unknown.", said[0])
             self.assertFalse(any(text.startswith("Ascent round 2: ") for text in analysis["unknowns"]))
+
+    def test_a_kill_beside_a_hidden_scoreboard_has_its_true_time_or_is_said_to_be_missing(self):
+        pairs = list(zip(*players()))
+        for name, (hidden, rows, listed) in EDGE_ROWS.items():
+            with self.subTest(name=name), app() as built:
+                show_rows(built, rows, hidden=hidden)
+                round_ = built.analysis()["machine_read_rounds"][0]
+                texts = built.dossier()["machine_read_rounds"]["rounds"][0]["unknowns"]
+                kills = {row["value"]: row["timestamp_ms"] for row in round_["observations"]}
+                self.assertEqual(sorted(kills), sorted("->".join(pairs[index]) for index in listed))
+                for index, (start, _end) in enumerate(rows):
+                    if index in listed:
+                        self.assertAlmostEqual(kills["->".join(pairs[index])], start * 1_000, delta=300)
+                        continue
+                    said = [text for text in texts if " killing ".join(pairs[index]) in text]
+                    missing = [
+                        gap for gap in round_["critical_ambiguities"]
+                        if ("may be missing" in gap["message"] or "were not counted" in gap["message"])
+                        and gap["start_ms"] - 1_000 <= start * 1_000 < gap["end_ms"]
+                    ]
+                    self.assertTrue(said or missing, (index, texts))
 
     def test_a_second_run_reuses_the_saved_scoreboard_readings(self):
         with app() as built:
@@ -189,7 +211,7 @@ class UnreadableScoreboardTests(unittest.TestCase):
             said = [text for text in analysis["unknowns"] if text.startswith("Text recognition failed")]
             self.assertEqual(said, [
                 "Text recognition failed in 3 frames of the scoreboard from 0:00:09 to 0:00:11, "
-                "so rounds or kills there may be missing."
+                "so rounds or kills there may be missing. Run the analysis again to read them."
             ])
 
     def test_a_readable_scoreboard_of_an_unknown_match(self):

@@ -75,11 +75,15 @@ class _Look:
     top: int
     matched_ms: int
     searched_ms: int
+    # The earliest frame that was compared. A frame's own time can differ a little from the time asked for.
+    looked_ms: int
     # Pictures of other rows with this victim that were on screen around the same time.
     others: tuple[_Template, ...] = ()
     # An older row with the same names showed above this one.
     second: bool = False
     done: bool = False
+    # The look ended where the live footage begins, not at a frame without the row.
+    at_edge: bool = False
 
 
 class KillfeedLookBack:
@@ -100,6 +104,7 @@ class KillfeedLookBack:
                 seen,
                 _Template.of(seen.row),
                 seen.row.top,
+                seen.read_ms,
                 seen.read_ms,
                 seen.read_ms,
                 tuple(
@@ -162,6 +167,7 @@ class KillfeedLookBack:
                 plan[detection_id] = tuple(reversed(times))
             else:
                 look.done = True
+                look.at_edge = look.searched_ms - LOOK_STEP_MS >= read_ms - LOOK_BACK_MS
         return plan
 
     @staticmethod
@@ -193,6 +199,7 @@ class KillfeedLookBack:
     @staticmethod
     def _advance(look: _Look, times: tuple[int, ...], scores: Mapping[int, float]) -> None:
         for timestamp in sorted(scores, reverse=True):
+            look.looked_ms = min(look.looked_ms, timestamp)
             if scores[timestamp] == ABSENT or (
                 look.matched_ms - timestamp > MAX_DIP_MS and scores[timestamp] < MIN_MATCH
             ):
@@ -201,6 +208,15 @@ class KillfeedLookBack:
             if scores[timestamp] >= MIN_MATCH:
                 look.matched_ms = timestamp
         look.searched_ms = times[0]
+
+    def already_shown(self) -> frozenset[str]:
+        """Return the kills whose row was there in every look back to where their live footage began."""
+
+        return frozenset(
+            self._moved.get(detection_id, detection_id)
+            for detection_id, look in self._looks.items()
+            if look.at_edge and look.matched_ms == look.looked_ms
+        )
 
     def unproven(self) -> frozenset[str]:
         """Return the kills that may be an earlier row with the same names, still on screen.

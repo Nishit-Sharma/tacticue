@@ -97,6 +97,18 @@ class ScoreboardRoundsTest(unittest.TestCase):
         last = rounds[1][RoundSignalKind.LAST_VIEW]
         self.assertEqual(((0, 1), "beta"), (last.score, last.winner))
         self.assertEqual(["round_end_not_shown"], list(gaps[1]))
+        self.assertIn("may be missing", gaps[1]["round_end_not_shown"])
+
+    def test_an_unread_score_on_a_shown_scoreboard_hides_no_kill(self):
+        rows = replace(play(0, [1, 0]), 27, 33, lambda row: board(row.timestamp_ms / 1_000, 1, None, row.timer_seconds))
+        _rounds, gaps = read(rows)
+        self.assertNotIn("may be missing", gaps[1]["round_end_not_shown"])
+
+    def test_a_scoreboard_that_leaves_right_after_the_end_is_reported(self):
+        rows = play(0, [0]) + [absent(35 + i) for i in range(10)] + play(45, [1], first=2, score=(1, 0))
+        _rounds, gaps = read(hide(rows, 32, 35))
+        self.assertEqual(["after_end_not_shown"], list(gaps[1]))
+        self.assertIn("from 0:00:31 to 0:00:37. Kills there", gaps[1]["after_end_not_shown"])
 
     def test_a_round_seen_only_in_setup_states_no_live_play(self):
         rounds, gaps = read(hide(play(0, [0, 1]), 45, 70))
@@ -104,11 +116,36 @@ class ScoreboardRoundsTest(unittest.TestCase):
         self.assertLessEqual({"live_start_not_shown", "live_play_not_shown", "round_end_not_shown", "winner_not_shown"}, set(gaps[2]))
         self.assertIsNone(rounds[2][RoundSignalKind.LAST_VIEW].winner)
 
-    def test_a_restarted_live_clock_leaves_the_start_unknown(self):
+    def test_only_play_after_the_last_start_of_a_restarted_round_counts(self):
         first = play(0, [0])[: SETUP_S + 8]
         rounds, gaps = read(first + play(18, [0]))
+        self.assertEqual(28_000, rounds[1][RoundSignalKind.LIVE_START].timestamp_ms)
+        self.assertEqual(["round_restarted"], list(gaps[1]))
+        self.assertIn("kills before 0:00:28.000 were not counted", gaps[1]["round_restarted"])
+
+    def test_play_before_a_restart_whose_start_is_hidden_does_not_count(self):
+        rounds, gaps = read(hide(play(0, [0])[: SETUP_S + 8] + play(18, [0]), 24, 31))
         self.assertNotIn(RoundSignalKind.LIVE_START, rounds[1])
-        self.assertIn("starts more than once", gaps[1]["live_start_not_shown"])
+        self.assertEqual(31_000, rounds[1][RoundSignalKind.LIVE_PLAY].timestamp_ms)
+        self.assertEqual({"round_restarted", "live_start_not_shown"}, set(gaps[1]))
+
+    def test_a_replay_of_the_start_after_the_end_is_no_restart(self):
+        rows = play(0, [0])
+        rows += [board(35 + i, 1, (0, 0), SETUP_S - 1 - i) for i in range(5, SETUP_S)]
+        rows += [board(45 + i, 1, (0, 0), 99 - i) for i in range(5)]
+        rounds, gaps = read(rows)
+        self.assertEqual(10_000, rounds[1][RoundSignalKind.LIVE_START].timestamp_ms)
+        self.assertNotIn("round_restarted", gaps[1])
+
+    def test_a_pause_before_a_hidden_start_is_no_live_play(self):
+        pause = [board(i, 1, (0, 0), None) for i in range(20)]
+        rounds, _gaps = read(hide(pause + play(20, [0]), 26, 34))
+        self.assertEqual(34_000, rounds[1][RoundSignalKind.LIVE_PLAY].timestamp_ms)
+
+    def test_a_planted_spike_after_a_hidden_start_is_live_play(self):
+        rows = [board(row.timestamp_ms / 1_000, 1, row.score, None) if row.timestamp_ms >= 15_000 else row for row in play(0, [0])]
+        rounds, _gaps = read(hide(rows, 6, 15))
+        self.assertEqual(15_000, rounds[1][RoundSignalKind.LIVE_PLAY].timestamp_ms)
 
     def test_a_round_never_shown_is_named_and_not_guessed(self):
         rounds, gaps = read(hide(play(0, [0, 1, 0]), 35, 70))
@@ -153,6 +190,12 @@ class ScoreboardRoundsTest(unittest.TestCase):
     def test_a_cut_during_play_is_reported(self):
         _rounds, gaps = read(hide(play(0, [0]), 16, 22))
         self.assertIn("0:00:15 to 0:00:22", gaps[1]["view_interrupted"])
+
+    def test_one_frame_without_a_scoreboard_is_a_cut_and_one_failed_reading_is_not(self):
+        rows = play(0, [0])
+        self.assertIn("0:00:15 to 0:00:17", read(hide(rows, 16, 17))[1][1]["view_interrupted"])
+        failed = replace(rows, 16, 17, lambda row: HUDSignal(row.timestamp_ms, conflicts=("failed",)))
+        self.assertEqual({}, read(failed)[1])
 
     def test_unmatched_teams_leave_winner_and_side_unknown(self):
         rows = play(0, [0])

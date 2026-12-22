@@ -413,7 +413,7 @@ function AppRounds({ part }) {
       <div className="panel-header"><div className="section-label">Not reviewed</div><h2 id="app-rounds-heading">Rounds read by the app</h2></div>
       <div className="panel-body stack">
         {part.rounds.length ? (
-          <div className="alert" data-tone="warning">The app read this from the recording and nobody has checked it. Watch the clip before you rely on a kill. Nothing here is counted anywhere else in this report.</div>
+          <div className="alert" data-tone="warning">The app read this from the recording and nobody has checked it. Watch the clip before you rely on a kill. These rounds and kills are not counted anywhere else in this report. Only the map itself is, under Map playbooks.</div>
         ) : null}
         <Unknowns values={part.unknowns} />
         {roundsByMap(part.rounds).map((rounds) => {
@@ -561,6 +561,7 @@ export default function DossierPage() {
             <a href="#veto">Veto Forecast</a><a href="#veto-trends">Veto trends</a>
           </nav>
           {dossier.partial ? <div className="alert" data-tone="warning">This dossier is partial. Critical review or analysis stages are still incomplete; unknowns remain explicit below.</div> : null}
+          {dossier.saved_elsewhere ? <div className="alert" data-tone="warning">{dossier.saved_elsewhere}</div> : null}
           {nothingToShow ? <Unknowns values={dossier.unknowns} /> : null}
           {appRounds === "first" ? <AppRounds part={dossier.machine_read_rounds} /> : null}
           <EmergencyBrief brief={dossier.emergency_brief} patterns={patterns} />

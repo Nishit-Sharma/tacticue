@@ -10,7 +10,7 @@ from typing import Any, Callable, Iterable
 from ..scoreboard_rounds import SAMPLE_MS, edge_timestamps
 from .contract import ContractError, Frame
 from .decode import DecodePlan, visit_selective
-from .hud import HUDSignal, TimerMode
+from .hud import HUDSignal
 from .killfeed import OCRBox, _apple_vision_ocr, _UnreadableOCR, prove_text_recognition
 from .layouts import LayoutProfile, crop_region
 
@@ -84,7 +84,6 @@ class ScoreboardReader:
             left_score=int(score[1]) if score else None,
             right_score=int(score[2]) if score else None,
             timer_seconds=int(clock[1]) * 60 + int(clock[2]) if clock else None,
-            timer_mode=TimerMode.LIVE if clock and int(clock[1]) * 60 + int(clock[2]) > 60 else None,
             left_team_name=" ".join(left) or None,
             right_team_name=" ".join(right) or None,
             left_team_color=_color(cells[_SCORES[0]]),

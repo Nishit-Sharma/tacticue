@@ -11,7 +11,7 @@ from .killfeed import RosterPlayer
 from .observations import CombatEvent, DetectedFact, ObservationKind
 
 
-KILLFEED_WINDOW_RULE_VERSION = "killfeed-window@1.2"
+KILLFEED_WINDOW_RULE_VERSION = "killfeed-window@1.3"
 # The game keeps counting kills for the seven seconds between the outcome and the next buy phase.
 KILLFEED_POST_OUTCOME_GRACE_MS = 7_000
 # Nobody can be killed before the barriers drop; the allowance covers an imprecise live start.
@@ -36,6 +36,8 @@ class LeftOutRow:
     fact: DetectedFact
     round_number: int
     reason: str
+    # The kill happened between this moment and the time of the fact, if its own time is unknown.
+    since_ms: int | None = None
 
 
 def in_kill_window(owner: Any, timestamp_ms: int) -> bool:
@@ -48,10 +50,13 @@ def settle_kills(
     owner_at: Callable[[int], Any],
     roster: tuple[RosterPlayer, ...],
     unproven: Container[str] = frozenset(),
+    already_shown: Container[str] = frozenset(),
 ) -> tuple[tuple[DetectedFact, ...], tuple[LeftOutRow, ...]]:
     """Return the facts without replayed kills, and the left-out rows a reader should know about.
 
     `unproven` holds rows that may be an earlier row with the same names, still on screen.
+    `already_shown` holds rows that were there when the live footage around them began. In a Round
+    the app read itself, that is where the scoreboard was hidden, so their kills have no known time.
     """
 
     kept, left_out = [], []
@@ -68,11 +73,19 @@ def settle_kills(
         pair = (value.killer.casefold(), value.victim.casefold())
         if fact.timestamp_ms - last_onset.get(pair, -SAME_ROW_MS - 1) <= SAME_ROW_MS:
             continue
+        previous_ms = last_onset.get(pair)
         last_onset[pair] = fact.timestamp_ms
+        since_ms = None
         here = counted.setdefault(owner.number, set())
         reason = _outside(owner, fact.timestamp_ms)
         if reason:
             explained = pair in here or pair in counted.get(owner.number - 1, ())
+        elif owner.machine_read and fact.detection_id in already_shown:
+            reason = "it was already on screen when the scoreboard came into view"
+            since_ms = max(0, fact.timestamp_ms - MAX_ROW_MS)
+            explained = (
+                previous_ms is not None and previous_ms >= since_ms or pair in here and not can_return(value, roster)
+            )
         elif fact.detection_id in unproven:
             reason = "an earlier row with the same names may still have been on screen, so it may be the same row"
             before = pair in here or pair in counted.get(owner.number - 1, ())
@@ -91,7 +104,7 @@ def settle_kills(
             continue
         if not explained:
             named.add((owner.number, pair))
-            left_out.append(LeftOutRow(fact, owner.number, reason))
+            left_out.append(LeftOutRow(fact, owner.number, reason, since_ms))
     for (number, pair), fact in last_rows.items():
         seen_ms = fact.end_ms - 1
         if (
@@ -122,6 +135,8 @@ def _while_live(
 
 
 def _outside(owner: Any, timestamp_ms: int) -> str:
+    if owner.restarted and owner.live_start_ms is not None and timestamp_ms < owner.live_start_ms:
+        return "it came before the last start of the restarted round"
     if (
         owner.live_start_ms is not None
         and timestamp_ms < owner.live_start_ms - KILLFEED_PRE_LIVE_GRACE_MS

@@ -8,6 +8,10 @@ from .extraction.broadcast_signals import BroadcastInterval
 from .extraction.contract import ContractError
 
 
+# Code of the gap that says a Round the app read itself was started again.
+ROUND_RESTARTED = "round_restarted"
+
+
 class ConfidenceState(str, Enum):
     CORROBORATED = "corroborated"
     OBSERVED = "observed"
@@ -219,6 +223,10 @@ class OfficialRound:
             and self.resolution_ms is not None
             and all(row.permits_live_ownership for row in self.ambiguities)
         )
+
+    @property
+    def restarted(self) -> bool:
+        return any(row.code == ROUND_RESTARTED for row in self.ambiguities)
 
     @property
     def machine_play_seen(self) -> bool:
