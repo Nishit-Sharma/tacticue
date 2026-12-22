@@ -17,7 +17,7 @@ from .killfeed import OCRBox, _apple_vision_ocr, _UnreadableOCR, prove_text_reco
 from .layouts import Crop, LayoutProfile, crop_region
 
 
-SCOREBOARD_READER_VERSION = "scoreboard@1.5"
+SCOREBOARD_READER_VERSION = "scoreboard@1.6"
 TEXT_FAILED = "scoreboard_text_recognition_failed"
 _SCORES = ("scoreboard_left_score", "scoreboard_right_score")
 _TEAMS = ("scoreboard_left_team", "scoreboard_right_team")
@@ -37,10 +37,15 @@ _LOWER_NAME = 0.009
 # A name is that low when its letters are cut by the cell's lower edge.
 _CUT_LETTER = 0.8
 
+# A Chinese label says 回合 and the number, in overtime too. Its dense first letter is often read as another one, and a 1
+# beside another digit as an L or I.
+_CHINESE_ROUND = re.compile(r"合 ?(?:([0-9LI]?[0-9]|[0-9][LI])(?![0-9A-Z]))?")
+_OTHER_WORD = re.compile("[\u4e00-\u9fff]{2}|[A-Z]{3}")
+
 # Text recognition sometimes answers with a Cyrillic letter of the same shape.
 _LOOKALIKES = str.maketrans("\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0423\u0425", "ABEKMHOPCTYX")
 
-OCRFunction = Callable[[Any], "tuple[OCRBox, ...] | None"]
+OCRFunction = Callable[..., "tuple[OCRBox, ...] | None"]
 
 
 class ScoreboardUnavailable(RuntimeError):
@@ -61,7 +66,7 @@ class ScoreboardReader:
             replace(row, roi=replace(row.roi, y=row.roi.y + _LOWER_NAME)) if row.name in _TEAMS else row
             for row in layout.regions
         ))
-        self._ocr = ocr or (lambda pixels: _apple_vision_ocr(pixels, ()))
+        self._ocr = ocr or (lambda pixels, *language: _apple_vision_ocr(pixels, (), *language))
 
     def read(self, frame: Frame) -> HUDSignal:
         """Read one frame. A board without its round label, as in a replay, is no scoreboard.
@@ -87,7 +92,14 @@ class ScoreboardReader:
         teams, label, scores = (_row(boxes, row) for row in (_TEAM_ROW, _ROUND_ROW, _SCORE_ROW))
         colors = _color(cells[_SCORES[0]]), _color(cells[_SCORES[1]])
         sides = None not in colors and colors[0] != colors[1]
-        text = _label(" ".join(box.text for box in label), 2 if sides else 0)
+        text = " ".join(box.text for box in label)
+        if self.layout.label_language == "zh-Hans":
+            # Only this one cell is read in Chinese, because the names and the score are read worse that way.
+            try:
+                text = _in_english(self._text(_label_picture(gray["scoreboard_round"]), "zh-Hans")) if sides else ""
+            except _UnreadableOCR:
+                return HUDSignal(frame.timestamp_ms, conflicts=(TEXT_FAILED,))
+        text = _label(text, 2 if sides else 0)
         shown, overtime = _ROUND.search(text), _is_overtime(text)
         unread = shown is None and not overtime
         if unread and (not sides or re.search(r"[A-Z]{3}", text)):
@@ -121,8 +133,8 @@ class ScoreboardReader:
             evidence=("scoreboard_ocr", OVERTIME_LABEL) if overtime else ("scoreboard_ocr",),
         )
 
-    def _text(self, pixels: Any) -> tuple[OCRBox, ...]:
-        boxes = self._ocr(pixels)
+    def _text(self, pixels: Any, *language: str) -> tuple[OCRBox, ...]:
+        boxes = self._ocr(pixels, *language)
         if boxes is None:
             raise ScoreboardUnavailable("this computer has no text recognition that can read a scoreboard")
         return boxes
@@ -176,13 +188,8 @@ def _sheet(cells: dict[str, Any]) -> Any:
     sheet = np.zeros(_SHEET, dtype=np.uint8)
 
     def place(name: str, left: int, top: int, height: int) -> None:
-        cell = cells[name].astype(np.float32)
-        dark, bright = float(np.median(cell)), float(cell.max())
-        cell = np.clip((cell - dark) / max(bright - dark, 1.0), 0.0, 1.0) * 255
-        width = max(1, round(cell.shape[1] * height / cell.shape[0]))
-        sheet[top : top + height, left : left + width] = cv2.resize(
-            cell.astype(np.uint8), (width, height), interpolation=cv2.INTER_CUBIC
-        )
+        line = _text_line(cells[name], height)
+        sheet[top : top + height, left : left + line.shape[1]] = line
 
     def write(text: str, left: int) -> None:
         cv2.putText(sheet, text, (left, 276), cv2.FONT_HERSHEY_SIMPLEX, 2, 255, 6, cv2.LINE_AA)
@@ -196,6 +203,36 @@ def _sheet(cells: dict[str, Any]) -> Any:
     write("TO", 330)
     place(_SCORES[1], 430, 214, 72)
     return cv2.cvtColor(sheet, cv2.COLOR_GRAY2BGR)
+
+
+def _text_line(cell: Any, height: int) -> Any:
+    """A cell in full contrast, so many lines high."""
+
+    import cv2
+    import numpy as np
+
+    cell = cell.astype(np.float32)
+    dark, bright = float(np.median(cell)), float(cell.max())
+    cell = np.clip((cell - dark) / max(bright - dark, 1.0), 0.0, 1.0) * 255
+    width = max(1, round(cell.shape[1] * height / cell.shape[0]))
+    return cv2.resize(cell.astype(np.uint8), (width, height), interpolation=cv2.INTER_CUBIC)
+
+
+def _label_picture(cell: Any) -> Any:
+    """The round cell alone on black, as Chinese is read best."""
+
+    import cv2
+
+    return cv2.cvtColor(cv2.copyMakeBorder(_text_line(cell, 40), 20, 20, 40, 40, cv2.BORDER_CONSTANT), cv2.COLOR_GRAY2BGR)
+
+
+def _in_english(boxes: Iterable[OCRBox]) -> str:
+    """What an English label says where this Chinese one stands. English words there are no Chinese label."""
+
+    text = " ".join(box.text for box in sorted(boxes, key=lambda box: box.x)).upper()
+    if shown := _CHINESE_ROUND.search(text):
+        return f"ROUND {re.sub('[LI]', '1', shown[1] or '')}"
+    return "OTHER" if _OTHER_WORD.search(text) else ""
 
 
 def _row(boxes: Iterable[OCRBox], row: tuple[int, int]) -> list[OCRBox]:

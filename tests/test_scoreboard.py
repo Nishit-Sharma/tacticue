@@ -108,6 +108,42 @@ class ScoreboardReaderTest(unittest.TestCase):
         for text in ("HALFTIME", "TIMEOUT", "REPLAY"):
             self.assertIs(False, read(*TEAMS, box(text, 0.07, "round"), box("SCORE 6 TO 6", 0.02, "score")).overlay_present)
 
+    def test_a_chinese_label_is_read_through_its_misreadings(self):
+        score = box("SCORE 3 TO 8", 0.02, "score")
+
+        def shown(text, *beside, left=(40, 40, 200)):
+            asked = []
+
+            def ocr(pixels, language="en-US"):
+                asked.append((language, pixels.shape[:2] == (300, 640)))
+                return (*TEAMS, box("\u20228 12", 0.07, "round"), *beside) if language == "en-US" else (
+                    (OCRBox(text, 0.9, 0.2, 0.3, 0.5, 0.4),) if text else ())
+
+            row = ScoreboardReader(replace(LAYOUT, label_language="zh-Hans"), ocr=ocr).read(picture(left=left))
+            return row, asked
+
+        for text, number in {
+            "回合12": 12, "回合 7": 7, "四合11": 11, "图合L1": 11, "图合1I": 11, "回合27": 27,
+            "图合L": None, "回合1Z": None, "回合": None,
+        }.items():
+            with self.subTest(text=text):
+                row, asked = shown(text, box("0:45", 0.54, "round"), score)
+                self.assertEqual((True, number, 45, (3, 8), "MKOI"), (
+                    row.overlay_present, row.round_number, row.timer_seconds, row.score, row.left_team_name))
+                self.assertEqual([("en-US", True), ("zh-Hans", False)], asked)
+        # Another word is no label, a lost one is unread, and without both side colors nothing is asked in Chinese.
+        for text in ("暂停", "ROUND 12", "OVERTIME"):
+            self.assertIs(False, shown(text, score)[0].overlay_present)
+        self.assertIsNone(shown("", score)[0].overlay_present)
+        row, asked = shown("回合12", score, left=(50, 50, 50))
+        self.assertIs(False, row.overlay_present)
+        self.assertNotIn("zh-Hans", [language for language, _sheet in asked])
+
+    def test_an_english_label_is_never_read_in_chinese(self):
+        asked = []
+        ScoreboardReader(LAYOUT, ocr=lambda *given: asked.append(given[1:]) or ()).read(picture())
+        self.assertEqual([()] * len(asked), asked)
+
     def test_a_lost_round_digit_keeps_the_board_on_screen(self):
         for text in ("ROUND", "ROUND h", "ROUND 1B"):
             with self.subTest(text=text):

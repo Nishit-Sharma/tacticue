@@ -1251,7 +1251,7 @@ def prove_text_recognition(
 
 
 def _apple_vision_ocr(
-    pixels: Any, roster: tuple[RosterPlayer, ...]
+    pixels: Any, roster: tuple[RosterPlayer, ...], language: str = "en-US"
 ) -> tuple[OCRBox, ...] | None:
     """Read the complete killfeed in one native macOS Vision request."""
 
@@ -1269,7 +1269,7 @@ def _apple_vision_ocr(
         request = VNRecognizeTextRequest.alloc().init()
         request.setRecognitionLevel_(accurate)
         request.setUsesLanguageCorrection_(False)
-        request.setRecognitionLanguages_(native_list(["en-US"]))
+        request.setRecognitionLanguages_(native_list([language]))
         request.setCustomWords_(native_list(player.player for player in roster))
         request.setMinimumTextHeight_(0.025)
         handler = VNImageRequestHandler.alloc().initWithCIImage_options_(image, None)
