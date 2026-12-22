@@ -1054,7 +1054,7 @@ def _tesseract_ocr(pixels: Any, _field: str) -> OCRRead:
 @lru_cache(maxsize=1)
 def _apple_vision_modules() -> tuple[object, ...] | None:
     try:
-        from Foundation import NSData
+        from Foundation import NSArray, NSData, NSString
         from Quartz import CIImage
         from Vision import (
             VNImageRequestHandler,
@@ -1063,12 +1063,21 @@ def _apple_vision_modules() -> tuple[object, ...] | None:
         )
     except ImportError:
         return None
+
+    def native_list(values: Iterable[Any]) -> object:
+        # macOS can release these on its own thread after Python has shut down. Releasing a Python
+        # object there kills the process, so every list and text is copied into a macOS one.
+        return NSArray.arrayWithArray_(
+            [NSString.stringWithString_(value) if isinstance(value, str) else value for value in values]
+        )
+
     return (
         NSData,
         CIImage,
         VNImageRequestHandler,
         VNRecognizeTextRequest,
         VNRequestTextRecognitionLevelAccurate,
+        native_list,
     )
 
 
@@ -1123,7 +1132,7 @@ def _apple_vision_ocr(
     modules = _apple_vision_modules()
     if modules is None:
         return None
-    NSData, CIImage, VNImageRequestHandler, VNRecognizeTextRequest, accurate = modules
+    NSData, CIImage, VNImageRequestHandler, VNRecognizeTextRequest, accurate, native_list = modules
     try:
         import cv2
 
@@ -1134,11 +1143,11 @@ def _apple_vision_ocr(
         request = VNRecognizeTextRequest.alloc().init()
         request.setRecognitionLevel_(accurate)
         request.setUsesLanguageCorrection_(False)
-        request.setRecognitionLanguages_(["en-US"])
-        request.setCustomWords_([player.player for player in roster])
+        request.setRecognitionLanguages_(native_list(["en-US"]))
+        request.setCustomWords_(native_list(player.player for player in roster))
         request.setMinimumTextHeight_(0.025)
         handler = VNImageRequestHandler.alloc().initWithCIImage_options_(image, None)
-        succeeded, error = handler.performRequests_error_([request], None)
+        succeeded, error = handler.performRequests_error_(native_list([request]), None)
         if not succeeded or error is not None:
             raise RuntimeError("native OCR request could not complete")
         reads = []
