@@ -15,7 +15,7 @@ from .extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from .extraction.hud import HUDSignal
 from .rounds import ROUND_RESTARTED, CriticalAmbiguity, RoundSide, RoundSignal, RoundSignalKind
 from .scoreboard_maps import (
-    CLOCK_TOLERANCE_S, END_COUNTDOWN_S, LIVE_CLOCK_S, SETUP_CLOCK_MAX_S, VIEW_BRIDGE_MS, ShownMap, ShownMaps,
+    CLOCK_TOLERANCE_S, LIVE_CLOCK_S, SETUP_CLOCK_MAX_S, VIEW_BRIDGE_MS, ShownMap, ShownMaps,
     are_different_teams, find_maps, is_final_score, only_this_map,
 )
 
@@ -23,6 +23,8 @@ from .scoreboard_maps import (
 SCOREBOARD_ROUNDS_VERSION = "scoreboard-rounds@1.3"
 SCOREBOARD_SOURCE = "scoreboard"
 
+# After a Round, the clock counts down from less than this to the next one.
+END_COUNTDOWN_S = 8
 # Kills still count until the next buy phase.
 AFTER_END_MS = 7_000
 

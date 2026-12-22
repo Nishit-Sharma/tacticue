@@ -29,8 +29,6 @@ OVERTIME_TOTAL = 2 * (WINNING_SCORE - 1)
 MIN_ROUND_MS = 30_000
 LIVE_CLOCK_S = 100
 SETUP_CLOCK_MAX_S = 45
-# After a Round, the clock counts down from less than this to the next one.
-END_COUNTDOWN_S = 8
 # Only the clock of a live Round shows more than this.
 LIVE_CLOCK_MIN_S = 60
 # How closely two readings of one running clock must agree.
@@ -358,9 +356,10 @@ def _went_on(before: _Standing, ahead: _Standing, back: _Standing) -> bool | Non
     if not before.is_live:
         # A Round that was not live yet cannot have ended at once.
         return True if back.clocks or ahead.first_ms - before.first_ms < MIN_ROUND_MS else None
-    # Right after a Round, only a countdown to the next one can be shown.
-    first_clocks = [clock for moment, clock in ahead.clocks if 1_000 < moment - ahead.first_ms <= CHANGE_SEEN_MS]
-    ended = _break_ms(before, ahead) <= VIEW_BRIDGE_MS and all(clock <= END_COUNTDOWN_S for clock in first_clocks)
+    # Right after a Round, the live clock is gone. Only a countdown or the next setup clock can be shown.
+    first_clocks = [row for row in ahead.clocks if 1_000 < row[0] - ahead.first_ms <= CHANGE_SEEN_MS]
+    ended = _break_ms(before, ahead) <= VIEW_BRIDGE_MS and not _runs_on(before.clocks, first_clocks) and all(
+        clock <= SETUP_CLOCK_MAX_S for _moment, clock in first_clocks)
     if back.clocks:
         left = _break_ms(ahead, back) > VIEW_BRIDGE_MS
         return not (ended and (first_clocks or left)) and _runs_on(before.clocks, back.clocks)
