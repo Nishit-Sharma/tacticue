@@ -27,6 +27,8 @@ from .domain import (
     StageRun,
     StateInterval,
 )
+from .extraction.contract import CoverageState
+from .extraction.vision import NO_READER_REASONS
 from .pipeline import downstream_stages_for_correction, recompute_keys
 from .stage_input import StageInput
 from .store import WayfinderStore
@@ -550,6 +552,9 @@ def _review_items(
                 items.append(ReviewItem(_item_key(game.id, "vision_extraction"), game.id, None, "vision_extraction",
                                         "analysis_unsettled", str(error), None, None, True))
             continue
+        # A person may have entered abilities and the spike on a reviewed map, whatever the app could read.
+        if not _is_reviewed_by_a_person(game):
+            items.extend(_not_read_items(game.id, extraction))
         items.extend(_vision_items(
             game.id, resolved, extraction, _extracted_by(extraction, detections[game.id]), artifact_sha256
         ))
@@ -634,6 +639,62 @@ def _mapping_rows(value: Any) -> tuple[dict[str, Any], ...]:
     return tuple(dict(row) for row in value if isinstance(row, Mapping))
 
 
+def _needs_attention(row: Mapping[str, Any]) -> bool:
+    """Whether a coverage row asks for a look, or names a stretch that could not be read.
+
+    A readable frame says only that nothing was found in it, and a lane without a reader says so in every frame.
+    """
+    if row.get("review_candidate") is True:
+        return True
+    return row.get("coverage") != CoverageState.VISIBLE.value and not _had_no_reader(row)
+
+
+def _had_no_reader(row: Mapping[str, Any]) -> bool:
+    reason = row.get("reason")
+    return isinstance(reason, str) and reason in NO_READER_REASONS
+
+
+# What to say about a lane that was read on no frame of a map, and about one read on some frames only.
+_NOT_READ = {
+    "side_rail": (
+        "abilities_not_read",
+        "Abilities were not read on this map, so the app can't say which were used.",
+        "Abilities were read on only part of this map, so some that were used may be missing.",
+    ),
+    "objective": (
+        "spike_not_read",
+        "The spike was not read on this map.",
+        "The spike was read on only part of this map, so plants and defuses may be missing.",
+    ),
+}
+
+
+def _is_reviewed_by_a_person(game: MapGame) -> bool:
+    return game.metadata_json.get("reviewed_override_artifact_id") is not None or any(
+        not _is_machine_read(round_) for round_ in game.rounds)
+
+
+def _not_read_items(map_game_id: int, extraction: StageRun | None) -> list[ReviewItem]:
+    """Name each lane without a reader once, so that finding nothing there never reads as nothing happened."""
+    rows = [row for row in (extraction.input_json.get("coverage", ()) if extraction else ()) if isinstance(row, Mapping)]
+    items = []
+    for lane, (code, never, partly) in _NOT_READ.items():
+        frames = [row for row in rows if row.get("lane") == lane]
+        unread = [row for row in frames if _had_no_reader(row)]
+        if not unread:
+            continue
+        was_read = any(row.get("coverage") == CoverageState.VISIBLE.value for row in frames)
+        starts = [value for row in unread if (value := _optional_int(row.get("timestamp_ms"))) is not None]
+        ends = [value for row in unread if (value := _optional_int(row.get("end_ms"))) is not None]
+        items.append(ReviewItem(
+            _item_key(map_game_id, None, "vision_coverage", code), map_game_id, None, "vision_coverage", code,
+            partly if was_read else never, min(starts, default=None), max(ends, default=None), False,
+            effect="Does not hold this map back.",
+            not_correctable="The app had nothing to read this with, so there is nothing to correct.",
+        ))
+    return items
+
+
 def _vision_items(
     map_game_id: int,
     resolved: Mapping[str | None, int],
@@ -683,7 +744,7 @@ def _vision_items(
         for index, row in enumerate(
             extraction.input_json.get("coverage", ()) if extraction else ()
         )
-        if isinstance(row, Mapping)
+        if isinstance(row, Mapping) and _needs_attention(row)
     ]
     for detection in detections:
         items.append(
