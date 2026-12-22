@@ -178,6 +178,10 @@ class ReviewService:
             published = published_maps(session, [game, *scope])
             if game.id not in published:
                 raise ValueError("source publication is incomplete; correction is not yet available")
+            built_from = session.get(StageRun, published[game.id].get("vision_detections", 0))
+            if ((built_from.input_json if built_from else {}).get("rounds_revision", 0)
+                    != (game.metadata_json.get("machine_state") or {}).get("revision", 0)):
+                raise ValueError("This map is being analyzed again. Correct it when that analysis has finished.")
             target = _load_target(session, target_type, target_id)
             _validate_scope(session, game, target_type, target)
             corrections = list(session.scalars(select(GroundTruthCorrection).where(

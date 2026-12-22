@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
-from sqlalchemy import func, select, update
+from sqlalchemy import delete, func, select, text, update
 
 from wayfinder.analysis import (
     AnalysisObservation,
@@ -113,6 +113,7 @@ from wayfinder.review import (
     report_publication,
     report_scope_games,
     tactical_baseline,
+    tactical_baseline_runs,
 )
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.recompute import recompute_correction
@@ -133,6 +134,8 @@ _EVIDENCE_MEDIA_TYPES = {
 }
 # Each encoder already uses several cores, so a few at a time keep the machine busy.
 _CLIP_WORKERS = 4
+_KEPT = "{}: the result of the earlier run was kept, because"
+
 
 @dataclass(frozen=True)
 class _Scoreboard:
@@ -715,8 +718,9 @@ class LocalWorkflowService:
             owners = {(game.series.segment.source_id, game.metadata_json.get("signal_manifest_artifact_id")) for game in games}
             runs = list(session.scalars(select(StageRun).where(
                 StageRun.stage_key.like("source:%"), StageRun.status == "completed",
-                StageRun.output_artifact_id.is_not(None))))
+                StageRun.output_artifact_id.is_not(None)).order_by(StageRun.id)))
         unknowns = []
+        unreviewed: dict[tuple[Any, Any], list[str]] = {}
         for run in runs:
             inputs = run.input_json or {}
             if str(inputs.get("target_team", "")).casefold() != target_team.casefold() or inputs.get("meta_window_id") != meta_window_id:
@@ -735,8 +739,13 @@ class LocalWorkflowService:
                 unknowns.append("A saved companion revision is unavailable or altered; its notes are unverified")
             values = analysis.get("unknowns")
             if isinstance(values, list):
-                unknowns.extend(row for row in values if isinstance(row, str))
-        return unknowns
+                values = [row for row in values if isinstance(row, str)]
+                if analysis.get("review_status") == "reviewed":
+                    unknowns.extend(values)
+                else:
+                    # A new analysis replaces the earlier one, so only its own gaps are still true.
+                    unreviewed[source.get("source_id"), analysis["manifest_artifact_id"]] = values
+        return [*unknowns, *(row for values in unreviewed.values() for row in values)]
 
     def _dossier_evidence_resolves(self, payload: Mapping[str, Any]) -> bool:
         records = [
@@ -874,6 +883,7 @@ class LocalWorkflowService:
             if game is None:
                 raise ValueError(f"map game {map_game_id} does not exist")
             source_sha256 = game.series.segment.source.content_sha256
+            revision = _rounds_revision(game)
         if source_sha256 != provenance["source_sha256"]:
             raise ContractError("vision provenance does not match the Map Game source")
         if any(row.source_id != source_sha256 for row in result.facts):
@@ -886,8 +896,11 @@ class LocalWorkflowService:
 
         fact_payload = [detected_fact_dict(row) for row in result.facts]
         observation_payload = [row.to_dict() for row in result.observations]
+        # Replaced Rounds hold no kills yet, so the same kills have to be saved again for them.
+        saved_for = {"rounds_revision": revision} if revision else {}
         stage_input = StageInput({
             **provenance,
+            **saved_for,
             "map_game_id": map_game_id,
             "coverage": list(result.coverage),
             "result_hash": stable_digest(
@@ -927,6 +940,7 @@ class LocalWorkflowService:
         )
         observation_input = {
             **provenance,
+            **saved_for,
             "map_game_id": map_game_id,
             "vision_detections_artifact_sha256": detection_stage.artifact.sha256,
             "result_hash": stable_digest(observation_payload),
@@ -1187,7 +1201,8 @@ class LocalWorkflowService:
                 raise ContractError("reviewed companion revision requires correction-aware reconciliation: baseline unavailable")
             if revision is None:
                 if previous.get("review_status") == "reviewed":
-                    raise ContractError("reviewed companion revision requires correction-aware reconciliation: companion unavailable")
+                    raise ContractError("This recording was reviewed by a person, but its companion file was not found. "
+                                        "The reviewed rounds were kept.")
             elif (previous.get("review_status") != "reviewed" or
                   manifest_digest({k: v for k, v in previous.items() if k != "unknowns"}) !=
                   manifest_digest({k: v for k, v in revision.items() if k != "unknowns"})):
@@ -1343,6 +1358,8 @@ class LocalWorkflowService:
                 yield row
 
         candidate_states: dict[str, tuple[Any, MapGameState, int]] = {}
+        # Maps whose saved Rounds differ from this analysis. They change only once the new kills are ready to be saved.
+        replacements: dict[int, ArtifactReference] = {}
 
         def deep_ready(candidate: Any) -> None:
             if reviewed_override is not None:
@@ -1370,7 +1387,7 @@ class LocalWorkflowService:
                     _candidate_intervals(intervals, candidate.start_ms, candidate.end_ms),
                     (),
                 )
-            reference = self._persist_game_state(
+            reference, game_id, current = self._persist_game_state(
                 source_id=source_id,
                 source_sha256=source_sha256,
                 manifest_artifact_id=manifest_result.artifact.id,
@@ -1379,34 +1396,22 @@ class LocalWorkflowService:
                 meta_window_id=meta_window_id,
                 candidate=candidate,
                 state=state,
+                claimed={value[2] for value in candidate_states.values()},
             )
-            game_id = self._map_game_id(
-                source_id,
-                candidate.deep_queue_key,
-                target_team,
-                meta_window_id,
-                manifest_result.artifact.id,
-            )
-            if game_id is None:
-                raise RuntimeError("canonical Game State completed without a Map Game")
-            if not self._correction_watermark(game_id):
-                self.runner.run_stage(
-                    job_key=f"map-game:{game_id}",
-                    stage_key="canonical_game_state",
-                    idempotency_key=f"map-game:{game_id}:canonical:{reference.sha256}:baseline:0",
-                    map_game_id=game_id,
-                    input_json={"source_id": source_id, "deep_queue_key": candidate.deep_queue_key},
-                    operation=lambda: reference,
-                )
+            if current:
+                self._save_canonical_state(game_id, source_id, candidate, reference)
+            else:
+                replacements[game_id] = reference
             candidate_states[candidate.deep_queue_key] = (candidate, state, game_id)
-            self._publish_progressive_dossier(
-                game_id=game_id,
-                candidate=candidate,
-                target_team=target_team,
-                meta_window_id=meta_window_id,
-                source_sha256=source_sha256,
-                index_progress=decode_summary,
-            )
+            if not self._is_published(game_id):
+                self._publish_progressive_dossier(
+                    game_id=game_id,
+                    candidate=candidate,
+                    target_team=target_team,
+                    meta_window_id=meta_window_id,
+                    source_sha256=source_sha256,
+                    index_progress=decode_summary,
+                )
 
         if reviewed_override is not None:
             signal_key, first_samples = digest, lambda: reviewed_samples
@@ -1444,6 +1449,10 @@ class LocalWorkflowService:
             cached = candidate_states.get(candidate.deep_queue_key)
             if cached is None:
                 deep_ready(candidate)
+        leftovers = [] if reviewed_override is not None else self._leftover_games(
+            source_id, target_team, meta_window_id, manifest_result.artifact.id,
+            {value[2] for value in candidate_states.values()},
+        )
         observation_evidence = {}
         source = VerifiedFile(source_path)
         if reviewed_override is not None:
@@ -1502,6 +1511,7 @@ class LocalWorkflowService:
                 readable_end_ms=readable_end_ms,
                 target_team=target_team,
                 meta_window_id=meta_window_id,
+                replacement=replacements.get(game_id),
             )
             if state.machine_read_rounds:
                 rows, gaps = self._machine_read_result(candidate, state, machine_contexts, candidate_observations, target_team)
@@ -1510,6 +1520,7 @@ class LocalWorkflowService:
             else:
                 vision_observations.extend(candidate_observations)
             vision_unknowns.extend(unread)
+        self._remove_games(leftovers, source_sha256)
         game_state_artifact_ids = []
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
@@ -1716,6 +1727,7 @@ class LocalWorkflowService:
         readable_end_ms: int,
         target_team: str,
         meta_window_id: str,
+        replacement: ArtifactReference | None,
     ) -> tuple[tuple[AnalysisObservation, ...], dict[str, int], tuple[str, ...]]:
         result = extract_vision_candidate(
             source_path=source_path,
@@ -1775,6 +1787,8 @@ class LocalWorkflowService:
                     for fact in result.facts
                 ),
             )
+        if replacement is not None:
+            self._replace_rounds(game_id, candidate, game_state, replacement, target_team)
         persisted = self.persist_vision_result(game_id, result)
         return self._vision_analysis_observations(
             game_id, result.observations, contexts, clip_by_observation
@@ -1984,146 +1998,194 @@ class LocalWorkflowService:
         meta_window_id: str,
         candidate: Any,
         state: MapGameState,
-    ) -> ArtifactReference:
-        competitive_context = self.recorded_context.map_game_context(
-            candidate.series_key, candidate.ordinal
-        )
-        existing = self._map_game_id(
-            source_id,
-            candidate.deep_queue_key,
-            target_team,
-            meta_window_id,
-            manifest_artifact_id,
-        )
-        if existing is None:
-            opponent = next(
-                (
-                    team
-                    for team in candidate.team_keys
-                    if team.casefold() != target_team.casefold()
-                ),
-                "Unknown",
-            )
-            with self.store.session() as session:
-                source = session.get(Source, source_id)
-                if source is None:
-                    raise ValueError("ingested Source no longer exists")
-                segment = Segment(
-                    source=source,
-                    start_ms=candidate.start_ms,
-                    end_ms=candidate.end_ms,
-                    broadcast_state="map_game",
-                    metadata_json={"deep_queue_key": candidate.deep_queue_key},
-                )
-                series = Series(
-                    segment=segment,
-                    external_id=candidate.series_key,
-                    target_team=target_team,
-                    opponent=opponent,
-                    metadata_json={"meta_window_id": meta_window_id},
-                )
-                game = MapGame(
-                    series=series,
-                    ordinal=candidate.ordinal or 1,
-                    official_map=candidate.official_map or "Unknown",
-                    completed=state.completion == CompletionStatus.COMPLETE,
-                    truncated=state.completion != CompletionStatus.COMPLETE,
-                    metadata_json={
-                        "source_sha256": source_sha256,
-                        "deep_queue_key": candidate.deep_queue_key,
-                        "signal_manifest_artifact_id": manifest_artifact_id,
-                        "reviewed_override_artifact_id": (
-                            manifest_artifact_id if reviewed_override else None
-                        ),
-                        "meta_window_id": meta_window_id,
-                        "identity_evidence": list(candidate.identity_evidence),
-                        "observed_team_names": list(candidate.observed_team_names),
-                        "competitive_context": competitive_context,
-                        "critical_ambiguities": [],
-                        "truncation_reasons": [row.value for row in state.truncation_reasons],
-                    },
-                )
-                session.add(game)
-                session.flush()
-                for official in state.rounds:
-                    round_row = Round(
-                        map_game=game,
-                        number=official.number,
-                        setup_start_ms=official.start_ms,
-                        live_start_ms=official.live_start_ms,
-                        resolution_ms=official.resolution_ms,
-                        winner=official.winner,
-                        metadata_json=official.to_dict(),
-                    )
-                    session.add(round_row)
-                    session.flush()
-                    round_payload = official.to_dict()
-                    round_payload["critical_ambiguities"] = [
-                        _actionable_round_ambiguity(row.to_dict(), round_row.id)
-                        for row in official.ambiguities
-                    ]
-                    round_row.metadata_json = round_payload
-                    for interval in official.intervals:
-                        session.add(
-                            StateInterval(
-                                segment=segment,
-                                round=round_row,
-                                start_ms=interval.start_ms,
-                                end_ms=interval.end_ms,
-                                broadcast_state=_broadcast_state_at(
-                                    state.broadcast_intervals, interval.start_ms
-                                ),
-                                game_state="official_round",
-                                round_stage=interval.kind.value,
-                                detector_confidence=None,
-                                evidence_json={"canonical": True},
-                            )
-                        )
-                game.metadata_json = {
-                    **game.metadata_json,
-                    "critical_ambiguities": [
-                        _actionable_map_ambiguity(row.to_dict())
-                        for row in state.ambiguities
-                    ],
-                }
-        return self.artifacts.put_bytes(
+        claimed: set[int],
+    ) -> tuple[ArtifactReference, int, bool]:
+        """Save a map found in the recording. Return its state, its Map Game and whether that holds this state."""
+
+        reference = self.artifacts.put_bytes(
             json.dumps(
                 {"candidate": candidate.to_dict(), **state.to_dict()}, sort_keys=True
             ).encode(),
             "application/vnd.wayfinder.game-state+json",
         )
-
-    def _map_game_id(
-        self,
-        source_id: int,
-        deep_queue_key: str | None,
-        target_team: str,
-        meta_window_id: str,
-        manifest_artifact_id: int,
-    ) -> int | None:
         with self.store.session() as session:
-            games = list(
-                session.scalars(
-                    select(MapGame)
-                    .join(Series, MapGame.series_id == Series.id)
-                    .join(Segment, Series.segment_id == Segment.id)
-                    .where(Segment.source_id == source_id)
-                    .order_by(MapGame.id)
+            games = [game for game in _scope_games(session, source_id, target_team, meta_window_id, manifest_artifact_id)
+                     if game.id not in claimed]
+            existing = next((game for game in games
+                             if game.metadata_json.get("deep_queue_key") == candidate.deep_queue_key), None)
+            if existing is None and not reviewed_override:
+                existing = next((game for game in reversed(games) if (game.series.external_id, game.ordinal)
+                                 == (candidate.series_key, candidate.ordinal or 1)), None)
+            if existing is not None:
+                if reviewed_override or _saved_state_sha256(session, existing) == reference.sha256:
+                    return reference, existing.id, True
+                _refuse_reviewed(session, existing)
+                if existing.rounds and not state.rounds:
+                    raise RuntimeError(f"{_KEPT.format(existing.official_map)} no rounds could be read this time.")
+                return reference, existing.id, False
+            source = session.get(Source, source_id)
+            if source is None:
+                raise ValueError("ingested Source no longer exists")
+            game = MapGame(
+                series=Series(external_id=candidate.series_key, target_team=target_team,
+                              metadata_json={"meta_window_id": meta_window_id}),
+                ordinal=candidate.ordinal or 1,
+                metadata_json={
+                    "source_sha256": source_sha256,
+                    "signal_manifest_artifact_id": manifest_artifact_id,
+                    "reviewed_override_artifact_id": (
+                        manifest_artifact_id if reviewed_override else None
+                    ),
+                    "meta_window_id": meta_window_id,
+                    **({} if reviewed_override else {"machine_state": {"sha256": reference.sha256, "revision": 0}}),
+                },
+            )
+            self._write_game_state(session, game, source, candidate, state, target_team)
+            return reference, game.id, True
+
+    def _write_game_state(
+        self, session: Any, game: MapGame, source: Source, candidate: Any, state: MapGameState, target_team: str
+    ) -> None:
+        """Fill a Map Game that has no Rounds yet."""
+
+        segment = Segment(
+            source=source,
+            start_ms=candidate.start_ms,
+            end_ms=candidate.end_ms,
+            broadcast_state="map_game",
+            metadata_json={"deep_queue_key": candidate.deep_queue_key},
+        )
+        session.add(segment)
+        game.series.segment = segment
+        game.series.opponent = next(
+            (
+                team
+                for team in candidate.team_keys
+                if team.casefold() != target_team.casefold()
+            ),
+            "Unknown",
+        )
+        game.official_map = candidate.official_map or "Unknown"
+        game.completed = state.completion == CompletionStatus.COMPLETE
+        game.truncated = state.completion != CompletionStatus.COMPLETE
+        game.metadata_json = {
+            **game.metadata_json,
+            "deep_queue_key": candidate.deep_queue_key,
+            "identity_evidence": list(candidate.identity_evidence),
+            "observed_team_names": list(candidate.observed_team_names),
+            "competitive_context": self.recorded_context.map_game_context(
+                candidate.series_key, candidate.ordinal
+            ),
+            "critical_ambiguities": [
+                _actionable_map_ambiguity(row.to_dict())
+                for row in state.ambiguities
+            ],
+            "truncation_reasons": [row.value for row in state.truncation_reasons],
+        }
+        session.add(game)
+        session.flush()
+        for official in state.rounds:
+            round_row = Round(
+                map_game=game,
+                number=official.number,
+                setup_start_ms=official.start_ms,
+                live_start_ms=official.live_start_ms,
+                resolution_ms=official.resolution_ms,
+                winner=official.winner,
+                metadata_json=official.to_dict(),
+            )
+            session.add(round_row)
+            session.flush()
+            round_payload = official.to_dict()
+            round_payload["critical_ambiguities"] = [
+                _actionable_round_ambiguity(row.to_dict(), round_row.id)
+                for row in official.ambiguities
+            ]
+            round_row.metadata_json = round_payload
+            for interval in official.intervals:
+                session.add(
+                    StateInterval(
+                        segment=segment,
+                        round=round_row,
+                        start_ms=interval.start_ms,
+                        end_ms=interval.end_ms,
+                        broadcast_state=_broadcast_state_at(
+                            state.broadcast_intervals, interval.start_ms
+                        ),
+                        game_state="official_round",
+                        round_stage=interval.kind.value,
+                        detector_confidence=None,
+                        evidence_json={"canonical": True},
+                    )
                 )
-            )
-            game = next(
-                (
-                    row
-                    for row in games
-                    if row.metadata_json.get("deep_queue_key") == deep_queue_key
-                    and row.series.target_team.casefold() == target_team.casefold()
-                    and row.metadata_json.get("meta_window_id") == meta_window_id
-                    and row.metadata_json.get("signal_manifest_artifact_id")
-                    == manifest_artifact_id
-                ),
-                None,
-            )
-            return game.id if game is not None else None
+
+    def _replace_rounds(
+        self, game_id: int, candidate: Any, state: MapGameState, reference: ArtifactReference, target_team: str
+    ) -> None:
+        """Give an unreviewed Map Game the Rounds of a new analysis, all of them or none."""
+
+        with self.store.session() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
+            game = session.get(MapGame, game_id)
+            _refuse_reviewed(session, game)
+            old, source_id = game.series.segment, game.series.segment.source_id
+            _detach_rounds(session, game)
+            game.metadata_json = {**game.metadata_json, "machine_state": {
+                "sha256": reference.sha256, "revision": _rounds_revision(game) + 1}}
+            self._write_game_state(session, game, old.source, candidate, state, target_team)
+            _delete_unused_segment(session, old)
+        self._save_canonical_state(game_id, source_id, candidate, reference)
+
+    def _save_canonical_state(
+        self, game_id: int, source_id: int, candidate: Any, reference: ArtifactReference
+    ) -> None:
+        with self.store.session() as session:
+            revision = _rounds_revision(session.get(MapGame, game_id))
+        if self._correction_watermark(game_id):
+            return
+        self.runner.run_stage(
+            job_key=f"map-game:{game_id}",
+            stage_key="canonical_game_state",
+            idempotency_key=(
+                f"map-game:{game_id}:canonical:{reference.sha256}:baseline:0"
+                + (f":rounds:{revision}" if revision else "")
+            ),
+            map_game_id=game_id,
+            input_json={"source_id": source_id, "deep_queue_key": candidate.deep_queue_key},
+            operation=lambda: reference,
+        )
+
+    def _leftover_games(
+        self, source_id: int, target_team: str, meta_window_id: str, manifest_artifact_id: int, claimed: set[int]
+    ) -> list[int]:
+        """Unreviewed Map Games of an earlier analysis that this one did not find again."""
+
+        with self.store.session() as session:
+            games = _scope_games(session, source_id, target_team, meta_window_id, manifest_artifact_id)
+            found = {(game.series.external_id, game.ordinal) for game in games if game.id in claimed}
+            leftovers = [game for game in games if game.id not in claimed]
+            for game in leftovers:
+                _refuse_reviewed(session, game)
+                if game.rounds and (game.series.external_id, game.ordinal) not in found:
+                    raise RuntimeError(f"{_KEPT.format(game.official_map)} this map was not found this time.")
+            return [game.id for game in leftovers]
+
+    def _remove_games(self, game_ids: list[int], source_sha256: str) -> None:
+        with self.store.session() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
+            for game_id in game_ids:
+                game = session.get(MapGame, game_id)
+                _refuse_reviewed(session, game)
+                _detach_rounds(session, game)
+                # A later Map Game may get this id again, so no stage may still answer to it.
+                session.execute(delete(StageRun).where(
+                    (StageRun.map_game_id == game_id) | (StageRun.job_key == f"progressive:{source_sha256}:{game_id}")))
+                series, segment = game.series, game.series.segment
+                session.delete(game)
+                session.flush()
+                session.delete(series)
+                session.flush()
+                _delete_unused_segment(session, segment)
 
     def _validate_canonical_reviewed_truth(
         self,
@@ -2184,6 +2246,10 @@ class LocalWorkflowService:
 
     def _has_corrections(self, map_game_id: int) -> bool:
         return self._correction_watermark(map_game_id) > 0
+
+    def _is_published(self, map_game_id: int) -> bool:
+        with self.store.session() as session:
+            return map_game_id in published_maps(session, [session.get(MapGame, map_game_id)])
 
     def _published_baselines(self, map_game_id: int) -> dict[str, int]:
         with self.store.session() as session:
@@ -2843,6 +2909,61 @@ class LocalWorkflowService:
             [source, target_team.casefold(), meta_window_id], separators=(",", ":")
         )
         return f"source-analysis:{_digest(scope)}"
+
+
+def _scope_games(
+    session: Any, source_id: int, target_team: str, meta_window_id: str, manifest_artifact_id: int
+) -> list[MapGame]:
+    return [
+        game
+        for game in session.scalars(
+            select(MapGame).join(Series).join(Segment).where(Segment.source_id == source_id).order_by(MapGame.id)
+        )
+        if game.series.target_team.casefold() == target_team.casefold()
+        and game.metadata_json.get("meta_window_id") == meta_window_id
+        and game.metadata_json.get("signal_manifest_artifact_id") == manifest_artifact_id
+    ]
+
+
+def _rounds_revision(game: MapGame) -> int:
+    """How often the Rounds of this Map Game were replaced."""
+    return (game.metadata_json.get("machine_state") or {}).get("revision", 0)
+
+
+def _saved_state_sha256(session: Any, game: MapGame) -> str | None:
+    """The game state that the saved Rounds of an unreviewed Map Game come from, or None when that is unclear."""
+    if saved := game.metadata_json.get("machine_state"):
+        return saved["sha256"]
+    # Older databases name it only in the stage that saved it.
+    states = {sha256 for sha256, inputs in session.execute(
+        select(Artifact.sha256, StageRun.input_json).join(StageRun, StageRun.output_artifact_id == Artifact.id)
+        .where(StageRun.map_game_id == game.id, StageRun.stage_key == "canonical_game_state"))
+        if not (inputs or {}).get("correction_id")}
+    return states.pop() if len(states) == 1 else None
+
+
+def _refuse_reviewed(session: Any, game: MapGame) -> None:
+    """Stop a new analysis from replacing anything a person has corrected or reviewed."""
+    if session.scalar(select(GroundTruthCorrection.id).where(GroundTruthCorrection.map_game_id == game.id).limit(1)):
+        raise RuntimeError(f"{_KEPT.format(game.official_map)} a person has corrected this map.")
+    if (game.metadata_json.get("reviewed_override_artifact_id") is not None or tactical_baseline_runs(session, game)
+            or any(not (row.metadata_json or {}).get("machine_read") for row in game.rounds)):
+        raise RuntimeError(f"{_KEPT.format(game.official_map)} a person has reviewed its rounds.")
+
+
+def _detach_rounds(session: Any, game: MapGame) -> None:
+    """Take the Rounds off a Map Game. Detector output is never deleted, so it stays with the footage of the old Segment."""
+    rounds = select(Round.id).where(Round.map_game_id == game.id)
+    session.execute(update(StateInterval).where(StateInterval.round_id.in_(rounds)).values(round_id=None),
+                    execution_options={"synchronize_session": False})
+    session.execute(delete(Round).where(Round.map_game_id == game.id), execution_options={"synchronize_session": False})
+    session.expire_all()
+
+
+def _delete_unused_segment(session: Any, segment: Segment) -> None:
+    session.flush()
+    if session.scalar(select(StateInterval.id).where(StateInterval.segment_id == segment.id).limit(1)) is None:
+        session.delete(segment)
 
 
 def _refuse_changed_corrected_baseline(session: Any, baselines: Mapping[int, Mapping[str, int]]) -> None:

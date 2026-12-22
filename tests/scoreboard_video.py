@@ -134,6 +134,7 @@ class App:
         self.store = WayfinderStore(root / "wayfinder.sqlite3")
         self.artifacts = ArtifactStore(root / "artifacts")
         self.recognize = recognize(KILL_ROWS)
+        self.match_known = True
         self.window = LocalWorkflowService(self.store, self.artifacts).meta_windows()[0]["id"]
 
     def service(self) -> LocalWorkflowService:
@@ -141,10 +142,10 @@ class App:
             self.store, self.artifacts, vision_adapters=load_production_vision_adapters(ROOT)
         )
 
-    def run(self, source: Path | None = None):
+    def run(self, source: Path | None = None, team: str = "Fnatic"):
         service = self.service()
         batch = service.submit_batch(
-            sources=[str(source or self.source)], target_team="Fnatic", meta_window_id=self.window
+            sources=[str(source or self.source)], target_team=team, meta_window_id=self.window
         )
         service.run_batch(batch["id"])
         return service.batch(batch["id"])
@@ -175,7 +176,7 @@ def app():
             mock.patch("wayfinder.extraction.automatic_broadcast._tesseract", return_value=""),
             mock.patch.object(
                 RecordedContext, "source_binding",
-                lambda self, sha, *args: binding if sha == built.digest else real(self, sha, *args),
+                lambda self, sha, *args: binding if sha == built.digest and built.match_known else real(self, sha, *args),
             ),
         ):
             try:
