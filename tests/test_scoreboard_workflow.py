@@ -24,7 +24,7 @@ from wayfinder.extraction.killfeed import TextRecognitionUnavailable
 NO_ROUND_NUMBER = "No round number could be read from the scoreboard in any frame, so no rounds or kills were read."
 UNKNOWN_LAYOUT = (
     "This recording's scoreboard layout is not known yet, so no rounds or kills were read. The app knows the "
-    "scoreboards of most official VCT broadcasts since 2023, but not the Chinese league's own. If this is one "
+    "scoreboards of most official VCT broadcasts since 2023, and those of the Chinese league since 2025. If this is one "
     "of them, use the original full picture, without a stream overlay, black bars or cropping, then run it again."
 )
 

@@ -11,15 +11,17 @@ import numpy as np
 from sqlalchemy import select
 
 from tests.killfeed_video import players
-from tests.recognized_video import CHAMPIONS, LEAGUE, TYPES, draw, unlisted_app
+from tests.recognized_video import CHAMPIONS, CHINA_2025, CHINA_2026, CHINESE, LEAGUE, TYPES, Reader, draw, unlisted_app
 from tests.scoreboard_video import app, board_at
 from tests.test_scoreboard_workflow import UNKNOWN_LAYOUT
 from wayfinder.domain import Artifact, MapGame, StageRun
 from wayfinder.extraction.contract import Frame
 from wayfinder.extraction.hud import HUDSignal
-from wayfinder.extraction.killfeed import killfeed_pixels
+from wayfinder.extraction.killfeed import NO_CHINESE, TextRecognitionUnavailable, killfeed_pixels
 from wayfinder.extraction.killfeed_onset import killfeed_picture
-from wayfinder.extraction.layout_recognition import LAYOUT_RULE_VERSION, SCOREBOARD_TYPES, count_pictures, decide, scoreboard_in_place
+from wayfinder.extraction.layout_recognition import (
+    LAYOUT_RULE_VERSION, SCOREBOARD_TYPES, count_pictures, decide, recognize_layout, scoreboard_in_place,
+)
 from wayfinder.extraction.layouts import load_layout_registry
 from wayfinder.extraction.vision import UnnamedRows
 
@@ -56,10 +58,24 @@ class RecognizedRecordingTests(unittest.TestCase):
                 saved, = recorded(built)
                 self.assertEqual([row["layout_id"] for row in saved["layouts"]], [name])
                 self.assertEqual(saved["layouts"][0]["source_sha256"], [built.digest])
-                self.assertEqual(saved["recognition"]["rule"], "layout-recognition@1.1")
+                self.assertEqual(saved["recognition"]["rule"], "layout-recognition@1.2")
                 counts = saved["recognition"]["counts"]
                 self.assertGreaterEqual(counts[name]["counted"], 25)
-                self.assertEqual([row["counted"] for key, row in counts.items() if key != name], [0])
+                self.assertEqual({row["counted"] for key, row in counts.items() if key != name}, {0})
+                self.assertEqual(bool(built.reader.in_chinese), TYPES[name] in CHINESE)
+
+    def test_chinese_overtime_rounds_and_their_kills_are_read(self):
+        """Its label goes on counting, where the other broadcasts say OVERTIME."""
+
+        def overtime(second):
+            shown = board_at(second)
+            return shown and (shown[0] + 24, (shown[1][0] + 12, shown[1][1] + 12), shown[2])
+
+        for name in (CHINA_2025, CHINA_2026):
+            with self.subTest(name=name), unlisted_app(rows=ROWS, regions=TYPES[name], board=overtime) as built:
+                analysis = built.analysis()
+                self.assertEqual([(row["number"], row["score_after"], len(row["observations"])) for row in analysis["machine_read_rounds"]],
+                                 [(25, [12, 13], 1), (26, [13, 13], 1)], analysis["unknowns"])
 
     def test_the_killfeed_is_enlarged_at_720p(self):
         with unlisted_app(rows=ROWS, regions=TYPES[CHAMPIONS]) as built:
@@ -138,6 +154,11 @@ class RefusedRecordingTests(unittest.TestCase):
                 self.assertIn(UNKNOWN_LAYOUT, built.dossier()["machine_read_rounds"]["unknowns"])
                 self.assertEqual([row["layouts"] for row in recorded(built)], [[]])
 
+    def test_a_label_in_another_language_than_the_scoreboards_is_refused(self):
+        for name, regions in TYPES.items():
+            with self.subTest(name=name), unlisted_app(rows=ROWS, regions=regions, chinese=regions not in CHINESE) as built:
+                self.assert_refused(built, UNKNOWN_LAYOUT)
+
     def test_a_known_scoreboard_with_too_little_play_is_refused_with_that_reason(self):
         for name in TYPES:
             with self.subTest(name=name), unlisted_app(
@@ -164,6 +185,22 @@ class RefusedRecordingTests(unittest.TestCase):
             self.assertNotIn("no kills were read", said)
             self.assertEqual(recorded(built), [])
             built.reader.failed = ()
+            self.assertEqual(len(built.analysis()["machine_read_rounds"]), 2)
+
+    def test_a_mac_without_chinese_says_so_and_the_refusal_is_not_kept(self):
+        with unlisted_app(rows=ROWS, regions=TYPES[CHINA_2025]) as built:
+            able = built.reader
+
+            def unable(pixels, roster, language="en-US"):
+                if language != "en-US":
+                    raise TextRecognitionUnavailable(NO_CHINESE)
+                return able(pixels, roster)
+
+            unable.feeds = able.feeds
+            built.reader = unable
+            self.assert_refused(built, f"No rounds or kills were read: {NO_CHINESE}")
+            self.assertEqual(recorded(built), [])
+            built.reader = able
             self.assertEqual(len(built.analysis()["machine_read_rounds"]), 2)
 
 
@@ -227,8 +264,11 @@ class RuleTests(unittest.TestCase):
                     }
                     self.assertEqual(fits, {key: key == name for key in LAYOUTS}, (size, name, second))
 
-    def test_a_moved_or_resized_picture_does_not_fit_any_type(self):
-        """Its scoreboard can still be read, but its killfeed is somewhere else."""
+    def test_a_moved_or_resized_picture_does_not_fit_any_type_with_its_label(self):
+        """Its scoreboard can still be read, but its killfeed is somewhere else.
+
+        A shrunken Chinese scoreboard has the size of the league's, but not a label that is read as one.
+        """
 
         def shown(name, size, share, down):
             whole = draw(9, regions=TYPES[name], size=size)
@@ -239,13 +279,69 @@ class RuleTests(unittest.TestCase):
                 whole, (width, height), interpolation=cv2.INTER_AREA)[: size[1] - down]
             frame = Frame("generated", 0, 0, *size, picture)
             return [key for key, layout in LAYOUTS.items()
-                    if scoreboard_in_place(frame, replace(layout, width=size[0], height=size[1]))]
+                    if layout.label_language == LAYOUTS[name].label_language
+                    and scoreboard_in_place(frame, replace(layout, width=size[0], height=size[1]))]
 
         for size in ((1280, 720), (1920, 1080)):
             for name in TYPES:
                 self.assertEqual(shown(name, size, 1, 0), [name])
                 for share, down in ((0.9, 0), (0.9, 4), (1, 10), (1, 12)):
                     self.assertEqual(shown(name, size, share, down), [], (name, size, share, down))
+
+    def recognized(self, regions, *, chinese, size=(1920, 1080), share=1):
+        """The type the app decides on, and how often it read anything in Chinese. The picture is shrunk to `share`."""
+
+        reader = Reader(regions=regions, size=size, chinese=chinese)
+
+        def visit(_source, times, look, _sha256):
+            for time in times:
+                picture = draw(time / 1_000, regions=regions, size=size)
+                if share != 1:
+                    width, height = round(size[0] * share), round(size[1] * share)
+                    small = cv2.resize(picture, (width, height), interpolation=cv2.INTER_AREA)
+                    picture = np.full_like(picture, 40)
+                    left = (size[0] - width) // 2
+                    picture[:height, left : left + width] = small
+                    # The blocks in the round cell are smaller too, so the reader is told what the picture shows.
+                    reader._shown = lambda *_line, second=time / 1_000: board_at(second)
+                look(Frame("generated", time, 0, *size, picture))
+
+        with mock.patch("wayfinder.extraction.layout_recognition._visit", visit):
+            found = recognize_layout(
+                "generated", source_sha256="0" * 64, end_ms=36_000, ocr=lambda pixels, *language: reader(pixels, (), *language)
+            )
+        return found.layout_id, reader.in_chinese
+
+    def test_an_english_label_settles_a_scoreboard_whose_size_also_fits_a_chinese_one(self):
+        # Score digits 35 lines high are within the tolerance of the league's 32 and of the 36 in China in 2025.
+        regions = dict(TYPES[LEAGUE])
+        for name in ("scoreboard_left_score", "scoreboard_right_score"):
+            x, y, width, height = regions[name]
+            regions[name] = [x, y - height * 0.05, width, height * 1.1]
+        self.assertEqual(self.recognized(regions, chinese=False), (LEAGUE, 0))
+        found, asked = self.recognized(regions, chinese=True)
+        self.assertEqual(found, CHINA_2025)
+        self.assertGreater(asked, 0)
+
+    def test_a_shrunken_chinese_scoreboard_is_not_taken_for_the_leagues(self):
+        # Only the label tells them apart: with an English one the same picture passes.
+        self.assertEqual(self.recognized(TYPES[CHINA_2025], chinese=False, share=0.92)[0], LEAGUE)
+        self.assertIsNone(self.recognized(TYPES[CHINA_2025], chinese=True, share=0.92)[0])
+
+    def test_a_chinese_label_beside_an_unknown_scoreboard_is_refused(self):
+        for name in (CHINA_2025, CHINA_2026):
+            known = TYPES[name]
+            self.assertEqual(self.recognized(known, chinese=True)[0], name)
+            x, y, width, height = known["scoreboard_left_score"]
+            left, top, wide, tall = known["scoreboard_round"]
+            for change in (
+                {"scoreboard_left_score": [x - 0.03, y, width, height]},
+                {"scoreboard_left_score": [x, y + 0.012, width, height]},
+                {"scoreboard_left_score": [x, y, width, height * 0.8]},
+                {"scoreboard_round": [left, top + 0.01, wide, tall]},
+            ):
+                with self.subTest(name=name, change=change):
+                    self.assertIsNone(self.recognized(known | change, chinese=True)[0])
 
     def test_both_looks_at_the_killfeed_use_the_same_size(self):
         frame = Frame("generated", 0, 0, 1280, 720, draw(9, regions=TYPES[LEAGUE], rows=ROWS))
