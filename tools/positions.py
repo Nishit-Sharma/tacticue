@@ -15,12 +15,17 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import re
 import subprocess
 import sys
+import threading
+import time
 import zipfile
 import zlib
-from concurrent.futures import ThreadPoolExecutor
+from collections import deque
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from multiprocessing import get_context
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -153,11 +158,8 @@ def fetch(cache: Path, version: str, rows: dict | None) -> dict:
 class _Batches:
     """Batch n of made-up minimaps is the same on every run. Each has its own invented faces."""
 
-    def __init__(self, cache: Path, withheld: tuple[str, ...], size: int, count: int) -> None:
-        self.cache, self.withheld, self.size, self.count, self.kit = cache, withheld, size, count, None
-
-    def __len__(self) -> int:
-        return self.count
+    def __init__(self, cache: Path, withheld: tuple[str, ...], size: int, manifest: Path = MANIFEST) -> None:
+        self.cache, self.withheld, self.size, self.manifest, self.kit = cache, withheld, size, manifest, None
 
     def __getitem__(self, number: int):
         import cv2
@@ -169,7 +171,7 @@ class _Batches:
 
         if self.kit is None:
             cv2.setNumThreads(1)
-            self.kit = Kit(Pictures(self.cache), self.withheld)
+            self.kit = Kit(Pictures(self.cache, self.manifest), self.withheld)
         rng = np.random.default_rng(number)
         bank = self.kit.bank(rng)
         views, players = [], []
@@ -179,6 +181,44 @@ class _Batches:
             players += [(picture, *row) for row in rows if row[4] > 0.12]
         faces = np.stack([portrait_input(face) for face in bank])
         return np.stack(views).transpose(0, 3, 1, 2), faces, np.array(players, np.float32).reshape(-1, 6)
+
+
+_batches: _Batches | None = None
+
+
+def _start_worker(batches: _Batches, parent: int) -> None:
+    global _batches
+    _batches = batches
+
+    def leave_with_parent() -> None:
+        # A killed trainer cannot tell its workers to stop, and they would wait for work for ever.
+        while os.getppid() == parent:
+            time.sleep(1)
+        os._exit(1)
+
+    threading.Thread(target=leave_with_parent, daemon=True).start()
+
+
+def _make_batch(number: int):
+    return _batches[number]
+
+
+def _made_ahead(batches: _Batches, count: int, workers: int):
+    """Batches 0 to count - 1 in order, a few made ahead in other processes, which are gone at the end."""
+    with ProcessPoolExecutor(
+        workers, get_context("spawn"), initializer=_start_worker, initargs=(batches, os.getpid())
+    ) as pool:
+        waiting = deque()
+        try:
+            for number in range(count):
+                waiting.append(pool.submit(_make_batch, number))
+                if len(waiting) > 2 * workers:
+                    yield waiting.popleft().result()
+            while waiting:
+                yield waiting.popleft().result()
+        finally:
+            for future in waiting:
+                future.cancel()
 
 
 def _targets(players, count: int, height: int, width: int):
@@ -214,13 +254,12 @@ def _icon_features(feature, picture, row, column):
     return torch.cat(parts)
 
 
-def train(cache: Path, out: Path, steps: int, withheld: tuple[str, ...], workers: int, device: str) -> None:
-    import time
-
+def train(
+    cache: Path, out: Path, steps: int, withheld: tuple[str, ...], workers: int, device: str, manifest: Path = MANIFEST
+) -> None:
     import numpy as np
     import torch
     from torch.nn import functional
-    from torch.utils.data import DataLoader
 
     from wayfinder.positions_net import IconNet
 
@@ -228,12 +267,11 @@ def train(cache: Path, out: Path, steps: int, withheld: tuple[str, ...], workers
     size, best_rate = 4, 2e-3
     net = IconNet().to(device)
     tuner = torch.optim.AdamW(net.parameters(), best_rate, weight_decay=1e-4)
-    batches = iter(DataLoader(_Batches(cache, withheld, size, steps), batch_size=None, num_workers=workers, prefetch_factor=4))
+    batches = _made_ahead(_Batches(cache, withheld, size, manifest), steps, workers)
     started, recent = time.time(), []
-    for step in range(1, steps + 1):
+    for step, (views, faces, players) in enumerate(batches, 1):
         for group in tuner.param_groups:
             group["lr"] = best_rate * min(1, step / 100) * max(0.02, 0.5 * (1 + np.cos(np.pi * step / steps)))
-        views, faces, players = (np.asarray(part) for part in next(batches))
         side, feature = net.look(torch.from_numpy(views).to(device).float() / 255)
         known = net.know(torch.from_numpy(faces).to(device))
         kind, owner = _targets(players, size, *side.shape[2:])
@@ -250,7 +288,7 @@ def train(cache: Path, out: Path, steps: int, withheld: tuple[str, ...], workers
         (where + who).backward()
         torch.nn.utils.clip_grad_norm_(net.parameters(), 5.0)
         tuner.step()
-        if step % 25 == 0:
+        if step % 25 == 0 or step == steps:
             recent.append((where.item(), who.item(), (likeness.argmax(1) == face).float().mean().item()))
         if step % 250 == 0 or step == steps:
             means = np.mean(recent[-10:], 0)
@@ -321,8 +359,9 @@ def main() -> None:
     one.add_argument("cache", type=Path)
     one.add_argument("out", type=Path)
     one.add_argument("--steps", type=int, default=6000)
-    one.add_argument("--workers", type=int, default=6)
+    one.add_argument("--workers", type=int, default=2)
     one.add_argument("--device", default="mps")
+    one.add_argument("--manifest", type=Path, default=MANIFEST)
     one.add_argument("--train-on-all", action="store_true", help="keep no agent back for the new-agent test")
     one = commands.add_parser("check")
     one.add_argument("cache", type=Path)
@@ -344,7 +383,7 @@ def main() -> None:
         from tools.positions_scenes import WITHHELD
 
         withheld = () if options.train_on_all else WITHHELD
-        train(options.cache, options.out, options.steps, withheld, options.workers, options.device)
+        train(options.cache, options.out, options.steps, withheld, options.workers, options.device, options.manifest)
     elif options.command == "check":
         for key, value in check(options.cache, options.network, options.scenes).items():
             print(f"{key}: {value}")

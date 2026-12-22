@@ -1793,5 +1793,16 @@
   0.851,
   0.074,
   0.061
- ]
+ ],
+ "network": {
+  "sha256": "34c4bc6403cbaf2650f46f8be7b8d5ba0a68a88f0bf6bfe603e79bb27b320742",
+  "steps": 5000,
+  "trained_without": [
+   "hush",
+   "miks",
+   "veto",
+   "vyse",
+   "waylay"
+  ]
+ }
 }
