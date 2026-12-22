@@ -220,7 +220,8 @@ class UnreadableScoreboardTests(unittest.TestCase):
         self.assertIn(reason, analysis["unknowns"])
         self.assertEqual(analysis["machine_read_rounds"], [])
         self.assertEqual((analysis["rounds"], analysis["observations"]), ([], []))
-        return analysis
+        # The reason covers the kills too, so the map gets no second one.
+        self.assertFalse([text for text in analysis["unknowns"] if "no kills were read" in text])
 
     def test_unknown_layout(self):
         with app() as built:
@@ -266,6 +267,19 @@ class UnreadableScoreboardTests(unittest.TestCase):
                 "so rounds or kills there may be missing. Run the analysis again to read them."
             ])
 
+    def test_two_maps_that_cannot_be_told_apart(self):
+        def two_maps(second):
+            return (12, (5, 6), 80 - int(second)) if second < 17 else (3, (1, 1), 97 - int(second)) if second >= 18 else None
+
+        # The generated recording is too short for two maps of the usual length.
+        with app() as built, mock.patch("wayfinder.scoreboard_maps.MAP_SECONDS", 5):
+            built.recognize = recognize(KILL_ROWS, board=two_maps)
+            self.assert_unread(built, (
+                "Ascent: This recording shows 2 maps: 0:00:00 to 0:00:16, 0:00:18 to 0:00:35. The app cannot tell which of "
+                "them is the one to read, so no rounds or kills were read. Cut the recording so that it holds only that map, "
+                "and analyze it again."
+            ))
+
     def test_a_readable_scoreboard_of_an_unknown_match(self):
         with app() as built:
             built.match_known = False
@@ -292,6 +306,23 @@ class UnreadableScoreboardTests(unittest.TestCase):
             self.assertIn("this map was not found this time.", source["error"])
             self.assertEqual(built.dossier(), before)
 
+    def test_a_recording_that_starts_late_names_the_rounds_before_it_once(self):
+        def from_round_four(second):
+            shown = board_at(second)
+            return shown and (shown[0] + 3, (shown[1][0] + 2, shown[1][1] + 1), shown[2])
+
+        for team in ("Fnatic", "Movistar KOI"):
+            with self.subTest(team=team), app() as built:
+                built.recognize = recognize(KILL_ROWS, board=from_round_four)
+                window = built.run(team=team)["meta_window_id"]
+                part = built.service().dossier(target_team=team, meta_window_id=window)["machine_read_rounds"]
+                self.assertEqual([row["round_number"] for row in part["rounds"]], [4, 5])
+                self.assertEqual([len(row["kills"]) for row in part["rounds"]], [1, 1])
+                said = [text for text in part["unknowns"] if "Rounds 1 to 3" in text]
+                self.assertEqual(said, ["Ascent: The first score read is 2-1, at 0:00:02. Rounds 1 to 3 were played before that, "
+                                        "but not shown in this recording, or could not be read."])
+                self.assertTrue(any("The last score read is 3-2" in text for text in part["unknowns"]), part["unknowns"])
+
     def test_unknown_players(self):
         with app() as built, mock.patch("wayfinder.extraction.vision.roster", return_value=((), None)), mock.patch(
             "backend.workflow.roster", return_value=((), None)
@@ -299,7 +330,8 @@ class UnreadableScoreboardTests(unittest.TestCase):
             analysis = built.analysis()
             self.assertEqual([row["observations"] for row in analysis["machine_read_rounds"]], [[], []])
             self.assertIn(
-                "Ascent: the ten players of this map are not known, so its kills were not read.", analysis["unknowns"]
+                "Ascent: no kills were read, because the ten players of this map are not known. If no GRID key is saved, save "
+                "one so that the app can look up the official match, then run it again.", analysis["unknowns"]
             )
 
     def test_an_earlier_result_keeps_serving_when_the_scoreboard_cannot_be_read_again(self):

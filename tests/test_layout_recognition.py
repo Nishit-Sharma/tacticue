@@ -145,6 +145,7 @@ class RefusedRecordingTests(unittest.TestCase):
         self.assertIn(reason, analysis["unknowns"])
         self.assertEqual((analysis["machine_read_rounds"], analysis["observations"]), ([], []))
         self.assertEqual(built.reader.feeds, [], "the killfeed was read")
+        self.assertFalse([text for text in analysis["unknowns"] if "no kills were read" in text])
 
     def test_a_moved_scoreboard_is_refused_and_the_report_says_so(self):
         for shift in ((0, 7), (0, -7), (14, 0)):
@@ -179,7 +180,9 @@ class RefusedRecordingTests(unittest.TestCase):
     def test_a_refusal_because_text_recognition_failed_is_not_kept(self):
         with unlisted_app(rows=ROWS, regions=TYPES[LEAGUE], failed=((0, 99),)) as built:
             source = built.run()["sources"][0]
-            self.assertIn("Run the analysis again.", " ".join(source["result"]["analysis"]["unknowns"]))
+            said = " ".join(source["result"]["analysis"]["unknowns"])
+            self.assertIn("so no rounds or kills were read. Run the analysis again.", said)
+            self.assertNotIn("no kills were read", said)
             self.assertEqual(recorded(built), [])
             built.reader.failed = ()
             self.assertEqual(len(built.analysis()["machine_read_rounds"]), 2)

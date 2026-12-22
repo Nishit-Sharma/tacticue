@@ -137,6 +137,49 @@ class CompanionReconciliationTests(unittest.TestCase):
         with self.store.session() as session:
             self.assertEqual(list(session.scalars(select(MapGame.id))), [self.game])
 
+    def test_an_older_analysis_that_does_not_keep_notes_and_gaps_apart_loses_neither(self):
+        extract = LocalWorkflowService._extract_candidate_vision
+
+        def with_a_gap(service, **kwargs):
+            *rest, unread = extract(service, **kwargs)
+            return *rest, (*unread, 'Earlier gap')
+
+        for kept_apart in (True, False):
+            with self.subTest(kept_apart=kept_apart):
+                self.manifest['unknowns'] = [f'Middle note {kept_apart}']
+                self.write_manifest()
+                with mock.patch.object(LocalWorkflowService, '_extract_candidate_vision', with_a_gap):
+                    batch = self.run_batch()
+                if not kept_apart:
+                    with self.store.session() as session:
+                        run = session.scalar(select(StageRun).where(
+                            StageRun.job_key == f"batch:{batch['id']}", StageRun.stage_key == 'source:0'))
+                        saved = self.service._artifact_json(run.output_artifact_id)
+                    del saved['analysis']['companion_revision_artifact_id']
+                    older = self.store.register_artifact(self.artifacts.put_bytes(json.dumps(saved).encode(), 'application/json'))
+                    with self.store.session() as session:
+                        session.get(StageRun, run.id).output_artifact_id = older.id
+                self.manifest['unknowns'] = ['Newest note']
+                self.write_manifest()
+                self.assertEqual(self.run_batch()['status'], 'completed')
+                shown = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)['unknowns']
+                self.assertLessEqual({'Initial analyst note', f'Middle note {kept_apart}', 'Newest note'}, set(shown))
+                self.assertEqual('Earlier gap' in shown, not kept_apart)
+
+    def test_a_new_note_waits_until_its_analysis_is_published(self):
+        before = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)
+        self.manifest['unknowns'] = ['Later analyst note']
+        self.write_manifest()
+        for owner, moment in ((LocalWorkflowService, '_build_dossier'), (WayfinderStore, 'set_source_publication')):
+            with self.subTest(moment=moment):
+                with mock.patch.object(owner, moment, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    self.run_batch()
+                shown = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)
+                self.assertEqual(shown['unknowns'], before['unknowns'])
+        self.run_batch()
+        shown = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)
+        self.assertLessEqual({'Initial analyst note', 'Later analyst note'}, set(shown['unknowns']))
+
     def test_unreadable_saved_result_marks_notes_unknown(self):
         self.manifest['unknowns'] = ['Revision note']
         self.write_manifest()

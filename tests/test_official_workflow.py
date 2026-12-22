@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import importlib
+import itertools
 import json
 import os
 import random
@@ -16,7 +17,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from unittest import mock
 
 from sqlalchemy import select
@@ -26,10 +27,15 @@ from backend.workflow import LocalWorkflowService
 from tests.killfeed_video import ROOT, players
 from tests.official_matches import KEY, Service, game, team, winners
 from tests.scoreboard_video import KILL_ROWS, app, board_at, recognize
+from tests.test_end_to_end import _reviewed_manifest
 from tests.test_machine_read_report import correct, games
 from wayfinder.domain import Round
+from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.vision import load_production_vision_adapters
+from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from wayfinder.review import ReviewService
+from wayfinder.reviewed_manifest import NO_COMPANION
+from wayfinder.store import WayfinderStore
 
 ELSEWHERE = {"event": "VCT Elsewhere - Stage 1 2031 (Playoffs: Final)", "date": "2031-03-02T17:00:00Z"}
 EVENT = "VCT Nowhere - Stage 2 2031 (Regular Season: Group B)"
@@ -104,6 +110,82 @@ def rounds(built, batch):
 
 
 class OfficialWorkflowTests(unittest.TestCase):
+    # Where a new analysis can end before it is published, from the first step to a refusal by the last one.
+    STOPS = {
+        "nothing saved": (LocalWorkflowService, "_analyze_source", KeyboardInterrupt),
+        "analysis saved": (LocalWorkflowService, "_build_dossier", KeyboardInterrupt),
+        "report saved": (WayfinderStore, "set_source_publication", KeyboardInterrupt),
+        "refused": (WayfinderStore, "set_source_publication", ContractError("refused")),
+    }
+
+    def assert_the_earlier_report_is_kept(self, *, companion, first_event, new_event, stops, team="Fnatic"):
+        """Publish one analysis, stop the next ones, then publish again. An event is given to a run, or found by the app."""
+
+        event, extract = default_recorded_context(ROOT).windows[0], LocalWorkflowService._extract_candidate_vision
+
+        def with_a_gap(service, **kwargs):
+            *rest, unread = extract(service, **kwargs)
+            return *rest, (*unread, "Earlier gap")
+
+        def stopped(stop):
+            owner, name, error = self.STOPS[stop]
+            with mock.patch.object(owner, name, side_effect=error):
+                if isinstance(error, Exception):
+                    return self.assertIn("refused", json.dumps(built.run(team=team)))
+                with self.assertRaises(error):
+                    built.run(team=team)
+
+        def report():
+            shown = built.service().dossier(target_team="Fnatic", meta_window_id=window)
+            return {**shown, "unknowns": sorted(shown["unknowns"])}
+
+        with setup() as built, ExitStack() as stack:
+            file = built.source.with_name(f"{built.source.name}.wayfinder.json")
+            manifest = {**_reviewed_manifest(built.digest), "unknowns": ["Earlier note"]}
+            if companion:
+                file.write_text(json.dumps(manifest))
+                stack.enter_context(mock.patch.object(RecordedContext, "source_window", return_value=event))
+            if first_event:
+                # The app knows the invented event only once it has found the match.
+                stopped("nothing saved")
+                built.window = built.service().recorded_context.source_window(built.digest).id
+            with mock.patch.object(LocalWorkflowService, "_extract_candidate_vision", with_a_gap):
+                batch = built.run(team=team)
+            self.assertEqual(batch["status"], "completed", batch["sources"][0]["error"])
+            window = batch["meta_window_id"]
+            before = report()
+            self.assertLessEqual({"Earlier note", "Earlier gap"} if companion else {NO_COMPANION}, set(before["unknowns"]))
+            self.assertIn("Earlier gap", json.dumps(before))
+            if companion:
+                file.write_text(json.dumps({**manifest, "unknowns": ["New note"]}))
+            else:
+                stack.enter_context(mock.patch("backend.workflow._unmatched_scoreboard", return_value=["New note"]))
+            built.window = window if new_event else ""
+            for stop in stops:
+                with self.subTest(companion=companion, first_event=first_event, new_event=new_event, stop=stop):
+                    stopped(stop)
+                    self.assertEqual(report(), before)
+            built.run(team=team)
+            after = json.dumps(report())
+            self.assertIn("New note", after)
+            self.assertNotIn("Earlier gap", after)
+            if companion:
+                self.assertIn("Earlier note", after)
+
+    def test_an_unpublished_analysis_changes_nothing_in_the_earlier_report(self):
+        for first_event, new_event in itertools.product((False, True), repeat=2):
+            self.assert_the_earlier_report_is_kept(
+                companion=False, first_event=first_event, new_event=new_event, stops=self.STOPS)
+
+    def test_an_unpublished_analysis_of_a_team_typed_by_its_tag_changes_nothing_in_the_earlier_report(self):
+        self.assert_the_earlier_report_is_kept(
+            companion=False, first_event=False, new_event=False, stops=("report saved",), team="FNC")
+
+    def test_an_unpublished_analysis_with_a_companion_file_changes_nothing_in_the_earlier_report(self):
+        for first_event, new_event in itertools.product((False, True), repeat=2):
+            self.assert_the_earlier_report_is_kept(
+                companion=True, first_event=first_event, new_event=new_event, stops=self.STOPS)
+
     def test_the_match_and_event_are_found_without_a_window_and_every_round_is_checked(self):
         with setup() as built:
             batch = built.run()
@@ -554,6 +636,18 @@ class OfficialWorkflowTests(unittest.TestCase):
             text = part["official_record"][0]["text"]
             self.assertIn("Round 2: part of the play is hidden, so not every kill was read.", text)
             self.assertNotIn("differ", text)
+
+    def test_a_map_without_kills_is_compared_by_winner_side_and_score_only(self):
+        for team in ("Fnatic", "Movistar KOI"):
+            with self.subTest(team=team), setup() as built, mock.patch(
+                    "wayfinder.extraction.vision.visit_selective", side_effect=ContractError("cut off")):
+                part = rounds(built, built.run(team=team))
+                self.assertEqual([row["kills"] for row in part["rounds"]], [[], []])
+                self.assertEqual([row["official"]["differences"] for row in part["rounds"]], [[], []])
+                text = part["official_record"][0]["text"]
+                self.assertTrue(text.startswith("2 of ") and text.endswith(" Kills were not compared."), text)
+                self.assertNotIn("differ", text)
+                self.assertEqual(len([text for text in part["unknowns"] if "no kills were read" in text]), 1)
 
     def test_a_person_who_corrects_the_map_wins_over_the_official_record(self):
         with setup() as built:
