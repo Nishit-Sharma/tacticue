@@ -2219,7 +2219,7 @@ class LocalWorkflowService:
                     "knows. That is too little play to be certain, so no rounds or kills were read. Use a recording of the full "
                     "map, in the original full picture without a stream overlay, then run it again.")
         return ("This recording's scoreboard layout is not known yet, so no rounds or kills were read. The app knows the "
-                "scoreboards of most official VCT broadcasts since 2023, but not the Chinese league's own. If this is one "
+                "scoreboards of most official VCT broadcasts since 2023, and those of the Chinese league since 2025. If this is one "
                 "of them, use the original full picture, without a stream overlay, black bars or cropping, then run it again.")
 
     def _has_machine_read_rounds(self, map_game_ids: list[int]) -> bool:
