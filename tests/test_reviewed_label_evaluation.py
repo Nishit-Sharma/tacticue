@@ -3,9 +3,15 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
-from tools.vision import _reviewed_kill_evaluation, _reviewed_label_kill_evaluation
-from wayfinder.reviewed_manifest import load_companion_file
+from tools.vision import _reviewed_kill_evaluation, _reviewed_label_kill_evaluation, _sampled_round_windows
+from wayfinder.extraction.broadcast_signals import BroadcastState, extract_broadcast_intervals
+from wayfinder.extraction.decode import DecodePlan
+from wayfinder.extraction.vision import compress_coverage, timestamps
+from wayfinder.game_state import reconstruct_game_state
+from wayfinder.reviewed_manifest import index_samples, load_companion_file, round_signals
+from wayfinder.rounds import BroadcastInterval, RoundSignal, RoundSignalKind
 
 DATA = Path(__file__).resolve().parents[1] / 'data' / 'vision'
 NRG_MAP = ('valorant-champions-2025-nrg-giantx', 1)
@@ -335,6 +341,177 @@ class ReviewedLabelEvaluationTests(unittest.TestCase):
         self.assertEqual((quality['true_positive'], quality['false_positive'], quality['false_negative']), (1, 2, 0))
         self.assertIsNone(integrity['cross_round_duplicates'])
         self.assertIsNone(integrity['wrong_player_critical_events'])
+
+
+NTSC = 30000 / 1001
+
+
+def game_state(windows):
+    """The parts of a game state that the sampling plan reads, with one continuous live broadcast."""
+    end = max(right for pieces in windows.values() for _left, right in pieces)
+    return SimpleNamespace(
+        live_owned_rounds=[SimpleNamespace(intervals=[
+            SimpleNamespace(start_ms=left, end_ms=right, kind=SimpleNamespace(value='live')) for left, right in pieces])
+            for pieces in windows.values()],
+        broadcast_intervals=[SimpleNamespace(start_ms=0, end_ms=end, state=BroadcastState.LIVE_OBSERVER_FEED)])
+
+
+def scan(windows, requested, fps=30):
+    """Killfeed coverage the detector stores when it decodes these times and can read every frame."""
+    rows = []
+    for index in DecodePlan.requested(requested).frame_indices(fps):
+        time = round(index * 1000 / fps)
+        owner = next(((number, piece) for number, pieces in windows.items() for piece in pieces
+                      if piece[0] <= time < piece[1]), None)
+        rows.append({'lane': 'killfeed', 'coverage': 'visible' if owner else 'non_live', 'timestamp_ms': time,
+                     'end_ms': time + 1, '_scope': owner})
+    return compress_coverage(rows)
+
+
+def score_both(windows, coverage, truth_ms, found_ms, number=1, interval=1000):
+    """One reviewed kill and one detected kill, scored with labels and with the companion alone."""
+    windows = {key: list(value) for key, value in windows.items()}
+    labels = label([kill(str(number), truth_ms)], rounds=(str(number),))
+    truth = [{'kind': 'kill', 'series_key': 'series', 'ordinal': 1, 'round_number': number, 'timestamp_ms': truth_ms,
+              'attributes': {'killer': 'Alpha', 'victim': 'Bravo'}}]
+    settings = {'coverage': coverage, 'selected_map': ('series', 1), 'round_windows': windows,
+                'sampling_interval_ms': interval}
+    found = [prediction(number, found_ms)]
+    return (_reviewed_label_kill_evaluation(found, labels, companion=None, **settings)[0],
+            _reviewed_kill_evaluation(found, truth, **settings)[0])
+
+
+class SamplingCompletenessTests(unittest.TestCase):
+    # Four Rounds of 100075 ms: 4004 samples at 100 ms, four more than the cap.
+    CAPPED = {number: [(start, start + 18033), (start + 18033, start + 96225), (start + 96225, start + 100075)]
+              for number, start in ((1, 0), (2, 110000), (3, 220000), (4, 330000))}
+
+    def assertWithheld(self, quality):
+        self.assertEqual((quality['status'], quality['truth_count']), ('gated', 1))
+        for field in ('prediction_count', 'true_positive', 'false_positive', 'f1'):
+            self.assertNotIn(field, quality)
+
+    def test_the_sampling_plan_reaches_the_end_of_every_live_piece_within_the_cap(self):
+        for windows, step in ((self.CAPPED, 200), ({1: [(0, 400000)]}, 100), ({1: [(0, 400001)]}, 200),
+                              ({1: [(0, 1200000)], 2: [(1300000, 1300050)]}, 400)):
+            with self.subTest(step=step, windows=windows):
+                times = timestamps(game_state(windows))
+                self.assertLessEqual(len(times), 4000)
+                self.assertEqual(times[1] - times[0], step)
+                for pieces in windows.values():
+                    for left, right in pieces:
+                        inside = [time for time in times if left <= time < right]
+                        self.assertEqual(inside[0], left)
+                        self.assertLessEqual(right - inside[-1], step)
+
+    def test_a_plan_cut_at_the_cap_yields_no_count_and_no_score(self):
+        every_100_ms = sorted({time for pieces in self.CAPPED.values() for piece in pieces for time in range(*piece, 100)})
+        cut = scan(self.CAPPED, every_100_ms[:4000])
+        self.assertLess(max(row['end_ms'] for row in cut), 430075 - 800)
+        zero = _reviewed_label_kill_evaluation([], label([], rounds=('4',)), companion=None, coverage=cut,
+            selected_map=('series', 1), round_windows=self.CAPPED)[0]
+        self.assertEqual(zero['truth_count'], 0)
+        self.assertNotIn('prediction_count', zero)
+        for quality in score_both(self.CAPPED, cut, 331200, 331200, number=4):
+            self.assertWithheld(quality)
+        for quality in score_both(self.CAPPED, scan(self.CAPPED, timestamps(game_state(self.CAPPED))), 331200, 331200, number=4):
+            self.assertEqual(quality['f1'], 1.0)
+
+    def test_any_one_missing_planned_sample_withholds_the_score_on_both_paths(self):
+        windows = {1: [(1000, 2033), (2033, 3310)], 2: [(5007, 6100)]}
+        planned = [*range(1000, 2033, 100), *range(2033, 3310, 100)]
+        others = range(5007, 6100, 100)
+        for fps in (30, NTSC, 60, 24):
+            for quality in score_both(windows, scan(windows, [*planned, *others], fps), 1510, 1500):
+                self.assertEqual(quality['f1'], 1.0)
+            for missing in planned:
+                with self.subTest(fps=fps, missing=missing):
+                    coverage = scan(windows, [time for time in [*planned, *others] if time != missing], fps)
+                    for quality in score_both(windows, coverage, 1510, 1500):
+                        self.assertWithheld(quality)
+
+    def test_a_live_piece_whose_only_frame_was_read_outside_it_withholds_the_score(self):
+        # At 29.97 fps the frame for 2015 starts at 2002, before the piece, where no Round owns it.
+        windows = {1: [(0, 1500), (2015, 2080)]}
+        for quality in score_both(windows, scan(windows, [*range(0, 1500, 100), 2015], NTSC), 1000, 1000):
+            self.assertWithheld(quality)
+
+    def test_five_minute_companion_scores_at_every_common_frame_rate(self):
+        payload = load_companion_file(DATA / 'five-minute-reviewed-companion.json',
+                                      'f94e75da851303216d40be486882984742dd29ee05501836cd4ca7b46e900f64')
+        state = reconstruct_game_state(extract_broadcast_intervals(
+            [row.broadcast for row in index_samples(payload)], end_ms=payload['end_ms']), round_signals(payload))
+        windows = {row.number: [(part.start_ms, part.end_ms) for part in row.intervals if part.kind.value != 'pause']
+                   for row in state.live_owned_rounds}
+        kills = [row for row in payload['observations'] if row['kind'] == 'kill']
+        selected = (kills[0]['series_key'], kills[0]['ordinal'])
+        for fps in (24000 / 1001, 25, NTSC, 30, 60000 / 1001, 60):
+            with self.subTest(fps=fps):
+                coverage = scan(windows, timestamps(state), fps)
+                frames = [round(index * 1000 / fps) for index in DecodePlan.requested(timestamps(state)).frame_indices(fps)]
+                found = [prediction(row['round_number'], min(
+                    (time for time in frames if any(left <= time < right for left, right in windows[row['round_number']])),
+                    key=lambda time: abs(time - row['timestamp_ms'])), row['attributes']['killer'], row['attributes']['victim'])
+                    for row in kills]
+                quality = _reviewed_kill_evaluation(found, payload['observations'], coverage=coverage, selected_map=selected,
+                    round_windows=windows, sampling_interval_ms=payload['observation_sampling_interval_ms'])[0]
+                self.assertEqual((quality.get('truth_count'), quality.get('true_positive'), quality.get('f1')), (21, 21, 1.0))
+
+    @staticmethod
+    def stored_windows(state, last_frame_ms):
+        """The scorer's windows, from the rows the workflow stores for this game state."""
+        rounds = [SimpleNamespace(id=row.number + 10, number=row.number, live_start_ms=row.live_start_ms,
+                                  resolution_ms=row.resolution_ms, metadata_json=row.to_dict()) for row in state.rounds]
+        intervals = [SimpleNamespace(round_id=row.number + 10, start_ms=part.start_ms, end_ms=part.end_ms,
+                                     broadcast_state='live_observer_feed') for row in state.rounds for part in row.intervals]
+        return _sampled_round_windows(rounds, intervals, last_frame_ms)
+
+    def test_a_round_the_detector_never_samples_does_not_loosen_the_plan(self):
+        # Round 2 has no outcome. With its 10 s the map would pass the cap and seem to need a sample every 200 ms only.
+        state = reconstruct_game_state((BroadcastInterval(0, 430000, BroadcastState.LIVE_OBSERVER_FEED, 1.0),), [
+            RoundSignal(time, kind, 'reviewed', number, reviewed=True) for time, kind, number in (
+                (0, RoundSignalKind.SETUP, 1), (1000, RoundSignalKind.LIVE_START, 1),
+                (390000, RoundSignalKind.ROUND_OUTCOME, 1), (396000, RoundSignalKind.SETUP, 2),
+                (406000, RoundSignalKind.LIVE_START, 2))])
+        self.assertEqual([row.number for row in state.live_owned_rounds], [1])
+        windows, planned = self.stored_windows(state, 430000), timestamps(state)
+        self.assertEqual(planned[:2], (0, 100))
+        for missing, score in ((None, 1.0), (50100, None)):
+            coverage = scan(windows, [time for time in planned if time != missing])
+            for quality in score_both(windows, coverage, 2000, 2000):
+                self.assertEqual(quality.get('f1'), score)
+
+    def test_a_window_that_ends_with_the_video_is_complete_without_a_sample_after_the_last_frame(self):
+        state = reconstruct_game_state((BroadcastInterval(0, 6006, BroadcastState.LIVE_OBSERVER_FEED, 1.0),), [
+            RoundSignal(time, kind, 'reviewed', 1, reviewed=True) for time, kind in (
+                (0, RoundSignalKind.SETUP), (1000, RoundSignalKind.LIVE_START), (5000, RoundSignalKind.ROUND_OUTCOME))])
+        planned = timestamps(state)
+        self.assertEqual(planned[-1], 6000)
+        for last_frame, score in ((5973, 1.0), (5890, None)):
+            with self.subTest(last_frame=last_frame):
+                windows = self.stored_windows(state, last_frame)
+                coverage = scan(windows, [time for time in planned if time <= last_frame], NTSC)
+                for quality in score_both(windows, coverage, 2000, 2000):
+                    self.assertEqual(quality.get('f1'), score)
+
+    def test_an_unreadable_round_withholds_only_its_own_score(self):
+        windows = {1: [(0, 1500)], 2: [(1500, 3000)]}
+        first = visible(1)
+        for state in ('unreadable', 'unknown_layout', 'replay', 'non_live'):
+            coverage = [first, {'lane': 'killfeed', 'coverage': state, 'timestamp_ms': 1500, 'end_ms': 3000}]
+            with self.subTest(state=state):
+                for quality in score_both(windows, coverage, 1000, 1050):
+                    self.assertEqual(quality['f1'], 1.0)
+                for quality in score_both(windows, coverage, 2000, 2050, number=2):
+                    self.assertWithheld(quality)
+
+    def test_a_kill_between_two_samples_of_a_complete_400_ms_plan_is_matched(self):
+        windows = {number: [((number - 1) * 100000, number * 100000)] for number in range(1, 16)}
+        planned = [time for pieces in windows.values() for time in range(*pieces[0], 400)]
+        for quality in score_both(windows, scan(windows, planned), 1250, 1200, interval=100):
+            self.assertEqual((quality['f1'], quality['timing']['max_error_ms']), (1.0, 50))
+        for quality in score_both(windows, scan(windows, [time for time in planned if time != 50000]), 1250, 1200, interval=100):
+            self.assertWithheld(quality)
 
 
 if __name__ == '__main__':

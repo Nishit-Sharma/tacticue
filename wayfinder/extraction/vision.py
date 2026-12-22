@@ -831,18 +831,29 @@ def roster(
     return tuple(rows), bindings
 
 
+def sampling_plan(windows: Iterable[tuple[int, int]], maximum: int = 4_000) -> dict[tuple[int, int], range]:
+    """Sample times for each live window, at the smallest 100 ms multiple that fits the cap.
+
+    Every window keeps at least its first sample, so more windows than `maximum` exceed the cap.
+    """
+    windows = tuple(dict.fromkeys(windows))
+    longest = max((end - start for start, end in windows), default=0)
+    step = 100
+    while step < longest and sum(len(range(start, end, step)) for start, end in windows) > maximum:
+        step += 100
+    return {(start, end): range(start, end, step) for start, end in windows}
+
+
 def timestamps(game_state: MapGameState, maximum: int = 4_000) -> tuple[int, ...]:
-    windows = [
+    plan = sampling_plan((
         (max(interval.start_ms, broadcast.start_ms), min(interval.end_ms, broadcast.end_ms))
         for round_ in game_state.live_owned_rounds
         for interval in round_.intervals
         for broadcast in game_state.broadcast_intervals
         if interval.kind.value != "pause" and broadcast.state == BroadcastState.LIVE_OBSERVER_FEED
         and max(interval.start_ms, broadcast.start_ms) < min(interval.end_ms, broadcast.end_ms)
-    ]
-    duration = sum(end - start for start, end in windows)
-    step = max(100, ((duration // maximum + 99) // 100) * 100) if duration else 100
-    return tuple(sorted({value for start, end in windows for value in range(start, end, step)})[:maximum])
+    ), maximum)
+    return tuple(sorted({value for times in plan.values() for value in times}))
 
 
 def review_timestamps(start_ms: int, end_ms: int, maximum: int = 64) -> tuple[int, ...]:
