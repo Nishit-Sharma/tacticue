@@ -859,7 +859,12 @@ class LocalWorkflowService:
             ),
         }
 
+        def refuse_a_correction_saved_meanwhile() -> None:
+            if self._correction_watermark(map_game_id) != (corrections[-1].id if corrections else 0):
+                raise RuntimeError("a correction was saved while this recording was being analyzed; run the analysis again")
+
         def persist_detections() -> ArtifactReference:
+            refuse_a_correction_saved_meanwhile()
             self._persist_vision_detections(map_game_id, result, detection_input)
             return self.artifacts.put_bytes(
                 json.dumps(
@@ -921,8 +926,7 @@ class LocalWorkflowService:
                 job_key=job_key, stage_key="vision_observations", idempotency_key=observation_key,
                 map_game_id=map_game_id, input_json=observation_input, operation=persist_observations,
             ).run
-        if self._correction_watermark(map_game_id) != (corrections[-1].id if corrections else 0):
-            raise RuntimeError("a correction was saved while this recording was being analyzed; run the analysis again")
+        refuse_a_correction_saved_meanwhile()
         return {
             "baselines": {"vision_detections": detection_stage.run.id, "vision_observations": baseline.id},
             "fact_count": len(result.facts),

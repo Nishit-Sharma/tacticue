@@ -443,11 +443,11 @@ def published_extraction(stages: Mapping[str, int], runs: Iterable[StageRun]) ->
     """The detector run that the review queue, corrections and reruns of one published Map Game all refer to.
 
     stages is the Map Game's entry in published_maps, and runs are its own stages. A result that names no detector
-    run must leave only one choice. None means the Map Game has no detector run.
+    run must leave only one choice, and a run in progress is a second one. None means the Map Game has no detector run.
     """
     named = stages.get("vision_detections")
-    rows = [run for run in runs if run.stage_key == "vision_detections" and run.status == "completed"
-            and (not run.stale if named is None else run.id == named)]
+    rows = [run for run in runs if run.stage_key == "vision_detections" and (
+        run.id == named if named is not None else run.status in {"completed", "running"} and not run.stale)]
     if len(rows) > 1 or (named is not None and not rows):
         raise ValueError("this recording was analyzed again without being published; rerun it before correcting it")
     return rows[0] if rows else None
