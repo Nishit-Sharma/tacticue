@@ -8,9 +8,11 @@ import shutil
 import subprocess
 import threading
 import time
+from bisect import bisect_left
 from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Iterable, Sequence, Tuple
 
@@ -421,14 +423,52 @@ def _seek_groups(indices: Sequence[int], fps: float) -> tuple[tuple[int, ...], .
     return tuple(tuple(group) for group in groups)
 
 
-def _parts(group: tuple[int, ...], fps: float) -> list[tuple[int, ...]]:
-    """Cut a long run of samples into parts that can be decoded at the same time."""
+def _parts(group: tuple[int, ...], fps: float, source: str | Path) -> list[tuple[tuple[int, ...], float]]:
+    """Cut a long run of samples into parts that can be decoded at the same time, each with its seek time.
 
+    One pass seeks once and counts frames from there. Stored frame times are rounded, so a seek to index / fps can
+    land one frame later. Every part therefore seeks between two stored times, to the frame one pass would count.
+    """
+
+    whole = [(group, group[0] / fps)]
     length = max(1, round(fps * _PART_MS / 1_000))
+    if group[-1] - group[0] < length:
+        return whole
     parts: dict[int, list[int]] = {}
     for index in group:
         parts.setdefault((index - group[0]) // length, []).append(index)
-    return [tuple(part) for part in parts.values()]
+    stat = Path(source).stat()
+    times, tick = _frame_times(str(source), (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns))
+    # ffmpeg reads the seek time in whole microseconds, rounds it to a tick and drops the frames before that.
+    seek = Fraction(int(group[0] / fps * 1_000_000), 1_000_000)
+    landed = bisect_left(times, math.floor(seek / tick + Fraction(1, 2)))
+    if landed + group[-1] - group[0] >= len(times):
+        return whole
+    rest = [tuple(part) for part in parts.values()][1:]
+    starts = [landed + part[0] - group[0] for part in rest]
+    return [(tuple(parts[0]), group[0] / fps)] + [
+        (part, float((times[start - 1] + times[start]) * tick / 2)) for part, start in zip(rest, starts)
+    ]
+
+
+@lru_cache(maxsize=2)
+def _frame_times(source: str, _file_state: tuple[int, ...]) -> tuple[tuple[int, ...], Fraction]:
+    """The stored time of every frame and the seconds in one tick. No times when they do not count the frames."""
+
+    probe = subprocess.run(
+        ("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+         "packet=pts,flags:stream=time_base:format=start_time", "-of", "json", source),
+        capture_output=True, text=True, check=False,
+    )
+    try:
+        value = json.loads(probe.stdout)
+        tick = Fraction(value["streams"][0]["time_base"])
+        packets = value["packets"]
+        times = tuple(sorted(int(row["pts"]) for row in packets))
+        plain = float(value["format"]["start_time"]) == 0 and not any("D" in row["flags"] for row in packets)
+    except (IndexError, KeyError, TypeError, ValueError):
+        return (), Fraction(1)
+    return (times if plain and times and times[0] == 0 and len(set(times)) == len(times) else ()), tick
 
 
 class _PartDecoder:
@@ -507,7 +547,7 @@ def _visit_videotoolbox(
     frame_size = width * height * 3
     frames_read = copies = seeks = 0
 
-    def start(group: tuple[int, ...]) -> _PartDecoder:
+    def start(group: tuple[int, ...], seek_seconds: float) -> _PartDecoder:
         first_index = group[0]
         selector = _ffmpeg_select_expression(
             tuple(index - first_index for index in group)
@@ -521,7 +561,7 @@ def _visit_videotoolbox(
             "-hwaccel_output_format",
             "videotoolbox_vld",
             "-ss",
-            f"{first_index / fps:.9f}",
+            f"{seek_seconds:.9f}",
             "-i",
             str(source),
             "-vf",
@@ -538,13 +578,13 @@ def _visit_videotoolbox(
         )
         return _PartDecoder(command, len(group), frame_size)
 
-    waiting = deque(part for group in _seek_groups(indices, fps) for part in _parts(group, fps))
+    waiting = deque(part for group in _seek_groups(indices, fps) for part in _parts(group, fps, source))
     running: deque[tuple[tuple[int, ...], _PartDecoder]] = deque()
     try:
         while waiting or running:
             while waiting and len(running) < _DECODERS:
-                running.append((waiting[0], start(waiting[0])))
-                waiting.popleft()
+                group, seek_seconds = waiting.popleft()
+                running.append((group, start(group, seek_seconds)))
             group, decoder = running[0]
             for frame_index in group:
                 frame = Frame(

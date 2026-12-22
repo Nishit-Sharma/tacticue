@@ -24,7 +24,10 @@ class TwoPartDecodeTests(unittest.TestCase):
         cls.source = Path(directory.name) / "long.mp4"
         subprocess.run(
             ("ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc=size=320x180:rate=30000/1001:duration={SECONDS}",
-             "-c:v", "libx264", "-preset", "ultrafast", "-g", "150", "-pix_fmt", "yuv420p", str(cls.source)), check=True,
+             "-c:v", "libx264", "-preset", "ultrafast", "-g", "150", "-pix_fmt", "yuv420p",
+             # Whole milliseconds in a finer clock, as in real recordings: many frames start just before index / rate.
+             "-vf", "settb=1/16000,setpts=round(N*1001/30)*16", "-fps_mode", "passthrough", "-enc_time_base", "1/16000",
+             "-video_track_timescale", "16000", str(cls.source)), check=True,
         )
 
     def setUp(self):
@@ -40,25 +43,25 @@ class TwoPartDecodeTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
 
-    def visit(self, step_ms, visitor):
-        return visit_selective(self.source, DecodePlan.requested(timestamps_ms=range(0, (SECONDS - 1) * 1_000, step_ms)),
+    def visit(self, step_ms, visitor, start_ms=0):
+        return visit_selective(self.source, DecodePlan.requested(timestamps_ms=range(start_ms, (SECONDS - 1) * 1_000, step_ms)),
                                visitor, backend="videotoolbox")
 
-    def seen(self, step_ms):
+    def seen(self, step_ms, start_ms=0):
         frames = []
         self.visit(step_ms, lambda frame: frames.append(
-            (frame.frame_index, frame.timestamp_ms, hashlib.sha256(frame.pixels).hexdigest())))
+            (frame.frame_index, frame.timestamp_ms, hashlib.sha256(frame.pixels).hexdigest())), start_ms)
         return frames
 
     def test_frames_are_the_same_and_in_order_as_in_one_pass(self):
-        for step_ms in (1_000, 200):
-            with self.subTest(step_ms=step_ms):
-                parts = self.seen(step_ms)
+        for step_ms, start_ms in ((700, 0), (400, 0), (700, 34), (700, 67)):
+            with self.subTest(step_ms=step_ms, start_ms=start_ms):
+                parts = self.seen(step_ms, start_ms)
                 started = len(self.processes)
                 with mock.patch.object(decode, "_PART_MS", 10**9):
-                    whole = self.seen(step_ms)
+                    whole = self.seen(step_ms, start_ms)
                 self.assertGreater(started, 1)
-                self.assertEqual(len(whole), len(range(0, (SECONDS - 1) * 1_000, step_ms)))
+                self.assertEqual(len(whole), len(range(start_ms, (SECONDS - 1) * 1_000, step_ms)))
                 self.assertEqual(parts, whole)
                 self.processes.clear()
 
