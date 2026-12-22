@@ -114,7 +114,7 @@ class RecordedContext:
     def _name_official_maps(self) -> None:
         """Every official map can be named in its own window, also one that no reviewed file knows."""
 
-        named = [(window, fact.value) for series in self.metadata.series if (window := self._series_window(series.key))
+        named = [(window, fact.value) for series in self.metadata.series if (window := self.series_window(series.key))
                  for fact in self.context.facts
                  if fact.entity_type == "map_game" and fact.field == "official_map" and fact.provenance.provider == "grid"
                  and fact.entity_key.rsplit(":", 1)[0] == series.key]
@@ -137,6 +137,11 @@ class RecordedContext:
         saved = self._official.get(source_sha256)
         return saved if saved is not None and saved["schema_version"] == SEVERAL_MAPS else None
 
+    def has_official(self, source_sha256: str) -> bool:
+        """Whether the official record of this recording, or of a map in it, is saved."""
+
+        return source_sha256 in self._official
+
     def source_maps(self, source_sha256: str) -> set[tuple[str, int]]:
         """The maps this recording shows, each as its series and its place there."""
 
@@ -156,7 +161,7 @@ class RecordedContext:
         """The reviewed series with this very map, or None."""
 
         for series in (row for row in self.metadata.series if row.key in self._reviewed_series):
-            window = self._series_window(series.key)
+            window = self.series_window(series.key)
             game = self.map_game_context(series.key, ordinal)
             if (set(series.teams) == set(teams) and game and game.get("official_map") == official_map
                     and game["scores"] == dict(zip(teams, score))
@@ -214,10 +219,10 @@ class RecordedContext:
     def source_window(self, source_sha256: str) -> MetaWindow | None:
         stored = self._source_bindings.get(source_sha256, ())
         rows = (stored,) if isinstance(stored, SourceBinding) else stored
-        windows = {self._series_window(series_key) for series_key in {row.series_key for row in rows}}
+        windows = {self.series_window(series_key) for series_key in {row.series_key for row in rows}}
         return windows.pop() if len(windows) == 1 else None
 
-    def _series_window(self, series_key: str) -> MetaWindow | None:
+    def series_window(self, series_key: str) -> MetaWindow | None:
         return _window_of(self.context, self.windows, series_key)
 
     def map_game_context(

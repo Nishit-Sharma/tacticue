@@ -8,8 +8,9 @@ import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
+from functools import cache
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
 from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import OperationalError
@@ -123,7 +124,29 @@ from wayfinder.review import (
     tactical_baseline_runs,
 )
 from wayfinder.official_data import OfficialData, OfficialDataUnavailable, save_key, tidy_key
-from wayfinder.official_match import TRY_LATER, NoMatch, check_rounds, find_match, killfeed_texts, match_file, picked, shown_maps
+from wayfinder.official_match import (
+    TRY_LATER,
+    Match,
+    NoMatch,
+    SavedMatch,
+    ShownMap,
+    check_rounds,
+    event_facts,
+    event_name,
+    find_match,
+    killfeed_texts,
+    left_out,
+    map_part,
+    match_file,
+    matches_file,
+    one_event,
+    picked,
+    recorded_series,
+    same_part,
+    settle,
+    shown_again,
+    shown_maps,
+)
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.machine_read import machine_read_report, opponent_name
 from backend.recompute import list_map_games, recompute_correction
@@ -426,13 +449,11 @@ class LocalWorkflowService:
         raw_source, team = str(inputs["source"]), str(inputs["target_team"])
         job_key = self._source_job_key(batch_id, index)
         source = self.ingestor.ingest(raw_source, target_team_hint=team, job_key=job_key)
-        sha256, reason, closest = source.content_sha256, None, ()
+        sha256, result = source.content_sha256, _nothing_found(None)
         reviewed = not raw_source.startswith(("http://", "https://")) and (
             str(Path(raw_source).expanduser().resolve()) in self.reviewed_companions or load_companion(raw_source, sha256))
         if reviewed:
-            reason = "A person has reviewed this recording"
-        elif self.recorded_context.source_segments(sha256):
-            reason = "This recording has several maps, and the app can only compare a recording with one map"
+            result = _nothing_found("A person has reviewed this recording")
         elif self.recorded_context.official_record(sha256) is None:
             path = self._source_artifact_path(sha256)
             with self.store.process_lock("source", sha256):
@@ -451,63 +472,219 @@ class LocalWorkflowService:
 
                 try:
                     with self.store.process_lock("source", sha256):
-                        reason, closest = self._save_match(
+                        result = self._save_match(
                             path, sha256, scoreboard, team, str(inputs["meta_window_id"]), checked=checked)
                 except OfficialDataUnavailable as error:
-                    reason = str(error)
+                    result = _nothing_found(str(error))
             else:
-                reason = " ".join(scoreboard.unknowns)
+                result = _nothing_found(" ".join(scoreboard.unknowns))
         else:
             with self.store.process_lock("source", sha256):
                 try:
                     self._keep_matches(sha256, self.recorded_context)
                 except _MatchInUse as error:
-                    reason = str(error)
+                    result = _nothing_found(str(error))
         window = self.recorded_context.source_window(sha256)
-        found = {"source_sha256": sha256, "meta_window_id": window.id if window else None, "reason": reason,
-                 "closest": [row.to_dict() for row in closest]}
-        official = closest or self.recorded_context.official_record(sha256) is not None
+        found = {"source_sha256": sha256, "meta_window_id": window.id if window else None, **result}
+        official = _closest(result) or self.recorded_context.has_official(sha256)
         return self.artifacts.put_bytes(json.dumps(found, sort_keys=True).encode(),
                                         _FROM_GRID if official else "application/json")
 
     def _save_match(self, path: Path, sha256: str, scoreboard: _Scoreboard, team: str, window_id: str, *,
-                    choice: tuple[str, int] | None = None, closest: Sequence[Mapping[str, Any]] = (),
-                    checked: Callable[[int, int], None] = lambda done, total: None) -> tuple[str | None, Iterable[Any]]:
-        """Save the official match of a recording, or return why not and the closest matches.
+                    choice: tuple[str, int, int | None] | None = None, before: Mapping[str, Any] | None = None,
+                    checked: Callable[[int, int], None] = lambda done, total: None) -> dict[str, Any]:
+        """Save the official match of a recording, or of each of its maps.
 
-        choice is the map a person chose, from closest. The caller holds the lock of the recording."""
+        Returns why a match is missing, and the closest ones. choice is the map a person chose for the part of the recording
+        that starts at a moment, and before is what the search had found. The caller holds the lock of the recording."""
 
-        context = self.recorded_context
+        # A map that is the only one has no part of its own yet. It is the part that shows its scoreboard.
+        shown = [row if row.end_ms else replace(row, start_ms=min(row.seen_ms, default=0), end_ms=max(row.seen_ms, default=0) + 1)
+                 for row in shown_maps(scoreboard.readings)]
+        context, refused = self.recorded_context, None
+        # The app can know the chosen event only from the matches that are refused now.
         window = context.resolve_window(window_id) if window_id else None
+        if len(shown) > 1 and sha256 in context.refused_matches:
+            refused = "The saved official matches of this recording could not be used"
+        elif (saved := context.several_official(sha256)) and shown_again(shown, saved["maps"]) is None:
+            refused = "The saved official matches of this recording do not agree with the maps it shows"
+            file = self.official.matches / f"{sha256}.json"
+            file.replace(file.with_suffix(".refused"))
+            with self._context_lock:
+                self.recorded_context = context = context.reloaded()
         names = tuple(dict.fromkeys((context.team_name(context.metadata.resolve_team(team) or team), team)))
-        shown, *others = shown_maps(scoreboard.readings)
-        if others:
-            return ("This recording has more than one map, and the app can only find the match of a recording with one map"), ()
-        found = picked(self.official, shown, *choice, names) if choice else find_match(self.official, shown, names, checked)
-        if isinstance(found, NoMatch) and found.needs_names:
+        if len(shown) > 1 or context.source_segments(sha256):
+            result = self._save_matches(path, sha256, scoreboard, shown, names, window, choice, before or {}, checked)
+        else:
+            result = self._save_only_match(path, sha256, scoreboard, shown[0], names, window, choice, before or {}, checked)
+        return {**result, "refused": f"{refused}, so the app looked for them again"} if refused else result
+
+    def _look_for(self, path: Path, sha256: str, scoreboard: _Scoreboard, shown: ShownMap, names: tuple[str, ...],
+                  checked: Callable[[int, int], None], known: dict[str, Any] | None = None
+                  ) -> tuple[ShownMap, Match | NoMatch]:
+        """The official match of one map, and what it shows with the names in its killfeed when they were needed."""
+
+        found = find_match(self.official, shown, names, checked, known)
+        # Beside other maps, the names can settle which of several fitting matches it is.
+        if isinstance(found, NoMatch) and (found.needs_names or known is not None and found.fitting and None in shown.tags):
             shown = replace(shown, names=killfeed_texts(
                 path, source_sha256=sha256, layout=scoreboard.layout, times=shown.seen_ms))
-            found = find_match(self.official, shown, names, checked)
+            found = find_match(self.official, shown, names, checked, known)
+        return shown, found
+
+    def _save_only_match(self, path: Path, sha256: str, scoreboard: _Scoreboard, shown: ShownMap, names: tuple[str, ...],
+                         window: Any, choice: tuple[str, int, int | None] | None, before: Mapping[str, Any],
+                         checked: Callable[[int, int], None]) -> dict[str, Any]:
+        """Save the match of a recording with one map."""
+
+        context = self.recorded_context
+        if choice:
+            found = picked(self.official, shown, *choice[:2], names)
+        else:
+            shown, found = self._look_for(path, sha256, scoreboard, shown, names, checked)
         if isinstance(found, NoMatch):
-            return found.reason, found.closest
-        binding, official = context.source_binding(sha256), found.official
+            return _nothing_found(found.reason, found.closest)
+        binding = context.source_binding(sha256)
         if binding is not None and not context.is_official(sha256):
-            game = context.map_game_context(binding.series_key, binding.map_ordinal) or {}
-            keys = [context.metadata.resolve_team(name) for name in official.teams]
-            if (game.get("official_map"), game.get("scores")) != (official.official_map, dict(zip(keys, official.scores[-1]))):
-                return "The official match that fits the scores is not the match recorded for this recording", ()
-        elif window is not None and not window.start.isoformat()[:10] <= official.date[:10] <= window.end.isoformat()[:10]:
-            return f"The official match that fits was played on {official.date[:10]}, outside the event you chose", (official,)
+            if not self._is_recorded_as(found, binding):
+                return _nothing_found("The official match that fits the scores is not the match recorded for this recording")
+        elif window is not None and (outside := _outside(found, window)):
+            return _nothing_found(outside, (found.official,))
         saved = match_file(sha256, found, shown, data=self.official, context=context, window=window,
-                           closest=closest or [row.to_dict() for row in found.closest])
+                           closest=before.get("closest") or [row.to_dict() for row in found.closest])
         changed = context.reloaded(saved)
         if changed.official_record(sha256) is None:
-            return "The official match of this recording could not be used", ()
+            return _nothing_found("The official match of this recording could not be used")
         try:
             self._keep_matches(sha256, changed, saved)
         except _MatchInUse as error:
-            return str(error), ()
-        return None, ()
+            return _nothing_found(str(error))
+        return _nothing_found(None)
+
+    def _save_matches(self, path: Path, sha256: str, scoreboard: _Scoreboard, maps: list[ShownMap],
+                      names: tuple[str, ...], window: Any, choice: tuple[str, int, int | None] | None,
+                      before: Mapping[str, Any], checked: Callable[[int, int], None]) -> dict[str, Any]:
+        """Save the match of every map in a recording, and list the maps that are left out with the reason.
+
+        A map that has its match keeps it. The others are looked for again."""
+
+        context = self.recorded_context
+        if context.source_binding(sha256) is not None:
+            return _nothing_found("This recording is listed with one map, but its scoreboards show several")
+        reviewed = () if context.is_official(sha256) else context.source_segments(sha256)
+        file = context.several_official(sha256)
+        saved = shown_again(maps, file["maps"]) if file else [None] * len(maps)
+        if reviewed:
+            window = context.source_window(sha256)
+        elif file and window is not None and window.id != context.source_window(sha256).id:
+            # The person chose another event than the one of the saved matches, so every map is looked at for that one.
+            saved = [None] * len(maps)
+        earlier = {row["start_ms"]: row for row in before.get("maps") or ()}
+        place = None
+        if choice:
+            place = next((number for number, shown in enumerate(maps) if shown.start_ms == choice[2]), None)
+            if place is None:
+                raise ValueError("Choose the match for one of the maps in this recording")
+
+        before_text = lambda shown: earlier.get(shown.start_ms, {}).get("reason") or "The app has not looked for its match yet"
+        found, known, trouble = [], {}, None
+        for number, shown in enumerate(maps):
+            if number == place:
+                match = picked(self.official, shown, *choice[:2], names)
+            elif row := saved[number]:
+                match = SavedMatch(row["record"]["series_id"], row["record"]["ordinal"], row["record"]["chosen_by"])
+            elif choice or trouble:
+                # The batch starts again after a choice, and then it looks for the others.
+                match = NoMatch(trouble or before_text(shown))
+            else:
+                try:
+                    maps[number], match = self._look_for(path, sha256, scoreboard, shown, names, checked, known)
+                except OfficialDataUnavailable as error:
+                    # The next maps would only wait for the same trouble.
+                    match = NoMatch(trouble := str(error))
+            found.append(match)
+        segments = [next((row for row in reviewed if same_part(shown, row.start_ms, row.end_ms)), None) for shown in maps]
+        found = settle(maps, found)
+        if reviewed:
+            found = [left_out(row, "The official match that fits the scores is not the match recorded for this part")
+                     if isinstance(row, Match) and not (segment and self._is_recorded_as(row, segment)) else row
+                     for row, segment in zip(found, segments)]
+        else:
+            found = self._of_one_event(found, saved, window, place)
+        if choice and isinstance(found[place], NoMatch):
+            return _nothing_found(found[place].reason)
+
+        if window is None:
+            series = [row["binding"]["series_key"] for row, match in zip(saved, found) if row and isinstance(match, SavedMatch)]
+            series += [recorded_series(row.official, context) for row in found if isinstance(row, Match)]
+            window = next((known_window for key in series if key and (known_window := context.series_window(key))), None)
+        new = [row.official for row in found if isinstance(row, Match)]
+        event = cache(lambda: event_facts(self.official, new, window))
+        parts, snapshots = [], list(file["snapshots"]) if file else []
+        for number, (shown, row, old) in enumerate(zip(maps, found, saved)):
+            offered = old["record"]["closest"] if old else earlier.get(shown.start_ms, {}).get("closest", ())
+            if isinstance(row, Match):
+                try:
+                    part, snapshot = map_part(
+                        row, shown, data=self.official, context=context, event=event, reviewed=segments[number],
+                        closest=offered if number == place and offered else [match.to_dict() for match in row.closest])
+                    parts.append(part)
+                    snapshots += [snapshot] if snapshot else []
+                    continue
+                except OfficialDataUnavailable as error:
+                    row = left_out(row, str(error))
+            if isinstance(row, SavedMatch):
+                parts.append({**old, "start_ms": shown.start_ms, "end_ms": shown.end_ms})
+            else:
+                parts.append({"start_ms": shown.start_ms, "end_ms": shown.end_ms, "reason": row.reason,
+                              "closest": [match.to_dict() for match in row.closest] or list(offered)})
+        matched, others = ([row for row in parts if ("record" in row) == wanted] for wanted in (True, False))
+        result = {"reason": None if matched else _one_reason(others), "closest": [], "maps": [
+            {"start_ms": row["start_ms"], "end_ms": row["end_ms"], "reason": row.get("reason"),
+             "closest": row["closest"] if "reason" in row else []} for row in parts]}
+        if not matched:
+            return result
+        payload = matches_file(sha256, matched, others, snapshots)
+        changed = context.reloaded(payload)
+        if changed.several_official(sha256) is None:
+            return _nothing_found("The official matches of this recording contradict each other, so none was used")
+        try:
+            self._keep_matches(sha256, changed, None if payload == file else payload)
+        except _MatchInUse as error:
+            return {**result, "reason": str(error), "maps": [
+                {**row, "reason": row["reason"] or str(error)} for row in result["maps"]]}
+        return result
+
+    def _of_one_event(self, found: list[Any], saved: Sequence[Mapping[str, Any] | None], window: Any,
+                      place: int | None) -> list[Any]:
+        """The matches of the event this report covers: the one of the batch, of the map a person just chose a match for,
+        of the saved matches, or the one with the most maps."""
+
+        context = self.recorded_context
+        if window is not None:
+            result = []
+            for row in found:
+                if isinstance(row, Match):
+                    key = recorded_series(row.official, context)
+                    reason = _outside(row, window) if key is None or context.series_window(key) == window else (
+                        "The official match that fits belongs to another event than the one you chose")
+                    row = left_out(row, reason) if reason else row
+                result.append(row)
+            return result
+        events = [None if isinstance(row, NoMatch) else event_name(
+            row.official.event if isinstance(row, Match) else old["record"]["event"]) for row, old in zip(found, saved)]
+        chosen = {event for event, row in zip(events, found) if isinstance(row, SavedMatch)}
+        if place is not None and events[place] is not None and events[place] not in chosen:
+            chosen = {events[place]}
+        return one_event(found, chosen, events)
+
+    def _is_recorded_as(self, found: Match, binding: Any) -> bool:
+        """Whether a reviewed file names this official map, for its recording or a part of it."""
+
+        context, official = self.recorded_context, found.official
+        game = context.map_game_context(binding.series_key, binding.map_ordinal) or {}
+        keys = [context.metadata.resolve_team(name) for name in official.teams]
+        return (game.get("official_map"), game.get("scores")) == (official.official_map, dict(zip(keys, official.scores[-1])))
 
     def _keep_matches(self, sha256: str, context: RecordedContext, saved: Mapping[str, Any] | None = None) -> None:
         """Take every other match of this recording out of all reports, and save the new ones, all of it or nothing.
@@ -612,8 +789,11 @@ class LocalWorkflowService:
             recompute_correction(store=self.store, artifacts=self.artifacts, runner=self.runner, correction=latest,
                                  veto_trends=self.recorded_context.team_map_profiles(meta_window_id))
 
-    def pick_match(self, batch_id: str, index: int, series_id: str, ordinal: int) -> dict[str, Any]:
-        """Take the official map that a person chose for one recording, and start its batch again."""
+    def pick_match(self, batch_id: str, index: int, series_id: str, ordinal: int,
+                   start_ms: int | None = None) -> dict[str, Any]:
+        """Take the official map that a person chose for one recording, and start its batch again.
+
+        With several maps in the recording, start_ms names the one it is chosen for."""
 
         batch, inputs = self.batch(batch_id, include_results=False), self._source_inputs(batch_id, index)
         match = next(row["official_match"] for row in batch["sources"] if row["index"] == index)
@@ -634,9 +814,8 @@ class LocalWorkflowService:
                 source_path=path, source_id=source_id, source_sha256=sha256, job_key=self._source_job_key(batch_id, index),
                 readable_end_ms=probe_readable_end_ms(path, duration_ms=probe_duration_ms(path)))
             try:
-                reason, _closest = self._save_match(path, sha256, scoreboard, str(inputs["target_team"]),
-                                                    str(inputs["meta_window_id"]), choice=(series_id, ordinal),
-                                                    closest=match["closest"])
+                reason = self._save_match(path, sha256, scoreboard, str(inputs["target_team"]), str(inputs["meta_window_id"]),
+                                          choice=(series_id, ordinal, start_ms), before=match)["reason"]
             except OfficialDataUnavailable as error:
                 reason = str(error)
         if reason:
@@ -674,8 +853,8 @@ class LocalWorkflowService:
         def run_all() -> ArtifactReference:
             if not batch["meta_window_id"]:
                 searches = [row["official_match"] for row in batch["sources"] if row["official_match"]]
-                reasons = [row["reason"].rstrip(".") for row in searches if row["reason"]]
-                if any(row["closest"] for row in searches):
+                reasons = [reason.rstrip(".") for row in searches for reason in (row.get("refused"), row["reason"]) if reason]
+                if any(map(_closest, searches)):
                     advice = ["Choose the match under its recording, or choose the event yourself and start again."]
                 elif reasons and not problems and all(reason.endswith(TRY_LATER) for reason in reasons):
                     advice = []
@@ -696,9 +875,7 @@ class LocalWorkflowService:
                     outcomes.append({"index": index, "error": source["error"]})
                     continue
 
-                unchecked = None
-                if self.official is not None:
-                    unchecked = (source["official_match"] or {"reason": "The app could not look for its match"})["reason"]
+                unchecked = self._unchecked(source["official_match"]) if self.official is not None else []
 
                 def ingest_one() -> ArtifactReference:
                     result = self.ingestor.ingest(
@@ -950,12 +1127,33 @@ class LocalWorkflowService:
         found = self._artifact_json(search.output_artifact_id) if search and search.output_artifact_id is not None else None
         if not isinstance(found, dict):
             return None
+        if several := self.recorded_context.several_official(found["source_sha256"]):
+            maps = [*({**part, "reason": None, "match": _short(part["record"]), "closest": part["record"]["closest"]}
+                      for part in several["maps"]), *({**part, "match": None} for part in several["left_out"])]
+        else:
+            maps = [{**part, "match": None} for part in found.get("maps") or ()]
+        if maps:
+            fields = ("start_ms", "end_ms", "reason", "match", "closest")
+            return {**found, "match": None, "closest": [], "maps": [
+                {name: part[name] for name in fields} for part in sorted(maps, key=lambda part: part["start_ms"])]}
         record = self.recorded_context.official_record(found["source_sha256"])
         if record is None:
             return {**found, "match": None}
-        match = {name: record[name] for name in ("series_id", "ordinal", "official_map", "date", "event", "teams", "score",
-                                                 "chosen_by")}
-        return {**found, "match": match, "closest": record.get("closest") or found["closest"]}
+        return {**found, "match": _short(record), "closest": record.get("closest") or found["closest"]}
+
+    def _unchecked(self, match: Mapping[str, Any] | None) -> list[str]:
+        """What a report says about a recording, or maps in it, without an official match."""
+
+        if match is None:
+            match = {"reason": "The app could not look for its match"}
+        notes = [f"{refused}."] if (refused := match.get("refused")) else []
+        if match["reason"]:
+            return [*notes, f"The app did not compare this recording with the official record: {match['reason'].rstrip('.')}."]
+        # Without a reviewed file, only the official match tells which map this is.
+        text = ("The map {} is not in this report: {}." if self.recorded_context.is_official(match["source_sha256"]) else
+                "The app did not compare the map {} with the official record: {}.")
+        return notes + [text.format(_part_text(part), part["reason"].rstrip("."))
+                        for part in match.get("maps") or () if part["reason"]]
 
     def _search_text(self, batch_id: str, index: int) -> str | None:
         """How far the search for the official match is, or None while the app does not search.
@@ -1606,7 +1804,7 @@ class LocalWorkflowService:
         target_team: str,
         meta_window_id: str,
         job_key: str,
-        unchecked: str | None = None,
+        unchecked: Sequence[str] = (),
     ) -> dict[str, Any]:
         reviewed_override = None
         if not raw_source.startswith(("http://", "https://")):
@@ -1942,8 +2140,7 @@ class LocalWorkflowService:
             vision_unknowns.extend(_unmatched_scoreboard(
                 index_result.index.map_games, scoreboard.readings, target_team, catalog.resolve_team(target_team)
             ))
-            if unchecked:
-                vision_unknowns.append(f"The app did not compare this recording with the official record: {unchecked.rstrip('.')}.")
+            vision_unknowns.extend(unchecked)
         official_record: list[dict[str, Any]] = []
         baselines: dict[int, dict[str, int]] = {}
         for candidate in index_result.index.selected_map_games:
@@ -3573,6 +3770,47 @@ def _delete_unused_segment(session: Any, segment: Segment) -> None:
     session.flush()
     if session.scalar(select(StateInterval.id).where(StateInterval.segment_id == segment.id).limit(1)) is None:
         session.delete(segment)
+
+
+def _nothing_found(reason: str | None, closest: Iterable[Any] = ()) -> dict[str, Any]:
+    """What a search for the match of a recording ends with. Without a reason, its match is saved."""
+
+    return {"reason": reason, "closest": [row.to_dict() for row in closest]}
+
+
+def _closest(search: Mapping[str, Any]) -> bool:
+    """Whether a person can choose a match for this recording, or for one of its maps."""
+
+    return any(row["closest"] for row in (search, *(search.get("maps") or ())))
+
+
+def _short(record: Mapping[str, Any]) -> dict[str, Any]:
+    """What a page shows of a saved match."""
+
+    return {name: record[name] for name in ("series_id", "ordinal", "official_map", "date", "event", "teams", "score",
+                                            "chosen_by")}
+
+
+def _part_text(part: Mapping[str, Any]) -> str:
+    return f"from {clock_text(part['start_ms'])} to {clock_text(part['end_ms'])}"
+
+
+def _one_reason(parts: Iterable[Mapping[str, Any]]) -> str:
+    """Why no map of a recording has its match."""
+
+    parts = tuple(parts)
+    reasons = {part["reason"].rstrip(".") for part in parts}
+    return reasons.pop() if len(reasons) == 1 else ". ".join(
+        f"The map {_part_text(part)}: {part['reason'].rstrip('.')}" for part in parts)
+
+
+def _outside(found: Match, window: Any) -> str | None:
+    """Why this match does not belong to the event a person chose, or None when it does."""
+
+    date = found.official.date[:10]
+    if window.start.isoformat()[:10] <= date <= window.end.isoformat()[:10]:
+        return None
+    return f"The official match that fits was played on {date}, outside the event you chose"
 
 
 def _unmatched_scoreboard(

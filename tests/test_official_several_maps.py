@@ -1,0 +1,298 @@
+"""A recording with several maps, taken through the app: each map gets its own match, and only those that have one count.
+
+Every match is invented. The generated recording shows two rounds of each map, so these tests lower how long a map is and how
+many scores are enough. tests/test_official_match.py covers the real numbers.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib
+import json
+import os
+import random
+import tempfile
+import unittest
+from contextlib import contextmanager
+from unittest import mock
+
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from tests.official_matches import game, winners
+from tests.scoreboard_video import KILL_ROWS, MAP_STEP, layout_file, maps_board, recognize, write_video
+from tests.killfeed_video import players
+from tests.test_official_workflow import ELSEWHERE, rounds, setup
+from tests.test_machine_read_report import games
+from wayfinder import recorded_context
+from wayfinder.domain import MapGame
+
+NAMES = ("ascent", "bind", "lotus", "split")
+# The winners of the two rounds that each map shows, 0 for the team on the left.
+STARTS = ((1, 0), (0, 1), (1, 1))
+
+
+def recap(second):
+    """A short look at another match, between the first two maps."""
+
+    return (20, (11, 8), 50) if 50 <= second < 56 else None
+
+
+@contextmanager
+def recording(*starts, listed=(), other=recap):
+    """A recording that shows these maps. listed gives the maps of every official match, by their first winners."""
+
+    with setup(listed=False) as built, mock.patch("wayfinder.scoreboard_maps.MAP_SECONDS", 15):
+        write_video(built.source, maps=len(starts))
+        built.digest = hashlib.sha256(built.source.read_bytes()).hexdigest()
+        layout_file(built.layouts, built.digest)
+        built.recognize = recognize(KILL_ROWS, board=maps_board(*starts, other=other))
+        built.rng = random.Random(4)
+        built.saved = built.root / "official" / "matches" / f"{built.digest}.json"
+        for maps in listed:
+            add(built, *maps)
+        yield built
+
+
+def add(built, *starts, **event):
+    target, opponent = players()
+    pairs = list(zip(target, opponent))
+    teams = [{"id": "1", "name": "Movistar KOI", "tag": "MKOI", "players": opponent},
+             {"id": "2", "name": "Fnatic", "tag": "FNC", "players": target}]
+    built.series.append(built.grid.add(teams, [
+        game(built.rng, teams, ordinal, name=NAMES[ordinal - 1], won=winners(built.rng, start), kills=[[pairs[0]], [pairs[1]]])
+        for ordinal, start in enumerate(starts, 1)], **event))
+    return built.series[-1]
+
+
+def maps_of(batch):
+    source, = batch["sources"]
+    assert source["official_match"], batch["error"]
+    return source["official_match"].get("maps")
+
+
+def matched(batch):
+    """The official map of every map in the recording, or None."""
+
+    return [row["match"] and (row["match"]["series_id"], row["match"]["ordinal"]) for row in maps_of(batch)]
+
+
+def notes(built, batch):
+    return batch["sources"][0]["result"]["analysis"]["unknowns"]
+
+
+def choose(built, batch, place, series_id, ordinal):
+    service = built.service()
+    again = service.pick_match(batch["id"], 0, series_id, ordinal, maps_of(batch)[place]["start_ms"])
+    service.run_batch(again["id"])
+    return service.batch(again["id"])
+
+
+class SeveralMapsWorkflowTests(unittest.TestCase):
+    def test_every_map_is_found_compared_and_reported_on_its_own(self):
+        for count in (2, 3):
+            with self.subTest(maps=count), recording(*STARTS[:count], listed=(STARTS[:count],)) as built:
+                batch = built.run()
+                source, = batch["sources"]
+                self.assertEqual((batch["status"], source["error"], batch["error"]), ("completed", None, None))
+                series, = built.series
+                self.assertEqual(matched(batch), [(series, ordinal) for ordinal in range(1, count + 1)])
+                self.assertIsNone(source["official_match"]["reason"])
+                self.assertTrue(all(row["reason"] is None and row["closest"] for row in maps_of(batch)))
+                part = rounds(built, batch)
+                self.assertEqual([(row["official_map"], row["round_number"]) for row in part["rounds"]],
+                                 [(name.title(), number) for name in NAMES[:count] for number in (1, 2)])
+                for place, row in enumerate(part["rounds"]):
+                    self.assertEqual((row["target_team"], row["opponent"]), ("FNATIC", "Movistar KOI"))
+                    self.assertEqual(row["official"], {"differences": [], "used_for": []}, row)
+                    self.assertEqual(len(row["kills"]), 1)
+                    self.assertEqual(row["kills"][0]["timestamp_ms"] // (MAP_STEP * 1_000), place // 2)
+                self.assertEqual(len(part["official_record"]), count)
+                for record in part["official_record"]:
+                    self.assertIn("2 of ", record["text"])
+                self.assertEqual(len(games(built)), 1, "all maps are of one series")
+                self.assertFalse([text for text in notes(built, batch) if "official record" in text or "not in this report" in text])
+                # Every map has its match now, so nothing is asked again, and the result is the same.
+                asked, saved = built.grid.asked, built.saved.read_bytes()
+                built.key, built.grid.fault = None, "offline"
+                built.window = batch["meta_window_id"]
+                self.assertEqual(rounds(built, built.run()), part)
+                self.assertEqual((built.grid.asked, built.saved.read_bytes()), (asked, saved))
+
+    def test_a_map_nobody_lists_is_named_and_left_out_until_it_is_listed(self):
+        with recording(*STARTS, listed=((STARTS[0], (0, 0), STARTS[2]),)) as built:
+            batch = built.run()
+            series, = built.series
+            self.assertEqual(matched(batch), [(series, 1), None, (series, 3)])
+            left = maps_of(batch)[1]
+            self.assertIn("No official map fits", left["reason"])
+            self.assertLess(left["start_ms"], 62_000)
+            said = [text for text in rounds(built, batch)["unknowns"] if "not in this report" in text]
+            self.assertEqual(len(said), 1)
+            self.assertRegex(said[0], r"The map from 0:00:\d\d to 0:01:\d\d is not in this report: No official map fits")
+            self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Ascent", "Lotus"})
+            # The next run looks for the missing one only.
+            before = built.saved.read_bytes()
+            other = add(built, STARTS[1])
+            (built.root / "official" / "answers").rename(built.root / "official" / "old answers")
+            built.grid.fault = "offline"
+            batch = built.run()
+            self.assertEqual((batch["status"], matched(batch)), ("completed", [(series, 1), None, (series, 3)]))
+            self.assertIn("GRID could not be reached", maps_of(batch)[1]["reason"])
+            built.grid.fault = None
+            batch = built.run()
+            self.assertEqual(matched(batch), [(series, 1), (other, 1), (series, 3)])
+            self.assertNotEqual(built.saved.read_bytes(), before)
+            self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Ascent", "Lotus"})
+            self.assertEqual(len(rounds(built, batch)["rounds"]), 6)
+
+    def test_nothing_is_guessed_when_no_map_is_listed(self):
+        with recording(*STARTS[:2]) as built:
+            batch = built.run()
+            self.assertEqual((batch["status"], matched(batch)), ("failed", [None, None]))
+            self.assertIn("No official map", batch["error"])
+            self.assertFalse(built.saved.exists())
+
+    def test_a_person_decides_for_one_map_and_wins_over_the_app(self):
+        with recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
+            twin = add(built, STARTS[0], (0, 0))
+            series = built.series[0]
+            # Two official maps fit the first one. Only the second is sure, and it tells which match this is.
+            batch = built.run()
+            self.assertEqual(matched(batch), [(series, 1), (series, 2)])
+            batch = choose(built, batch, 0, twin, 1)
+            self.assertEqual(matched(batch), [(twin, 1), (series, 2)])
+            self.assertEqual([row["match"]["chosen_by"] for row in maps_of(batch)], ["person", "app"])
+            self.assertEqual({row["ordinal"] for row in games_of(built)}, {1, 2})
+            # The official map that the app gave to the second one goes to the first.
+            batch = choose(built, batch, 0, series, 2)
+            self.assertEqual(matched(batch), [(series, 2), None])
+            self.assertIn("A person chose the official map that fits this one", maps_of(batch)[1]["reason"])
+            self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Bind"})
+            self.assertEqual({row["ordinal"] for row in games_of(built)}, {2})
+            with self.assertRaisesRegex(ValueError, "already chose this official map for another map"):
+                choose(built, batch, 1, series, 2)
+            with self.assertRaisesRegex(ValueError, "Choose the match for one of the maps"):
+                built.service().pick_match(batch["id"], 0, series, 1)
+            self.assertEqual(matched(choose(built, batch, 1, twin, 1)), [(series, 2), (twin, 1)])
+
+    def test_a_report_covers_one_event_and_a_tie_is_left_to_a_person(self):
+        with recording(*STARTS, listed=(STARTS[:1],)) as built:
+            here = built.series[0]
+            there = add(built, STARTS[1], **ELSEWHERE)
+            batch = built.run()
+            self.assertEqual((batch["status"], matched(batch)), ("failed", [None, None, None]))
+            self.assertIn("as many maps from VCT Elsewhere - Stage 1 2031 (Playoffs) as from VCT Nowhere", batch["error"])
+            self.assertIn("Choose the match under its recording", batch["error"])
+            self.assertEqual(maps_of(batch)[1]["closest"][0]["series_id"], there)
+            batch = choose(built, batch, 1, there, 1)
+            self.assertEqual(matched(batch), [None, (there, 1), None])
+            self.assertIn("This map is from VCT Nowhere - Stage 2 2031 (Regular Season), and the report of this recording covers "
+                          "VCT Elsewhere - Stage 1 2031 (Playoffs)", maps_of(batch)[0]["reason"])
+            self.assertTrue(any("from VCT Nowhere" in text and "not in this report" in text for text in notes(built, batch)))
+            # The event that a person chooses for a batch counts too, when the recording shows it.
+            elsewhere = batch["meta_window_id"]
+            batch = choose(built, batch, 0, here, 1)
+            self.assertEqual(matched(batch), [(here, 1), None, None])
+            self.assertNotEqual(batch["meta_window_id"], elsewhere)
+
+    def test_the_event_with_the_most_maps_counts_until_a_person_chooses_another(self):
+        with recording(*STARTS, listed=((STARTS[0], (0, 0), STARTS[2]),)) as built:
+            here = built.series[0]
+            batch = built.run()
+            nowhere = batch["meta_window_id"]
+            there = add(built, STARTS[1], **ELSEWHERE)
+            (built.root / "official" / "answers").rename(built.root / "official" / "old answers")
+            batch = built.run()
+            self.assertEqual(matched(batch), [(here, 1), None, (here, 3)])
+            self.assertIn("This map is from VCT Elsewhere", maps_of(batch)[1]["reason"])
+            built.window = nowhere
+            self.assertEqual(matched(built.run()), [(here, 1), None, (here, 3)])
+            built.window = next(row["id"] for row in built.service().meta_windows() if "nowhere" not in row["id"])
+            batch = built.run()
+            self.assertEqual(matched(batch), [(here, 1), None, (here, 3)], "no map is from the chosen event")
+            self.assertIn("from another event", batch["sources"][0]["error"])
+
+    def test_saved_matches_that_cannot_be_right_are_refused_as_a_whole(self):
+        def damage(built):
+            built.saved.write_text(built.saved.read_text().replace('"ordinal": 2', '"ordinal": 1'))
+
+        def show_another(built):
+            saved = json.loads(built.saved.read_text())
+            saved["maps"][1]["record"]["rounds"][0]["winner"] ^= 1
+            saved["maps"][1]["record"]["rounds"][1]["winner"] ^= 1
+            built.saved.write_text(json.dumps(saved))
+
+        def move(built):
+            saved = json.loads(built.saved.read_text())
+            for row in saved["maps"]:
+                row["start_ms"], row["end_ms"] = row["start_ms"] + 40_000_000, row["end_ms"] + 40_000_000
+            built.saved.write_text(json.dumps(saved))
+
+        for change, reason in ((damage, "could not be used"), (move, "do not agree with the maps it shows"),
+                               (show_another, "do not agree with the maps it shows")):
+            for back in (True, False):
+                with self.subTest(change.__name__, service=back), recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
+                    first = built.run()
+                    change(built)
+                    # A damaged file does not name its event either.
+                    built.window = first["meta_window_id"] if back and change is not damage else ""
+                    if not back:
+                        for answers in (built.root / "official" / "answers").iterdir():
+                            answers.unlink()
+                        built.grid.fault = "offline"
+                    batch = built.run()
+                    if back:
+                        self.assertEqual(matched(batch), matched(first))
+                        said = [text for text in notes(built, batch) if "looked for them again" in text]
+                        self.assertEqual(len(said), 1)
+                        self.assertIn(reason, said[0])
+                    else:
+                        self.assertEqual((batch["status"], matched(batch)), ("failed", [None, None]))
+                        self.assertIn(reason, batch["error"])
+                        self.assertIn("GRID could not be reached", batch["error"])
+
+    def test_a_reviewed_recording_keeps_its_parts_and_is_only_compared(self):
+        series, real = "vct-emea-2025-stage2-koi-fnatic", recorded_context._source_bindings
+        with recording(*STARTS[:2]) as built:
+            part = {"source_sha256": built.digest, "series_key": series, "map_ordinal": 1, "provider": "vlr",
+                    "provider_match_id": "1", "provider_game_id": "1", "source_url": "https://example.org/",
+                    "start_ms": 0, "end_ms": 45_000, "segment_review_status": "unreviewed_candidate"}
+            window = built.service().recorded_context.series_window(series)
+            # The listed first map ended 7:13. The rounds are invented.
+            add(built, [1, 0] + [1, 0, 1] * 6, STARTS[1], date=window.start.isoformat().replace("+00:00", "Z"))
+            add_part = lambda paths, metadata: {**real(paths, metadata), **recorded_context._bindings([part], metadata)}
+            with mock.patch.object(recorded_context, "_source_bindings", add_part):
+                built.window = window.id
+                batch = built.run()
+                self.assertEqual(matched(batch), [(built.series[0], 1), None])
+                self.assertIn("is not the match recorded for this part", maps_of(batch)[1]["reason"])
+                self.assertTrue(any(text.startswith("The app did not compare the map from 0:00:") for text in notes(built, batch)))
+                self.assertEqual(list(games(built)), [series])
+                self.assertEqual(len(rounds(built, batch)["official_record"]), 1)
+                self.assertEqual([(row.start_ms, row.end_ms) for row in built.service().recorded_context.source_segments(
+                    built.digest)], [(0, 45_000)])
+
+
+    def test_the_choice_for_one_map_reaches_the_workflow(self):
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {
+                "WAYFINDER_DB_PATH": f"{root}/db.sqlite3", "WAYFINDER_ARTIFACTS_PATH": f"{root}/artifacts"}):
+            main = importlib.import_module("backend.main")
+        client = TestClient(main.app, base_url="http://localhost")
+        with mock.patch.object(main, "workflow") as workflow:
+            workflow.pick_match.return_value = {"id": "2"}
+            for start in ({}, {"start_ms": 0}, {"start_ms": 61_500}):
+                answer = client.post("/workflow/batches/1/official-match", json={
+                    "source": 0, "series_id": "9000", "ordinal": 2, **start})
+                self.assertEqual(answer.status_code, 202)
+                workflow.pick_match.assert_called_with("1", 0, "9000", 2, start.get("start_ms"))
+            self.assertEqual(client.post("/workflow/batches/1/official-match", json={
+                "source": 0, "series_id": "9000", "ordinal": 2, "start_ms": -1}).status_code, 422)
+
+
+def games_of(built):
+    with built.store.session() as session:
+        return [{"ordinal": row.ordinal, "official_map": row.official_map} for row in session.scalars(select(MapGame))]
+
+
+if __name__ == "__main__":
+    unittest.main()

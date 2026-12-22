@@ -23,7 +23,7 @@ from wayfinder.extraction.layout_recognition import SCOREBOARD_TYPES
 from wayfinder.extraction.layouts import load_layout_registry
 from wayfinder.official_match import (
     CLOSEST, Match, NoMatch, SavedMatch, ShownMap, check_rounds, choose, find_match, killfeed_texts, map_part, match_file, matches_file,
-    official_maps, one_event, picked, settle, shown_maps,
+    event_facts, official_maps, one_event, picked, settle, shown_maps,
 )
 from wayfinder.scoreboard_maps import OVERTIME_LABEL
 from wayfinder.recorded_context import default_recorded_context
@@ -397,13 +397,13 @@ class SeveralMapsTests(unittest.TestCase):
         there = self.add(winners(rng), winners(rng), event="VCT Elsewhere", date="2031-03-02T17:00:00Z")
         found = [Match(row, 0) for row in (*here, there[0])]
         events = ["Nowhere", "Nowhere", "Elsewhere"]
-        first, second, third = one_event(found, events)
+        first, second, third = one_event(found, (), events)
         self.assertEqual((first, second), tuple(found[:2]))
         self.assertIn("from Elsewhere, and the report of this recording covers Nowhere", third.reason)
         self.assertEqual(third.closest[0], there[0])
-        self.assertEqual(one_event(found, events, "Elsewhere")[2], found[2])
+        self.assertEqual(one_event(found, {"Elsewhere"}, events)[2], found[2])
         missing = NoMatch("No official map fits")
-        tied = one_event([*found, missing, Match(there[1], 0)], [*events, None, "Elsewhere"])
+        tied = one_event([*found, missing, Match(there[1], 0)], (), [*events, None, "Elsewhere"])
         self.assertIs(tied[3], missing)
         for row in (*tied[:3], tied[4]):
             self.assertIn("as many maps from Elsewhere as from Nowhere. Choose the match of one map", row.reason)
@@ -459,7 +459,7 @@ class SavedMatchTests(unittest.TestCase):
     def test_a_reviewed_match_of_another_event_is_not_this_one(self):
         # The same teams, map, place and score as a reviewed match.
         series = "vct-emea-2025-stage2-koi-fnatic"
-        reviewed, window = self.context.map_game_context(series, 1), self.context._series_window(series)
+        reviewed, window = self.context.map_game_context(series, 1), self.context.series_window(series)
         teams = list(reviewed["scores"])
         played = lambda date: self.context.recorded_series(
             teams, 1, reviewed["official_map"], [reviewed["scores"][key] for key in teams], date)
@@ -535,7 +535,8 @@ class SeveralSavedMatchesTests(unittest.TestCase):
 
         official = official_maps(self.service.series[series], self.service.states[series])[ordinal - 1]
         seen = replace(shown(self.rng, official, 1), start_ms=place * 3_600_000, end_ms=place * 3_600_000 + 3_000_000)
-        return map_part(Match(official, 1), seen, data=self.data, context=self.context, window=None, closest=(), **options)
+        return map_part(Match(official, 1), seen, data=self.data, context=self.context,
+                        event=lambda: event_facts(self.data, [official], None), closest=(), **options)
 
     def saved(self, *places, left_out=()):
         parts = [self.part(place, *asked) for place, asked in enumerate(places)]
