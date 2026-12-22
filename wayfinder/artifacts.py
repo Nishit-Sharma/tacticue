@@ -82,13 +82,11 @@ class VerifiedFile:
 
     def sha256(self) -> str:
         with self._lock:
-            before = self._state()
-            if self._read is not None and self._read[0] == before:
-                return self._read[1]
-            sha256 = file_sha256(self.path)
-            # A file written to while it was read has no state that belongs to this hash.
-            self._read = (before, sha256) if self._state() == before else None
-            return sha256
+            # Taken before the read, so a write during it makes the next call read again.
+            state = self._state()
+            if self._read is None or self._read[0] != state:
+                self._read = (state, file_sha256(self.path))
+            return self._read[1]
 
     def _state(self) -> tuple[int, ...]:
         stat = self.path.stat()

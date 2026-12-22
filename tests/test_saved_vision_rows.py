@@ -140,6 +140,7 @@ class SavedVisionRowTests(unittest.TestCase):
                     newest = set(session.scalars(select(Detection.id).order_by(Detection.id.desc()).limit(len(result.facts))))
                 shown = {row.target_id for row in vision_items(service, game_id) if row.kind == "vision_detection"}
                 self.assertEqual(shown, newest)
+                self.assertTrue(shown.isdisjoint(row.target_id for row in before if row.kind == "vision_detection"))
                 self.assertEqual(len(vision_items(service, game_id)), len(before))
 
 
