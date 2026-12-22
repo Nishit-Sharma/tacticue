@@ -873,9 +873,9 @@ class LocalWorkflowService:
         published = self._published_baselines(map_game_id)
         if corrections:
             detections = [row for row in self.store.stage_runs_for_job(job_key) if row.stage_key == "vision_detections"
-                          and row.id == published.get("vision_detections", row.id)]
+                          and row.status == "completed" and row.id == published.get("vision_detections", row.id)]
             if len({row.idempotency_key for row in detections}) != 1 or not any(
-                row.idempotency_key == detection_key and row.status == "completed" and not row.stale for row in detections
+                row.idempotency_key == detection_key and not row.stale for row in detections
             ):
                 raise RuntimeError("changed vision extraction requires correction-aware reanalysis")
         detection_stage = self.runner.run_stage(

@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import joinedload, selectinload
 
 from .artifacts import ArtifactReference, ArtifactStore, file_sha256, is_sha256
@@ -186,6 +186,11 @@ class ReviewService:
                 if scoped.id in published and (scoped.id == game.id or session.scalar(select(GroundTruthCorrection.id).where(
                         GroundTruthCorrection.map_game_id == scoped.id).limit(1)) is not None):
                     tactical_baseline(session, scoped)
+            # The first correction settles which extraction every rerun must repeat, so there must be only one.
+            if not corrections and "vision_detections" not in published[game.id] and session.scalar(
+                    select(func.count(StageRun.idempotency_key.distinct())).where(StageRun.map_game_id == game.id,
+                    StageRun.stage_key == "vision_detections", StageRun.status == "completed")) > 1:
+                raise ValueError("source was extracted again without being published; rerun it before correcting it")
             if (correction_kind == "round_observations" and any(
                     isinstance(row, Mapping) and row.get("kind") == "spike_plant" and row.get("team_role") == "unknown"
                     for row in replacement_json.get("observations", []))
