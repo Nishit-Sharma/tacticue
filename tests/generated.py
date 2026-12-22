@@ -15,7 +15,9 @@ def made_once(write):
     @functools.wraps(write)
     def copy(path, *args, **kwargs):
         key = repr((args, sorted(kwargs.items())))
-        if key not in made:
+        if " at 0x" in key:  # An address does not say what the object draws.
+            write(path, *args, **kwargs)
+        elif key not in made:
             write(path, *args, **kwargs)
             made[key] = path.read_bytes()
         else:
