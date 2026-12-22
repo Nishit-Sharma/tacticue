@@ -146,11 +146,14 @@ seconds; a slower one counts as a failed frame.
   must be from. When the scoreboard leaves while kills still count, the report says that
   kills there may be missing. After a restart, only play after the last start counts.
 - **One map at a time:** a scoreboard of another match, or of an old round, does not
-  change the map being read. When a recording shows more than one map, the report names
-  each with its times. The app reads the one between the two registered teams if there is
-  only one; otherwise it reads none and says why. When the last score read is not a final
-  score, the report says the map is not finished in the recording. Overtime rounds are read
-  like the others.
+  change the map being read, and neither does a score that is misread for some seconds:
+  a score that falls back was not this map's. When nothing shows whether the round went on
+  or had ended, the report says that the moment it ended is unknown. A last score that was
+  read only briefly is named, because nothing after it confirms it. When a recording shows
+  more than one map, the report names each with its times. The app reads the one between
+  the two registered teams if there is only one; otherwise it reads none and says why. When
+  the last score read is not a final score, the report says the map is not finished in the
+  recording. Overtime rounds are read like the others.
 - **Replays:** broadcasts replay kills after a round, and the same rows show again.
   A row that repeats a kill already counted in that round is left out if it appears
   three seconds or more after the outcome. Before that it counts, because a revived
@@ -192,7 +195,7 @@ seconds; a slower one counts as a failed frame.
 | `GET` | `/workflow/meta-windows` | List exact recorded Patch Window x Competition Phase choices and roster revisions. |
 | `POST` | `/workflow/batches` | Submit `sources`, `target_team`, and `meta_window_id`; returns a batch immediately. |
 | `GET` | `/workflow/batches/{batch_id}` | Read per-source/stage progress and progressively available Map Games. |
-| `GET` | `/workflow/review` | List unresolved ambiguity records and correction evidence. |
+| `GET` | `/workflow/review` | List unresolved ambiguities, facts the app read with their evidence, and stretches it could not read. Frames where nothing was found are left out. |
 | `POST` | `/workflow/review/corrections` | Record an audited correction and invalidate affected stages. |
 | `GET` | `/workflow/dossiers/{target_team}?meta_window_id=...` | Read the latest matching completed dossier or an explicit partial/unknown contract. |
 | `GET` | `/workflow/evidence/{sha256}` | Read a persisted evidence frame or clip by content hash. Original source media, unsafe MIME types, and paths outside the artifact root are rejected. |
@@ -211,6 +214,13 @@ only when all the others did. A run tests the pull request merged with its base 
 at that moment. A push or an edit to the pull request starts a new run; a later change to
 the base does not. Run some of the checks with `--only`, for example
 `python tools/verify.py --only python_tests --jobs 8`.
+
+The backend tests are shared out over five Macs by the times in `tools/test_seconds.json`.
+A test that is not in that file still runs; it counts as one second. The file is only worth
+renewing when one Mac takes much longer than the others: each report lists the seconds.
+Python, FFmpeg and Tesseract come from a cache that the run on main saves
+(`.github/mac-tools.sh`). A pull request that changes only Markdown files does not run
+the backend tests. So that no test can depend on one, the other runs delete them first.
 
 The verification tool runs Python/API/end-to-end tests, Ground Truth validation, the
 website tests, ESLint, the production build, and `npm audit`. Core ML and ONNX

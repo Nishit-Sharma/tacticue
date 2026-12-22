@@ -1,13 +1,15 @@
 """Find the Map Games in scoreboard readings.
 
 A broadcast also shows scoreboards that are not the map being played: a recap of another match, an
-earlier meeting of the same teams, or an old round again. In one Map Game no score ever falls, no Round
-is shorter than its buy phase, the teams stay the same, and nothing follows the final score. Whatever
-breaks these rules is another scoreboard. It is another Map Game only when it stays on screen for long.
+earlier meeting of the same teams, or an old round again. A score can also be misread the same way for
+some seconds. In one Map Game no score ever falls, no Round is shorter than its buy phase, the teams stay
+the same, and nothing follows the final score. A Map Game is the heaviest chain of views that keeps these
+rules. Whatever is left out is another scoreboard, or a misread one.
 """
 
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
@@ -25,14 +27,23 @@ WINNING_SCORE = 13
 WINNING_LEAD = 2
 OVERTIME_TOTAL = 2 * (WINNING_SCORE - 1)
 MIN_ROUND_MS = 30_000
+LIVE_CLOCK_S = 100
+SETUP_CLOCK_MAX_S = 45
+# Only the clock of a live Round shows more than this.
+LIVE_CLOCK_MIN_S = 60
+# How closely two readings of one running clock must agree.
+CLOCK_TOLERANCE_S = 1.5
 
 # The reader's mark on a scoreboard whose label says OVERTIME, where other Rounds show their number.
 OVERTIME_LABEL = "overtime_label"
 # After a Round the broadcast keeps its label this long, with the new score already shown.
 OLD_LABEL_MS = 8_000
+# One failed reading does not end a view, two in a row do. A frame read without a scoreboard always does.
+# The half sample covers frames that fall just beside the requested moment.
+VIEW_BRIDGE_MS = 2_500
 # Two readings this close show the score change between them.
 CHANGE_SEEN_MS = 5_000
-# Recaps and replays keep one scoreboard on screen for less than a minute at a time.
+# Recaps and replays keep one scoreboard on screen for less than a minute at a time, so half of this outweighs one.
 MAP_SECONDS = 150
 # After a longer break, a short view of a scoreboard is no longer taken for the end of the map.
 MAX_BREAK_MS = 300_000
@@ -52,7 +63,10 @@ class _Standing:
     number: int | None
     names: Names | None
     seconds: int
-    setup: bool
+    # The readings with a clock, as (moment, seconds on the clock).
+    clocks: tuple[tuple[int, int], ...]
+    # Whether a clock shows that a Round was being played.
+    is_live: bool
 
     @property
     def fewest(self) -> int:
@@ -64,20 +78,9 @@ class _Standing:
     def most(self) -> int:
         return sum(self.score) if self.score else self.number
 
-
-class _Run:
-    """Standings that follow one another without a break in the rules."""
-
-    def __init__(self, standing: _Standing):
-        self.standings = [standing]
-        self.is_map = False
-
-    first = property(lambda self: self.standings[0])
-    last = property(lambda self: self.standings[-1])
-    seconds = property(lambda self: sum(row.seconds for row in self.standings))
-    first_score = property(lambda self: next((row.score for row in self.standings if row.score), None))
-    last_score = property(lambda self: next((row.score for row in reversed(self.standings) if row.score), None))
-    names = property(lambda self: _most_shown(self.standings))
+    @property
+    def in_setup(self) -> bool:
+        return sum(clock <= SETUP_CLOCK_MAX_S for _moment, clock in self.clocks) > 1
 
 
 @dataclass(frozen=True)
@@ -96,7 +99,11 @@ class ShownMap:
 
     @property
     def names(self) -> Names | None:
-        return _most_shown(self.standings)
+        seconds: Counter[Names] = Counter()
+        for row in self.standings:
+            if row.names:
+                seconds[row.names] += row.seconds
+        return seconds.most_common(1)[0][0] if seconds else None
 
     @property
     def last_scored(self) -> _Standing | None:
@@ -106,43 +113,54 @@ class ShownMap:
 @dataclass(frozen=True)
 class ShownMaps:
     maps: tuple[ShownMap, ...]
-    # Scoreboards from elsewhere, as (first, last) moments.
+    # Scoreboards from elsewhere and misread ones, as (first, last) moments.
     others: tuple[tuple[int, int], ...]
     # Setups at 0-0 too short to be counted as a map of their own.
     openings: tuple[tuple[int, int], ...]
 
 
 def find_maps(readings: Sequence[HUDSignal]) -> ShownMaps:
-    runs = _runs(_standings(readings))
-    if not runs:
-        return ShownMaps((), (), ())
-    for run in runs:
-        run.is_map = run.seconds >= MAP_SECONDS
-    if not any(run.is_map for run in runs):
-        max(runs, key=lambda run: run.seconds).is_map = True
-    chains = _chains(runs)
-    used = {index for chain in chains for index in chain}
-    others = [run for index, run in enumerate(runs) if index not in used]
+    standings = _standings(readings)
+    maps = [ShownMap(tuple(chain)) for chain in _chains(_without_doubtful(standings))]
+    used = {row.first_ms for shown in maps for row in shown.standings}
+    others = [row for row in standings if row.first_ms not in used]
     return ShownMaps(
-        tuple(ShownMap(tuple(row for index in chain for row in runs[index].standings)) for chain in chains),
-        tuple((run.first.first_ms, run.last.last_ms) for run in others),
-        tuple((run.first.first_ms, run.last.last_ms) for run in others
-              if run.first_score == (0, 0) and run.first.setup),
+        tuple(maps),
+        tuple((row.first_ms, row.last_ms) for row in others),
+        tuple((row.first_ms, row.last_ms) for row in others if row.score == (0, 0) and row.in_setup),
     )
 
 
 def only_this_map(readings: Sequence[HUDSignal], shown: ShownMaps, chosen: ShownMap) -> list[HUDSignal]:
-    """Take every other scoreboard off the screen, and number the overtime Rounds of this map."""
+    """Take every other scoreboard off the screen, and number the Rounds that only the score can number."""
 
-    outside = [*shown.others, *((row.start_ms, row.end_ms) for row in shown.maps if row is not chosen)]
+    on_screen = [span for span in shown.others if _stays_on_screen(readings, span)]
+    outside = [span for span in shown.others if span not in on_screen]
+    outside += [(row.start_ms, row.end_ms) for row in shown.maps if row is not chosen]
     # Between two views of this map, a scoreboard from elsewhere can have single readings beside its own.
     interrupted = [
         (before.last_ms, after.first_ms) for before, after in zip(chosen.standings, chosen.standings[1:])
         if any(before.last_ms < start < after.first_ms for start, _end in outside)
     ]
+    scores = {row.timestamp_ms: row.score for row in readings}
+    misread = []
+    # Single readings of the next score are left close to the change, where they can be the end of the Round.
+    views = [
+        (view, after.first_ms - CHANGE_SEEN_MS, after.score)
+        for view, after in zip(chosen.standings, [*chosen.standings[1:], chosen.standings[-1]])
+    ]
+    for before, after in zip(chosen.standings, chosen.standings[1:]):
+        spans = [span for span in on_screen if before.last_ms < span[0] < after.first_ms]
+        # Beside a view with the same score, only the team names were misread.
+        while spans and scores[spans[0][0]] == before.score:
+            spans.pop(0)
+        while spans and scores[spans[-1][0]] == after.score:
+            spans.pop()
+        misread += spans
     since = max((end for _start, end in outside if end < chosen.start_ms), default=-1)
     ends = [start for start, _end in outside if start > chosen.end_ms]
-    if chosen.last_scored is not None and is_final_score(chosen.last_scored.score):
+    final = chosen.last_scored if chosen.last_scored and is_final_score(chosen.last_scored.score) else None
+    if final is not None:
         ends.append(chosen.end_ms + OLD_LABEL_MS)
     until = min(ends, default=None)
     kept = []
@@ -153,10 +171,38 @@ def only_this_map(readings: Sequence[HUDSignal], shown: ShownMaps, chosen: Shown
         )
         if elsewhere and row.overlay_present:
             row = HUDSignal(moment, overlay_present=False)
-        elif OVERTIME_LABEL in row.evidence:
+        elif any(start <= moment <= end for start, end in misread) or any(
+            view.first_ms < moment < view.last_ms and row.score != view.score and (moment < change or row.score != following)
+            for view, change, following in views
+        ):
+            row = replace(row, left_score=None, right_score=None)
+        if OVERTIME_LABEL in row.evidence:
             row = replace(row, round_number=_overtime_round(row, chosen.standings))
+        elif final is not None and moment >= final.first_ms and row.round_number == sum(final.score) + 1:
+            # No Round follows the final score, whatever its label says.
+            row = replace(row, round_number=sum(final.score))
         kept.append(row)
     return kept
+
+
+def _stays_on_screen(readings: Sequence[HUDSignal], span: tuple[int, int]) -> bool:
+    """Whether the scoreboard of the map stayed on screen, with only its score or names misread."""
+
+    first = bisect_left(readings, span[0], key=lambda row: row.timestamp_ms)
+    last = bisect_right(readings, span[1], key=lambda row: row.timestamp_ms)
+    before, inside, after = readings[max(0, first - 3) : first], readings[first:last], readings[last : last + 3]
+    around = [*before, *after]
+    if (
+        not before or not after or not all(row.overlay_present for row in around)
+        or max(span[0] - before[-1].timestamp_ms, after[0].timestamp_ms - span[1]) > VIEW_BRIDGE_MS
+        or {row.round_number for row in inside} - {row.round_number for row in around} - {None}
+    ):
+        return False
+    old, shown, new = _clocks(before), _clocks(inside), _clocks(after)
+    if not shown:
+        return not (old and new)
+    pairs = [(one, other) for one, other in ((old, shown), (shown, new)) if one and other]
+    return bool(pairs) and all(_runs_on(one, other) or _goes_live(one[-1], other[0]) for one, other in pairs)
 
 
 @lru_cache(maxsize=4_096)
@@ -179,6 +225,8 @@ def _overtime_round(row: HUDSignal, standings: Sequence[_Standing]) -> int | Non
     if index is None or row.score != standings[index].score:
         return None
     standing, finished = standings[index], sum(row.score)
+    if is_final_score(row.score):
+        return finished
     if finished == OVERTIME_TOTAL or moment >= standing.first_ms + OLD_LABEL_MS:
         return finished + 1
     before = standings[index - 1] if index else None
@@ -246,97 +294,164 @@ def _standing(rows: Sequence[HUDSignal]) -> _Standing:
         rows[0].timestamp_ms, rows[-1].timestamp_ms, rows[0].score, rows[0].round_number,
         names[0][0] if names and names[0][1] > 1 else None,
         len({row.timestamp_ms // 1_000 for row in rows}),
-        sum(row.timer_seconds is not None and row.timer_seconds <= 45 for row in rows) > 1,
+        clocks := _clocks(rows),
+        sum(clock > LIVE_CLOCK_MIN_S for _moment, clock in clocks) > 1,
     )
 
 
-def _most_shown(standings: Iterable[_Standing]) -> Names | None:
-    seconds: Counter[Names] = Counter()
-    for row in standings:
-        if row.names:
-            seconds[row.names] += row.seconds
-    return seconds.most_common(1)[0][0] if seconds else None
+def _clocks(rows: Iterable[HUDSignal]) -> tuple[tuple[int, int], ...]:
+    return tuple((row.timestamp_ms, row.timer_seconds) for row in rows if row.timer_seconds is not None)
 
 
-def _runs(standings: Iterable[_Standing]) -> list[_Run]:
-    runs: list[_Run] = []
-    for row in standings:
-        following = _Run(row)
-        if runs and _continues(runs[-1], following):
-            runs[-1].standings.append(row)
-        else:
-            runs.append(following)
-    return runs
+def _runs_on(before: Sequence[tuple[int, int]], after: Sequence[tuple[int, int]]) -> bool:
+    """Whether one clock was running, or stood still, from the first readings to the second."""
 
-
-def _can_follow(before: _Run, after: _Run) -> bool:
-    """Whether both can belong to one Map Game."""
-
-    old, new = before.last_score, after.first_score
-    if are_different_teams(before.names, after.names):
-        return False
-    if is_final_score(old):
-        return new == old and _break_ms(before, after) <= OLD_LABEL_MS
-    if old and new and (new[0] < old[0] or new[1] < old[1]) or after.first.most < before.last.fewest:
-        return False
-    return _break_ms(before, after) >= _missed_rounds(before, after) * MIN_ROUND_MS
-
-
-def _continues(before: _Run, after: _Run) -> bool:
-    """Whether the second surely shows the same Map Game a little later."""
-
-    return (
-        _can_follow(before, after)
-        and _missed_rounds(before, after) < 1
-        and _break_ms(before, after) <= MAX_BREAK_MS
+    return any(
+        min(abs(clock - later), abs(clock - later - (moment - since) / 1_000)) <= CLOCK_TOLERANCE_S
+        for since, clock in before[-3:] for moment, later in after[:3]
     )
 
 
-def _missed_rounds(before: _Run, after: _Run) -> int:
+def _goes_live(setup: tuple[int, int], live: tuple[int, int]) -> bool:
+    """Whether the setup clock ran out between the two, and the live clock started."""
+
+    since_start_s = (live[0] - setup[0]) / 1_000 - setup[1]
+    return setup[1] <= SETUP_CLOCK_MAX_S and abs(LIVE_CLOCK_S - live[1] - since_start_s) <= CLOCK_TOLERANCE_S
+
+
+def _without_doubtful(standings: Sequence[_Standing]) -> list[_Standing]:
+    """Settle which views count when a score comes back after the score of the next Round.
+
+    Either the next score was not this map's, or the old one is a replay of the Round that just ended. Its
+    clock tells them apart. Without a clock neither view counts, so the moment the Round ended stays unknown.
+    """
+
+    kept: list[_Standing] = []
+    for row in standings:
+        place = next((
+            index for index in range(len(kept) - 1, -1, -1)
+            if row.score and kept[index].score == row.score and not are_different_teams(kept[index].names, row.names)
+        ), len(kept))
+        between = kept[place + 1 :]
+        ahead = next((other for other in between if _is_next(kept[place], other)), None)
+        if ahead is None or sum(other.seconds for other in between) >= MAP_SECONDS // 2:
+            kept.append(row)
+            continue
+        # Earlier views of the same score right before it belong to the same Round.
+        first = place
+        while first and kept[first - 1].score == row.score:
+            first -= 1
+        same = kept[first : place + 1]
+        before = replace(kept[place], first_ms=same[0].first_ms, is_live=any(view.is_live for view in same))
+        went_on = _went_on(before, ahead, row)
+        if went_on is not False:
+            del kept[place + 1 :]
+        if went_on:
+            kept.append(row)
+    return kept
+
+
+def _is_next(before: _Standing, after: _Standing) -> bool:
+    return after.score is not None and sum(after.score) == sum(before.score) + 1 and not _falls(
+        before.score, after.score) and not are_different_teams(before.names, after.names)
+
+
+def _went_on(before: _Standing, ahead: _Standing, back: _Standing) -> bool | None:
+    """Whether the Round went on when its score came back, or None when nothing shows it."""
+
+    if _break_ms(ahead, back) <= VIEW_BRIDGE_MS and _runs_on(ahead.clocks, back.clocks):
+        # One clock ran under both scores.
+        return True
+    if not before.is_live:
+        # A Round that was not live yet cannot have ended at once.
+        return True if back.clocks or ahead.first_ms - before.first_ms < MIN_ROUND_MS else None
+    # Right after a Round, the live clock is gone. Only a countdown or the next setup clock can be shown.
+    first_clocks = [row for row in ahead.clocks if 1_000 < row[0] - ahead.first_ms <= CHANGE_SEEN_MS]
+    ended = _break_ms(before, ahead) <= VIEW_BRIDGE_MS and not _runs_on(before.clocks, first_clocks) and all(
+        clock <= SETUP_CLOCK_MAX_S for _moment, clock in first_clocks)
+    if back.clocks:
+        left = _break_ms(ahead, back) > VIEW_BRIDGE_MS
+        return not (ended and (first_clocks or left)) and _runs_on(before.clocks, back.clocks)
+    return False if ended and ahead.last_ms - ahead.first_ms > OLD_LABEL_MS else None
+
+
+def _falls(before: Score, after: Score) -> bool:
+    return after[0] < before[0] or after[1] < before[1]
+
+
+@dataclass(frozen=True)
+class _Path:
+    """The heaviest way to a view."""
+
+    weight: int
+    parent: int | None
+    starts_map: bool
+    # How long this map was on screen, and how long since views that are not surely one map were joined.
+    seconds: int
+    sure_seconds: int
+    score: Score | None
+    names: Names | None
+
+    @property
+    def is_map(self) -> bool:
+        return self.seconds >= MAP_SECONDS and self.can_end
+
+    @property
+    def can_end(self) -> bool:
+        """Whether a map can end here. A short view that is not surely of the map is not its end."""
+
+        return self.sure_seconds == self.seconds or self.sure_seconds >= MAP_SECONDS
+
+
+def _chains(standings: Sequence[_Standing]) -> list[list[_Standing]]:
+    """Choose the maps that explain the most seconds."""
+
+    paths: list[_Path] = []
+    for index, row in enumerate(standings):
+        _weight, earlier_map = max(((path.weight, place) for place, path in enumerate(paths) if path.is_map), default=(0, None))
+        best = _Path((paths[earlier_map].weight - MAP_SECONDS if earlier_map is not None else 0) + row.seconds,
+                     earlier_map, True, row.seconds, row.seconds, row.score, row.names)
+        for place in range(index - 1, -1, -1):
+            path, before = paths[place], standings[place]
+            weight = path.weight + row.seconds + (MAP_SECONDS // 2 if _shows_change(before, row) else 0)
+            if weight > best.weight and _can_follow(path, before, row):
+                sure = _missed_rounds(before, row) < 1 and _break_ms(before, row) <= MAX_BREAK_MS
+                best = _Path(weight, place, False, path.seconds + row.seconds,
+                             (path.sure_seconds if sure else 0) + row.seconds, row.score or path.score, row.names or path.names)
+        paths.append(best)
+    cursor = max(range(len(paths)), key=lambda place: (paths[place].is_map, paths[place].can_end, paths[place].weight), default=None)
+    chains: list[list[_Standing]] = []
+    while cursor is not None:
+        if not chains or ends_map:
+            chains.insert(0, [])
+        chains[0].insert(0, standings[cursor])
+        ends_map, cursor = paths[cursor].starts_map, paths[cursor].parent
+    return chains
+
+
+def _shows_change(before: _Standing, after: _Standing) -> bool:
+    """Whether the end of a Round was seen, so that no recap weighs more than its new score."""
+
+    return before.is_live and before.score is not None and _is_next(before, after) and _break_ms(before, after) <= CHANGE_SEEN_MS
+
+
+def _can_follow(path: _Path, before: _Standing, after: _Standing) -> bool:
+    """Whether a view can belong to the Map Game of the path that ends with `before`."""
+
+    if are_different_teams(path.names, after.names):
+        return False
+    if is_final_score(path.score):
+        return after.score == path.score and _break_ms(before, after) <= OLD_LABEL_MS
+    if path.score and (_falls(path.score, after.score) if after.score else after.most < sum(path.score)):
+        return False
+    return after.most >= before.fewest and _break_ms(before, after) >= _missed_rounds(before, after) * MIN_ROUND_MS
+
+
+def _missed_rounds(before: _Standing, after: _Standing) -> int:
     """How many whole Rounds were surely played between the two."""
 
-    return after.first.fewest - before.last.most - 1
+    return after.fewest - before.most - 1
 
 
-def _break_ms(before: _Run, after: _Run) -> int:
-    return after.first.first_ms - before.last.last_ms
-
-
-def _chains(runs: Sequence[_Run]) -> list[list[int]]:
-    """Join the runs of each Map Game. Only a short run may be left out between two that are joined."""
-
-    seconds: list[int] = []
-    parents: list[int | None] = []
-    # The last long run on the way to each run.
-    anchors: list[_Run | None] = []
-    for index, run in enumerate(runs):
-        most, parent = 0, None
-        for earlier in range(index - 1, -1, -1):
-            anchor = anchors[earlier]
-            if (
-                seconds[earlier] > most
-                and _can_follow(runs[earlier], run)
-                and (anchor is None or _can_follow(anchor, run))
-            ):
-                most, parent = seconds[earlier], earlier
-            if runs[earlier].is_map:
-                break
-        seconds.append(most + run.seconds)
-        parents.append(parent)
-        anchors.append(run if run.is_map else anchors[parent] if parent is not None else None)
-
-    chains: list[list[int]] = []
-    for index, run in enumerate(runs):
-        if not run.is_map:
-            continue
-        chain = [index]
-        while (parent := parents[chain[0]]) is not None:
-            chain.insert(0, parent)
-        if chains and chain[0] == chains[-1][0]:
-            chains.pop()
-        chains.append(chain)
-    for chain, following in zip(chains, [*chains[1:], [len(runs)]]):
-        for index in range(chain[-1] + 1, following[0]):
-            if _continues(runs[chain[-1]], runs[index]):
-                chain.append(index)
-    return chains
+def _break_ms(before: _Standing, after: _Standing) -> int:
+    return after.first_ms - before.last_ms

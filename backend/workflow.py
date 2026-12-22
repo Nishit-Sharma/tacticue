@@ -1479,6 +1479,7 @@ class LocalWorkflowService:
                 candidate=candidate,
                 state=state,
                 unread_frames=scoreboard.unread_frames,
+                unknowns=map_unknowns.get(candidate.deep_queue_key, ()),
                 claimed={value[2] for value in candidate_states.values()},
             )
             if current:
@@ -2195,6 +2196,7 @@ class LocalWorkflowService:
         candidate: Any,
         state: MapGameState,
         unread_frames: int,
+        unknowns: tuple[str, ...],
         claimed: set[int],
     ) -> tuple[ArtifactReference, int, bool]:
         """Save a map found in the recording. Return its state, its Map Game and whether that holds this state."""
@@ -2228,7 +2230,8 @@ class LocalWorkflowService:
                         f"{_KEPT.format(existing.official_map)} text recognition failed in {unread_frames} "
                         f"frame{'s' if unread_frames > 1 else ''} of the scoreboard this time. Run the analysis again.")
                 if existing.rounds and not state.rounds:
-                    raise RuntimeError(f"{_KEPT.format(existing.official_map)} no rounds could be read this time.")
+                    raise RuntimeError(" ".join((
+                        f"{_KEPT.format(existing.official_map)} no rounds could be read this time.", *unknowns)))
                 return reference, existing.id, False
             source = session.get(Source, source_id)
             if source is None:

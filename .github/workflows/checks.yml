@@ -19,28 +19,66 @@ jobs:
   backend:
     name: backend ${{ matrix.part }}
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        part: ["1/4", "2/4", "3/4", "4/4"]
+        # GitHub runs at most 5 Macs at once, over all pull requests.
+        part: [1, 2, 3, 4, 5]
+    outputs:
+      shares-1: ${{ steps.shares.outputs.shares-1 }}
+      shares-2: ${{ steps.shares.outputs.shares-2 }}
+      shares-3: ${{ steps.shares.outputs.shares-3 }}
+      shares-4: ${{ steps.shares.outputs.shares-4 }}
+      shares-5: ${{ steps.shares.outputs.shares-5 }}
+    env:
+      PART: ${{ matrix.part }}
+      PARTS: ${{ strategy.job-total }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+          fetch-depth: 2
+      # When this step fails, the tests run. The step after it removes the documents, so no test or tool can depend on one.
+      - id: changes
+        if: github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          changed="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+          others="$(grep -v '\.md$' <<< "$changed" || [ $? = 1 ])"
+          if [ -n "$changed" ] && [ -z "$others" ]; then
+            echo "Only documents changed, so the backend tests are not run."
+            echo "documents-only=true" >> "$GITHUB_OUTPUT"
+          fi
+      - run: git ls-files -z '*.md' | xargs -0 rm
+      # A cache saved by a pull request serves only that one. The one from main serves all.
+      - id: tools
+        if: steps.changes.outputs.documents-only != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: backend/requirements.txt
-      - run: brew install ffmpeg tesseract
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-      - run: pip install -r backend/requirements.txt
-      - run: >-
+          path: ~/mac-tools
+          key: mac-tools-macos-15-${{ hashFiles('.github/mac-tools.sh', 'backend/requirements.txt') }}
+      - if: steps.changes.outputs.documents-only != 'true'
+        run: bash .github/mac-tools.sh
+      # Saved before the tests, so that other runs get it early and a cancelled run does not lose it.
+      - if: >-
+          matrix.part == 1 && steps.changes.outputs.documents-only != 'true'
+          && steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/mac-tools
+          key: ${{ steps.tools.outputs.cache-primary-key }}
+      - if: steps.changes.outputs.documents-only != 'true'
+        run: >-
           python tools/verify.py --only python_tests ground_truth vod_corpus
-          --jobs 3 --fail-on-new-skips --part ${{ matrix.part }}
+          --jobs 3 --fail-on-new-skips --part "$PART/$PARTS" --output "$RUNNER_TEMP/report.json"
+      - id: shares
+        env:
+          DOCUMENTS_ONLY: ${{ steps.changes.outputs.documents-only }}
+        run: |
+          shares=documents-only
+          [ "$DOCUMENTS_ONLY" = true ] || shares="$(jq -er '.checks[0].tests.shares_sha256' "$RUNNER_TEMP/report.json")"
+          echo "shares-$PART=$PARTS $shares" >> "$GITHUB_OUTPUT"
 
   website:
     runs-on: ubuntu-24.04
@@ -66,8 +104,13 @@ jobs:
     timeout-minutes: 5
     steps:
       - run: |
-          echo "backend: $BACKEND, website: $WEBSITE"
-          [ "$BACKEND" = success ] && [ "$WEBSITE" = success ]
+          echo "backend: $BACKEND, website: $WEBSITE, shares: $SHARES"
+          [ "$BACKEND" = success ]
+          [ "$WEBSITE" = success ]
+          # Every part must have shared out the same list of tests, or a test could be left to nobody.
+          jq -e 'map(select(. != "")) as $parts | ($parts | unique | length) == 1
+            and ($parts | length) == ($parts[0] | split(" ")[0] | tonumber)' <<< "$SHARES"
         env:
           BACKEND: ${{ needs.backend.result }}
           WEBSITE: ${{ needs.website.result }}
+          SHARES: ${{ toJSON(needs.backend.outputs) }}

@@ -229,7 +229,7 @@ function MapPlaybooks({ playbooks, patterns }) {
               <div className="stack">
                 <TacticalRows title="Setups" rows={playbook.setups} empty="No reviewed setup positions" />
                 <TacticalRows title="Site pressure" rows={playbook.site_pressure} empty="No reviewed site-pressure signal" />
-                <TacticalRows title="Utility usage" rows={playbook.utility_usage} empty="No reviewed utility use" />
+                <TacticalRows title="Utility usage" rows={playbook.utility_usage} empty="No reviewed utility use. This does not mean none was used." />
               </div>
               <div className="stack">
                 <TacticalRows title="Mid-round pivots" rows={playbook.mid_round_pivots} empty="No reviewed pivot" />
