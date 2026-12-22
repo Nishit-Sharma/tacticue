@@ -268,6 +268,19 @@ class OfficialMapRegistry:
             )
         return candidates[0]
 
+    def add_identity(self, name: str, patch_window_id: str, start: date, end: date) -> None:
+        """Know a map by name in one patch window, without any reviewed picture or geometry of it."""
+
+        try:
+            self.resolve(name, source_date=start, patch_window_id=patch_window_id)
+        except UnknownMapRevision:
+            map_id = name.lower()
+            missing = {asset: MapAsset("missing", None, None, None, None) for asset in EXPECTED_ASSETS}
+            self._revisions[map_id] = (*self._revisions.get(map_id, ()), MapRevision(
+                map_id, name, name, "identity-only", start, end, (patch_window_id,), None, missing,
+                {"source": "official match record", "status": "identity_only"},
+            ))
+
     def _load_revision(
         self, map_payload: Mapping[str, Any], payload: Mapping[str, Any]
     ) -> MapRevision:

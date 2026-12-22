@@ -12,8 +12,21 @@ export function isWorkflowBatch(value) {
     typeof value.meta_window_id === "string" &&
     typeof value.partial === "boolean" &&
     Array.isArray(value.sources) &&
+    value.sources.every((row) => row?.official_match == null || isOfficialMatch(row.official_match)) &&
     Array.isArray(value.map_games)
   );
+}
+
+function isOfficialMatch(value) {
+  const isMatch = (row) => (
+    isRecord(row) &&
+    ["series_id", "official_map", "date", "event"].every((key) => isText(row[key])) &&
+    Number.isInteger(row.ordinal) &&
+    isPair(row.teams, isText) &&
+    isPair(row.score, Number.isInteger)
+  );
+  return isRecord(value) && orNull(isText)(value.reason) && Array.isArray(value.closest) && value.closest.every(isMatch) &&
+    (value.match == null || (isMatch(value.match) && ["app", "person"].includes(value.match.chosen_by)));
 }
 
 export function isReviewQueue(value) {
@@ -103,11 +116,22 @@ export function isDossier(value) {
 
 const orNull = (check) => (value) => value === null || check(value);
 const isText = (value) => typeof value === "string";
+const isPair = (value, check) => Array.isArray(value) && value.length === 2 && value.every(check);
 const isTeamRole = orNull((value) => value === "target_team" || value === "opponent");
 const isScore = orNull((value) => isRecord(value) && Number.isInteger(value.target_team) && Number.isInteger(value.opponent));
 
+function isOfficialRecord(value) {
+  return (
+    isRecord(value) &&
+    ["map_game_id", "text", "event", "date"].every((key) => isText(value[key])) &&
+    typeof value.complete === "boolean" &&
+    isPair(value.teams, isText)
+  );
+}
+
 function isMachineReadPart(value) {
-  return isRecord(value) && Array.isArray(value.unknowns) && Array.isArray(value.rounds) && value.rounds.every((round) => (
+  return isRecord(value) && Array.isArray(value.unknowns) &&
+    (value.official_record === undefined || (Array.isArray(value.official_record) && value.official_record.every(isOfficialRecord))) && Array.isArray(value.rounds) && value.rounds.every((round) => (
     isRecord(round) &&
     round.reviewed === false &&
     ["map_game_id", "official_map", "recording", "target_team", "opponent"].every((key) => isText(round[key])) &&
@@ -121,6 +145,7 @@ function isMachineReadPart(value) {
     orNull(Number.isFinite)(round.live_start_ms) &&
     orNull(Number.isFinite)(round.resolution_ms) &&
     Array.isArray(round.unknowns) &&
+    (round.official == null || (isRecord(round.official) && Array.isArray(round.official.differences) && round.official.differences.every(isText))) &&
     Array.isArray(round.kills) &&
     round.kills.every(isMachineReadKill)
   ));

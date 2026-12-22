@@ -626,7 +626,7 @@ class CorrectionEvidenceTests(RecoveryCase):
         path = self.artifacts.resolve(clip)
         original = path.read_bytes()
         with mock.patch.multiple(main, store=self.store, artifact_store=self.artifacts, workflow=self.service), \
-                TestClient(main.app) as client:
+                TestClient(main.app, base_url="http://localhost") as client:
             self.assertEqual(paths(client), every)
             path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
             self.assertEqual(paths(client), blocked)
