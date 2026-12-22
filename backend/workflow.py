@@ -131,6 +131,7 @@ from wayfinder.official_match import (
     SavedMatch,
     ShownMap,
     check_rounds,
+    chosen_again,
     event_facts,
     event_name,
     find_match,
@@ -456,9 +457,13 @@ class LocalWorkflowService:
         sha256, result = source.content_sha256, _nothing_found(None)
         reviewed = not raw_source.startswith(("http://", "https://")) and (
             str(Path(raw_source).expanduser().resolve()) in self.reviewed_companions or load_companion(raw_source, sha256))
+        known = self.recorded_context.official_record(sha256)
         if reviewed:
             result = _nothing_found("A person has reviewed this recording")
-        elif self.recorded_context.official_record(sha256) is None:
+        elif known and not self.recorded_context.is_official(sha256):
+            with self.store.process_lock("source", sha256):
+                result = self._kept(sha256, self.recorded_context)
+        else:
             path = self._source_artifact_path(sha256)
             with self.store.process_lock("source", sha256):
                 self._recover_source_analysis(source.source_id, sha256)
@@ -480,15 +485,12 @@ class LocalWorkflowService:
                             path, sha256, scoreboard, team, str(inputs["meta_window_id"]), checked=checked)
                 except OfficialDataUnavailable as error:
                     result = _nothing_found(str(error))
+            elif known:
+                with self.store.process_lock("source", sha256):
+                    result = self._kept(sha256, self.recorded_context)
             else:
                 result = _nothing_found(" ".join(scoreboard.unknowns))
-        else:
-            with self.store.process_lock("source", sha256):
-                try:
-                    self._keep_matches(sha256, self.recorded_context)
-                except _MatchInUse as error:
-                    result = _nothing_found(str(error))
-        window = self.recorded_context.source_window(sha256)
+        window = None if result.get("unused") else self.recorded_context.source_window(sha256)
         found = {"source_sha256": sha256, "meta_window_id": window.id if window else None, **result}
         official = _closest(result) or self.recorded_context.has_official(sha256)
         return self.artifacts.put_bytes(json.dumps(found, sort_keys=True).encode(),
@@ -508,23 +510,44 @@ class LocalWorkflowService:
         with self._context_lock:
             # Another running app can have saved what a person chose.
             self.recorded_context = context = self.recorded_context.reloaded()
-        refused = None
+        file, record = context.several_official(sha256), context.official_record(sha256)
+        saved, lost, refused = [None] * len(shown), [], None
         # The app can know the chosen event only from the matches that are refused now.
         window = context.resolve_window(window_id) if window_id else None
-        if len(shown) > 1 and sha256 in context.refused_matches:
-            refused = "The saved official matches of this recording could not be used"
-        elif (saved := context.several_official(sha256)) and shown_again(shown, saved["maps"]) is None:
+        if file and (again := shown_again(shown, file["maps"])):
+            saved = again
+        elif file:
             refused = "The saved official matches of this recording do not agree with the maps it shows"
-            file = self.official.matches / f"{sha256}.json"
-            file.replace(file.with_suffix(".refused"))
-            with self._context_lock:
-                self.recorded_context = context = context.reloaded()
+            saved, lost = chosen_again(shown, file["maps"])
+            lost = [*map(_lost_choice, lost)]
+        elif record and len(shown) > 1 and context.is_official(sha256):
+            refused = "The saved official match of this recording is for one map, but it shows several"
+            lost = [_lost_choice({"record": record})] if record["chosen_by"] == "person" else []
+        elif record and not choice:
+            return self._kept(sha256, context)
+        elif len(shown) > 1 and sha256 in context.refused_matches:
+            refused = "The saved official matches of this recording could not be used"
+            lost = ["A match that a person chose for one of its maps has to be chosen again"]
         names = tuple(dict.fromkeys((context.team_name(context.metadata.resolve_team(team) or team), team)))
         if len(shown) > 1 or context.source_segments(sha256):
-            result = self._save_matches(path, sha256, scoreboard, shown, names, window, choice, before or {}, checked)
+            result = self._save_matches(path, sha256, scoreboard, shown, names, window, choice, before or {}, checked, saved)
         else:
             result = self._save_only_match(path, sha256, scoreboard, shown[0], names, window, choice, before or {}, checked)
-        return {**result, "refused": f"{refused}, so the app looked for them again"} if refused else result
+        if not refused:
+            return result
+        refused = ". ".join((f"{refused}, so the app looked for them again", *lost))
+        # The refused matches stay saved until others take their place, but nothing is compared with them.
+        unused = {"unused": True} if result["reason"] and (file or record) else {}
+        return {**result, "refused": refused, **unused}
+
+    def _kept(self, sha256: str, context: RecordedContext, saved: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        """What a search ends with when it keeps the known match of a recording with one map, or saves a new one."""
+
+        try:
+            self._keep_matches(sha256, context, saved)
+        except _MatchInUse as error:
+            return _nothing_found(str(error))
+        return _nothing_found(None)
 
     def _look_for(self, path: Path, sha256: str, scoreboard: _Scoreboard, shown: ShownMap, names: tuple[str, ...],
                   checked: Callable[[int, int], None], known: dict[str, Any] | None = None
@@ -562,25 +585,21 @@ class LocalWorkflowService:
         changed = context.reloaded(saved)
         if changed.official_record(sha256) is None:
             return _nothing_found("The official match of this recording could not be used")
-        try:
-            self._keep_matches(sha256, changed, saved)
-        except _MatchInUse as error:
-            return _nothing_found(str(error))
-        return _nothing_found(None)
+        return self._kept(sha256, changed, saved)
 
     def _save_matches(self, path: Path, sha256: str, scoreboard: _Scoreboard, maps: list[ShownMap],
                       names: tuple[str, ...], window: Any, choice: tuple[str, int, int | None] | None,
-                      before: Mapping[str, Any], checked: Callable[[int, int], None]) -> dict[str, Any]:
+                      before: Mapping[str, Any], checked: Callable[[int, int], None],
+                      saved: list[Mapping[str, Any] | None]) -> dict[str, Any]:
         """Save the match of every map in a recording, and list the maps that are left out with the reason.
 
-        A map that has its match keeps it. The others are looked for again."""
+        A map that has its match in saved keeps it. The others are looked for again."""
 
         context = self.recorded_context
-        if context.source_binding(sha256) is not None:
+        if context.source_binding(sha256) is not None and not context.is_official(sha256):
             return _nothing_found("This recording is listed with one map, but its scoreboards show several")
         reviewed = () if context.is_official(sha256) else context.source_segments(sha256)
         file = context.several_official(sha256)
-        saved = shown_again(maps, file["maps"]) if file else [None] * len(maps)
         if reviewed:
             window = context.source_window(sha256)
         elif file and window is not None and window.id != context.source_window(sha256).id:
@@ -906,6 +925,8 @@ class LocalWorkflowService:
                 unchecked = self._unchecked(source["official_match"]) if self.official is not None else []
 
                 def ingest_one() -> ArtifactReference:
+                    if (match := source["official_match"]) and match.get("unused"):
+                        raise ContractError(f"{match['refused']}. {match['reason'].rstrip('.')}. Its report was not changed.")
                     result = self.ingestor.ingest(
                         raw_source,
                         target_team_hint=batch["target_team"],
@@ -1155,7 +1176,8 @@ class LocalWorkflowService:
         found = self._artifact_json(search.output_artifact_id) if search and search.output_artifact_id is not None else None
         if not isinstance(found, dict):
             return None
-        if several := self.recorded_context.several_official(found["source_sha256"]):
+        unused = found.get("unused")
+        if not unused and (several := self.recorded_context.several_official(found["source_sha256"])):
             maps = [*({**part, "reason": None, "match": _short(part["record"]), "closest": part["record"]["closest"]}
                       for part in several["maps"]), *({**part, "match": None} for part in several["left_out"])]
         else:
@@ -1165,7 +1187,7 @@ class LocalWorkflowService:
             return {**found, "match": None, "closest": [], "maps": [
                 {name: part[name] for name in fields} for part in sorted(maps, key=lambda part: part["start_ms"])]}
         record = self.recorded_context.official_record(found["source_sha256"])
-        if record is None:
+        if record is None or unused:
             return {**found, "match": None}
         return {**found, "match": _short(record), "closest": record.get("closest") or found["closest"]}
 
@@ -3804,6 +3826,14 @@ def _nothing_found(reason: str | None, closest: Iterable[Any] = ()) -> dict[str,
     """What a search for the match of a recording ends with. Without a reason, its match is saved."""
 
     return {"reason": reason, "closest": [row.to_dict() for row in closest]}
+
+
+def _lost_choice(row: Mapping[str, Any]) -> str:
+    """Names a match that a person chose and that no map of the recording can keep."""
+
+    where, record = f"the map {_part_text(row)}" if "start_ms" in row else "the whole recording", row["record"]
+    return (f"The match that a person chose for {where}, {record['official_map']} of {' against '.join(record['teams'])} on "
+            f"{record['date']}, could not be kept, because that part is not shown as one map anymore")
 
 
 def _closest(search: Mapping[str, Any]) -> bool:

@@ -175,6 +175,62 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
                 built.service().pick_match(batch["id"], 0, series, 1)
             self.assertEqual(matched(choose(built, batch, 1, twin, 1)), [(series, 2), (twin, 1)])
 
+    def test_a_choice_stays_when_the_other_saved_matches_are_refused(self):
+        with recording(*STARTS, listed=(STARTS,)) as built:
+            twin = add(built, STARTS[0], (0, 0), (0, 0))
+            series, batch = built.series[0], built.run()
+            batch = choose(built, batch, 0, twin, 1)
+            batch = choose(built, batch, 2, series, 3)
+            before = built.saved.read_bytes()
+            built.grid.fault = "offline"
+            # A newer reader does not see the last map.
+            built.recognize = recognize(KILL_ROWS, board=maps_board(*STARTS, other=recap), hidden=((119, 170),))
+            with mock.patch("backend.workflow.SCOREBOARD_READER_VERSION", "newer"):
+                batch = built.run()
+                self.assertEqual(matched(batch)[0], (twin, 1))
+                self.assertEqual(maps_of(batch)[0]["match"]["chosen_by"], "person")
+                self.assertNotEqual(built.saved.read_bytes(), before)
+                said, = [text for text in notes(built, batch) if "looked for them again" in text]
+                self.assertRegex(said, r"The match that a person chose for the map from 0:01:\d\d to 0:02:\d\d, Lotus of Movistar "
+                                       r"KOI against Fnatic on 2031-07-25, could not be kept")
+
+    def test_refused_matches_stay_saved_until_others_take_their_place(self):
+        with recording(*STARTS, listed=(STARTS,)) as built:
+            batch = built.run()
+            window, first = batch["meta_window_id"], rounds(built, batch)["rounds"]
+            before = built.saved.read_bytes()
+            for answers in (built.root / "official" / "answers").iterdir():
+                answers.unlink()
+            built.grid.fault = "offline"
+            built.recognize = recognize(KILL_ROWS, board=maps_board(*STARTS, other=recap), hidden=((119, 170),))
+            with mock.patch("backend.workflow.SCOREBOARD_READER_VERSION", "newer"):
+                for built.window in ("", window):
+                    with self.subTest(window=built.window):
+                        again = built.run()
+                        source, = again["sources"]
+                        self.assertEqual(matched(again), [None, None])
+                        said = " ".join(filter(None, (again["error"], source["error"])))
+                        self.assertIn("do not agree with the maps it shows", said)
+                        self.assertIn("GRID could not be reached", said)
+                        self.assertEqual(built.saved.read_bytes(), before)
+                        self.assertEqual(rounds(built, batch)["rounds"], first, "the report stays")
+                self.assertIn("Its report was not changed", said)
+                built.grid.fault = None
+                self.assertEqual(matched(built.run()), [(built.series[0], 1), (built.series[0], 2)])
+
+    def test_a_corrected_map_that_disappears_keeps_its_match_and_its_report(self):
+        with recording(*STARTS, listed=(STARTS,)) as built:
+            batch = built.run()
+            correct_map(built, 3)
+            before, report = built.saved.read_bytes(), rounds(built, batch)["rounds"]
+            built.recognize = recognize(KILL_ROWS, board=maps_board(*STARTS, other=recap), hidden=((119, 170),))
+            with mock.patch("backend.workflow.SCOREBOARD_READER_VERSION", "newer"):
+                for _time in range(2):
+                    again = built.run()
+                    self.assertIn("do not agree with the maps it shows", again["error"])
+                    self.assertIn("The match was not changed, because a person has corrected or reviewed Lotus", again["error"])
+                    self.assertEqual((built.saved.read_bytes(), rounds(built, batch)["rounds"]), (before, report))
+
     def test_a_choice_never_moves_a_corrected_map_to_another_part(self):
         with recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
             batch, series = built.run(), built.series[0]
@@ -198,6 +254,21 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
             for service in (first_app, built.service()):
                 self.assertEqual(matched(service.batch(again["id"])), [(twin, 1), (missing, 1), (built.series[0], 3)])
             self.assertEqual(json.loads(built.saved.read_text())["maps"][0]["record"]["chosen_by"], "person")
+
+    def test_a_match_saved_for_one_map_gives_way_when_the_recording_shows_two(self):
+        for chosen_by in ("app", "person"):
+            with self.subTest(chosen_by), recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
+                first = built.run()
+                saved = json.loads(built.saved.read_text())
+                part = saved["maps"][0]
+                built.saved.write_text(json.dumps({
+                    "schema_version": "1.0", "source_sha256": built.digest, "record": {**part["record"], "chosen_by": chosen_by},
+                    "snapshot": saved["snapshots"][0], "binding": {"source_sha256": built.digest, **part["binding"]}}))
+                batch = built.run()
+                self.assertEqual((batch["status"], matched(batch)), ("completed", matched(first)))
+                said, = [text for text in notes(built, batch) if "is for one map, but it shows several" in text]
+                self.assertEqual("a person chose for the whole recording, Ascent of" in said, chosen_by == "person")
+                self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Ascent", "Bind"})
 
     def test_a_map_of_another_event_on_the_same_dates_is_left_out(self):
         with recording(*STARTS, listed=((STARTS[0], (0, 0), STARTS[2]),)) as built:

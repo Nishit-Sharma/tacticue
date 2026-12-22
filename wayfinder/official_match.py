@@ -332,6 +332,24 @@ def shown_again(maps: Sequence[ShownMap], saved: Iterable[Mapping[str, Any]]) ->
     return result
 
 
+def chosen_again(maps: Sequence[ShownMap], saved: Iterable[Mapping[str, Any]]
+                 ) -> tuple[list[Mapping[str, Any] | None], list[Mapping[str, Any]]]:
+    """What a person chose, when the other saved matches no longer agree with the recording.
+
+    Gives the choice for every map whose part is still shown exactly once, and the choices that no map can keep."""
+
+    chosen = [row for row in saved if row["record"]["chosen_by"] == "person"]
+    places = [[place for place, shown in enumerate(maps) if same_part(shown, row["start_ms"], row["end_ms"])] for row in chosen]
+    kept: list[Mapping[str, Any] | None] = [None] * len(maps)
+    lost = []
+    for row, found in zip(chosen, places):
+        if len(found) == 1 and places.count(found) == 1:
+            kept[found[0]] = row
+        else:
+            lost.append(row)
+    return kept, lost
+
+
 def same_part(shown: ShownMap, start_ms: int, end_ms: int) -> bool:
     """Whether this map and this part of the recording share more than half of the shorter one."""
 
