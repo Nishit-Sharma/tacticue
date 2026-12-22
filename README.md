@@ -108,9 +108,14 @@ The Round explorer uses live stage intervals only. Replay and replay-transition 
 The app knows the two scoreboards of most official VCT broadcasts since 2023, but not
 the Chinese league's own. It looks at about 150 pictures spread over the
 recording and uses a scoreboard only when it is certain. Otherwise it reads no rounds or
-kills, and the report says why. The picture must be 1920 by 1080 or 1280 by 720 and must
-not be moved, cropped or shrunk. Choose 1080p where you can. The decision is saved with
-the recording and used again until the rule changes.
+kills, and the report says why: the scoreboard is not known, too little play was shown, or
+the picture has another size than 1920 by 1080 or 1280 by 720. Choose 1080p where you can.
+The decision is saved with the recording and used again until the rule changes.
+
+Use the original full picture. One that was clearly moved, cropped or resized is refused, but
+a small change can pass. In tests on four recordings, some copies moved by up to 20 pixels
+or resized to between 94 and 106 percent were accepted. On the one recording whose kills were
+read from such copies, no kill or score was wrong, but in one copy one of six kills was missed.
 
 ### Reading kills from the video
 
