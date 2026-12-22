@@ -14,15 +14,15 @@ from typing import Callable, Collection, Hashable, Iterable, Mapping, Sequence, 
 from .extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from .extraction.hud import HUDSignal
 from .rounds import ROUND_RESTARTED, CriticalAmbiguity, RoundSide, RoundSignal, RoundSignalKind
-from .scoreboard_maps import ShownMap, ShownMaps, are_different_teams, find_maps, is_final_score, only_this_map
+from .scoreboard_maps import (
+    CLOCK_TOLERANCE_S, END_COUNTDOWN_S, LIVE_CLOCK_S, SETUP_CLOCK_MAX_S, VIEW_BRIDGE_MS, ShownMap, ShownMaps,
+    are_different_teams, find_maps, is_final_score, only_this_map,
+)
 
 
-SCOREBOARD_ROUNDS_VERSION = "scoreboard-rounds@1.2"
+SCOREBOARD_ROUNDS_VERSION = "scoreboard-rounds@1.3"
 SCOREBOARD_SOURCE = "scoreboard"
 
-# Rules of the game.
-LIVE_CLOCK_S = 100
-SETUP_CLOCK_MAX_S = 45
 # Kills still count until the next buy phase.
 AFTER_END_MS = 7_000
 
@@ -31,14 +31,11 @@ SAMPLE_MS = 1_000
 EDGE_STEP_MS = 200
 # An edge is known when readings on both sides of it are at most this far apart.
 EDGE_MAX_GAP_MS = 1_000
-# One failed reading does not end a view, two in a row do. A frame read without a scoreboard always does.
-# The half sample covers frames that fall just beside the requested moment.
-VIEW_BRIDGE_MS = 5 * SAMPLE_MS // 2
 MIN_READS = 2
 MIN_AGREEMENT = 0.8
-# How closely two readings of one running clock must agree.
-CLOCK_TOLERANCE_S = 1.5
 CLOCK_SUPPORT_MS = 10_000
+# A wrong score has been read the same way for this long at most.
+MAX_MISREAD_S = 5
 # This long without a clock, a live scoreboard shows the planted Spike or the end of the Round.
 NO_CLOCK_LIVE_MS = 3_000
 _CONFIDENCE = 0.85
@@ -270,6 +267,11 @@ def _choose_map(
             f"The last score read is {last.score[0]}-{last.score[1]}, at {_clock(last.last_ms)}. That is not a final "
             "score, so the map is not finished in this recording, or its end is not shown."
         )
+    if last is not None and last.seconds <= MAX_MISREAD_S and last is not chosen.standings[0]:
+        unknowns.append(
+            f"The last score, {last.score[0]}-{last.score[1]}, was read for only {last.seconds} "
+            f"second{'s' if last.seconds > 1 else ''}. If it was misread, the last round ended differently."
+        )
     return chosen, tuple(unknowns)
 
 
@@ -305,7 +307,29 @@ class _Board:
         if not old or len(new) < MIN_READS or new[0].timestamp_ms < old[-1].timestamp_ms:
             return None
         edge = _Edge(old[-1], new[0])
-        return edge if _span(edge) <= EDGE_MAX_GAP_MS else None
+        return edge if _span(edge) <= EDGE_MAX_GAP_MS and not self._clock_denies(edge) else None
+
+    def _clock_denies(self, end: _Edge) -> bool:
+        """Whether the live clock ran on under the new score, or had stopped under the old one: one was misread."""
+
+        clocks = [row for row in self.rows if row.timer_seconds is not None]
+        live = max((row for row in clocks if row.timestamp_ms <= end.before.timestamp_ms
+                    and row.timer_seconds > END_COUNTDOWN_S), key=lambda row: row.timestamp_ms, default=None)
+        if live is None:
+            return False
+
+        def expected(row: HUDSignal) -> float:
+            return live.timer_seconds - (row.timestamp_ms - live.timestamp_ms) / 1_000
+
+        ran_on = any(
+            row.timer_seconds > END_COUNTDOWN_S and abs(row.timer_seconds - expected(row)) <= CLOCK_TOLERANCE_S
+            for row in clocks if row.timestamp_ms - end.after.timestamp_ms > EDGE_MAX_GAP_MS
+        )
+        had_stopped = sum(
+            row.timer_seconds <= END_COUNTDOWN_S < expected(row) - CLOCK_TOLERANCE_S
+            for row in clocks if live.timestamp_ms < row.timestamp_ms < end.after.timestamp_ms - EDGE_MAX_GAP_MS
+        ) > 1
+        return ran_on or had_stopped
 
     def live_play_ms(self, end: _Edge | None) -> int | None:
         """The first reading that proves the barriers are down, when the start itself is hidden."""
