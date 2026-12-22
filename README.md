@@ -120,6 +120,11 @@ screen across such a gap is counted once. If the text of the scoreboard could no
 some frames, the next run reads it again. One Tesseract read may take at most two
 seconds; a slower one counts as a failed frame.
 
+Small or blurred names, as in a 720p video, can stay unreadable while text recognition
+works. When something that looks like a killfeed row stays on screen for a second or
+more and its names are never read, the report lists that Round and time under its
+unknowns. Sometimes that is only a wall behind the killfeed.
+
 - **Which kills count:** a kill counts when its row first appears between the start
   of the live round and seven seconds after the outcome, when the next buy phase
   begins. Rows from up to two seconds before the live start also count, in case the
