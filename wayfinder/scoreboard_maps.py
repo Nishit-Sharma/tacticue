@@ -65,7 +65,7 @@ class _Standing:
     first_ms: int
     last_ms: int
     score: Score | None
-    # The last Round number read. A new score is first shown under the label of the old Round.
+    # The highest Round number read. Beside a score only the old or the next one can stand, so one reading of the next is enough.
     number: int | None
     names: Names | None
     seconds: int
@@ -308,7 +308,8 @@ def _state(row: HUDSignal) -> object:
 def _standing(rows: Sequence[HUDSignal]) -> _Standing:
     names = Counter(filter(None, map(_names, rows))).most_common(1)
     return _Standing(
-        rows[0].timestamp_ms, rows[-1].timestamp_ms, rows[0].score, rows[-1].round_number,
+        rows[0].timestamp_ms, rows[-1].timestamp_ms, rows[0].score,
+        max((row.round_number for row in rows if row.round_number is not None), default=None),
         names[0][0] if names and names[0][1] > 1 else None,
         len({row.timestamp_ms // 1_000 for row in rows}),
         clocks := _clocks(rows),
