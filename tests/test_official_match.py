@@ -6,6 +6,7 @@ import random
 import tempfile
 import unittest
 from collections import Counter, defaultdict
+from dataclasses import replace
 from pathlib import Path
 
 from tests.official_matches import Service, game, team
@@ -98,6 +99,25 @@ class FindingTests(unittest.TestCase):
             refused = choose(shown(rng, official, 0, stop=15), [official])
             self.assertIn("read the score after 15 rounds. It needs 16", refused.reason)
             self.assertEqual(refused.closest, (official,))
+
+    def test_a_misread_score_needs_19_readings(self):
+        rng = random.Random(6)
+        _service, maps = league(rng, teams=3, meetings=3)
+        for official in (row for row in maps if len(row.rounds) > 20):
+            self.assertIsInstance(choose(shown(rng, official, 0, stop=19, wrong=1), [official]), Match)
+            refused = choose(shown(rng, official, 0, stop=18, wrong=1), [official])
+            self.assertIn("No official map fits", refused.reason)
+            self.assertEqual(refused.closest, (official,))
+
+    def test_players_of_only_one_team_are_not_enough(self):
+        rng = random.Random(7)
+        _service, (official, *_rest) = league(rng, teams=2, meetings=1)
+        for tags in ("one", "none"):
+            for first, second, enough in ((5, 0, False), (5, 1, False), (0, 5, False), (2, 2, True)):
+                names = (*sorted(official.players[0])[:first], *sorted(official.players[1])[:second])
+                result = choose(replace(shown(rng, official, 0, tags=tags), names=names), [official])
+                self.assertEqual(isinstance(result, Match), enough, (tags, names))
+                self.assertTrue(enough or result.needs_names)
 
     def test_two_maps_with_the_same_scores_are_shown_and_not_chosen(self):
         rng = random.Random(2)
