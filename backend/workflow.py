@@ -225,6 +225,22 @@ class LocalWorkflowService:
             reviewed_companions=reviewed_companions,
         )
 
+    def _other_spellings(self, target_team: str, meta_window_id: str, corrected_source: int | None = None) -> str:
+        """The other names this team's Map Games are saved under. Older releases saved a name as it was typed.
+
+        With corrected_source, only the Map Games of that recording that a person corrected count.
+        """
+        team = self.recorded_context.report_team
+        with self.store.session() as session:
+            corrected = set(session.scalars(select(GroundTruthCorrection.map_game_id)))
+            names = {game.series.target_team for game in session.scalars(select(MapGame))
+                     if game.metadata_json.get("meta_window_id") == meta_window_id
+                     and game.series.target_team.casefold() != target_team.casefold()
+                     and team(game.series.target_team).casefold() == team(target_team).casefold()
+                     and (corrected_source is None
+                          or game.id in corrected and game.series.segment.source_id == corrected_source)}
+        return " and ".join(f'"{name}"' for name in sorted(names))
+
     def meta_windows(self) -> list[dict[str, Any]]:
         return self.recorded_context.choices()
 
@@ -376,6 +392,11 @@ class LocalWorkflowService:
                         job_key=source_job_key,
                     )
                     with self.store.process_lock("source", result.content_sha256):
+                        if names := self._other_spellings(batch["target_team"], batch["meta_window_id"], result.source_id):
+                            raise ContractError(
+                                "A person has already corrected this recording's map. That work is saved under another "
+                                f"name of the team: {names}. This version does not open it. The recording was not "
+                                "analyzed again, and nothing was changed.")
                         self._begin_source_publication(result.source_id, batch["target_team"], batch["meta_window_id"])
                         self._recover_source_analysis(result.source_id, result.content_sha256)
                         analysis = self._analyze_source(
@@ -619,6 +640,9 @@ class LocalWorkflowService:
     def dossier(self, *, target_team: str, meta_window_id: str) -> dict[str, Any]:
         doubt = [text] if (text := self.recorded_context.team_doubt(target_team)) else []
         target_team = self.recorded_context.report_team(target_team)
+        elsewhere = (f"Some work for this team and Meta Window is saved under another name of the team: {names}. "
+                     "This version does not open it, and nothing in it was changed."
+                     if (names := self._other_spellings(target_team, meta_window_id)) else None)
         published, publication_version, unpublished = self._publication_state(target_team, meta_window_id)
         with self.store.session() as session:
             runs = list(
@@ -697,6 +721,7 @@ class LocalWorkflowService:
                     stale_map_game_ids.update(scope_ids)
                     continue
                 payload["machine_read_rounds"] = machine_read
+                payload["saved_elsewhere"] = elsewhere
                 payload["unknowns"] = list(dict.fromkeys([
                     *(text for text in (
                         *payload["unknowns"],
@@ -724,7 +749,7 @@ class LocalWorkflowService:
                     }
                 return {
                     **payload,
-                    "partial": _dossier_has_unknowns(payload) or any(machine_read.values()),
+                    "partial": _dossier_has_unknowns(payload) or any(machine_read.values()) or elsewhere is not None,
                 }
         return {
             "target_team": target_team,
@@ -742,6 +767,7 @@ class LocalWorkflowService:
             "pattern_library": {"claims": [], "unknowns": ["No reviewed patterns available"]},
             "round_explorer": {"rounds": [], "unknowns": ["No reviewed rounds available"]},
             "machine_read_rounds": {"rounds": [], "unknowns": []},
+            "saved_elsewhere": elsewhere,
             "veto_forecast": None,
             "veto_trends": [],
             "unknowns": [*doubt, "Analysis is incomplete or awaiting critical review"] +
@@ -1282,6 +1308,7 @@ class LocalWorkflowService:
                 [manifest],
                 meta_window_id=meta_window_id,
                 target_team=target_team,
+                resolve=self.recorded_context.report_team,
             )
             prepared_index = build_broadcast_index(
                 reviewed_samples,
@@ -2710,6 +2737,7 @@ class LocalWorkflowService:
             veto_inputs,
             meta_window_id=meta_window_id,
             target_team=target_team,
+            resolve=self.recorded_context.report_team,
         )
         if veto is not None:
             official_maps.extend(veto.rules.map_pool)

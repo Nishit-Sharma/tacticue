@@ -561,6 +561,7 @@ export default function DossierPage() {
             <a href="#veto">Veto Forecast</a><a href="#veto-trends">Veto trends</a>
           </nav>
           {dossier.partial ? <div className="alert" data-tone="warning">This dossier is partial. Critical review or analysis stages are still incomplete; unknowns remain explicit below.</div> : null}
+          {dossier.saved_elsewhere ? <div className="alert" data-tone="warning">{dossier.saved_elsewhere}</div> : null}
           {nothingToShow ? <Unknowns values={dossier.unknowns} /> : null}
           {appRounds === "first" ? <AppRounds part={dossier.machine_read_rounds} /> : null}
           <EmergencyBrief brief={dossier.emergency_brief} patterns={patterns} />
