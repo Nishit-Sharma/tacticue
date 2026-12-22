@@ -201,7 +201,9 @@ def _background(rng) -> np.ndarray:
     return np.clip(cv2.GaussianBlur(view, (0, 0), rng.uniform(0.6, 5)), 0, 255)
 
 
-def make_scene(rng: np.random.Generator, kit: Kit, bank: list[np.ndarray]) -> tuple[np.ndarray, list[list[float]]]:
+def make_scene(
+    rng: np.random.Generator, kit: Kit, bank: list[np.ndarray], crowd: tuple[int, int] = (6, 14)
+) -> tuple[np.ndarray, list[list[float]]]:
     """A view and its players as [number in the bank, 0 attacker or 1 defender, x, y, share not covered]."""
     view = _background(rng)
     side, left, top = round(rng.uniform(365, 425)), int(39 + rng.uniform(-4, 6)), int(39 + rng.uniform(-4, 6))
@@ -235,8 +237,8 @@ def make_scene(rng: np.random.Generator, kit: Kit, bank: list[np.ndarray]) -> tu
 
     # Players first, because their cones lie under everything
     size, players, used = rng.uniform(14.2, 16), [], (set(), set())
-    number = int(rng.integers(6, 15))
-    watched = int(rng.integers(number))
+    number = int(rng.integers(crowd[0], crowd[1] + 1))
+    watched = int(rng.integers(max(1, number)))
     centres = [(x + rng.uniform(-8, 8), y + rng.uniform(-8, 8)) for x, y, _ in letters]
     for index in range(number):
         team, face = index % 2, int(rng.integers(len(bank)))

@@ -11,7 +11,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from tools.positions import _agent_id, _targets, wanted
+from tools.positions import _agent_id, _icon_features, _targets, wanted
 from tools.positions_scenes import Kit, make_scene
 from wayfinder import positions
 from wayfinder.positions import (
@@ -314,6 +314,16 @@ class PicturesTest(unittest.TestCase):
             kind, owner = _targets([(0, *p) for p in players], 1, ROWS, COLUMNS)
             self.assertEqual(set(np.unique(owner[owner >= 0])) <= set(range(len(players))), True)
             self.assertTrue(((kind > 0) == (owner >= 0)).all())
+
+
+class IconFeaturesTest(unittest.TestCase):
+    def test_picks_the_same_features_as_plain_indexing(self) -> None:
+        import torch
+
+        feature = torch.arange(2 * 3 * 4 * 5, dtype=torch.float32).reshape(2, 3, 4, 5)
+        picture, row, column = np.array([0, 0, 1]), np.array([3, 1, 2]), np.array([4, 0, 2])
+        expected = feature.permute(0, 2, 3, 1)[picture, row, column]
+        self.assertTrue(torch.equal(_icon_features(feature, picture, row, column), expected))
 
 
 class ManifestTest(unittest.TestCase):

@@ -4,7 +4,7 @@
     tools/positions.py fetch CACHE            Riot's pictures into CACHE, each checked against its pinned hash
     tools/positions.py pin CACHE VERSION      the same from another catalog version, and rewrite the pins
     tools/positions.py train CACHE OUT        train on made-up minimaps only, print the hash to pin
-    tools/positions.py read CACHE NETWORK PICTURE... --players FILE   read pictures and draw the answer
+    tools/positions.py check CACHE NETWORK    score a network on made-up minimaps, new agents included
 
 Riot's pictures and the trained network stay in CACHE, outside the repository. The network is not
 reproducible to the byte, so a new one needs a new pin and a new test.
@@ -199,6 +199,21 @@ def _targets(players, count: int, height: int, width: int):
     return kind, owner
 
 
+def _icon_features(feature, picture, row, column):
+    """feature[picture, :, row, column], picture by picture and in that order (`picture` must be sorted).
+
+    PyTorch 2.3 on Apple's GPU gives the short form a wrong gradient without a word: nothing is learned.
+    """
+    import torch
+
+    flat = row * feature.shape[3] + column
+    parts = [
+        feature[number].flatten(1).index_select(1, torch.from_numpy(flat[picture == number]).to(feature.device)).T
+        for number in range(feature.shape[0])
+    ]
+    return torch.cat(parts)
+
+
 def train(cache: Path, out: Path, steps: int, withheld: tuple[str, ...], workers: int, device: str) -> None:
     import time
 
@@ -228,8 +243,8 @@ def train(cache: Path, out: Path, steps: int, withheld: tuple[str, ...], workers
         where = (loss * (target > 0)).sum() / (target > 0).sum() + empty.flatten().topk(1200).values.mean() + empty.mean()
         picture, row, column = np.where(owner >= 0)
         face = torch.from_numpy(players[owner[picture, row, column], 1].astype(np.int64)).to(device)
-        spots = [torch.from_numpy(part).to(device) for part in (picture, row, column)]
-        likeness = feature.permute(0, 2, 3, 1)[spots[0], spots[1], spots[2]] @ known.T * net.sharpness.exp()
+        icons = _icon_features(feature, picture, row, column)
+        likeness = icons @ known.T * net.sharpness.exp()
         who = functional.cross_entropy(likeness, face)
         tuner.zero_grad()
         (where + who).backward()
@@ -242,6 +257,56 @@ def train(cache: Path, out: Path, steps: int, withheld: tuple[str, ...], workers
             print(f"step {step} {time.time() - started:.0f} s, where {means[0]:.3f}, who {means[1]:.3f}, right {means[2]:.3f}", flush=True)
             torch.save({key: value.cpu() for key, value in net.state_dict().items()}, out)
     print("sha256", hashlib.sha256(out.read_bytes()).hexdigest())
+
+
+def check(cache: Path, network: Path, scenes: int) -> dict:
+    """Score a network on made-up minimaps: agents it was trained on, agents kept back, and no player at all."""
+    import numpy as np
+
+    from tools.positions_scenes import WITHHELD, Kit, make_scene
+    from wayfinder.positions import SIDES, Ground, MapFit, Pictures, Player, match_icons
+    from wayfinder.positions_net import Matcher
+
+    pictures = Pictures(cache)
+    kit = Kit(pictures, ())
+    matcher = Matcher(network.read_bytes(), kit.portraits)
+    everywhere = np.zeros((64, 64, 4), np.uint8)
+    everywhere[..., 3] = 255
+    ground = Ground(everywhere, MapFit("any", 0, 470.0, 0.0, 0.0, 1.0))
+    count: dict[str, int] = {}
+
+    def add(key: str) -> None:
+        count[key] = count.get(key, 0) + 1
+
+    rng = np.random.default_rng(9_000_000)
+    for _ in range(scenes):
+        # Five agents a side, two or more of them never trained on
+        sides = [[*rng.permutation(WITHHELD)[:2], *rng.permutation([a for a in kit.agents if a not in WITHHELD])[:3]] for _ in SIDES]
+        names = [str(agent) for side in sides for agent in side]
+        view, rows = make_scene(rng, kit, [kit.portraits[kit.agents.index(name)] for name in names], (10, 40))
+        true = {}
+        for face, team, x, y, share in rows:
+            if face // 5 == team:
+                true[SIDES[team], names[face]] = (x, y, share)
+        # A face can land on the wrong side in a scene: only right sides are on the list, the rest are strangers
+        players = [Player(f"{side} {agent}", agent, side) for side, agent in true]
+        for place in match_icons(*matcher(view), kit.agents, players, ground).places:
+            x, y, share = true[place.player.side, place.player.agent]
+            group = "kept back" if place.player.agent in WITHHELD else "trained"
+            group += ", half or more visible" if share >= 0.5 else ", mostly covered"
+            add(f"{group}: " + ("unknown" if place.x is None else "right" if np.hypot(place.x - x, place.y - y) <= 8 else "wrong"))
+    for _ in range(scenes):
+        view, _ = make_scene(rng, kit, kit.portraits, (0, 0))
+        names = [str(agent) for agent in rng.permutation(kit.agents)[:10]]
+        players = [Player(name, name, SIDES[index % 2]) for index, name in enumerate(names)]
+        reading = match_icons(*matcher(view), kit.agents, players, ground)
+        add("no player on it: pictures")
+        for place in reading.places:
+            if place.x is not None:
+                add("no player on it: a player was placed")
+        for _ in reading.strangers:
+            add("no player on it: an unknown agent was reported")
+    return dict(sorted(count.items()))
 
 
 def main() -> None:
@@ -259,6 +324,10 @@ def main() -> None:
     one.add_argument("--workers", type=int, default=6)
     one.add_argument("--device", default="mps")
     one.add_argument("--train-on-all", action="store_true", help="keep no agent back for the new-agent test")
+    one = commands.add_parser("check")
+    one.add_argument("cache", type=Path)
+    one.add_argument("network", type=Path)
+    one.add_argument("--scenes", type=int, default=150)
     options = parser.parse_args()
     if options.command == "fetch":
         pins = json.loads(MANIFEST.read_text())
@@ -276,6 +345,9 @@ def main() -> None:
 
         withheld = () if options.train_on_all else WITHHELD
         train(options.cache, options.out, options.steps, withheld, options.workers, options.device)
+    elif options.command == "check":
+        for key, value in check(options.cache, options.network, options.scenes).items():
+            print(f"{key}: {value}")
 
 
 if __name__ == "__main__":
