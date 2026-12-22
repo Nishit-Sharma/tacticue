@@ -146,18 +146,23 @@ class ChampionsLayoutTests(unittest.TestCase):
         self.assertFalse(second.incomplete)
         self.assertEqual(ocr.call_count, 3)
 
-    def test_duplicate_localized_rows_remain_coverage_unknown(self):
+    def test_collapsed_duplicate_rows_remain_coverage_unknown(self):
         profile = next(row for row in self.registry.layouts if row.layout_id == PROFILE)
         roster = (RosterPlayer('Alpha', 'target_team'), RosterPlayer('Bravo', 'opponent'))
-        reads = tuple(OCRBox(name, .99, x, y, .15, .05) for y in (.06, .22)
+        reads = tuple(OCRBox(name, .99, x, y, .15, .05) for y in (.06, .22, .38)
                       for name, x in (('Alpha', .1), ('Bravo', .7)))
-        reader = ChampionsKillfeedReader(roi_ocr=lambda *_: reads, row_presence=lambda _: 1.0)
-        def rows(pixels, _row_count):
-            return ((pixels[:25], pixels[25:50]), ((0, 25), (25, 50)))
-        with patch('wayfinder.extraction.killfeed._localized_row_crops', side_effect=rows):
-            sample = reader.read(frame(NRG), profile, roster, round_id='1')
-        self.assertEqual(len(sample.rows), 1)
-        self.assertTrue(sample.incomplete, 'collapsed duplicate rows cannot establish complete coverage')
+        reader = ChampionsKillfeedReader(roi_ocr=lambda *_: reads[:2 * count], row_presence=lambda _: 1.0)
+        # Two rows with the same names are two kills of a revived player; a third is collapsed.
+        for count, incomplete in ((2, False), (3, True)):
+            def rows(pixels, _row_count):
+                bounds = tuple((25 * index, 25 * index + 25) for index in range(count))
+                return tuple(pixels[start:end] for start, end in bounds), bounds
+            with self.subTest(count=count), patch(
+                'wayfinder.extraction.killfeed._localized_row_crops', side_effect=rows
+            ):
+                sample = reader.read(frame(NRG), profile, roster, round_id=str(count))
+                self.assertEqual(len(sample.rows), 2)
+                self.assertEqual(sample.incomplete, incomplete, 'collapsed duplicate rows cannot establish complete coverage')
 
     def test_local_row_retry_resolves_missing_name_and_abstains_on_conflict(self):
         profile = self.registry.layouts[0]

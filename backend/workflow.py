@@ -47,7 +47,7 @@ from wayfinder.extraction.broadcast_signals import (
     BroadcastState,
     extract_broadcast_intervals,
 )
-from wayfinder.extraction.clips import ClipSpec, EvidenceClip, evidence_clip, regenerate_clip
+from wayfinder.extraction.clips import ClipRefused, ClipSpec, EvidenceClip, evidence_clip, regenerate_clip
 from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.decode import (
     DecodePlan,
@@ -60,6 +60,7 @@ from wayfinder.extraction.observations import ExtractedObservation, ObservationK
 from wayfinder.extraction.vision import (
     VisionExtractionResult,
     analysis_value,
+    event_text,
     detected_fact_dict,
     evidence_payload,
     extract_candidate as extract_vision_candidate,
@@ -1401,10 +1402,11 @@ class LocalWorkflowService:
             else None,
         )
         vision_observations = []
+        vision_unknowns: list[str] = []
         baselines: dict[int, dict[str, int]] = {}
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
-            candidate_observations, baselines[game_id] = self._extract_candidate_vision(
+            candidate_observations, baselines[game_id], unread = self._extract_candidate_vision(
                 candidate=candidate,
                 game_state=state,
                 game_id=game_id,
@@ -1416,6 +1418,7 @@ class LocalWorkflowService:
                 meta_window_id=meta_window_id,
             )
             vision_observations.extend(candidate_observations)
+            vision_unknowns.extend(unread)
         game_state_artifact_ids = []
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
@@ -1489,7 +1492,7 @@ class LocalWorkflowService:
         return {
             "review_status": manifest["review_status"],
             "baselines": {str(game_id): stages for game_id, stages in baselines.items()},
-            "unknowns": list(dict.fromkeys([*manifest.get("unknowns", []), *(revision or {}).get("unknowns", [])])),
+            "unknowns": list(dict.fromkeys([*manifest.get("unknowns", []), *(revision or {}).get("unknowns", []), *vision_unknowns])),
             "manifest_artifact_id": manifest_result.artifact.id,
             "companion_revision_artifact_id": revision_artifact_id,
             "broadcast_index_artifact_id": index_result.artifact.id,
@@ -1523,7 +1526,7 @@ class LocalWorkflowService:
         readable_end_ms: int,
         target_team: str,
         meta_window_id: str,
-    ) -> tuple[tuple[AnalysisObservation, ...], dict[str, int]]:
+    ) -> tuple[tuple[AnalysisObservation, ...], dict[str, int], tuple[str, ...]]:
         result = extract_vision_candidate(
             source_path=source_path,
             source_sha256=source_sha256,
@@ -1540,11 +1543,40 @@ class LocalWorkflowService:
 
         clip_by_observation: dict[str, str] = {}
         clip_by_detection: dict[str, str] = {}
-        for observation in result.observations:
-            clip = self._materialize_evidence_clip(observation.clip, source_path)
+        refused: dict[str, str] = {}
+        unsupported: set[str] = set()
+        # Trades come last: one that rests on a refused kill is refused with it.
+        for observation in sorted(result.observations, key=lambda row: row.kind == ObservationKind.TRADE):
+            if (
+                observation.kind == ObservationKind.TRADE
+                and not unsupported.isdisjoint(observation.supporting_detection_ids)
+            ):
+                refused[observation.id] = (
+                    f"{observation.official_map} round {observation.round_number}: a detected "
+                    f"{event_text(observation)} was left out because a kill it rests on was left out"
+                )
+                continue
+            try:
+                clip = self._materialize_evidence_clip(observation.clip, source_path)
+            except ClipRefused as error:
+                refused[observation.id] = (
+                    f"{observation.official_map} round {observation.round_number}: a detected "
+                    f"{event_text(observation)} was left out "
+                    f"because its evidence clip could not be made ({error})"
+                )
+                if observation.kind != ObservationKind.TRADE:
+                    unsupported.update(observation.supporting_detection_ids)
+                continue
             clip_by_observation[observation.id] = clip.sha256
             for detection_id in observation.supporting_detection_ids:
                 clip_by_detection[detection_id] = clip.sha256
+        if refused:
+            unsupported -= set(clip_by_detection)
+            result = replace(
+                result,
+                facts=tuple(row for row in result.facts if row.detection_id not in unsupported),
+                observations=tuple(row for row in result.observations if row.id not in refused),
+            )
         if clip_by_detection:
             result = replace(
                 result,
@@ -1566,7 +1598,7 @@ class LocalWorkflowService:
         return self._vision_analysis_observations(
             game_id, result.observations, contexts, clip_by_observation,
             persisted["baselines"]["vision_detections"],
-        ), persisted["baselines"]
+        ), persisted["baselines"], (*result.unknowns, *refused.values())
 
     def _materialize_vision_crops(
         self, result: VisionExtractionResult, source_path: Path

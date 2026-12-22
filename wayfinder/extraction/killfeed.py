@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import hashlib
 import re
-from dataclasses import dataclass, replace
+import time
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import lru_cache
 from typing import Any, Callable, Iterable
@@ -19,16 +20,38 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.10"
-KILLFEED_POST_OUTCOME_GRACE_MS = 2_000
+KILLFEED_RULE_VERSION = "killfeed-row@1.13"
+# A row stays on screen for 4.8 to 5.0 seconds on both reviewed broadcasts.
+KILLFEED_ROW_LIFE_MS = 5_400
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
 _NAME_OCR = "--psm 7 --oem 3"
 _ADAPTER_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
+# The one agent whose ultimate lets a killed player be revived: the row carries a ring icon.
+_REVIVABLE_AGENT = "kayo"
+KNOCKDOWN_MIN_RING = 0.85
+KNOCKDOWN_MISREAD_MS = 1_500
+TEXT_CHECK_WORD = "KILLFEED"
+NO_TEXT_READER = (
+    "No text recognition is installed on this computer, so kills cannot be read. Nothing was analyzed. "
+    "On a Mac, install the app's Python packages again (pip install -r backend/requirements.txt), which "
+    "include pyobjc-framework-Vision. On any other computer, install Tesseract, make sure the tesseract "
+    "command runs, and install the same packages. Then run this video again."
+)
+TEXT_CHECK_TIMEOUT_S = 120.0
+TEXT_CHECK_RETRY_S = 5.0
 
 
 class _UnreadableOCR(RuntimeError):
     """OCR could not complete, rather than completing without text."""
+
+
+class _NoTextReader(_UnreadableOCR):
+    """Neither text reader is installed, so trying again cannot help."""
+
+
+class TextRecognitionUnavailable(RuntimeError):
+    """Names on screen cannot be read on this computer right now, so no kill can be found."""
 
 
 @dataclass(frozen=True)
@@ -97,6 +120,10 @@ class KillfeedRow:
     confidence: float
     evidence: tuple[str, ...]
     first_seen_ms: int | None = None
+    knockdown: bool = False
+    image: Any = field(default=None, compare=False, repr=False)
+    # Height of the picture's first line inside the killfeed.
+    top: int = field(default=0, compare=False)
 
     def __post_init__(self) -> None:
         if self.first_seen_ms is not None and (
@@ -106,10 +133,8 @@ class KillfeedRow:
 
     @property
     def key(self) -> tuple[object, ...]:
-        return (
-            self.killer.player.casefold(),
-            self.victim.player.casefold(),
-        )
+        pair = (self.killer.player.casefold(), self.victim.player.casefold())
+        return (*pair, "knockdown") if self.knockdown else pair
 
 
 @dataclass(frozen=True)
@@ -169,6 +194,12 @@ class KillfeedReader:
         self._known_context: tuple[object, ...] | None = None
         self._known_keys: set[tuple[object, ...]] = set()
         self._pending_structure_ms: int | None = None
+
+    def prove_text_recognition(self) -> None:
+        """Stop with a plain error unless the built-in text recognition reads a known word."""
+
+        if self._roi_ocr is _apple_vision_ocr:
+            prove_text_recognition()
 
     def read(
         self,
@@ -260,13 +291,27 @@ class KillfeedReader:
                     for row_pixels in crops
                     if (row := self._read_row(row_pixels, players)) is not None
                 ]
+                rows = [self._with_named_image(pixels, row, roi_reads or (), players) for row in rows]
             else:
                 rows = self._read_roi_rows(crops, bounds, roi_reads, players, pixels.shape[0])
         except _UnreadableOCR:
             return self.read(
                 frame, layout, players, round_id=round_id, coverage=CoverageState.UNREADABLE
             )
+        if frame.pixel_format == "rgb24":
+            rows = [
+                row if row.image is None else replace(row, image=row.image[:, :, ::-1])
+                for row in rows
+            ]
         unique = {row.key: row for row in rows}
+        # The same opponent can kill a revived player while the first row still shows.
+        above = {
+            row.key: row
+            for row in rows
+            if row.image is not None
+            and row is not unique[row.key]
+            and row.top < unique[row.key].top
+        }
         new_keys = unique.keys() - self._known_keys
         if new_keys:
             onset = (
@@ -291,7 +336,8 @@ class KillfeedReader:
             self._pending_structure_ms = None
         self._cache_key = cache_key if bounds else None
         self._cache_timestamp_ms = frame.timestamp_ms if bounds else None
-        self._cache_rows = tuple(unique.values()) if bounds else ()
+        shown = (*above.values(), *unique.values())
+        self._cache_rows = shown if bounds else ()
         self._cache_signatures = signatures
         return KillfeedSample(
             frame.source_id,
@@ -300,7 +346,7 @@ class KillfeedReader:
             coverage,
             layout.layout_id,
             layout.layout_version,
-            tuple(unique.values()),
+            shown,
         )
 
     def _read_row(
@@ -360,6 +406,7 @@ class KillfeedReader:
                 icon.confidence if icon else 1.0,
             ),
             tuple(dict.fromkeys(evidence)),
+            knockdown=_is_knockdown(victim_player, pixels),
         )
 
     def _read_roi_rows(
@@ -371,6 +418,7 @@ class KillfeedReader:
         roi_height: int,
     ) -> list[KillfeedRow]:
         rows = []
+        padding = _row_padding(roi_height, self.row_count)
         for pixels, (start, end) in zip(crops, bounds):
             matching = tuple(
                 read
@@ -413,9 +461,36 @@ class KillfeedReader:
                         f"ocr-raw:victim:{victim_read.text}",
                         "ocr-crop:full-roi",
                     ),
+                    knockdown=_is_knockdown(victim_player, pixels),
+                    image=pixels.copy(),
+                    top=max(0, start - padding),
                 )
             )
         return rows
+
+    def _with_named_image(
+        self,
+        pixels: Any,
+        row: KillfeedRow,
+        reads: tuple[OCRBox, ...],
+        roster: tuple[RosterPlayer, ...],
+    ) -> KillfeedRow:
+        """Cut out a row whose color band was not found, using where its victim's name was read."""
+
+        centers = [
+            read.y + read.height / 2
+            for read in reads
+            if read.x + read.width / 2 >= 0.55
+            and (match := _box_player((read,), roster)) is not None
+            and match[1] == row.victim
+        ]
+        if len(centers) != 1:
+            return row
+        height = pixels.shape[0]
+        half = height / self.row_count * 0.4
+        center = centers[0] * height
+        top = max(0, round(center - half))
+        return replace(row, image=pixels[top : min(height, round(center + half))].copy(), top=top)
 
     def _read_player(
         self,
@@ -474,12 +549,34 @@ class KillfeedReader:
 
 
 @dataclass
+class RowSighting:
+    """The first readable picture of a row, kept so its first appearance can be found."""
+
+    row: KillfeedRow
+    round_id: str
+    first_ms: int
+    read_ms: int
+    last_ms: int
+    # An earlier row with the same names, if there is one. For a kill it can be a knockdown whose
+    # icon may just be unclear.
+    follows: RowSighting | None = None
+    # Whether two rows with these names were on screen at once, and this is the lower or the upper one.
+    beside: bool = False
+    upper: bool = False
+
+    @property
+    def unclear(self) -> bool:
+        return self.follows is not None and self.follows.row.knockdown and not self.row.knockdown
+
+
+@dataclass
 class _ActiveRow:
     row: KillfeedRow
     first_ms: int
     last_ms: int
     evidence: list[str]
     confidence: float
+    sighting: RowSighting
 
 
 class KillfeedTracker:
@@ -491,13 +588,17 @@ class KillfeedTracker:
         self.max_gap_ms = max_gap_ms
         self._context: tuple[str, str, str | None, str | None] | None = None
         self._active: dict[tuple[object, ...], _ActiveRow] = {}
-        self._blocked: set[tuple[object, ...]] = set()
+        # Rows that must not count (again).
+        self._blocked: dict[tuple[object, ...], RowSighting] = {}
         self._prime = False
         self._last_ms: int | None = None
+        self.sightings: dict[str, RowSighting] = {}
+        # Every row with a picture, also the ones that are not kills.
+        self.rows_seen: list[RowSighting] = []
 
-    def observe(
-        self, sample: KillfeedSample, *, allow_new_rows: bool = True
-    ) -> tuple[DetectedFact, ...]:
+    def observe(self, sample: KillfeedSample) -> tuple[DetectedFact, ...]:
+        """Track one sample. Whether a row falls inside its round is decided later, by its first frame."""
+
         if self._last_ms is not None and sample.timestamp_ms < self._last_ms:
             raise ContractError("killfeed samples must be ordered")
         self._last_ms = sample.timestamp_ms
@@ -511,62 +612,168 @@ class KillfeedTracker:
         emitted = []
         if self._context is None:
             self._context = context
-        elif self._context != context:
-            emitted.extend(self._finalize_all())
-            self._context, self._blocked, self._prime = context, set(), True
         if coverage != CoverageState.VISIBLE:
-            emitted.extend(self._finalize_all())
-            self._blocked, self._prime = set(), True
+            emitted.extend(self._suspend())
+            self._prime = True
             return tuple(emitted)
+        moved = self._context != context
+        if moved:
+            emitted.extend(self._suspend())
+            self._context = context
         if sample.layout_id is None or sample.layout_version is None:
             raise ContractError("visible killfeed samples require a reviewed layout")
         keys = {row.key for row in sample.rows}
-        if self._prime:
-            self._blocked, self._prime = set(keys), False
-        else:
-            self._blocked.intersection_update(keys)
-        emitted.extend(
-            self._finalize(key)
-            for key, active in tuple(self._active.items())
-            if sample.timestamp_ms - active.last_ms > self.max_gap_ms
-        )
+        if self._prime or moved:
+            for row in sample.rows:
+                # Only a picture can show when a row appeared that was there as reading began again.
+                if row.key not in self._blocked and row.image is None:
+                    self._blocked[row.key] = self._see(row, sample, sample.timestamp_ms)
+            self._prime = False
+        # One missed read does not make a new row: it stays blocked until it must have left the screen.
+        self._blocked = {
+            key: seen
+            for key, seen in self._blocked.items()
+            if key in keys or sample.timestamp_ms - seen.first_ms <= KILLFEED_ROW_LIFE_MS
+        }
+        for key, active in tuple(self._active.items()):
+            if sample.timestamp_ms - active.last_ms > self.max_gap_ms:
+                emitted.extend(self._finalize(key))
 
+        upper: dict[tuple[object, ...], KillfeedRow] = {}
+        lowest = {row.key: row for row in sample.rows}
         for row in sample.rows:
-            if row.key in self._blocked:
+            if row is not lowest[row.key]:
+                upper[row.key] = row
+        for row in lowest.values():
+            blocked, active = self._blocked.get(row.key), self._active.get(row.key)
+            earlier = active.sighting if active else blocked
+            above = upper.get(row.key)
+            follows = None
+            if (
+                (earlier is not None or above is not None)
+                and row.image is not None
+                and self._is_another(earlier, sample.timestamp_ms, above is not None)
+            ):
+                follows = earlier
+                self._blocked.pop(row.key, None)
+                if active is not None:
+                    emitted.extend(self._finalize(row.key))
+                blocked = active = None
+                if above is not None:
+                    # Either row may be the earlier one. The second look tells, by when each appeared.
+                    follows = self._start(above, sample, follows, upper=True)
+                    emitted.extend(self._finalize(row.key))
+            if blocked is not None:
+                blocked.last_ms = sample.timestamp_ms
                 continue
-            active = self._active.get(row.key)
             if active is None:
-                if not allow_new_rows:
-                    continue
-                if row.first_seen_ms is not None and row.first_seen_ms > sample.timestamp_ms:
-                    raise ContractError("killfeed row first-seen time cannot be in the future")
-                first_ms = (
-                    row.first_seen_ms
-                    if row.first_seen_ms is not None
-                    and sample.timestamp_ms - row.first_seen_ms <= self.max_gap_ms
-                    else sample.timestamp_ms
-                )
-                self._active[row.key] = _ActiveRow(
-                    row,
-                    first_ms,
-                    sample.timestamp_ms,
-                    _bounded_evidence(row.evidence),
-                    row.confidence,
-                )
+                knockdown = self._misread_knockdown(row, keys, sample.timestamp_ms)
+                self._start(row, sample, knockdown or follows, beside=above is not None)
             else:
-                active.last_ms = sample.timestamp_ms
+                knockdown = self._misread_knockdown(row, keys, sample.timestamp_ms)
+                if active.sighting.unclear and knockdown is None:
+                    active.sighting.follows = None
+                active.last_ms = active.sighting.last_ms = sample.timestamp_ms
                 active.confidence = min(active.confidence, row.confidence)
                 active.evidence = _bounded_evidence(active.evidence, row.evidence)
         return tuple(emitted)
 
+    def _start(
+        self,
+        row: KillfeedRow,
+        sample: KillfeedSample,
+        follows: RowSighting | None,
+        *,
+        beside: bool = False,
+        upper: bool = False,
+    ) -> RowSighting:
+        if row.first_seen_ms is not None and row.first_seen_ms > sample.timestamp_ms:
+            raise ContractError("killfeed row first-seen time cannot be in the future")
+        first_ms = (
+            row.first_seen_ms
+            if row.first_seen_ms is not None
+            and sample.timestamp_ms - row.first_seen_ms <= self.max_gap_ms
+            else sample.timestamp_ms
+        )
+        sighting = self._see(row, sample, first_ms, follows, beside=beside, upper=upper)
+        self._active[row.key] = _ActiveRow(
+            row,
+            first_ms,
+            sample.timestamp_ms,
+            _bounded_evidence(row.evidence),
+            row.confidence,
+            sighting,
+        )
+        return sighting
+
+    @staticmethod
+    def _is_another(earlier: RowSighting | None, timestamp_ms: int, beside: bool) -> bool:
+        """Say whether a row must be another one than the earlier row with the same names.
+
+        No row lasts longer than its life, and `beside` means that two are on screen at once.
+        """
+
+        def expired(row: RowSighting) -> bool:
+            return timestamp_ms - row.first_ms > KILLFEED_ROW_LIFE_MS
+
+        if earlier is None or expired(earlier):
+            return True
+        return beside and not (earlier.beside and earlier.follows and not expired(earlier.follows))
+
+    def _see(
+        self,
+        row: KillfeedRow,
+        sample: KillfeedSample,
+        first_ms: int,
+        follows: RowSighting | None = None,
+        **seen: bool,
+    ) -> RowSighting:
+        read_ms = sample.timestamp_ms
+        sighting = RowSighting(row, sample.round_id, first_ms, read_ms, read_ms, follows, **seen)
+        if row.image is not None:
+            self.rows_seen.append(sighting)
+        return sighting
+
     def flush(self) -> tuple[DetectedFact, ...]:
         return tuple(self._finalize_all())
 
-    def _finalize_all(self) -> list[DetectedFact]:
-        return [self._finalize(key) for key in tuple(self._active)]
+    def _misread_knockdown(
+        self, row: KillfeedRow, keys: set[tuple[object, ...]], timestamp_ms: int
+    ) -> RowSighting | None:
+        """Return the knockdown that a kill row may be, when its icon is unclear in a frame.
 
-    def _finalize(self, key: tuple[object, ...]) -> DetectedFact:
+        The icon can wash out over a bright background. Two rows for the same pair in one
+        frame are a real knockdown followed by a real kill. When the knockdown is read again,
+        the kill that was only an unclear icon is dropped.
+        """
+
+        twin_key = replace(row, knockdown=not row.knockdown).key
+        twin = self._active.get(twin_key)
+        if twin is None or twin_key in keys:
+            return None
+        if row.knockdown:
+            if twin.sighting.unclear or (
+                row.key not in self._active
+                and timestamp_ms - twin.sighting.read_ms <= KNOCKDOWN_MISREAD_MS
+            ):
+                del self._active[twin_key]
+            return None
+        return twin.sighting if timestamp_ms - twin.last_ms <= KNOCKDOWN_MISREAD_MS else None
+
+    def _suspend(self) -> list[DetectedFact]:
+        """End every row where reading breaks off, and keep them from counting again after it."""
+
+        for key, active in self._active.items():
+            self._blocked[key] = active.sighting
+        return self._finalize_all()
+
+    def _finalize_all(self) -> list[DetectedFact]:
+        return [fact for key in tuple(self._active) for fact in self._finalize(key)]
+
+    def _finalize(self, key: tuple[object, ...]) -> tuple[DetectedFact, ...]:
         active = self._active.pop(key)
+        if active.row.knockdown:
+            return ()
         assert self._context is not None
         source_id, round_id, layout_id, layout_version = self._context
         row, icon = active.row, active.row.icon
@@ -585,16 +792,18 @@ class KillfeedTracker:
             first_seen_ms=active.first_ms,
             last_visible_ms=active.last_ms,
         )
-        identity = ":".join(
-            (source_id, round_id, str(active.first_ms), row.killer.player, row.victim.player)
-        )
-        return DetectedFact(
-            hashlib.sha256(identity.casefold().encode()).hexdigest(),
+        detection_id = kill_detection_id(source_id, round_id, active.first_ms, value)
+        if detection_id in self.sightings:
+            # Two rows with the same names, first read together.
+            detection_id = kill_detection_id(source_id, round_id, active.first_ms, value, second=True)
+        self.sightings[detection_id] = active.sighting
+        fact = DetectedFact(
+            detection_id,
             source_id,
             active.first_ms,
             ObservationKind.KILL,
             value,
-            DetectorVersion("killfeed-roi", "1.3"),
+            DetectorVersion("killfeed-roi", "1.4"),
             active.confidence,
             "killfeed",
             evidence=tuple(dict.fromkeys(active.evidence)),
@@ -605,6 +814,14 @@ class KillfeedTracker:
             rule_version=KILLFEED_RULE_VERSION,
             region="killfeed",
         )
+        return (fact,)
+
+
+def kill_detection_id(
+    source_id: str, round_id: str, first_seen_ms: int, value: CombatEvent, *, second: bool = False
+) -> str:
+    identity = ":".join((source_id, round_id, str(first_seen_ms), value.killer, value.victim, *("second",) * second))
+    return hashlib.sha256(identity.casefold().encode()).hexdigest()
 
 
 def add_trade_candidates(
@@ -839,7 +1056,7 @@ def _localized_row_crops(
         candidates = []
     bounds = tuple(max(candidates, default=(0.0, []), key=lambda row: row[0])[1][:row_count])
     if bounds:
-        padding = max(1, round(expected_height * 0.05))
+        padding = _row_padding(height, row_count)
         return (
             tuple(
                 pixels[max(0, start - padding) : min(height, end + padding)]
@@ -858,6 +1075,10 @@ def _localized_row_crops(
     )
 
 
+def _row_padding(height: int, row_count: int) -> int:
+    return max(1, round(height / row_count * 0.05))
+
+
 def _row_crops(pixels: Any, row_count: int) -> tuple[Any, ...]:
     return _localized_row_crops(pixels, row_count)[0]
 
@@ -873,6 +1094,49 @@ def _structural_presence(pixels: Any) -> float:
         return min(1.0, max(scores) * 5.0)
     except (AttributeError, ImportError, TypeError, ValueError):
         return 0.0
+
+
+def _is_knockdown(victim: RosterPlayer, pixels: Any) -> bool:
+    if victim.agent is not None and _identity(victim.agent) != _REVIVABLE_AGENT:
+        return False
+    return _ring_strength(pixels) >= KNOCKDOWN_MIN_RING
+
+
+def _ring_strength(pixels: Any) -> float:
+    """Return how much of a light circle, as tall as the row, shows in the middle of a row.
+
+    Each candidate is scored by the share of its outline that is light and clearly lighter
+    than the area just inside it, which weapon and headshot icons and names do not reach.
+    """
+
+    import numpy as np
+
+    light = np.asarray(pixels).min(axis=2).astype(np.int16)
+    height, width = light.shape
+    columns = np.arange(int(width * 0.35), int(width * 0.85))
+    if height < 8 or not columns.size:
+        return 0.0
+    angles = np.linspace(0, 2 * np.pi, 48, endpoint=False)
+    best = 0.0
+    for radius in np.arange(0.46, 0.65, 0.03) * height:
+        for center in (height - 1) / 2 + np.array((-1.0, 0.0, 1.0)):
+            inside_crop = np.abs(np.rint(center + radius * np.sin(angles)) - (height - 1) / 2) <= (
+                height - 1
+            ) / 2
+
+            def sample(distance: float) -> Any:
+                y = np.rint(center + distance * np.sin(angles[inside_crop])).astype(int)
+                x = np.rint(distance * np.cos(angles[inside_crop])).astype(int)
+                return light[
+                    np.clip(y, 0, height - 1)[None, :],
+                    np.clip(columns[:, None] + x[None, :], 0, width - 1),
+                ]
+
+            outline = np.maximum.reduce([sample(radius + step) for step in (-1, 0, 1)])
+            inside = sample(radius * 0.76)
+            share = ((outline > 150) & (outline - inside > 40)).mean(axis=1).max()
+            best = max(best, float(share))
+    return best
 
 
 def _tesseract_ocr(pixels: Any, _field: str) -> OCRRead:
@@ -893,13 +1157,15 @@ def _tesseract_ocr(pixels: Any, _field: str) -> OCRRead:
         text, confidence, _ = max(values, key=lambda row: (row[2], row[1]), default=("", 0.0, 0))
         return OCRRead(text, confidence)
     except _ADAPTER_ERRORS as error:
+        if isinstance(error, ImportError) or type(error).__name__ == "TesseractNotFoundError":
+            raise _NoTextReader("Tesseract is not installed") from error
         raise _UnreadableOCR("killfeed OCR could not complete") from error
 
 
 @lru_cache(maxsize=1)
 def _apple_vision_modules() -> tuple[object, ...] | None:
     try:
-        from Foundation import NSData
+        from Foundation import NSArray, NSData, NSString
         from Quartz import CIImage
         from Vision import (
             VNImageRequestHandler,
@@ -908,13 +1174,67 @@ def _apple_vision_modules() -> tuple[object, ...] | None:
         )
     except ImportError:
         return None
+
+    def native_list(values: Iterable[Any]) -> object:
+        # macOS can release these on its own thread after Python has shut down. Releasing a Python
+        # object there kills the process, so every list and text is copied into a macOS one.
+        return NSArray.arrayWithArray_(
+            [NSString.stringWithString_(value) if isinstance(value, str) else value for value in values]
+        )
+
     return (
         NSData,
         CIImage,
         VNImageRequestHandler,
         VNRecognizeTextRequest,
         VNRequestTextRecognitionLevelAccurate,
+        native_list,
     )
+
+
+def prove_text_recognition(
+    *,
+    timeout_s: float = TEXT_CHECK_TIMEOUT_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Read a generated image with a known word, waiting for macOS to load its text model.
+
+    The first request on a busy computer can take about a minute or fail outright. A failed
+    request looks like a frame without names, so nothing may be read before this passes.
+    """
+
+    import cv2
+    import numpy as np
+
+    image = np.zeros((90, 420, 3), dtype=np.uint8)
+    cv2.putText(
+        image, TEXT_CHECK_WORD, (24, 62), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 4, cv2.LINE_AA
+    )
+    deadline = clock() + timeout_s
+    while True:
+        try:
+            boxes = _apple_vision_ocr(image, ())
+            text = (
+                _tesseract_ocr(image, "check").text
+                if boxes is None
+                else " ".join(box.text for box in boxes)
+            )
+            if TEXT_CHECK_WORD.casefold() in _identity(text):
+                return
+            problem = f"it read {text!r} instead of {TEXT_CHECK_WORD!r}"
+        except _NoTextReader as error:
+            raise TextRecognitionUnavailable(NO_TEXT_READER) from error
+        except _UnreadableOCR as error:
+            cause = error.__cause__ or error
+            problem = f"{type(cause).__name__}: {cause}"
+        if clock() + TEXT_CHECK_RETRY_S > deadline:
+            raise TextRecognitionUnavailable(
+                "Text recognition is not working on this computer, so kills cannot be read. "
+                f"A test image could not be read within {round(timeout_s)} seconds ({problem}). "
+                "Nothing was analyzed. Quit and reopen the app, then run this video again."
+            )
+        sleep(TEXT_CHECK_RETRY_S)
 
 
 def _apple_vision_ocr(
@@ -925,7 +1245,7 @@ def _apple_vision_ocr(
     modules = _apple_vision_modules()
     if modules is None:
         return None
-    NSData, CIImage, VNImageRequestHandler, VNRecognizeTextRequest, accurate = modules
+    NSData, CIImage, VNImageRequestHandler, VNRecognizeTextRequest, accurate, native_list = modules
     try:
         import cv2
 
@@ -936,11 +1256,11 @@ def _apple_vision_ocr(
         request = VNRecognizeTextRequest.alloc().init()
         request.setRecognitionLevel_(accurate)
         request.setUsesLanguageCorrection_(False)
-        request.setRecognitionLanguages_(["en-US"])
-        request.setCustomWords_([player.player for player in roster])
+        request.setRecognitionLanguages_(native_list(["en-US"]))
+        request.setCustomWords_(native_list(player.player for player in roster))
         request.setMinimumTextHeight_(0.025)
         handler = VNImageRequestHandler.alloc().initWithCIImage_options_(image, None)
-        succeeded, error = handler.performRequests_error_([request], None)
+        succeeded, error = handler.performRequests_error_(native_list([request]), None)
         if not succeeded or error is not None:
             raise RuntimeError("native OCR request could not complete")
         reads = []

@@ -21,6 +21,27 @@
         "crashies"
       ],
       "source_url": "https://www.vlr.gg/511554/koi-vs-fnatic-vct-2025-emea-stage-2-w2/?game=226457&tab=overview"
+    },
+    {
+      "source_sha256": "9542b6e75ad52c81812a2a8d860b1b3ef9fbd61cec14e972b4b94c2b587134b6",
+      "series_key": "vct-emea-2025-stage2-koi-fnatic",
+      "map_ordinal": 1,
+      "provider": "vlr",
+      "provider_match_id": "511554",
+      "provider_game_id": "226457",
+      "hud_player_order": [
+        "nataNk",
+        "MONSTEERR",
+        "flyuh",
+        "Filu",
+        "baddyG",
+        "Chronicle",
+        "kaajak",
+        "Boaster",
+        "Alfajer",
+        "crashies"
+      ],
+      "source_url": "https://www.vlr.gg/511554/koi-vs-fnatic-vct-2025-emea-stage-2-w2/?game=226457&tab=overview"
     }
   ]
 }

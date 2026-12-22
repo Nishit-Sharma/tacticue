@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -29,13 +29,14 @@ from .contract import CONTRACT_VERSION, ContractError, CoverageState, Frame
 from .champions_killfeed import ChampionsKillfeedReader
 from .decode import DecodePlan, visit_selective
 from .killfeed import (
-    KILLFEED_POST_OUTCOME_GRACE_MS,
     KILLFEED_RULE_VERSION,
     KillfeedReader,
     KillfeedSample,
     KillfeedTracker,
     RosterPlayer,
 )
+from .killfeed_onset import LOOK_BACK_MS, KillfeedLookBack
+from .killfeed_rounds import KILLFEED_WINDOW_RULE_VERSION, in_kill_window, settle_kills
 from .layouts import LayoutRegistry, identify_layout, load_layout_registry
 from .objective import (
     OBJECTIVE_RULE_VERSION,
@@ -72,6 +73,7 @@ PROVENANCE_KEYS = frozenset(
         "temporal_rule_versions",
     }
 )
+KILLFEED_UNREADABLE = "killfeed ROI or OCR unreadable"
 _CHAMPIONS_SOURCE = "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc"
 
 
@@ -457,6 +459,7 @@ class VisionExtractionResult:
     observations: tuple[ExtractedObservation, ...]
     coverage: tuple[Mapping[str, Any], ...]
     provenance: Mapping[str, Any]
+    unknowns: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not all(isinstance(row, DetectedFact) for row in self.facts):
@@ -612,11 +615,22 @@ def extract_candidate(
         adapters.get("rail_bindings", default_bindings),
         window.patch_window_id,
     )
+    prove = getattr(accumulator.killfeed_reader, "prove_text_recognition", None)
+    if prove is not None:
+        prove()
     try:
-        visit_selective(source_path, DecodePlan.requested(timestamps_ms=requested), accumulator.observe, source_id=source_sha256)
+        def visit(timestamps_ms, visitor):
+            return visit_selective(source_path, DecodePlan.requested(timestamps_ms=timestamps_ms), visitor, source_id=source_sha256)
+
+        visit(requested, accumulator.observe)
+        accumulator.trace_kill_onsets(visit)
         return accumulator.finish()
     except (ContractError, OSError, RuntimeError, ValueError) as error:
-        return unavailable(source_sha256, provenance_value, requested[0], f"selective vision decode failed closed: {error}")
+        reason = f"selective vision decode failed closed: {error}"
+        return replace(
+            unavailable(source_sha256, provenance_value, requested[0], reason),
+            unknowns=(f"{official_map}: kills could not be read from this video ({reason})",),
+        )
 
 
 class VisionAccumulator:
@@ -654,14 +668,19 @@ class VisionAccumulator:
         self.facts: list[DetectedFact] = []
         self.coverage: list[dict[str, Any]] = []
         self.killfeed = KillfeedTracker()
+        self.look_back: KillfeedLookBack | None = None
+        self.look_back_error: str | None = None
         self.objective = ObjectiveTracker()
         self.ability_samples: list[AbilityTimelineSample] = []
+        self.first_timestamp_ms: int | None = None
         self.last_timestamp_ms: int | None = None
 
     def observe(self, frame: Frame) -> None:
         if self.last_timestamp_ms is not None and frame.timestamp_ms < self.last_timestamp_ms:
             raise ContractError("vision frames must be ordered")
         self.last_timestamp_ms = frame.timestamp_ms
+        if self.first_timestamp_ms is None:
+            self.first_timestamp_ms = frame.timestamp_ms
         owner = round_at(self.game_state, frame.timestamp_ms)
         if owner is None:
             self._cover_all(frame, CoverageState.NON_LIVE, "no canonical live Round owner")
@@ -688,20 +707,11 @@ class VisionAccumulator:
         )
         reason = ("roster OCR unavailable" if not self.killfeed_reader else
                   "one or more localized killfeed rows could not be resolved" if getattr(kill, "incomplete", False) else
-                  "killfeed ROI or OCR unreadable" if kill.coverage == CoverageState.UNREADABLE else
+                  KILLFEED_UNREADABLE if kill.coverage == CoverageState.UNREADABLE else
                   "source-bound candidate killfeed ROI sampled" if layout.layout_version.startswith("candidate-") else
                   "reviewed killfeed ROI sampled")
         self._cover(frame, "killfeed", CoverageState.UNREADABLE if getattr(kill, "incomplete", False) else kill.coverage, reason, layout)
-        self.facts.extend(
-            self.killfeed.observe(
-                kill,
-                allow_new_rows=(
-                    owner.resolution_ms is None
-                    or frame.timestamp_ms
-                    <= owner.resolution_ms + KILLFEED_POST_OUTCOME_GRACE_MS
-                ),
-            )
-        )
+        self.facts.extend(self.killfeed.observe(kill))
 
         objective = (
             self.objective_reader.read(frame, layout, self.roster, round_id=round_id)
@@ -714,8 +724,79 @@ class VisionAccumulator:
         self._cover(frame, "objective", objective.coverage, objective_reason, layout)
         self.facts.extend(self.objective.observe(objective))
 
-    def finish(self) -> VisionExtractionResult:
+    def trace_kill_onsets(
+        self, visit: Callable[[tuple[int, ...], Callable[[Frame], None]], object]
+    ) -> None:
+        """Take a second, denser look before each kill row and move it to its first frame.
+
+        The look only refines times, so when it fails the kills already read stay as they are.
+        """
+
         self.facts.extend(self.killfeed.flush())
+        look_back = KillfeedLookBack(
+            {
+                detection_id: seen
+                for detection_id, seen in self.killfeed.sightings.items()
+                if self._can_count(seen.read_ms) or self._can_count(seen.read_ms - LOOK_BACK_MS)
+            },
+            # Nothing before the first sample was read, so a kill there could not be told from a replay.
+            live=lambda timestamp_ms: (
+                timestamp_ms >= (self.first_timestamp_ms or 0)
+                and round_at(self.game_state, timestamp_ms) is not None
+            ),
+            rows_seen=self.killfeed.rows_seen,
+        )
+        try:
+            look_back.run(
+                visit,
+                lambda frame: identify_layout(
+                    frame, registry=self.registry, coverage=CoverageState.VISIBLE
+                ).layout,
+            )
+        except (ContractError, OSError, RuntimeError, ValueError) as error:
+            self.look_back_error = str(error)
+            return
+        self.facts = list(look_back.apply(self.facts))
+        self.look_back = look_back
+
+    def _can_count(self, timestamp_ms: int) -> bool:
+        owner = round_at(self.game_state, timestamp_ms)
+        return owner is not None and in_kill_window(owner, timestamp_ms)
+
+    def _settle_kills(self) -> tuple[str, ...]:
+        """Keep the kills of each Round, and name every other row that no counted kill explains."""
+
+        self.facts.extend(self.killfeed.flush())
+        kept, left_out = settle_kills(
+            self.facts,
+            owner_at=lambda timestamp_ms: round_at(self.game_state, timestamp_ms),
+            roster=self.roster,
+            unproven=frozenset(
+                detection_id
+                for detection_id, seen in self.killfeed.sightings.items()
+                if (self.look_back is None or seen.row.image is None)
+                and seen.follows is not None
+                and not seen.beside
+            )
+            | (self.look_back.unproven() if self.look_back else frozenset()),
+        )
+        self.facts = list(kept)
+        return tuple(
+            f"{self.context.official_map} round {row.round_number}: a killfeed row that shows "
+            f"{row.fact.value.killer} killing {row.fact.value.victim} at {moment_text(row.fact.timestamp_ms)} "
+            f"was left out because {row.reason}"
+            for row in left_out
+        ) + (
+            (
+                f"{self.context.official_map}: the second look at the killfeed failed ({self.look_back_error}), "
+                "so kill times are less exact: each is the first sampled frame that could be read",
+            )
+            if self.look_back_error is not None
+            else ()
+        )
+
+    def finish(self) -> VisionExtractionResult:
+        left_out = self._settle_kills()
         if self.ability_samples and self.ability_rules and self.patch_window_id:
             ability = reduce_ability_timeline(tuple(self.ability_samples), self.ability_rules, patch_window_id=self.patch_window_id)
             self.facts.extend((*ability.states, *ability.uses))
@@ -725,7 +806,27 @@ class VisionAccumulator:
             extract_observations(facts, context=self.context, game_state=self.game_state),
             compress_coverage(self.coverage),
             self.provenance,
+            (*self._unread_killfeed(), *left_out),
         )
+
+    def _unread_killfeed(self) -> tuple[str, ...]:
+        """Say which part of each Round had no text recognition, so it never reads as no kills."""
+
+        sampled: dict[int, list[Mapping[str, Any]]] = {}
+        for row in self.coverage:
+            owner = round_at(self.game_state, row["timestamp_ms"]) if row["lane"] == "killfeed" else None
+            if owner is not None:
+                sampled.setdefault(owner.number, []).append(row)
+        unknowns = []
+        for number, rows in sorted(sampled.items()):
+            failed = [row["timestamp_ms"] for row in rows if row["reason"] == KILLFEED_UNREADABLE]
+            if failed:
+                unknowns.append(
+                    f"{self.context.official_map} round {number}: text recognition failed on "
+                    f"{len(failed)} of {len(rows)} killfeed frames between {clock_text(min(failed))} and "
+                    f"{clock_text(max(failed))}, so kills there may be missing"
+                )
+        return tuple(unknowns)
 
     def _cover_all(self, frame: Frame, state: CoverageState, reason: str) -> None:
         for lane in ("side_rail", "killfeed", "objective"):
@@ -751,6 +852,31 @@ class VisionAccumulator:
         )
 
 
+def clock_text(timestamp_ms: int) -> str:
+    seconds = timestamp_ms // 1_000
+    return f"{seconds // 3_600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
+
+
+def moment_text(timestamp_ms: int) -> str:
+    """Return the time to the millisecond, so two events in one second stay apart."""
+
+    return f"{clock_text(timestamp_ms)}.{timestamp_ms % 1_000:03d}"
+
+
+def event_text(observation: ExtractedObservation) -> str:
+    """Name one event by its kind, its time and who took part, so no two events read the same."""
+
+    value = observation.value
+    if isinstance(value, CombatEvent):
+        who = f"{value.killer} killed {value.victim}"
+    elif isinstance(value, TradeEvent):
+        who = f"{value.trader} killed {value.traded_player}, who had killed {value.traded_victim}"
+    else:
+        parts = (getattr(part, "value", part) for part in vars(value).values())
+        who = ", ".join(str(part) for part in parts if part is not None)
+    return f"{observation.kind.value.replace('_', ' ')} at {moment_text(observation.start_ms)} ({who})"
+
+
 def validate_provenance(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping) or set(value) != PROVENANCE_KEYS:
         raise ContractError("vision provenance fields are incomplete")
@@ -771,7 +897,7 @@ def validate_provenance(value: Mapping[str, Any]) -> dict[str, Any]:
 
 def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any]) -> dict[str, Any]:
     ability_rules = adapters.get("ability_rules")
-    rules = {"killfeed": KILLFEED_RULE_VERSION, "objective": OBJECTIVE_RULE_VERSION}
+    rules = {"killfeed": KILLFEED_RULE_VERSION, "killfeed_window": KILLFEED_WINDOW_RULE_VERSION, "objective": OBJECTIVE_RULE_VERSION}
     if isinstance(ability_rules, AbilityRuleSet):
         rules["ability"] = ability_rules.rule_version
     hashes = lambda name: {str(key): str(value).lower() for key, value in dict(adapters.get(name, {})).items()}
@@ -781,7 +907,7 @@ def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any]) -> d
             "contract_version": CONTRACT_VERSION,
             "contract_hash": file_sha256(root / "wayfinder/extraction/contract.py"),
             "layout_registry_hash": file_sha256(_layout_path(root, source_sha256)),
-            "detector_hashes": {name: file_sha256(root / f"wayfinder/extraction/{name}.py") for name in ("abilities", "killfeed", "objective", "observations")},
+            "detector_hashes": {name: file_sha256(root / f"wayfinder/extraction/{name}.py") for name in ("abilities", "killfeed", "killfeed_onset", "killfeed_rounds", "objective", "observations")},
             "template_hashes": hashes("template_hashes"),
             "model_hashes": hashes("model_hashes"),
             "temporal_rule_versions": rules,

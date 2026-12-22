@@ -1,8 +1,9 @@
 # Vision data contracts
 
 `layouts.json` is the reviewed normalized-ROI registry. Its first profile is
-bound to the SHA-256 of the in-repo five-minute VCT EMEA 2025 Map Game and the
-1920x1080 package geometry inspected at 60 seconds. Geometry alone never selects
+bound to the SHA-256 of the five-minute VCT EMEA 2025 clip, the SHA-256 of the
+complete map it was cut from, and the 1920x1080 package geometry inspected at 60
+seconds. Geometry alone never selects
 that profile; an exact reviewed source hash or package ID is required.
 
 `annotation.schema.json` documents each JSONL row accepted by
