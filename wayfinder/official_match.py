@@ -361,7 +361,12 @@ def settle(maps: Sequence[ShownMap], found: Sequence[Found]) -> list[Found]:
     all be right are left out: the same official map twice, or another order than the official one. A match that a person
     chose stays, and so does one from an earlier run beside a new one. Only choosing one official map twice is refused."""
 
-    rows = [_beside_the_others(maps[place], found, place) for place in range(len(found))]
+    # Only a match that stays can say which of several official maps its neighbor is.
+    staying = _without_contradictions(found)
+    return _without_contradictions([_beside_the_others(maps[place], staying, place) for place in range(len(found))])
+
+
+def _without_contradictions(rows: Sequence[Found]) -> list[Found]:
     settled = list(rows)
     for place, row in enumerate(rows):
         for other_place, other in enumerate(rows):

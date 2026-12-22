@@ -365,6 +365,19 @@ class SeveralMapsTests(unittest.TestCase):
             self.assertIsInstance(second, NoMatch, doubt)
             self.assertEqual((first.official, third.official), (series[0], series[2]))
 
+    def test_a_neighbor_that_is_left_out_itself_settles_nothing(self):
+        rng = self.rng
+        third = winners(rng)
+        this, twin = self.add(winners(rng), winners(rng), third), self.add(winners(rng), winners(rng), third)
+        seen = [shown(rng, row, 0) for row in (this[1], this[0], this[2])]
+        first, second, last = self.found(seen, this, twin)
+        for row in (first, second):
+            self.assertIn("another order", row.reason)
+        self.assertIsInstance(last, NoMatch)
+        self.assertEqual({row.series_id for row in last.closest[:2]}, {this[0].series_id, twin[0].series_id})
+        # Beside a neighbor that stays, the same map is sure.
+        self.assertEqual(self.found(seen[1:], this, twin)[1].official, this[2])
+
     def test_two_maps_never_get_the_same_official_map(self):
         rng = self.rng
         series = self.add(winners(rng), winners(rng))
