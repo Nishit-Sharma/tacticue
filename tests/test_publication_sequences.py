@@ -22,6 +22,7 @@ from wayfinder.domain import (
 )
 from wayfinder.extraction import vision
 from wayfinder.extraction.clips import ClipSpec, EvidenceClip
+from wayfinder.extraction.layout_recognition import Recognition
 from wayfinder.extraction.observations import (
     CombatEvent, DetectedFact, DetectorVersion, ExtractedObservation, ObservationKind, TeamRole,
 )
@@ -605,9 +606,11 @@ def opened(rng, log):
     with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as stack:
         root, provenance = Path(directory), {}
 
-        def extract(*, source_sha256, game_id, **_options):
+        def extract(*, source_sha256, game_id, layout_path=None, **_options):
             if source_sha256 not in provenance:
-                provenance[source_sha256] = vision.provenance(Path(__file__).resolve().parents[1], source_sha256, {})
+                repository = Path(__file__).resolve().parents[1]
+                provenance[source_sha256] = vision.provenance(
+                    repository, source_sha256, {}, layout_path or vision._layout_path(repository, source_sha256))
             return extraction(source_sha256, game_id, history.read_kills(history.maps()[game_id], history.release),
                               {**provenance[source_sha256], 'contract_hash': f'{history.release:x}' * 64})
 
@@ -616,7 +619,9 @@ def opened(rng, log):
             return EvidenceClip(stored.sha256, stored.relative_path, stored.size_bytes, stored.media_type,
                                 spec.start_ms, spec.end_ms)
         for name, value in {'extract_vision_candidate': extract, 'regenerate_clip': clip,
-                            'AutomaticCandidateStream': SilentRecording, 'probe_duration_ms': lambda _path: 12_000,
+                            'AutomaticCandidateStream': SilentRecording,
+                            'recognize_layout': lambda _path, **_options: Recognition(None, 1920, 1080),
+                            'probe_duration_ms': lambda _path: 12_000,
                             'probe_readable_end_ms': lambda _path, **_options: 11_900}.items():
             stack.enter_context(mock.patch.object(workflow, name, value))
         history = History(root, rng, log)
