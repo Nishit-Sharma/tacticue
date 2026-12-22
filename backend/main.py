@@ -268,7 +268,7 @@ def workflow_apply_correction(payload: CorrectionSubmit):
     return apply_correction(payload)
 
 
-@app.get("/workflow/dossiers/{target_team}")
+@app.get("/workflow/dossiers/{target_team:path}")
 def workflow_dossier(target_team: str, meta_window_id: str):
     if not target_team.strip() or not meta_window_id.strip():
         raise HTTPException(status_code=400, detail="Target Team and Meta Window are required")
