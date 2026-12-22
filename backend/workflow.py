@@ -314,6 +314,8 @@ class LocalWorkflowService:
         if window:
             self.recorded_context.resolve_window(window)
         elif not match_known and not self.official.has_key():
+            if self.official.key_saved():
+                raise ValueError("The saved GRID key cannot be read. Unlock the Keychain, or choose the event in Meta Window")
             raise ValueError("Choose the event in Meta Window, or save a GRID key so that the app can find it")
         if len(self.recorded_context.metadata.teams_named(team)) > 1:
             raise ValueError(self.recorded_context.team_doubt(team))

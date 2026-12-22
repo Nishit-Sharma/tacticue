@@ -193,6 +193,11 @@ class OfficialWorkflowTests(unittest.TestCase):
                 self.assertIn("hoose the event yourself", batch["error"])
                 self.assertNotIn(KEY, json.dumps(batch))
 
+    def test_a_saved_key_that_cannot_be_read_is_named_as_such(self):
+        with setup(key=None) as built, mock.patch("wayfinder.official_data.OfficialData.key_saved", return_value=True):
+            with self.assertRaisesRegex(ValueError, "saved GRID key cannot be read. Unlock the Keychain, or choose the event"):
+                built.run()
+
     def test_a_short_recap_of_another_match_does_not_stop_the_search(self):
         def board(second):
             if 14.6 <= second < 15:
