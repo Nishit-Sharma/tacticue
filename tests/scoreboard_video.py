@@ -84,7 +84,7 @@ def recognize(rows, *, failed=(), hidden=(), board=board_at):
         number, score, clock = shown
         boxes = [
             OCRBox("MKOI", 0.9, 0.06, 0.13, 0.1, 0.1), OCRBox("FNC", 0.9, 0.57, 0.13, 0.1, 0.1),
-            OCRBox(f"ROUND {number}", 0.9, 0.07, 0.46, 0.2, 0.1),
+            OCRBox(f"ROUND {number}" if number <= 24 else "OVERTIME", 0.9, 0.07, 0.46, 0.2, 0.1),
             OCRBox(f"SCORE {score[0]} TO {score[1]}", 0.9, 0.02, 0.81, 0.8, 0.1),
         ]
         if clock is not None:

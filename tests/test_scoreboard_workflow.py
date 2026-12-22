@@ -7,7 +7,7 @@ from unittest import mock
 from sqlalchemy import select, update
 
 from tests.killfeed_video import players
-from tests.scoreboard_video import EDGE_ROWS, KILL_ROWS, app, layout_file, recognize, show_rows
+from tests.scoreboard_video import EDGE_ROWS, KILL_ROWS, app, board_at, layout_file, recognize, show_rows
 from wayfinder.domain import (
     Detection,
     GroundTruthCorrection,
@@ -77,6 +77,48 @@ class ScoreboardWorkflowTests(unittest.TestCase):
             self.assertEqual(len(said), 2, said)
             for number, text in enumerate(said, 1):
                 self.assertIn(f"round {number}: The scoreboard is not on screen right after this round", text)
+
+    def test_an_overtime_round_and_its_kills_are_found(self):
+        def late(second):
+            shown = board_at(second)
+            return shown and (shown[0] + 23, (shown[1][0] + 12, shown[1][1] + 11), shown[2])
+
+        with app() as built:
+            built.recognize = recognize(KILL_ROWS, board=late)
+            rows = built.analysis()["machine_read_rounds"]
+            self.assertEqual(
+                [(24, [12, 11], [12, 12], 1), (25, [12, 12], [13, 12], 1)],
+                [(row["number"], row["score_before"], row["score_after"], len(row["observations"])) for row in rows],
+            )
+
+    def test_a_recording_that_ends_before_the_final_score_is_said_to_be_unfinished(self):
+        with app() as built:
+            said, = (text for text in built.analysis()["unknowns"] if "final score" in text)
+            self.assertTrue(said.startswith("Ascent: The last score read is 1-1, at 0:00:3"), said)
+
+    def test_two_maps_of_the_same_teams_give_no_rounds_and_a_reason(self):
+        with app() as built, mock.patch("wayfinder.scoreboard_maps.MAP_SECONDS", 8):
+            def twice(second):
+                return board_at(second if second < 18.1 else second - 18.1)
+
+            built.recognize = recognize(KILL_ROWS, board=twice)
+            analysis = built.analysis()
+            self.assertEqual([], analysis["machine_read_rounds"])
+            said, = (text for text in analysis["unknowns"] if "maps" in text)
+            self.assertTrue(said.startswith("Ascent: This recording shows 2 maps: 0:00:0"), said)
+            self.assertIn("so no rounds or kills were read", said)
+            self.assertIn(said, built.dossier()["machine_read_rounds"]["unknowns"])
+
+    def test_two_maps_found_later_keep_the_saved_rounds_and_give_the_reason(self):
+        with app() as built:
+            with mock.patch("backend.workflow.SCOREBOARD_READER_VERSION", "scoreboard@earlier"):
+                self.assertEqual(2, len(built.analysis()["machine_read_rounds"]))
+            built.recognize = recognize(KILL_ROWS, board=lambda second: board_at(second if second < 18.1 else second - 18.1))
+            with mock.patch("wayfinder.scoreboard_maps.MAP_SECONDS", 8):
+                error = built.run()["sources"][0]["error"]
+            self.assertIn("Ascent: the result of the earlier run was kept, because no rounds could be read this time. "
+                          "This recording shows 2 maps: 0:00:0", error)
+            self.assertIn("Cut the recording so that it holds only that map", error)
 
     def test_the_slow_identity_pass_is_skipped_when_the_scoreboard_was_read(self):
         with app() as built, mock.patch(
