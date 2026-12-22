@@ -7,8 +7,11 @@ import io
 import json
 import os
 import random
+import socket
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -54,8 +57,8 @@ class ServiceTests(unittest.TestCase):
             ((403, b"<html>"), KEY, "GRID refused the key"), ("timeout", KEY, "did not answer in time"),
             ("offline", KEY, "could not be reached"), ((503, b""), KEY, "busy or not working"),
             ((429, b""), KEY, "busy or not working"), ((200, busy), KEY, "busy or not working"),
-            ((200, b"<html>"), KEY, "an answer the app cannot read"), ((200, b"[]"), KEY, "an answer the app cannot read"),
-            ((200, b"{}"), KEY, "an answer the app cannot read"), ((302, b""), KEY, "an answer the app cannot read"),
+            ((200, b"<html>"), KEY, "could not be used"), ((200, b"[]"), KEY, "could not be used"),
+            ((200, b"{}"), KEY, "could not be used"), ((200, b"[" * 100_000), KEY, "could not be used"), ((302, b""), KEY, "could not be used"),
         ):
             with self.subTest(fault=fault, key=bool(key)), tempfile.TemporaryDirectory() as folder:
                 self.service.fault = fault
@@ -101,6 +104,90 @@ class ServiceTests(unittest.TestCase):
         next((self.folder / "answers").iterdir()).write_text('{"seriesState": ')
         self.assertEqual(data.rounds(self.series), first)
 
+    def test_an_answer_with_another_shape_is_not_saved_and_is_asked_for_again(self):
+        good_state = self.service.states[self.series]
+        asks = {
+            "teams": lambda data: data.teams("Team"), "series": lambda data: data.series_of(["1"]),
+            "dates": lambda data: data.event_dates("VCT"), "rounds": lambda data: data.rounds(self.series),
+        }
+        page = {"hasNextPage": False, "endCursor": None}
+        damages = {
+            "teams": [{"teams": None}, {"teams": {"edges": None}}, {"teams": {"edges": ["x"]}},
+                      {"teams": {"edges": [{"node": {"id": "1"}}]}}, []],
+            "series": [{"allSeries": None}, {"allSeries": {"edges": [], "pageInfo": None}},
+                       {"allSeries": {"edges": [], "pageInfo": {"hasNextPage": True, "endCursor": None}}},
+                       {"allSeries": {"edges": [{"node": None}], "pageInfo": page}},
+                       {"allSeries": {"edges": [{"node": {**self.service.series[self.series], "startTimeScheduled": "soon"}}],
+                                      "pageInfo": page}}],
+            "dates": [{"allSeries": {"edges": [{"node": {"startTimeScheduled": 5}}]}}],
+            "rounds": [{"teams": []}, {"seriesState": []}, {"seriesState": {**good_state, "finished": "yes"}},
+                       {"seriesState": {**good_state, "games": {}}}],
+        }
+        for name, rows in damages.items():
+            for number, damage in enumerate(rows):
+                with self.subTest(question=name, damage=number), tempfile.TemporaryDirectory() as folder:
+                    data = self.service.data(folder)
+                    self.service.fault = 200, json.dumps({"data": damage}).encode()
+                    with self.assertRaisesRegex(OfficialDataUnavailable, "could not be used"):
+                        asks[name](data)
+                    self.assertEqual(list(Path(folder).rglob("*.json")), [])
+                    self.service.fault = None
+                    self.assertTrue(asks[name](data))
+
+    def test_a_saved_answer_with_another_shape_is_asked_for_again(self):
+        data = self.service.data(self.folder)
+        first = data.rounds(self.series)
+        path, = (self.folder / "answers").glob("*.json")
+        for damage in ({"seriesState": {"finished": True, "games": 5}}, {"teams": None}, []):
+            path.write_text(json.dumps(damage))
+            self.assertEqual(data.rounds(self.series), first)
+
+    def test_a_finished_match_with_an_unreadable_map_is_asked_for_again_later(self):
+        name = self.service.states[self.series]["games"][0]["map"].pop("name")
+        data = self.service.data(self.folder)
+        with mock.patch.object(official_data, "LIST_AGE_S", 0):
+            self.assertIsNotNone(data.rounds(self.series))
+            self.service.states[self.series]["games"][0]["map"]["name"] = name
+            self.assertEqual(data.rounds(self.series)["games"][0]["map"]["name"], name)
+            asked = self.service.asked
+            data.rounds(self.series)
+            self.assertEqual(self.service.asked, asked)
+
+    def test_one_odd_team_or_match_in_a_list_is_left_out(self):
+        self.service.teams["9"] = {"id": 9, "name": "Team Odd", "nameShortened": "ODD"}
+        odd = {**self.service.series[self.series], "id": "odd", "tournament": None}
+        self.service.series["odd"] = odd
+        data = self.service.data(self.folder)
+        self.assertEqual({row["id"] for row in data.teams("Team")}, {"1", "2"})
+        self.assertEqual([row["id"] for row in data.series_of(["1"])], [self.series])
+
+    def test_a_key_check_is_tried_once(self):
+        self.service.fault = 503, b""
+        with self.assertRaisesRegex(OfficialDataUnavailable, "busy"):
+            self.service.data(self.folder).check_key(KEY)
+        self.assertEqual(self.service.asked, 1)
+
+    def test_it_says_what_it_waits_for(self):
+        said = []
+
+        def post(*question):
+            said.append(data.waiting)
+            return self.service.post(*question)
+
+        data = OfficialData(self.folder, key=lambda: KEY, post=post, sleep=lambda seconds: said.append((seconds, data.waiting)))
+        self.service.fault = 503, b""
+        with self.assertRaises(OfficialDataUnavailable):
+            data.rounds(self.series)
+        self.assertIn("Waiting for GRID", said)
+        self.assertIn((5, "GRID is busy. The app asks again in 5 seconds"), said)
+        self.assertIsNone(data.waiting)
+
+    def test_git_ignores_the_folder_wherever_it_lies(self):
+        subprocess.run(["git", "init", "-q", str(self.folder)], check=True)
+        self.service.data(self.folder / "some" / "official").rounds(self.series)
+        shown = subprocess.run(["git", "status", "--porcelain", "-uall"], cwd=self.folder, capture_output=True, text=True, check=True)
+        self.assertEqual(shown.stdout, "")
+
     def test_the_key_is_never_sent_to_another_address(self):
         request = official_data.urllib.request.Request("https://api-op.grid.gg/x", headers={"x-api-key": KEY})
         self.assertIsNone(official_data._NoRedirect().redirect_request(request, None, 302, "", {}, "https://elsewhere.example"))
@@ -110,6 +197,67 @@ class ServiceTests(unittest.TestCase):
             with mock.patch.object(official_data.urllib.request.OpenerDirector, "open", side_effect=urllib.error.URLError(reason)):
                 with self.assertRaises(expected):
                     official_data._post(official_data.MATCHES_URL, KEY, b"{}")
+
+
+class ReplyTests(unittest.TestCase):
+    """Real replies from a server on this computer that behaves badly."""
+
+    def reply(self, *parts, pause=0.0):
+        server = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(server.close)
+
+        def serve():
+            connection, _address = server.accept()
+            with connection:
+                connection.recv(65_536)
+                try:
+                    for part in parts:
+                        connection.sendall(part)
+                        time.sleep(pause)
+                except OSError:
+                    pass
+
+        threading.Thread(target=serve, daemon=True).start()
+        return f"http://127.0.0.1:{server.getsockname()[1]}/"
+
+    def ask(self, url):
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(official_data, "MATCHES_URL", url), \
+                mock.patch.dict(official_data.MIN_GAP_S, {url: 0}):
+            started = time.monotonic()
+            with self.assertRaises(OfficialDataUnavailable) as caught:
+                OfficialData(folder, key=lambda: KEY).check_key(KEY)
+            return str(caught.exception), time.monotonic() - started
+
+    def test_a_whole_reply_is_read(self):
+        body = json.dumps({"data": {"teams": {"edges": []}}}).encode()
+        for parts in (
+            (b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n" % len(body), body[:9], body[9:]),
+            (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n", b"%x\r\n" % len(body), body, b"\r\n0\r\n\r\n"),
+        ):
+            self.assertEqual(official_data._post(self.reply(*parts), KEY, b"{}"), (200, body))
+
+    def test_a_cut_off_or_garbled_reply_cannot_be_used(self):
+        for name, part in (("cut off", b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n{\"data\""),
+                           ("cut off in a chunk", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nff\r\n{\"da"),
+                           ("garbled", b"what is this\r\n\r\n")):
+            with self.subTest(reply=name):
+                self.assertEqual(self.ask(self.reply(part))[0], official_data.UNUSABLE)
+
+    def test_one_limit_covers_a_reply_that_never_ends(self):
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 500\r\n\r\n"
+        for name, parts, reason in (
+            ("body", (head, *[b" "] * 200), official_data.UNUSABLE),
+            ("headers", (b"HTTP/1.1 200 OK\r\n", *[b"X"] * 200), "GRID did not answer in time"),
+        ):
+            with self.subTest(slow=name), mock.patch.object(official_data, "TIMEOUT_S", 0.5):
+                said, seconds = self.ask(self.reply(*parts, pause=0.1))
+                self.assertEqual(said, reason)
+                self.assertLess(seconds, 5)
+
+    def test_a_reply_that_is_far_too_long_cannot_be_used(self):
+        head = b"HTTP/1.1 200 OK\r\nContent-Length: 5000\r\n\r\n"
+        with mock.patch.object(official_data, "MAX_ANSWER_BYTES", 1_000):
+            self.assertEqual(self.ask(self.reply(head, b" " * 5_000))[0], official_data.UNUSABLE)
 
 
 class KeyTests(unittest.TestCase):

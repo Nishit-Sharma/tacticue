@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from functools import cached_property, lru_cache
-from itertools import accumulate, groupby, pairwise
+from itertools import accumulate, count, groupby, pairwise, takewhile
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -22,7 +22,7 @@ from .extraction.decode import DecodePlan, visit_selective
 from .extraction.hud import HUDSignal
 from .extraction.layouts import LayoutProfile, crop_region
 from .meta import MetaWindow
-from .official_data import OfficialData, OfficialDataUnavailable, write_json
+from .official_data import OfficialData, OfficialDataUnavailable, readable_map
 from .recorded_context import RecordedContext
 from .scoreboard_rounds import is_final_score
 
@@ -178,7 +178,7 @@ def official_maps(series: Mapping[str, Any], state: Mapping[str, Any] | None) ->
     """The finished maps of a series whose rounds are complete and add up to the final score."""
 
     found = []
-    for game in (state or {}).get("games") or ():
+    for game in filter(readable_map, (state or {}).get("games") or ()):
         teams = game["teams"]
         rounds = sorted((row for row in game["segments"] if row["type"] == "round"), key=lambda row: row["sequenceNumber"])
         if len(teams) != 2 or not rounds or not game["finished"]:
@@ -299,7 +299,7 @@ def save_match(folder: Path, source_sha256: str, match: Match, shown: ShownMap, 
             "provider_match_id": official.series_id, "provider_game_id": f"{official.series_id}:{official.ordinal}",
             "source_url": SOURCE_URL,
         }
-    write_json(folder / f"{source_sha256}.json", saved)
+    data.save(folder / f"{source_sha256}.json", saved)
 
 
 def _snapshot(match: Match, shown: ShownMap, keys: Sequence[str], series_key: str, *, data: OfficialData,
@@ -308,8 +308,11 @@ def _snapshot(match: Match, shown: ShownMap, keys: Sequence[str], series_key: st
 
     official = match.official
     key_of = dict(zip(official.team_ids, keys))
-    games = sorted((data.rounds(official.series_id) or {})["games"], key=lambda game: game["sequenceNumber"])
-    if [game["sequenceNumber"] for game in games] != list(range(1, len(games) + 1)):
+    readable = {game["sequenceNumber"]: game for game in (data.rounds(official.series_id) or {}).get("games") or ()
+                if readable_map(game) and {team["id"] for team in game["teams"]} == set(official.team_ids)}
+    # A map is known by its place in the match, so the list ends before the first one that cannot be read.
+    games = [readable[number] for number in takewhile(readable.__contains__, count(1))]
+    if len(games) < official.ordinal:
         raise OfficialDataUnavailable("GRID does not list every map of this match")
     maps = []
     for game in games:
