@@ -3,9 +3,12 @@ from __future__ import annotations
 import json
 import math
 import platform
+import queue
 import shutil
 import subprocess
+import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
@@ -21,6 +24,11 @@ _FRAME_WIDTH = 3
 _FRAME_HEIGHT = 4
 _FPS = 5
 _VIDEOTOOLBOX_MAX_LINEAR_GAP_MS = 2_000
+# Decoding is slower than reading the frames, and one decoder leaves half of the video hardware idle.
+_DECODERS = 2
+_PART_MS = 30_000
+# A decoder that is ahead waits here. One 1080p frame is 6 MB.
+_FRAMES_AHEAD = 32
 
 
 class _VisitorError(Exception):
@@ -413,6 +421,60 @@ def _seek_groups(indices: Sequence[int], fps: float) -> tuple[tuple[int, ...], .
     return tuple(tuple(group) for group in groups)
 
 
+def _parts(group: tuple[int, ...], fps: float) -> list[tuple[int, ...]]:
+    """Cut a long run of samples into parts that can be decoded at the same time."""
+
+    length = max(1, round(fps * _PART_MS / 1_000))
+    parts: dict[int, list[int]] = {}
+    for index in group:
+        parts.setdefault((index - group[0]) // length, []).append(index)
+    return [tuple(part) for part in parts.values()]
+
+
+class _PartDecoder:
+    """One ffmpeg process whose frames are collected on a thread until they are asked for."""
+
+    def __init__(self, command: Sequence[str], count: int, frame_size: int):
+        self._count, self._frame_size = count, frame_size
+        self._ready: queue.Queue[memoryview | ContractError] = queue.Queue(_FRAMES_AHEAD)
+        self._stopped = threading.Event()
+        self._process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self._thread = threading.Thread(target=self._collect, daemon=True)
+        self._thread.start()
+
+    def frame(self) -> memoryview:
+        value = self._ready.get()
+        if isinstance(value, ContractError):
+            raise value
+        return value
+
+    def stop(self) -> None:
+        self._stopped.set()
+        self._process.kill()
+        self._thread.join()
+
+    def _collect(self) -> None:
+        with self._process as process:
+            read = 0
+            while read < self._count and (pixels := _read_exact(process.stdout, self._frame_size)) is not None:
+                read += 1
+                # The last frame waits for the exit code, so a failed decoder never looks complete.
+                if read < self._count:
+                    self._put(pixels)
+            stderr = process.stderr.read().decode("utf-8", errors="replace").strip()
+            failed = process.wait() or read != self._count
+        self._put(
+            ContractError(stderr or f"VideoToolbox returned {read} of {self._count} planned frames") if failed else pixels
+        )
+
+    def _put(self, value: memoryview | ContractError) -> None:
+        while not self._stopped.is_set():
+            try:
+                return self._ready.put(value, timeout=0.1)
+            except queue.Full:
+                continue
+
+
 def _visit_videotoolbox(
     source: str | Path,
     plan: DecodePlan,
@@ -444,7 +506,8 @@ def _visit_videotoolbox(
         raise ContractError("ffmpeg is required for VideoToolbox decode")
     frame_size = width * height * 3
     frames_read = copies = seeks = 0
-    for group in _seek_groups(indices, fps):
+
+    def start(group: tuple[int, ...]) -> _PartDecoder:
         first_index = group[0]
         selector = _ffmpeg_select_expression(
             tuple(index - first_index for index in group)
@@ -473,46 +536,35 @@ def _visit_videotoolbox(
             "rgb24",
             "pipe:1",
         )
-        process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        if process.stdout is None or process.stderr is None:
-            process.kill()
-            raise ContractError("ffmpeg pipes were not created")
-        group_read = 0
-        try:
+        return _PartDecoder(command, len(group), frame_size)
+
+    waiting = deque(part for group in _seek_groups(indices, fps) for part in _parts(group, fps))
+    running: deque[tuple[tuple[int, ...], _PartDecoder]] = deque()
+    try:
+        while waiting or running:
+            while waiting and len(running) < _DECODERS:
+                running.append((waiting[0], start(waiting[0])))
+                waiting.popleft()
+            group, decoder = running[0]
             for frame_index in group:
-                pixels = _read_exact(process.stdout, frame_size)
-                if pixels is None:
-                    break
                 frame = Frame(
                     source_id=source_id or str(source),
                     timestamp_ms=round(frame_index * 1_000 / fps),
                     frame_index=frame_index,
                     width=width,
                     height=height,
-                    pixels=pixels,
+                    pixels=decoder.frame(),
                     pixel_format="rgb24",
                     copy_count=1,
                 )
                 visitor(frame)
                 frames_read += 1
-                group_read += 1
                 copies += frame.copy_count
-        except BaseException:
-            process.kill()
-            process.stdout.close()
-            process.stderr.close()
-            process.wait()
-            raise
-        stderr = process.stderr.read().decode("utf-8", errors="replace").strip()
-        process.stdout.close()
-        process.stderr.close()
-        returncode = process.wait()
-        if returncode or group_read != len(group):
-            raise ContractError(
-                stderr
-                or f"VideoToolbox returned {group_read} of {len(group)} planned frames"
-            )
-        seeks += int(first_index > 0)
+            seeks += int(group[0] > 0)
+            running.popleft()
+    finally:
+        for _group, decoder in running:
+            decoder.stop()
     return (
         DecodeStats(
             planned_frames=len(indices),
