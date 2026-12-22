@@ -82,6 +82,7 @@
   "tests.test_picture_times.PictureTimeTests.test_recordings_with_dropped_pictures": 7,
   "tests.test_picture_times.PictureTimeTests.test_steady_recordings": 5,
   "tests.test_picture_times.PictureTimeTests.test_stuttering_recordings": 7,
+  "tests.test_program_starts.ProgramStartsTests.test_each_program_starts_in_a_process_of_its_own": 12,
   "tests.test_publication_sequences.PublicationSequenceTests.test_a_kill_accepted_after_returning_to_an_earlier_analysis_stays_in_the_report": 3,
   "tests.test_publication_sequences.PublicationSequenceTests.test_random_histories_keep_every_correction_and_report_only_verified_maps": 24,
   "tests.test_qa_issue_001.AutomaticBroadcastTailRegressionTests.test_missing_video_where_two_chunks_meet_does_not_stop_the_analysis": 2,
