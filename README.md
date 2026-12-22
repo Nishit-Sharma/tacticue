@@ -154,7 +154,9 @@ unknowns. Sometimes that is only a wall behind the killfeed.
   change the map being read, and neither does a score that is misread for some seconds:
   a score that falls back was not this map's. When nothing shows whether the round went on
   or had ended, the report says that the moment it ended is unknown. A last score that was
-  read only briefly is named, because nothing after it confirms it. When a recording shows
+  read only briefly is named, because nothing after it confirms it. When two scores were
+  read after a round, or its score was read for only a few seconds, and no later score
+  settles it, the report says that the winner is unknown. When a recording shows
   more than one map, the report names each with its times. The app reads the one between
   the two registered teams if there is only one; otherwise it reads none and says why. When
   the last score read is not a final score, the report says the map is not finished in the
