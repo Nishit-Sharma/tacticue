@@ -27,10 +27,10 @@ def _layer(inputs: int, outputs: int, step: int = 1) -> nn.Sequential:
 class IconNet(nn.Module):
     def __init__(self, size: int = 64) -> None:
         super().__init__()
-        self.full = nn.Sequential(_layer(3, 24), _layer(24, 32))
-        self.half = nn.Sequential(_layer(32, 64, 2), _layer(64, 64), _layer(64, 64))
-        self.quarter = nn.Sequential(_layer(64, 96, 2), _layer(96, 96), _layer(96, 96))
-        self.eighth = nn.Sequential(_layer(96, 128, 2), _layer(128, 128))
+        self.at_full = nn.Sequential(_layer(3, 24), _layer(24, 32))
+        self.at_half = nn.Sequential(_layer(32, 64, 2), _layer(64, 64), _layer(64, 64))
+        self.at_quarter = nn.Sequential(_layer(64, 96, 2), _layer(96, 96), _layer(96, 96))
+        self.at_eighth = nn.Sequential(_layer(96, 128, 2), _layer(128, 128))
         self.up_quarter, self.up_half = _layer(224, 96), _layer(160, 96)
         self.side, self.feature = nn.Conv2d(96, 3, 1), nn.Conv2d(96, size, 1)
         self.portrait = nn.Sequential(
@@ -40,9 +40,9 @@ class IconNet(nn.Module):
         self.sharpness = nn.Parameter(torch.tensor(2.5))
 
     def look(self, pictures: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        half = self.half(self.full(pictures))
-        quarter = self.quarter(half)
-        up = functional.interpolate(self.eighth(quarter), size=quarter.shape[2:], mode="bilinear")
+        half = self.at_half(self.at_full(pictures))
+        quarter = self.at_quarter(half)
+        up = functional.interpolate(self.at_eighth(quarter), size=quarter.shape[2:], mode="bilinear")
         up = self.up_quarter(torch.cat([quarter, up], 1))
         up = self.up_half(torch.cat([half, functional.interpolate(up, size=half.shape[2:], mode="bilinear")], 1))
         return self.side(up), functional.normalize(self.feature(up), dim=1)

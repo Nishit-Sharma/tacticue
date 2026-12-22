@@ -150,6 +150,100 @@ def fetch(cache: Path, version: str, rows: dict | None) -> dict:
     return rows
 
 
+class _Batches:
+    """Batch n of made-up minimaps is the same on every run. Each has its own invented faces."""
+
+    def __init__(self, cache: Path, withheld: tuple[str, ...], size: int, count: int) -> None:
+        self.cache, self.withheld, self.size, self.count, self.kit = cache, withheld, size, count, None
+
+    def __len__(self) -> int:
+        return self.count
+
+    def __getitem__(self, number: int):
+        import cv2
+        import numpy as np
+
+        from tools.positions_scenes import Kit, make_scene
+        from wayfinder.positions import Pictures
+        from wayfinder.positions_net import portrait_input
+
+        if self.kit is None:
+            cv2.setNumThreads(1)
+            self.kit = Kit(Pictures(self.cache), self.withheld)
+        rng = np.random.default_rng(number)
+        bank = self.kit.bank(rng)
+        views, players = [], []
+        for picture in range(self.size):
+            view, rows = make_scene(rng, self.kit, bank)
+            views.append(view)
+            players += [(picture, *row) for row in rows if row[4] > 0.12]
+        faces = np.stack([portrait_input(face) for face in bank])
+        return np.stack(views).transpose(0, 3, 1, 2), faces, np.array(players, np.float32).reshape(-1, 6)
+
+
+def _targets(players, count: int, height: int, width: int):
+    """Per 2 x 2 pixels: 0 nothing, 1 attacker, 2 defender, -1 not counted; and whose icon it is."""
+    import numpy as np
+
+    kind, owner = np.zeros((count, height, width), np.int64), np.full((count, height, width), -1)
+    nearest = np.full((count, height, width), 4.5)
+    for number, (picture, _, team, x, y, _) in enumerate(players):
+        top, left = max(0, int(y / 2) - 2), max(0, int(x / 2) - 2)
+        window = int(picture), slice(top, min(height, top + 5)), slice(left, min(width, left + 5))
+        row, column = np.mgrid[window[1], window[2]]
+        away = np.hypot(column * 2 + 1 - x, row * 2 + 1 - y)
+        closer = away < nearest[window]
+        nearest[window] = np.where(closer, away, nearest[window])
+        kind[window] = np.where(closer, np.where(away < 2.6, 1 + int(team), -1), kind[window])
+        owner[window] = np.where(closer, np.where(away < 2.6, number, -1), owner[window])
+    return kind, owner
+
+
+def train(cache: Path, out: Path, steps: int, withheld: tuple[str, ...], workers: int, device: str) -> None:
+    import time
+
+    import numpy as np
+    import torch
+    from torch.nn import functional
+    from torch.utils.data import DataLoader
+
+    from wayfinder.positions_net import IconNet
+
+    torch.manual_seed(0)
+    size, best_rate = 4, 2e-3
+    net = IconNet().to(device)
+    tuner = torch.optim.AdamW(net.parameters(), best_rate, weight_decay=1e-4)
+    batches = iter(DataLoader(_Batches(cache, withheld, size, steps), batch_size=None, num_workers=workers, prefetch_factor=4))
+    started, recent = time.time(), []
+    for step in range(1, steps + 1):
+        for group in tuner.param_groups:
+            group["lr"] = best_rate * min(1, step / 100) * max(0.02, 0.5 * (1 + np.cos(np.pi * step / steps)))
+        views, faces, players = (np.asarray(part) for part in next(batches))
+        side, feature = net.look(torch.from_numpy(views).to(device).float() / 255)
+        known = net.know(torch.from_numpy(faces).to(device))
+        kind, owner = _targets(players, size, *side.shape[2:])
+        target = torch.from_numpy(kind).to(device)
+        loss = functional.cross_entropy(side, target.clamp(min=0), reduction="none")
+        empty = loss * (target == 0)
+        where = (loss * (target > 0)).sum() / (target > 0).sum() + empty.flatten().topk(1200).values.mean() + empty.mean()
+        picture, row, column = np.where(owner >= 0)
+        face = torch.from_numpy(players[owner[picture, row, column], 1].astype(np.int64)).to(device)
+        spots = [torch.from_numpy(part).to(device) for part in (picture, row, column)]
+        likeness = feature.permute(0, 2, 3, 1)[spots[0], spots[1], spots[2]] @ known.T * net.sharpness.exp()
+        who = functional.cross_entropy(likeness, face)
+        tuner.zero_grad()
+        (where + who).backward()
+        torch.nn.utils.clip_grad_norm_(net.parameters(), 5.0)
+        tuner.step()
+        if step % 25 == 0:
+            recent.append((where.item(), who.item(), (likeness.argmax(1) == face).float().mean().item()))
+        if step % 250 == 0 or step == steps:
+            means = np.mean(recent[-10:], 0)
+            print(f"step {step} {time.time() - started:.0f} s, where {means[0]:.3f}, who {means[1]:.3f}, right {means[2]:.3f}", flush=True)
+            torch.save({key: value.cpu() for key, value in net.state_dict().items()}, out)
+    print("sha256", hashlib.sha256(out.read_bytes()).hexdigest())
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -158,6 +252,13 @@ def main() -> None:
     one = commands.add_parser("pin")
     one.add_argument("cache", type=Path)
     one.add_argument("version")
+    one = commands.add_parser("train")
+    one.add_argument("cache", type=Path)
+    one.add_argument("out", type=Path)
+    one.add_argument("--steps", type=int, default=6000)
+    one.add_argument("--workers", type=int, default=6)
+    one.add_argument("--device", default="mps")
+    one.add_argument("--train-on-all", action="store_true", help="keep no agent back for the new-agent test")
     options = parser.parse_args()
     if options.command == "fetch":
         pins = json.loads(MANIFEST.read_text())
@@ -170,6 +271,11 @@ def main() -> None:
             if row["id"] in cuts:
                 row["cut"] = cuts[row["id"]]
         MANIFEST.write_text(json.dumps(pins, indent=1) + "\n")
+    elif options.command == "train":
+        from tools.positions_scenes import WITHHELD
+
+        withheld = () if options.train_on_all else WITHHELD
+        train(options.cache, options.out, options.steps, withheld, options.workers, options.device)
 
 
 if __name__ == "__main__":

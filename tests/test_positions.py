@@ -1,0 +1,349 @@
+"""Minimap positions, tested on generated shapes: no Riot picture, video or trained network is needed."""
+from __future__ import annotations
+
+import hashlib
+import json
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+from tools.positions import _agent_id, _targets, wanted
+from tools.positions_scenes import Kit, make_scene
+from wayfinder import positions
+from wayfinder.positions import (
+    CHECK_ROSTER, FOLLOWED, KILLS_DISAGREE, NO_MINIMAP, NOT_LIVE, NOT_SEEN, SEEN, TWO_PLACES, UNKNOWN,
+    VIEW_HEIGHT, VIEW_WIDTH, Ground, MapFit, Pictures, Place, Player, PositionsUnavailable, Reader, Reading,
+    fill_gaps, fit_map, match_icons, minimap_share, minimap_view, pinned_bytes, roster_doubts,
+)
+
+AGENTS = ["ash", "birch", "cedar", "elm", "fir", "gum"]
+ROWS, COLUMNS = 248, 236
+
+
+def plan(*rooms) -> np.ndarray:
+    picture = np.zeros((512, 512, 4), np.uint8)
+    for x0, y0, x1, y1 in rooms:
+        picture[y0:y1, x0:x1] = (118, 118, 118, 255)
+    return picture
+
+
+HALLS = plan((40, 60, 200, 180), (120, 180, 170, 420), (170, 330, 460, 420), (300, 90, 460, 330))
+YARDS = plan((60, 200, 460, 260), (90, 60, 150, 460), (330, 120, 420, 470))
+
+
+def drawn(fit: MapFit, official: np.ndarray, seed: int = 0) -> np.ndarray:
+    """A broadcast corner with the plan's floor in grey and its walls as thin light lines."""
+    rng = np.random.default_rng(seed)
+    view = cv2.resize(rng.integers(20, 120, (6, 6, 3)).astype(np.uint8), (VIEW_WIDTH, VIEW_HEIGHT))
+    side = round(fit.size)
+    floor = cv2.resize(np.rot90(official[..., 3], fit.turns).copy(), (side, side), interpolation=cv2.INTER_NEAREST)
+    walls = cv2.morphologyEx(floor, cv2.MORPH_GRADIENT, np.ones((2, 2), np.uint8))
+    spot = view[round(fit.top) : round(fit.top) + side, round(fit.left) : round(fit.left) + side]
+    spot[floor > 0] = 118
+    spot[walls > 0] = 225
+    return view
+
+
+FIT = MapFit("halls", 0, 400.0, 40.0, 40.0, 0.8, "yards", 0.1)
+GROUND = Ground(HALLS, FIT)
+TEAM = [Player("a1", "ash", "attacker"), Player("a2", "birch", "attacker"),
+        Player("d1", "ash", "defender"), Player("d2", "cedar", "defender")]
+SPOTS = {"a1": (110.0, 130.0), "a2": (300.0, 330.0), "d1": (330.0, 150.0), "d2": (160.0, 300.0)}
+
+
+def network_answer(icons):
+    """What the network gives for icons at (side, agent, x, y, how sure it is a player)."""
+    kind = np.zeros((3, ROWS, COLUMNS), np.float32)
+    kind[0] = 1
+    likeness = np.zeros((len(AGENTS), ROWS, COLUMNS), np.float32)
+    for side, agent, x, y, sure in icons:
+        row, column = int(y / 2), int(x / 2)
+        spot = slice(row - 1, row + 2), slice(column - 1, column + 2)
+        kind[(slice(None), *spot)] = 0
+        kind[(0, *spot)] = 1 - sure
+        kind[(1 + positions.SIDES.index(side), *spot)] = sure
+        likeness[(slice(None), *spot)] = 0
+        likeness[(AGENTS.index(agent), *spot)] = 12
+    return kind, likeness
+
+
+def icons_of(players, sure=0.98):
+    return [(p.side, p.agent, *SPOTS[p.name], sure) for p in players]
+
+
+def places(reading: Reading) -> dict[str, Place]:
+    return {place.player.name: place for place in reading.places}
+
+
+class MapFitTest(unittest.TestCase):
+    def test_names_the_map_and_its_turn_and_place(self) -> None:
+        true = MapFit("halls", 3, 400.0, 44.0, 38.0, 1.0)
+        fit = fit_map([drawn(true, HALLS, seed) for seed in range(4)], {"halls": HALLS, "yards": YARDS})
+        self.assertEqual((fit.map_id, fit.turns), ("halls", 3))
+        self.assertTrue(fit.sure)
+        for u, v in ((0.2, 0.2), (0.8, 0.7)):
+            self.assertLess(np.hypot(*np.subtract(fit.to_view(u, v), true.to_view(u, v))), 2.0)
+
+    def test_is_not_sure_of_a_map_it_does_not_know(self) -> None:
+        fit = fit_map([drawn(FIT, HALLS, seed) for seed in range(4)], {"yards": YARDS, "bare": plan((50, 50, 90, 450))})
+        self.assertFalse(fit.sure)
+
+    def test_view_and_plan_places_are_each_others_opposite(self) -> None:
+        for turns in range(4):
+            fit = replace(FIT, turns=turns)
+            self.assertTrue(np.allclose(fit.to_plan(*fit.to_view(0.31, 0.72)), (0.31, 0.72)))
+
+    def test_minimap_share_tells_shown_from_absent(self) -> None:
+        self.assertGreater(minimap_share(drawn(FIT, HALLS), GROUND), 0.1)
+        empty = cv2.resize(np.random.default_rng(1).integers(0, 255, (9, 9, 3)).astype(np.uint8), (VIEW_WIDTH, VIEW_HEIGHT))
+        self.assertLess(minimap_share(empty, GROUND), positions.MIN_SHARE)
+        self.assertLess(minimap_share(drawn(replace(FIT, left=55.0), HALLS), GROUND), positions.MIN_SHARE)
+
+    def test_view_has_one_size_for_every_broadcast(self) -> None:
+        for size in ((1080, 1920, 3), (720, 1280, 3), (2160, 3840, 3)):
+            self.assertEqual(minimap_view(np.zeros(size, np.uint8)).shape, (VIEW_HEIGHT, VIEW_WIDTH, 3))
+
+
+class MatchIconsTest(unittest.TestCase):
+    def match(self, icons, players=TEAM) -> Reading:
+        return match_icons(*network_answer(icons), AGENTS, players, GROUND)
+
+    def test_places_everybody_and_keeps_the_same_agent_on_two_sides_apart(self) -> None:
+        reading = self.match(icons_of(TEAM))
+        for name, place in places(reading).items():
+            self.assertEqual(place.state, SEEN)
+            self.assertLess(np.hypot(place.x - SPOTS[name][0], place.y - SPOTS[name][1]), 3)
+            self.assertTrue(np.allclose(FIT.to_view(place.u, place.v), (place.x, place.y)))
+        self.assertEqual((reading.strangers, reading.dead_shown), ((), ()))
+
+    def test_leaving_one_player_off_the_list_is_noticed_and_nobody_gets_that_icon(self) -> None:
+        for missing in TEAM:
+            listed = [p for p in TEAM if p is not missing] + [Player("wrong", "gum", missing.side)]
+            reading = self.match(icons_of(TEAM), listed)
+            self.assertEqual([(s.side, s.agent) for s in reading.strangers], [(missing.side, missing.agent)])
+            for name, place in places(reading).items():
+                if name == "wrong":
+                    self.assertEqual(place.state, UNKNOWN)
+                    self.assertIn(CHECK_ROSTER, place.reason)
+                    self.assertIn(missing.agent, place.reason)
+                else:
+                    self.assertLess(np.hypot(place.x - SPOTS[name][0], place.y - SPOTS[name][1]), 3)
+
+    def test_two_near_equal_places_are_unknown(self) -> None:
+        icons = icons_of(TEAM) + [("attacker", "ash", 330.0, 200.0, 0.95)]
+        place = places(self.match(icons))["a1"]
+        self.assertEqual((place.state, place.reason, place.x), (UNKNOWN, TWO_PLACES, None))
+
+    def test_a_weak_second_place_does_not_hide_a_clear_one(self) -> None:
+        icons = icons_of(TEAM) + [("attacker", "ash", 330.0, 200.0, 0.3)]
+        self.assertEqual(places(self.match(icons))["a1"].state, SEEN)
+
+    def test_no_icon_means_not_seen(self) -> None:
+        place = places(self.match(icons_of(TEAM[1:])))["a1"]
+        self.assertEqual((place.state, place.reason), (UNKNOWN, NOT_SEEN))
+
+    def test_an_icon_off_the_map_does_not_count(self) -> None:
+        icons = icons_of(TEAM[1:]) + [("attacker", "ash", 20.0, 460.0, 0.99)]
+        self.assertEqual(places(self.match(icons))["a1"].reason, NOT_SEEN)
+
+    def test_one_dead_player_still_shown_is_reported_and_gets_no_place(self) -> None:
+        players = [replace(TEAM[0], alive=False), *TEAM[1:]]
+        reading = self.match(icons_of(TEAM), players)
+        self.assertEqual(reading.dead_shown, ("a1",))
+        self.assertEqual(sorted(places(reading)), ["a2", "d1", "d2"])
+        self.assertTrue(all(place.state == SEEN for place in reading.places))
+
+    def test_two_dead_players_shown_make_everything_unknown(self) -> None:
+        players = [replace(p, alive=False) for p in TEAM[:2]] + TEAM[2:]
+        reading = self.match(icons_of(TEAM), players)
+        self.assertEqual({(p.state, p.reason) for p in reading.places}, {(UNKNOWN, KILLS_DISAGREE)})
+
+    def test_a_side_cannot_list_an_agent_twice(self) -> None:
+        with self.assertRaises(ValueError):
+            self.match([], [TEAM[0], replace(TEAM[0], name="twin")])
+        with self.assertRaises(ValueError):
+            self.match([], [Player("x", "nobody", "attacker")])
+
+
+class ReaderTest(unittest.TestCase):
+    def reader(self) -> Reader:
+        reader = Reader.__new__(Reader)
+        reader.agents, reader.calls = AGENTS, 0
+
+        def matcher(view):
+            reader.calls += 1
+            return network_answer(icons_of(TEAM))
+
+        reader.matcher = matcher
+        return reader
+
+    def test_reads_only_live_play_with_the_minimap_on_screen(self) -> None:
+        reader, view = self.reader(), drawn(FIT, HALLS)
+        self.assertEqual({p.state for p in reader.read(view, TEAM, GROUND, live=True).places}, {SEEN})
+        self.assertEqual(reader.calls, 1)
+        for picture, ground, live, reason in (
+            (view, GROUND, False, NOT_LIVE),
+            (np.zeros_like(view), GROUND, True, NO_MINIMAP),
+            (view, Ground(HALLS, replace(FIT, score=0.1)), True, NO_MINIMAP),
+        ):
+            reading = reader.read(picture, TEAM, ground, live=live)
+            self.assertEqual({(p.state, p.reason, p.x) for p in reading.places}, {(UNKNOWN, reason, None)})
+        self.assertEqual(reader.calls, 1)
+
+
+class OverTimeTest(unittest.TestCase):
+    player = TEAM[0]
+
+    def at(self, x=None, reason=NOT_SEEN) -> Reading:
+        if x is None:
+            return Reading((Place(self.player, UNKNOWN, reason),))
+        return Reading((Place(self.player, SEEN, "", x, 50.0, x / 400, 0.1, 0.9),))
+
+    def states(self, *track) -> list[str]:
+        return [reading.places[0].state for _, reading in fill_gaps(track)]
+
+    def test_fills_a_short_gap_and_marks_it(self) -> None:
+        filled = fill_gaps([(0, self.at(100.0)), (250, self.at()), (500, self.at(None, TWO_PLACES)), (1000, self.at(110.0))])
+        self.assertEqual([r.places[0].state for _, r in filled], [SEEN, FOLLOWED, FOLLOWED, SEEN])
+        self.assertAlmostEqual(filled[1][1].places[0].x, 102.5)
+        self.assertEqual(filled[2][1].places[0].reason, TWO_PLACES)
+
+    def test_never_changes_a_clear_reading(self) -> None:
+        track = [(0, self.at(100.0)), (200, self.at(180.0)), (400, self.at(104.0))]
+        self.assertEqual(fill_gaps(track), track)
+
+    def test_leaves_long_gaps_jumps_and_open_ends_unknown(self) -> None:
+        self.assertEqual(self.states((0, self.at(100.0)), (900, self.at()), (1800, self.at(101.0)))[1], UNKNOWN)
+        self.assertEqual(self.states((0, self.at(100.0)), (500, self.at()), (1000, self.at(180.0)))[1], UNKNOWN)
+        self.assertEqual(self.states((0, self.at()), (500, self.at(100.0)), (1000, self.at())), [UNKNOWN, SEEN, UNKNOWN])
+
+    def test_does_not_fill_a_doubt_or_across_one(self) -> None:
+        for reason in (NOT_LIVE, NO_MINIMAP, KILLS_DISAGREE, f"{CHECK_ROSTER}: an icon looks like elm"):
+            self.assertEqual(
+                self.states((0, self.at(100.0)), (300, self.at(None, reason)), (600, self.at()), (900, self.at(104.0))),
+                [SEEN, UNKNOWN, UNKNOWN, SEEN],
+            )
+
+    def test_roster_doubts_need_more_than_one_moment(self) -> None:
+        wrong = [TEAM[1], TEAM[2], TEAM[3], Player("wrong", "gum", "attacker")]
+        reading = match_icons(*network_answer(icons_of(TEAM)), AGENTS, wrong, GROUND)
+        self.assertEqual(roster_doubts([reading] * 2), {"not_on_the_list": [], "never_seen": []})
+        self.assertEqual(roster_doubts([reading] * 3), {"not_on_the_list": [("attacker", "ash", 3)], "never_seen": ["wrong"]})
+
+
+class PicturesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.cache = Path(self.folder.name)
+        rng = np.random.default_rng(5)
+
+        def save(name: str, picture: np.ndarray) -> str:
+            path = self.cache / "1.00" / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(path), picture)
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def face(size: int) -> np.ndarray:
+            picture = cv2.resize(rng.integers(0, 255, (5, 5, 4)).astype(np.uint8), (size, size))
+            picture[..., 3] = 255
+            return picture
+
+        agents = [{"id": name, "files": {"portrait": f"{name}.png", "figure": f"{name}_full.png"},
+                   "sha256": {"portrait": save(f"{name}.png", face(128)), "figure": save(f"{name}_full.png", face(512))}}
+                  for name in AGENTS]
+        maps = [{"id": "halls", "files": {"plan": "halls.png"}, "sha256": {"plan": save("halls.png", HALLS)}}]
+        glyphs = [{"id": "glyph", "files": {"icon": "glyph.png"}, "sha256": {"icon": save("glyph.png", face(64))}}]
+        self.weights = self.cache / "net.pt"
+        self.manifest = self.cache / "pins.json"
+        self.manifest.write_text(json.dumps({
+            "catalog_version": "1.00", "usual_cut": [0.85, 0.07, 0.06], "agents": agents, "maps": maps,
+            "abilities": glyphs, "network": {"sha256": "0" * 64},
+        }))
+
+    def test_opens_only_the_pinned_files(self) -> None:
+        pictures = Pictures(self.cache, self.manifest)
+        cut = pictures.portrait("ash")
+        self.assertEqual(cut.shape, (64, 64, 4))
+        self.assertEqual((cut[0, 0, 3], cut[32, 32, 3]), (0, 255))
+        path = self.cache / "1.00/ash.png"
+        path.write_bytes(path.read_bytes() + b"x")
+        with self.assertRaises(PositionsUnavailable):
+            pictures.portrait("ash")
+        with self.assertRaises(PositionsUnavailable):
+            pictures.portrait("nobody")
+
+    def test_refuses_a_network_that_is_not_the_pinned_one(self) -> None:
+        with self.assertRaises(PositionsUnavailable):
+            Reader(self.cache, self.weights, self.manifest)
+        self.weights.write_bytes(b"not it")
+        with self.assertRaises(PositionsUnavailable):
+            Reader(self.cache, self.weights, self.manifest)
+        with self.assertRaises(PositionsUnavailable):
+            pinned_bytes(self.weights, "0" * 64)
+
+    def test_reader_opens_the_pinned_network_and_answers_for_everybody(self) -> None:
+        import torch
+
+        from wayfinder.positions_net import IconNet
+
+        torch.save(IconNet().state_dict(), self.weights)
+        pins = json.loads(self.manifest.read_text())
+        pins["network"]["sha256"] = hashlib.sha256(self.weights.read_bytes()).hexdigest()
+        self.manifest.write_text(json.dumps(pins))
+        reader = Reader(self.cache, self.weights, self.manifest)
+        icons, likeness = reader.matcher(drawn(FIT, HALLS))
+        self.assertEqual((icons.shape, likeness.shape), ((3, ROWS, COLUMNS), (len(AGENTS), ROWS, COLUMNS)))
+        self.assertTrue(np.allclose(icons.sum(0), 1, atol=1e-4))
+        reading = reader.read(drawn(FIT, HALLS), TEAM, reader.ground(FIT), live=True)
+        self.assertEqual([p.player for p in reading.places], TEAM)
+
+    def test_scenes_label_players_only(self) -> None:
+        kit = Kit(Pictures(self.cache, self.manifest), withheld=("gum",))
+        self.assertNotIn("gum", kit.agents)
+        rng = np.random.default_rng(0)
+        bank = kit.bank(rng, 4)
+        for _ in range(3):
+            view, players = make_scene(rng, kit, bank)
+            self.assertEqual((view.shape, view.dtype), ((VIEW_HEIGHT, VIEW_WIDTH, 3), np.uint8))
+            self.assertTrue(all(0 <= share <= 1 and face < len(bank) for face, _, _, _, share in players))
+            kind, owner = _targets([(0, *p) for p in players], 1, ROWS, COLUMNS)
+            self.assertEqual(set(np.unique(owner[owner >= 0])) <= set(range(len(players))), True)
+            self.assertTrue(((kind > 0) == (owner >= 0)).all())
+
+
+class ManifestTest(unittest.TestCase):
+    pins = json.loads(positions.MANIFEST.read_text())
+
+    def test_every_picture_has_a_hash(self) -> None:
+        for group in ("agents", "maps", "abilities"):
+            for row in self.pins[group]:
+                self.assertEqual(set(row["files"]), set(row["sha256"]))
+                self.assertTrue(all(len(value) == 64 for value in row["sha256"].values()))
+        self.assertTrue({"hush", "miks", "veto"} <= {row["id"] for row in self.pins["agents"]})
+        self.assertTrue({"ascent", "haven", "summit"} <= {row["id"] for row in self.pins["maps"]})
+
+    def test_catalog_rows_leave_out_what_has_no_picture_or_no_place_on_a_map(self) -> None:
+        def text(name: str) -> dict:
+            return {"defaultText": name}
+
+        world = {"xMultiplier": "0.00007", "xScalarToAdd": "0.8", "yMultiplier": "-0.00007", "yScalarToAdd": "0.5"}
+        catalog = {
+            "characters": [{"id": "1", "name": text("KAY/O")}, {"id": "2", "name": text("Robot")}],
+            "maps": [{"id": "3", "name": text("Ascent"), **world}, {"id": "4", "name": text("Range"), **world, "xMultiplier": "0"}],
+        }
+        names = {"Characters/1_small.png", "Characters/1_full.png", "Characters/2_small.png", "Maps/3.png", "Maps/4.png",
+                 "Abilities/1_Ability1.png", "Abilities/"}
+        rows = wanted(catalog, names)
+        self.assertEqual([row["id"] for row in rows["agents"]], ["kayo"])
+        self.assertEqual([row["id"] for row in rows["maps"]], ["ascent"])
+        self.assertEqual([row["id"] for row in rows["abilities"]], ["1_ability1"])
+        self.assertEqual(_agent_id("KAY/O"), "kayo")
+
+
+if __name__ == "__main__":
+    unittest.main()
