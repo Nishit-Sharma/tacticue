@@ -15,7 +15,7 @@ from .killfeed import OCRBox, _apple_vision_ocr, _UnreadableOCR, prove_text_reco
 from .layouts import LayoutProfile, crop_region
 
 
-SCOREBOARD_READER_VERSION = "scoreboard@1.1"
+SCOREBOARD_READER_VERSION = "scoreboard@1.2"
 TEXT_FAILED = "scoreboard_text_recognition_failed"
 _SCORES = ("scoreboard_left_score", "scoreboard_right_score")
 _TEAMS = ("scoreboard_left_team", "scoreboard_right_team")
