@@ -309,6 +309,20 @@ class KeyTests(unittest.TestCase):
                     self.assertIs(remove_key(), expected)
                     self.assertEqual(asked, ["delete-generic-password", "find-generic-password"])
 
+    def test_a_locked_keychain_still_shows_that_a_key_is_saved(self):
+        def security(command, **_options):
+            # Without -w, macOS finds the entry of a locked Keychain and asks the person nothing.
+            code = 36 if "-w" in command else entry
+            return subprocess.CompletedProcess(command, code, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as folder, mock.patch.object(official_data.sys, "platform", "darwin"), \
+                mock.patch.object(official_data.subprocess, "run", security), mock.patch.dict(os.environ):
+            os.environ.pop("GRID_KEY_FILE", None)
+            data = OfficialData(folder)
+            for entry, saved in ((0, True), (44, False)):
+                self.assertIs(data.key_saved(), saved)
+                self.assertFalse(data.has_key(), "a search still needs the key itself")
+
     def test_a_key_file_of_the_person_is_not_removed(self):
         with tempfile.TemporaryDirectory() as folder, mock.patch.dict(os.environ, {"GRID_KEY_FILE": f"{folder}/key"}), \
                 mock.patch.object(official_data.subprocess, "run", side_effect=AssertionError("nothing may run")):

@@ -217,7 +217,7 @@ def choose_official_match(batch_id: str, payload: MatchChoice, background_tasks:
 
 @app.get("/workflow/official-data")
 def official_data_status():
-    return {"key_saved": workflow.official.has_key(), "key_file": key_file()}
+    return {"key_saved": workflow.official.key_saved(), "key_file": key_file()}
 
 
 @app.get("/workflow/official-data/credit")

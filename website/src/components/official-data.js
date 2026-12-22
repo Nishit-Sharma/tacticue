@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import { changeKey } from "@/lib/official-key";
 
 /** Enter the GRID key once, or remove it. The local analyzer keeps it in this computer's private place. */
 export function OfficialDataPanel() {
@@ -55,9 +56,9 @@ export function OfficialDataPanel() {
     setError("");
     setRemoval("removing");
     try {
-      const response = await fetch("/api/workflow/official-data/key", { method: "DELETE", headers: { "Content-Type": "application/json" } });
-      const payload = await response.json();
-      if (!response.ok || payload.key_saved !== false) throw new Error(payload.detail || "The key may still be saved. Try again.");
+      const { ok, payload } = await changeKey("DELETE", undefined,
+        "TactiCue did not answer, so the key may still be saved. Start TactiCue again and reload this page.");
+      if (!ok || payload.key_saved !== false) throw new Error(payload.detail || "The key may still be saved. Try again.");
       setSaved(false);
       setRemoval("");
       setStatus(`${payload.removed ? "The GRID key was removed." : "There was no saved GRID key to remove."} No key is saved now. Matches found earlier stay in your reports, and you can still analyze a recording when you choose its event yourself.`);
@@ -80,13 +81,9 @@ export function OfficialDataPanel() {
     }
     setSaving(true);
     try {
-      const response = await fetch("/api/workflow/official-data/key", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ key }),
-      });
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.detail || "The key was not saved. Try again.");
+      const { ok, payload } = await changeKey("POST", JSON.stringify({ key }),
+        "TactiCue did not answer, so the app may not have saved the key. Start TactiCue again and reload this page.");
+      if (!ok) throw new Error(payload.detail || "The key was not saved. Try again.");
       setKey("");
       focusChange.current = true;
       setSaved(true);
@@ -147,7 +144,8 @@ export function OfficialDataPanel() {
             <small id="grid-key-help" className="muted">Kept in this computer’s private key storage, not in the reports. Get one at grid.gg/riot-open-access.</small>
             <div className="status-line">
               <button type="submit" className="secondary-button" aria-disabled={saving}>{saving ? "Checking key…" : "Save key"}</button>
-              {editing ? <button type="button" className="secondary-button" onClick={() => { focusChange.current = true; setEditing(false); setKey(""); setError(""); }}>Cancel</button> : null}
+              {/* A key that is being checked is saved when it works, so there is nothing to cancel then. */}
+              {editing ? <button type="button" className="secondary-button" aria-disabled={saving} onClick={() => { if (saving) return; focusChange.current = true; setEditing(false); setKey(""); setError(""); }}>Cancel</button> : null}
             </div>
           </form>
         ) : null}

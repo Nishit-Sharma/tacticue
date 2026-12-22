@@ -150,6 +150,13 @@ class OfficialData:
     def has_key(self) -> bool:
         return bool(self._key())
 
+    def key_saved(self) -> bool:
+        """Whether a key is saved, also one that a locked Keychain does not hand over now."""
+
+        if self._key is read_key and sys.platform == "darwin" and not key_file():
+            return _ask_keychain("find-generic-password") == 0
+        return self.has_key()
+
     def check_key(self, key: str) -> None:
         """Ask one small question with this key. Raises when it is refused or GRID cannot be reached.
 
@@ -437,16 +444,21 @@ def remove_key() -> bool:
             raise ValueError("The key could not be removed and is still saved. Delete the file tacticue/grid-key in your "
                              "settings folder yourself.") from None
         return True
-    try:
-        # The second question makes sure that the entry is really gone.
-        removed, left = (subprocess.run(["security", command, "-s", _SERVICE], capture_output=True, timeout=30).returncode
-                         for command in ("delete-generic-password", "find-generic-password"))
-    except (OSError, subprocess.SubprocessError):
-        removed = left = None
-    if left != _NOT_IN_KEYCHAIN:
+    removed = _ask_keychain("delete-generic-password")
+    # Ask again, to be sure that the entry is really gone.
+    if _ask_keychain("find-generic-password") != _NOT_IN_KEYCHAIN:
         raise ValueError("The key could not be removed and may still be saved. Unlock the Keychain and try again, or delete "
                          f"{_SERVICE} in the Keychain Access app.")
     return removed == 0
+
+
+def _ask_keychain(command: str) -> int | None:
+    """How the security program ends for the app's entry, without reading the key. None when it does not answer."""
+
+    try:
+        return subprocess.run(["security", command, "-s", _SERVICE], capture_output=True, timeout=30).returncode
+    except (OSError, subprocess.SubprocessError):
+        return None
 
 
 def _key_in(path: Path) -> str | None:
