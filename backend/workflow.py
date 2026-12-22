@@ -114,6 +114,7 @@ from wayfinder.review import (
     _clip_certifies,
     _effective_interval_rows,
     _extracted_by,
+    _published_analysis,
     _round_clip_bounds,
     published_extraction,
     published_maps,
@@ -1155,16 +1156,19 @@ class LocalWorkflowService:
             runs = list(session.scalars(select(StageRun).where(
                 StageRun.stage_key.like("source:%"), StageRun.status == "completed",
                 StageRun.output_artifact_id.is_not(None)).order_by(StageRun.id)))
-            published = dict(session.execute(select(SourcePublication.source_id, SourcePublication.result_artifact_id).where(
-                SourcePublication.target_team == target_team.casefold(), SourcePublication.meta_window_id == meta_window_id,
-                SourcePublication.status == "complete")).tuples().all())
+            published = {row.source_id: (row.result_artifact_id, analysis) for row in session.scalars(select(SourcePublication).where(
+                SourcePublication.target_team == target_team.casefold(), SourcePublication.meta_window_id == meta_window_id))
+                if (analysis := _published_analysis(session, row))}
+        served = {artifact_id for artifact_id, _analysis in published.values()}
         latest = {run.output_artifact_id: run.id for run in runs}
         unknowns = []
         unfinished: set[str] = set()
         unreviewed: dict[tuple[Any, Any], list[str]] = {}
         for run in runs:
             inputs = run.input_json or {}
-            if str(inputs.get("target_team", "")).casefold() != target_team.casefold() or inputs.get("meta_window_id") != meta_window_id:
+            # A run that started without an event has none in its input, also after the app found and published one.
+            if run.output_artifact_id not in served and (str(inputs.get("target_team", "")).casefold() != target_team.casefold()
+                                                         or inputs.get("meta_window_id") != meta_window_id):
                 continue
             source = self._artifact_json(run.output_artifact_id, verify=True)
             if not isinstance(source, Mapping):
@@ -1175,7 +1179,7 @@ class LocalWorkflowService:
                     (source.get("source_id"), analysis.get("manifest_artifact_id")) not in owners):
                 continue
             # The earlier report is served until a new analysis is published, so nothing of the new one belongs in it.
-            if run.id > latest.get(published.get(source["source_id"]), run.id):
+            if run.id > latest.get(published.get(source["source_id"], (None,))[0], run.id):
                 unfinished.update(row for row in analysis.get("unknowns") or () if isinstance(row, str))
                 continue
             revision_id = analysis.get("companion_revision_artifact_id")
@@ -1191,7 +1195,9 @@ class LocalWorkflowService:
                     # A new analysis replaces the earlier one, so only its own gaps are still true.
                     unreviewed[source.get("source_id"), analysis["manifest_artifact_id"]] = values
         unknowns.extend(row for values in unreviewed.values() for row in values)
-        return unknowns, unfinished.difference(unknowns)
+        # What a published analysis says stays, also when a newer one says it too.
+        kept = {str(row) for _artifact_id, analysis in published.values() for row in analysis.get("unknowns") or ()}
+        return unknowns, unfinished.difference(unknowns, kept)
 
     def _dossier_evidence_resolves(self, payload: Mapping[str, Any]) -> bool:
         records = [

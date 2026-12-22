@@ -16,7 +16,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from unittest import mock
 
 from sqlalchemy import select
@@ -26,11 +26,15 @@ from backend.workflow import LocalWorkflowService
 from tests.killfeed_video import ROOT, players
 from tests.official_matches import KEY, Service, game, team, winners
 from tests.scoreboard_video import KILL_ROWS, app, board_at, recognize
+from tests.test_end_to_end import _reviewed_manifest
 from tests.test_machine_read_report import correct, games
 from wayfinder.domain import Round
 from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.vision import load_production_vision_adapters
+from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from wayfinder.review import ReviewService
+from wayfinder.reviewed_manifest import NO_COMPANION
+from wayfinder.store import WayfinderStore
 
 ELSEWHERE = {"event": "VCT Elsewhere - Stage 1 2031 (Playoffs: Final)", "date": "2031-03-02T17:00:00Z"}
 EVENT = "VCT Nowhere - Stage 2 2031 (Regular Season: Group B)"
@@ -105,6 +109,41 @@ def rounds(built, batch):
 
 
 class OfficialWorkflowTests(unittest.TestCase):
+    def test_a_report_that_began_without_an_event_keeps_its_notices_until_the_next_analysis_is_published(self):
+        event, extract = default_recorded_context(ROOT).windows[0], LocalWorkflowService._extract_candidate_vision
+
+        def with_a_gap(service, **kwargs):
+            *rest, unread = extract(service, **kwargs)
+            return *rest, (*unread, "Earlier gap")
+
+        for companion in (False, True):
+            for owner, moment in ((LocalWorkflowService, "_build_dossier"), (WayfinderStore, "set_source_publication")):
+                with self.subTest(companion=companion, moment=moment), setup() as built, ExitStack() as stack:
+                    file = built.source.with_name(f"{built.source.name}.wayfinder.json")
+                    manifest = {**_reviewed_manifest(built.digest), "unknowns": ["Earlier note"]}
+                    if companion:
+                        file.write_text(json.dumps(manifest))
+                        stack.enter_context(mock.patch.object(RecordedContext, "source_window", return_value=event))
+                    with mock.patch.object(LocalWorkflowService, "_extract_candidate_vision", with_a_gap):
+                        batch = built.run()
+                    self.assertEqual(batch["status"], "completed", batch["sources"][0]["error"])
+
+                    def report():
+                        return built.service().dossier(target_team="Fnatic", meta_window_id=batch["meta_window_id"])
+
+                    before = report()["unknowns"]
+                    self.assertLessEqual({"Earlier note", "Earlier gap"} if companion else {NO_COMPANION}, set(before))
+                    if companion:
+                        file.write_text(json.dumps({**manifest, "unknowns": ["New note"]}))
+                    else:
+                        stack.enter_context(mock.patch("backend.workflow._unmatched_scoreboard", return_value=["New note"]))
+                    built.window = batch["meta_window_id"]
+                    with mock.patch.object(owner, moment, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                        built.run()
+                    self.assertCountEqual(report()["unknowns"], before)
+                    built.run()
+                    self.assertIn("New note", json.dumps(report()))
+
     def test_the_match_and_event_are_found_without_a_window_and_every_round_is_checked(self):
         with setup() as built:
             batch = built.run()
