@@ -1557,7 +1557,18 @@ class LocalWorkflowService:
         clip_by_observation: dict[str, str] = {}
         clip_by_detection: dict[str, str] = {}
         refused: dict[str, str] = {}
-        for observation in result.observations:
+        unsupported: set[str] = set()
+        # Trades come last: one that rests on a refused kill is refused with it.
+        for observation in sorted(result.observations, key=lambda row: row.kind == ObservationKind.TRADE):
+            if (
+                observation.kind == ObservationKind.TRADE
+                and not unsupported.isdisjoint(observation.supporting_detection_ids)
+            ):
+                refused[observation.id] = (
+                    f"{observation.official_map} round {observation.round_number}: a detected "
+                    f"{event_text(observation)} was left out because a kill it rests on was left out"
+                )
+                continue
             try:
                 clip = self._materialize_evidence_clip(observation.clip, source_path)
             except ClipRefused as error:
@@ -1566,17 +1577,14 @@ class LocalWorkflowService:
                     f"{event_text(observation)} was left out "
                     f"because its evidence clip could not be made ({error})"
                 )
+                if observation.kind != ObservationKind.TRADE:
+                    unsupported.update(observation.supporting_detection_ids)
                 continue
             clip_by_observation[observation.id] = clip.sha256
             for detection_id in observation.supporting_detection_ids:
                 clip_by_detection[detection_id] = clip.sha256
         if refused:
-            unsupported = {
-                detection_id
-                for observation in result.observations
-                if observation.id in refused
-                for detection_id in observation.supporting_detection_ids
-            } - set(clip_by_detection)
+            unsupported -= set(clip_by_detection)
             result = replace(
                 result,
                 facts=tuple(row for row in result.facts if row.detection_id not in unsupported),
