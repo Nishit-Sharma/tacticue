@@ -225,6 +225,18 @@ class KillfeedLookBack:
             if look.at_edge and look.absent_ms is None
         )
 
+    def shown_from(self) -> dict[str, int]:
+        """Return the first moment each row may have been on screen, by the first id of its kill.
+
+        That is before its first matched frame only when no frame clearly lacks the row, back to where its
+        live footage began. Elsewhere the frames before it may show another row that looks alike.
+        """
+
+        return {
+            detection_id: look.searched_ms if look.at_edge and look.absent_ms is None else look.matched_ms
+            for detection_id, look in self._looks.items()
+        }
+
     def unproven(self) -> frozenset[str]:
         """Return the kills that may be an earlier row with the same names, still on screen.
 

@@ -73,7 +73,7 @@ class Scene:
 
     def __init__(self, *rows, bands=True, spoiled=(), glare_from=None, until_ms=NEXT_SETUP_MS,
                  from_ms=LIVE_MS, fails_after=None, players=PLAYERS, state=None, step_ms=STEP_MS,
-                 failed=(), missed=frozenset(), soft=()):
+                 failed=(), missed=frozenset(), soft=(), blurred=(), joined=False):
         self.rows, self.bands, self.spoiled, self.glare_from, self.until_ms = (
             rows, bands, spoiled, glare_from, until_ms
         )
@@ -84,6 +84,10 @@ class Scene:
         self.failed, self.missed = failed, missed
         # Spans where the rows can be read but match only in part.
         self.soft = soft
+        # Spans where the picture is so blurred that a row still shows its color band but matches at about 0.62.
+        self.blurred = blurred
+        # Whether both names of a row come back as one text, so nothing says where the victim's name is.
+        self.joined = joined
 
     def visible(self, timestamp_ms):
         return [row for row in self.rows if row[2] <= timestamp_ms < row[3]]
@@ -101,6 +105,8 @@ class Scene:
             # Rows are see-through, so a bright wall behind them lights up one end.
             glare = np.clip(np.linspace(-400, 190, WIDTH), 0, None).astype(np.uint8)
             pixels = cv2.add(pixels, np.repeat(np.tile(glare, (HEIGHT, 1))[:, :, None], 3, axis=2))
+        if any(start <= timestamp_ms < end for start, end in self.blurred):
+            pixels = cv2.GaussianBlur(pixels, (0, 0), 2.5)
         if any(start <= timestamp_ms < end for start, end in self.spoiled):
             pixels[:] = 255
         return Frame(SOURCE, timestamp_ms, timestamp_ms // 20, WIDTH, HEIGHT, pixels)
@@ -125,7 +131,9 @@ class Scene:
             return tuple(
                 OCRBox(name, 0.99, x, (TOP + slot * 38) / HEIGHT, width, ROW / HEIGHT)
                 for slot, row in readable()
-                for name, x, width in ((row[0], 0.12, 0.2), (row[1], 0.7, 0.18))
+                for name, x, width in (
+                    ((f"{row[0]} {row[1]}", 0.12, 0.76),) if self.joined else ((row[0], 0.12, 0.2), (row[1], 0.7, 0.18))
+                )
             )
 
         calls = []
@@ -309,6 +317,18 @@ class KillOnsetTests(unittest.TestCase):
                     Scene(("Alpha", "Charlie", 40_000, 58_000, 0), spoiled=spoiled), ("Alpha", "Charlie", 40_000)
                 )
 
+    def test_a_row_that_may_be_the_earlier_one_behind_weak_frames_is_left_out_and_named(self):
+        # The first row outlasts its time. Every older frame the second look compares matches only in part.
+        frozen, soft = ("Alpha", "Charlie", 40_000, 48_000, 0), ((40_600, 45_000),)
+        newer = ("Alpha", "Charlie", 45_600, 50_500, 0)
+        for name, rows in (("alone", (frozen,)), ("above a new row with the same names", (frozen, newer))):
+            with self.subTest(name=name):
+                scene = Scene(*rows, soft=soft)
+                self.assertKills(scene, *(row[:3] for row in rows))
+                self.assertEqual(len(scene.unknowns), 1, scene.unknowns)
+                self.assertIn("Alpha killing Charlie at 0:00:45.000 was left out", scene.unknowns[0])
+                self.assertIn("an earlier row with the same names may still have been on screen", scene.unknowns[0])
+
     def test_a_failed_second_look_keeps_every_kill_at_its_first_read(self):
         for frames_before_it_fails in (0, 1, 15):
             with self.subTest(frames=frames_before_it_fails):
@@ -331,6 +351,50 @@ class KillOnsetTests(unittest.TestCase):
         found = scene.kills()
         self.assertGreaterEqual(min(scene.looked), LIVE_MS + 4_000 - 5_000)
         self.assertGreaterEqual(found["Charlie"], LIVE_MS + 4_000 - 5_000)
+
+    def test_a_row_whose_names_are_never_read_is_named_in_the_report(self):
+        never = 99_000
+        scene = Scene(("Alpha", "Charlie", 40_000, 45_000, 0), ("Bravo", "Delta", 41_000, 46_000, never))
+        self.assertEqual(scene.starts(), [("Alpha", "Charlie", 40_000)])
+        self.assertEqual(
+            scene.unknowns,
+            ("Ascent round 1: what looks like a killfeed row could not be read from 0:00:41 to 0:00:44, "
+             "so a kill there may be missing",),
+        )
+
+    def test_a_row_first_read_two_seconds_late_and_then_traced_needs_no_notice(self):
+        scene = Scene(("Alpha", "Charlie", 40_300, 45_300, 42_300))
+        self.assertStarts(scene, Charlie=40_300)
+        self.assertEqual(scene.unknowns, ())
+
+    def test_a_row_that_is_never_read_keeps_its_notice_when_a_similar_row_takes_its_place(self):
+        scene = Scene(("Alpha", "Charlie", 40_300, 45_200, 99_000), ("Alpha", "Delta", 45_200, 50_100, 45_800))
+        self.assertEqual(scene.starts(), [("Alpha", "Delta", 45_200)])
+        self.assertEqual(
+            scene.unknowns,
+            ("Ascent round 1: what looks like a killfeed row could not be read from 0:00:40 to 0:00:44, "
+             "so a kill there may be missing",),
+        )
+
+    def test_two_rows_with_the_same_names_on_screen_together_need_no_notice(self):
+        scene = Scene(("Alpha", "Charlie", 40_000, 44_900, 0), ("Alpha", "Charlie", 41_300, 46_200, 0))
+        self.assertEqual(len(scene.starts()), 2)
+        self.assertEqual(scene.unknowns, ())
+
+    def test_a_kill_whose_row_cannot_be_traced_says_that_its_time_can_be_late(self):
+        scene = Scene(("Alpha", "Charlie", 40_500, 45_500, 43_000), bands=False, joined=True)
+        self.assertEqual(scene.starts(), [("Alpha", "Charlie", 43_600)])
+        self.assertEqual(
+            scene.unknowns,
+            ("Ascent round 1: the first moment of a killfeed row could not be found, so these times can be "
+             "up to 5 seconds late: Alpha killing Charlie at 0:00:43.600",),
+        )
+
+    def test_a_row_that_is_read_late_or_lost_for_a_moment_needs_no_notice(self):
+        row = ("Alpha", "Charlie", 40_000, 45_000, 40_700)
+        scene = Scene(row, missed={(row, ms) for ms in range(42_000, 45_000)})
+        self.assertStarts(scene, Charlie=40_000)
+        self.assertEqual(scene.unknowns, ())
 
 
 class ScoreboardReturnTests(unittest.TestCase):
@@ -355,6 +419,19 @@ class ScoreboardReturnTests(unittest.TestCase):
                 scene = self.scene(("Alpha", "Charlie", 19_500, 24_400, 22_800), soft=(soft,))
                 self.assertEqual(scene.starts(), [])
                 self.assertNamed(scene, "Alpha", "Charlie")
+
+    def test_a_named_row_gets_no_second_notice_for_the_time_it_could_not_be_read(self):
+        blurred, readable = ((22_000, 24_400),), 24_500
+        named = self.scene(("Alpha", "Charlie", 20_500, 25_400, readable), blurred=blurred)
+        self.assertEqual(named.starts(), [])
+        self.assertNamed(named, "Alpha", "Charlie")
+        self.assertEqual(len(named.unknowns), 1, named.unknowns)
+        # A row below it that is never read still gets its notice.
+        both = self.scene(("Alpha", "Charlie", 21_500, 26_400, readable), ("Bravo", "Delta", 21_500, 26_400, 99_000), blurred=blurred)
+        self.assertEqual(both.starts(), [])
+        self.assertNamed(both, "Alpha", "Charlie")
+        self.assertEqual(len(both.unknowns), 2, both.unknowns)
+        self.assertIn("could not be read from 0:00:24 to 0:00:26", both.unknowns[0])
 
     def test_a_row_that_appears_right_after_the_return_keeps_its_time(self):
         for soft in ((), ((22_400, 22_600),)):

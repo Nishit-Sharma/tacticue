@@ -2,6 +2,8 @@
 import unittest
 from types import SimpleNamespace
 
+import numpy as np
+
 from wayfinder.extraction import BroadcastInterval, BroadcastState, ObservationContext, ObservationKind, TeamRole
 from wayfinder.extraction.contract import CoverageState, Frame
 from wayfinder.extraction.killfeed import KillfeedRow, KillfeedSample, RosterPlayer
@@ -20,6 +22,7 @@ CHARLIE = RosterPlayer("Charlie", TeamRole.OPPONENT, "Omen")
 DELTA = RosterPlayer("Delta", TeamRole.OPPONENT, "Raze")
 FIRST, SECOND = (ALPHA, CHARLIE), (BRAVO, DELTA)
 STEP_MS = 800
+BLACK = np.zeros((1080, 1920, 3), dtype=np.uint8)
 # Round 1: buy phase from 2 s, barriers drop at 30 s, decided at 60 s. Round 2 starts at 70 s.
 LIVE_MS, OUTCOME_MS, NEXT_SETUP_MS, NEXT_LIVE_MS = 30_000, 60_000, 70_000, 98_000
 
@@ -75,7 +78,7 @@ def report(*shown, failed=(), missed=(), step_ms=STEP_MS, roster=(ALPHA, BRAVO, 
                               layout.layout_id, layout.layout_version, rows)
 
     result = extract_visual_facts(
-        [Frame(SOURCE, value, value // 100, 1920, 1080, None) for value in range(2_000, 122_000, step_ms)],
+        [Frame(SOURCE, value, value // 100, 1920, 1080, BLACK) for value in range(2_000, 122_000, step_ms)],
         context=ObservationContext(SOURCE, SOURCE, "1", "Ascent", "ascent-2025-01", "Target", "Opponent"),
         game_state=game_state(), roster=roster, layout_registry=load_layout_registry(),
         provenance={

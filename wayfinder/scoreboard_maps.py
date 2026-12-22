@@ -11,10 +11,11 @@ from __future__ import annotations
 
 from bisect import bisect_left, bisect_right
 from collections import Counter
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from functools import lru_cache
-from typing import Iterable, Sequence
+from itertools import groupby
+from typing import Iterable, Mapping, Sequence
 
 from .extraction.hud import HUDSignal
 
@@ -47,6 +48,10 @@ CHANGE_SEEN_MS = 5_000
 MAP_SECONDS = 150
 # After a longer break, a short view of a scoreboard is no longer taken for the end of the map.
 MAX_BREAK_MS = 300_000
+# A wrong score has been read the same way for this long at most.
+MAX_MISREAD_S = 5
+# A longer misread was never seen, but it is allowed for. Only a score read for longer than this is surely right.
+SURE_SCORE_S = 30
 
 
 def is_final_score(score: Score | None) -> bool:
@@ -88,6 +93,8 @@ class ShownMap:
     """The views of one Map Game."""
 
     standings: tuple[_Standing, ...]
+    # The Rounds whose new score may be misread, each with the other score read there, if there was one.
+    doubtful: Mapping[int, Score | None] = field(default_factory=dict)
 
     @property
     def start_ms(self) -> int:
@@ -121,7 +128,10 @@ class ShownMaps:
 
 def find_maps(readings: Sequence[HUDSignal]) -> ShownMaps:
     standings = _standings(readings)
-    maps = [ShownMap(tuple(chain)) for chain in _chains(_without_doubtful(standings))]
+    maps = [
+        ShownMap(tuple(chain), _doubtful_rounds(readings, standings, chain))
+        for chain in _chains(readings, _without_doubtful(standings))
+    ]
     used = {row.first_ms for shown in maps for row in shown.standings}
     others = [row for row in standings if row.first_ms not in used]
     return ShownMaps(
@@ -144,10 +154,11 @@ def only_this_map(readings: Sequence[HUDSignal], shown: ShownMaps, chosen: Shown
     ]
     scores = {row.timestamp_ms: row.score for row in readings}
     misread = []
-    # Single readings of the next score are left close to the change, where they can be the end of the Round.
+    # Single readings of the score before or after are left close to the change, where they make its moment unclear.
     views = [
-        (view, after.first_ms - CHANGE_SEEN_MS, after.score)
-        for view, after in zip(chosen.standings, [*chosen.standings[1:], chosen.standings[-1]])
+        (view, (before.score, view.first_ms + CHANGE_SEEN_MS), (after.score, after.first_ms - CHANGE_SEEN_MS))
+        for before, view, after in zip(
+            [chosen.standings[0], *chosen.standings], chosen.standings, [*chosen.standings[1:], chosen.standings[-1]])
     ]
     for before, after in zip(chosen.standings, chosen.standings[1:]):
         spans = [span for span in on_screen if before.last_ms < span[0] < after.first_ms]
@@ -156,7 +167,11 @@ def only_this_map(readings: Sequence[HUDSignal], shown: ShownMaps, chosen: Shown
             spans.pop(0)
         while spans and scores[spans[-1][0]] == after.score:
             spans.pop()
-        misread += spans
+        # Single readings of a misread score beside its view are misread too.
+        wrong = {scores[start] for start, _end in spans}
+        misread += spans + [
+            (moment, moment) for moment, score in scores.items() if before.last_ms < moment < after.first_ms and score in wrong
+        ]
     since = max((end for _start, end in outside if end < chosen.start_ms), default=-1)
     ends = [start for start, _end in outside if start > chosen.end_ms]
     final = chosen.last_scored if chosen.last_scored and is_final_score(chosen.last_scored.score) else None
@@ -172,8 +187,9 @@ def only_this_map(readings: Sequence[HUDSignal], shown: ShownMaps, chosen: Shown
         if elsewhere and row.overlay_present:
             row = HUDSignal(moment, overlay_present=False)
         elif any(start <= moment <= end for start, end in misread) or any(
-            view.first_ms < moment < view.last_ms and row.score != view.score and (moment < change or row.score != following)
-            for view, change, following in views
+            view.first_ms < moment < view.last_ms and row.score != view.score
+            and not (row.score == earlier and moment <= until_ms) and not (row.score == following and moment >= since_ms)
+            for view, (earlier, until_ms), (following, since_ms) in views
         ):
             row = replace(row, left_score=None, right_score=None)
         if OVERTIME_LABEL in row.evidence:
@@ -334,7 +350,11 @@ def _without_doubtful(standings: Sequence[_Standing]) -> list[_Standing]:
         ), len(kept))
         between = kept[place + 1 :]
         ahead = next((other for other in between if _is_next(kept[place], other)), None)
-        if ahead is None or sum(other.seconds for other in between) >= MAP_SECONDS // 2:
+        seconds = sum(other.seconds for other in between)
+        # When the next score was there right before too, and now for longer than a misread, the old one is a recap shown twice.
+        if ahead is None or seconds >= MAP_SECONDS // 2 or (
+            place and seconds > MAX_MISREAD_S and kept[place - 1].score == ahead.score
+        ):
             kept.append(row)
             continue
         # Earlier views of the same score right before it belong to the same Round.
@@ -371,8 +391,50 @@ def _went_on(before: _Standing, ahead: _Standing, back: _Standing) -> bool | Non
         clock <= SETUP_CLOCK_MAX_S for _moment, clock in first_clocks)
     if back.clocks:
         left = _break_ms(ahead, back) > VIEW_BRIDGE_MS
+        # A clock that was gone before the scoreboard left does not come back in the same Round.
+        ended = ended or left and bool(ahead.clocks) and ahead.last_ms - ahead.clocks[-1][0] > VIEW_BRIDGE_MS
         return not (ended and (first_clocks or left)) and _runs_on(before.clocks, back.clocks)
     return False if ended and ahead.last_ms - ahead.first_ms > OLD_LABEL_MS else None
+
+
+def _doubtful_rounds(
+    readings: Sequence[HUDSignal], standings: Sequence[_Standing], chain: Sequence[_Standing]
+) -> dict[int, Score | None]:
+    """Find the Rounds that the other team may have won, because no later score settles a misread one."""
+
+    scored = [row for row in standings if row.score]
+    neighbors = [
+        pair for pair in zip(scored, scored[1:]) if _break_ms(*pair) <= OLD_LABEL_MS or _never_left(readings, *pair)
+    ]
+    shown = [list(rows) for _score, rows in groupby((row for row in chain if row.score), key=lambda row: row.score)]
+    found: dict[int, Score | None] = {}
+    for index, (before, rows) in enumerate(zip(shown, shown[1:]), 2):
+        old, new = before[-1].score, rows[0].score
+        other = (old[0] + new[1] - old[1], old[1] + new[0] - old[0])
+        later = shown[index][0].score if index < len(shown) else None
+        seconds = sum(row.seconds for row in rows)
+        if not _is_next(before[-1], rows[0]) or later and _falls(other, later) or seconds > SURE_SCORE_S:
+            continue
+        # How long the other score was read right before and right after this one.
+        sooner = next((one.seconds for one, two in neighbors if two == rows[0] and one.score == other), 0)
+        after = next((two.seconds for one, two in neighbors if one == rows[-1] and two.score == other), 0)
+        # Only a short score right before a longer one is surely the misread one.
+        if after or sooner and not sooner <= MAX_MISREAD_S < seconds:
+            found[sum(new)] = other
+        elif later and not sooner and seconds <= MAX_MISREAD_S:
+            found[sum(new)] = None
+    return found
+
+
+def _never_left(readings: Sequence[HUDSignal], before: _Standing, after: _Standing) -> bool:
+    """Whether the scoreboard stayed on screen between two views."""
+
+    first = bisect_left(readings, before.last_ms, key=lambda row: row.timestamp_ms)
+    last = bisect_right(readings, after.first_ms, key=lambda row: row.timestamp_ms)
+    moments = [row.timestamp_ms for row in readings[first:last] if row.overlay_present]
+    return all(row.overlay_present is not False for row in readings[first:last]) and all(
+        later - moment <= VIEW_BRIDGE_MS for moment, later in zip(moments, moments[1:])
+    )
 
 
 def _falls(before: Score, after: Score) -> bool:
@@ -403,7 +465,7 @@ class _Path:
         return self.sure_seconds == self.seconds or self.sure_seconds >= MAP_SECONDS
 
 
-def _chains(standings: Sequence[_Standing]) -> list[list[_Standing]]:
+def _chains(readings: Sequence[HUDSignal], standings: Sequence[_Standing]) -> list[list[_Standing]]:
     """Choose the maps that explain the most seconds."""
 
     paths: list[_Path] = []
@@ -413,7 +475,8 @@ def _chains(standings: Sequence[_Standing]) -> list[list[_Standing]]:
                      earlier_map, True, row.seconds, row.seconds, row.score, row.names)
         for place in range(index - 1, -1, -1):
             path, before = paths[place], standings[place]
-            weight = path.weight + row.seconds + (MAP_SECONDS // 2 if _shows_change(before, row) else 0)
+            change_seen = _shows_change(readings, standings[place : index + 1])
+            weight = path.weight + row.seconds + (MAP_SECONDS // 2 if change_seen else 0)
             if weight > best.weight and _can_follow(path, before, row):
                 sure = _missed_rounds(before, row) < 1 and _break_ms(before, row) <= MAX_BREAK_MS
                 best = _Path(weight, place, False, path.seconds + row.seconds,
@@ -429,10 +492,17 @@ def _chains(standings: Sequence[_Standing]) -> list[list[_Standing]]:
     return chains
 
 
-def _shows_change(before: _Standing, after: _Standing) -> bool:
-    """Whether the end of a Round was seen, so that no recap weighs more than its new score."""
+def _shows_change(readings: Sequence[HUDSignal], views: Sequence[_Standing]) -> bool:
+    """Whether the end of a Round was seen, so that no recap weighs more than its new score.
 
-    return before.is_live and before.score is not None and _is_next(before, after) and _break_ms(before, after) <= CHANGE_SEEN_MS
+    A misread score between the two does not hide it, as long as the scoreboard stayed on screen.
+    """
+
+    before, *between, after = views
+    return before.is_live and before.score is not None and _is_next(before, after) and (
+        _break_ms(before, after) <= CHANGE_SEEN_MS
+        or all(row.score != before.score for row in between) and _never_left(readings, before, after)
+    )
 
 
 def _can_follow(path: _Path, before: _Standing, after: _Standing) -> bool:

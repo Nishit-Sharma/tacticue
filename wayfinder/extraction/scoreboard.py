@@ -17,12 +17,12 @@ from .killfeed import OCRBox, _apple_vision_ocr, _UnreadableOCR, prove_text_reco
 from .layouts import Crop, LayoutProfile, crop_region
 
 
-SCOREBOARD_READER_VERSION = "scoreboard@1.4"
+SCOREBOARD_READER_VERSION = "scoreboard@1.5"
 TEXT_FAILED = "scoreboard_text_recognition_failed"
 _SCORES = ("scoreboard_left_score", "scoreboard_right_score")
 _TEAMS = ("scoreboard_left_team", "scoreboard_right_team")
 SCOREBOARD_REGIONS = (*_TEAMS, *_SCORES, "scoreboard_round", "scoreboard_clock")
-_ROUND = re.compile(r"\bROUND\b\s*(?:(\d{1,2})\b)?")
+_ROUND = re.compile(r"\bROUND\b(?: (\d{1,2})\b)?")
 _CLOCK = re.compile(r"^(\d):([0-5]\d)$")
 _SCORE = re.compile(r"^SCORE\s*(\d{1,2})(?:\s*TO\s*|\s+)(\d{1,2})$")
 # The three rows of the sheet given to text recognition, as (top, bottom) shares of its height.
@@ -66,6 +66,7 @@ class ScoreboardReader:
     def read(self, frame: Frame) -> HUDSignal:
         """Read one frame. A board without its round label, as in a replay, is no scoreboard.
 
+        When the label cannot be read but both scores stand on their side colors, the frame is unread.
         In overtime the label holds no number. The frame then has none either, and is marked OVERTIME_LABEL.
         """
 
@@ -84,9 +85,12 @@ class ScoreboardReader:
         except _UnreadableOCR:
             return HUDSignal(frame.timestamp_ms, conflicts=(TEXT_FAILED,))
         teams, label, scores = (_row(boxes, row) for row in (_TEAM_ROW, _ROUND_ROW, _SCORE_ROW))
-        text = _digits(" ".join(box.text for box in label))
+        colors = _color(cells[_SCORES[0]]), _color(cells[_SCORES[1]])
+        sides = None not in colors and colors[0] != colors[1]
+        text = _label(" ".join(box.text for box in label), 2 if sides else 0)
         shown, overtime = _ROUND.search(text), _is_overtime(text)
-        if shown is None and not overtime:
+        unread = shown is None and not overtime
+        if unread and (not sides or re.search(r"[A-Z]{3}", text)):
             return HUDSignal(frame.timestamp_ms, overlay_present=False)
         clock = next((match for box in label if (match := _CLOCK.match(_digits(box.text)))), None)
         score = _score(scores)
@@ -96,6 +100,8 @@ class ScoreboardReader:
                 score = _score(sorted(self._text(sheet[slice(*_SCORE_ROW)]), key=lambda box: box.x))
             except _UnreadableOCR:
                 pass
+        if unread:
+            return HUDSignal(frame.timestamp_ms, overlay_present=None if score else False)
         middle = 0.5
         left = [box.text.translate(_LOOKALIKES) for box in teams if box.x + box.width / 2 < middle]
         right = [box.text.translate(_LOOKALIKES) for box in teams if box.x + box.width / 2 >= middle]
@@ -108,8 +114,8 @@ class ScoreboardReader:
             timer_seconds=int(clock[1]) * 60 + int(clock[2]) if clock else None,
             left_team_name=" ".join(left) or None,
             right_team_name=" ".join(right) or None,
-            left_team_color=_color(cells[_SCORES[0]]),
-            right_team_color=_color(cells[_SCORES[1]]),
+            left_team_color=colors[0],
+            right_team_color=colors[1],
             round_number=int(shown[1] or 0) or None if shown else None,
             confidence=0.85,
             evidence=("scoreboard_ocr", OVERTIME_LABEL) if overtime else ("scoreboard_ocr",),
@@ -199,12 +205,26 @@ def _row(boxes: Iterable[OCRBox], row: tuple[int, int]) -> list[OCRBox]:
     )
 
 
+def _label(text: str, wrong: int) -> str:
+    """The round label, with ROUND corrected when up to `wrong` letters are misread, as in ROUNO, ADUND or ROUNDO.
+
+    Small pictures often need that. It is only safe over two scores on their side colors.
+    """
+
+    text = _digits(re.sub(r"(?<=\d)\.(?=\d)", "", text))
+    return " ".join(
+        "ROUND" if _is_like(word, "ROUND", 5 - wrong) or wrong and word == "ROUNDO" else word for word in text.split()
+    )
+
+
 def _is_overtime(text: str) -> bool:
     """Whether a word is OVERTIME, with up to three letters misread. HALFTIME shares only four."""
 
-    return any(
-        len(word) == len("OVERTIME") and sum(a == b for a, b in zip(word, "OVERTIME")) >= 5 for word in text.split()
-    )
+    return any(_is_like(word, "OVERTIME", 5) for word in text.split())
+
+
+def _is_like(word: str, wanted: str, same: int) -> bool:
+    return len(word) == len(wanted) and sum(a == b for a, b in zip(word, wanted)) >= same
 
 
 def _score(boxes: Iterable[OCRBox]) -> tuple[int, int] | None:

@@ -135,6 +135,11 @@ screen across such a gap is counted once. If the text of the scoreboard could no
 some frames, the next run reads it again. One Tesseract read may take at most two
 seconds; a slower one counts as a failed frame.
 
+Small or blurred names, as in a 720p video, can stay unreadable while text recognition
+works. When something that looks like a killfeed row stays on screen for a second or
+more and its names are never read, the report lists that Round and time under its
+unknowns. Sometimes that is only a wall behind the killfeed.
+
 - **Which kills count:** a kill counts when its row first appears between the start
   of the live round and seven seconds after the outcome, when the next buy phase
   begins. Rows from up to two seconds before the live start also count, in case the
@@ -150,7 +155,9 @@ seconds; a slower one counts as a failed frame.
   change the map being read, and neither does a score that is misread for some seconds:
   a score that falls back was not this map's. When nothing shows whether the round went on
   or had ended, the report says that the moment it ended is unknown. A last score that was
-  read only briefly is named, because nothing after it confirms it. When a recording shows
+  read only briefly is named, because nothing after it confirms it. When two scores were
+  read after a round, or its score was read for only a few seconds, and no later score
+  settles it, the report says that the winner is unknown. When a recording shows
   more than one map, the report names each with its times. The app reads the one between
   the two registered teams if there is only one; otherwise it reads none and says why. When
   the last score read is not a final score, the report says the map is not finished in the
@@ -183,6 +190,8 @@ seconds; a slower one counts as a failed frame.
   less exact. Without macOS text recognition there is
   no second look: each kill is timed at the first checked frame where its names could
   be read, which can be later than the kill.
+  The same happens to a single row whose place on screen was not found. The report names
+  every kill timed that way, because its time can be up to five seconds late.
 - **Evidence clips:** a detected event is left out when no complete clip can be cut
   for it. The report names the event, the players, the time and the reason. A trade is
   left out together with a kill it rests on. A reviewed event without a clip, or a file

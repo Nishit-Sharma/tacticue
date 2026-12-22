@@ -21,6 +21,7 @@ from wayfinder.extraction.killfeed import killfeed_pixels
 from wayfinder.extraction.killfeed_onset import killfeed_picture
 from wayfinder.extraction.layout_recognition import LAYOUT_RULE_VERSION, SCOREBOARD_TYPES, count_pictures, decide, scoreboard_in_place
 from wayfinder.extraction.layouts import load_layout_registry
+from wayfinder.extraction.vision import UnnamedRows
 
 
 ROWS = ((8, 12), (25, 29))
@@ -62,9 +63,12 @@ class RecognizedRecordingTests(unittest.TestCase):
 
     def test_the_killfeed_is_enlarged_at_720p(self):
         with unlisted_app(rows=ROWS, regions=TYPES[CHAMPIONS]) as built:
-            built.analysis()
+            with mock.patch.object(UnnamedRows, "observe", autospec=True, side_effect=UnnamedRows.observe) as counted:
+                built.analysis()
             self.assertTrue(built.reader.feeds)
             self.assertGreaterEqual(min(height for height, _width in built.reader.feeds), 1.45 * 0.212 * 720)
+            # The notice about unreadable rows looks at the same picture as the reader.
+            self.assertEqual({call.args[2].shape[:2] for call in counted.call_args_list}, set(built.reader.feeds))
 
     def test_a_saved_decision_is_used_again_until_the_rule_changes(self):
         with unlisted_app(rows=ROWS, regions=TYPES[LEAGUE]) as built:
