@@ -306,9 +306,16 @@ def _visit_opencv(
         times = _picture_times(source) if capture_factory is None else _even_times(plan, fps)
         indices = times.nearest(plan)
         seeks = reads = copies = 0
+        last = None
         for frame_index in indices:
-            pixels = _read_picture(capture, frame_index, times, fps)
-            seeks += 1
+            pixels = None
+            # Only a file says where its key pictures are.
+            if last is not None and capture_factory is None and times.keys_before(frame_index - _OPENCV_LEAD)[-1] <= last:
+                pixels = _read_on(capture, frame_index - last, times.after_first_ms(frame_index))
+            if pixels is None:
+                pixels = _read_picture(capture, frame_index, times, fps)
+                seeks += 1
+            last = frame_index
             reads += 1
             frame = Frame(
                 source_id=source_id or str(source),
@@ -338,6 +345,18 @@ def _visit_opencv(
         )
     finally:
         capture.release()
+
+
+def _read_on(capture, ahead: int, due_ms: float) -> object | None:
+    """Read on to a later picture. A seek would decode these pictures again, and more before them.
+
+    In a damaged file this can miss, and then a seek decides.
+    """
+
+    if not all(capture.grab() for _ in range(ahead)):
+        return None
+    ok, pixels = capture.retrieve()
+    return pixels if ok and abs(capture.get(_POS_MSEC) - due_ms) <= _SAME_TIME_MS else None
 
 
 def _read_picture(capture, index: int, times: _PictureTimes, fps: float) -> object:

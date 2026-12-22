@@ -130,6 +130,8 @@ def check_recording(rng, log, kind):
                 pictures = read_by[backend] = read(recording.path, plan, backend)
             labels = [label for _index, label, _true, _pixels in pictures]
             singles = [picture for time in alone for picture in read(recording.path, [time], backend)]
+            sought = [picture for time in rng.sample(plan, 3) for picture in read(recording.path, [time], backend)]
+            assert set(sought) <= set(pictures), f"{backend}: a picture read alone is not the one read in a row"
             wrong = [(label, true) for _index, label, true, _pixels in (*pictures, *singles) if abs(label - true) > 1]
             assert not wrong, f"{backend}: labels and the times in their pictures: {wrong[:5]}"
             assert labels == sorted(set(labels)), f"{backend}: pictures out of order or repeated"
@@ -169,6 +171,38 @@ class PictureTimeTests(unittest.TestCase):
         for kind in KINDS:
             with self.subTest(kind=kind):
                 check_seeds(lambda rng, log: check_recording(rng, log, kind), range(2))
+
+    def test_opencv_seeks_only_where_reading_on_would_decode_more(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "steady.mp4"
+            subprocess.run(("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=128x128:rate=30:duration=9",
+                            "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p", str(path)), check=True)
+
+            def seeks(plan):
+                return visit_selective(path, DecodePlan.requested(plan), lambda _frame: None, backend="opencv")[0].seeks
+
+            self.assertEqual(seeks(range(0, 9_000, 200)), 1)
+            self.assertEqual(seeks((0, 4_000, 8_000)), 3)
+            grab, lost = decode._opencv_capture, []
+
+            class LosesOnePicture:
+                """As in a damaged file: one picture is not given out, so counting on lands one too far."""
+
+                def __init__(self, source):
+                    self.capture = grab(source)
+
+                def __getattr__(self, name):
+                    return getattr(self.capture, name)
+
+                def grab(self):
+                    if not lost:
+                        lost.append(self.capture.grab())
+                    return self.capture.grab()
+
+            with mock.patch.object(decode, "_opencv_capture", LosesOnePicture):
+                pictures = []
+                stats, _fps = visit_selective(path, DecodePlan.requested((0, 200, 400)), pictures.append, backend="opencv")
+            self.assertEqual((stats.seeks, [frame.timestamp_ms for frame in pictures]), (2, [0, 200, 400]))
 
     def test_a_recording_whose_pictures_cannot_be_timed_is_refused_in_plain_words(self):
         with tempfile.TemporaryDirectory() as directory:
