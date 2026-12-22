@@ -2021,7 +2021,10 @@ class LocalWorkflowService:
                 existing = next((game for game in reversed(games) if (game.series.external_id, game.ordinal)
                                  == (candidate.series_key, candidate.ordinal or 1)), None)
             if existing is not None:
-                if reviewed_override or _saved_state_sha256(session, existing) == reference.sha256:
+                # Without a readable scoreboard a rerun reuses the index and reads no frames, so its state is always empty.
+                still_empty = (not existing.rounds and not state.rounds
+                               and existing.metadata_json.get("deep_queue_key") == candidate.deep_queue_key)
+                if reviewed_override or still_empty or _saved_state_sha256(session, existing) == reference.sha256:
                     return reference, existing.id, True
                 _refuse_reviewed(session, existing)
                 if existing.rounds and not state.rounds:
