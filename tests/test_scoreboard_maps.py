@@ -99,6 +99,13 @@ class OvertimeTests(unittest.TestCase):
         self.assertEqual((), found.unknowns)
         self.assertEqual([], [gap.code for gap in found.gaps])
 
+    def test_a_broadcast_that_keeps_numbering_its_overtime_rounds_is_read_too(self):
+        rows, truth = play(0, whole_map(random.Random(3), overtime=True))
+        number = {row.timestamp_ms: n for n, (start, end, *_rest) in truth.items()
+                  for row in rows if start - SETUP_S * 1_000 <= row.timestamp_ms < end + AFTER_S * 1_000}
+        numbered = [replace(row, round_number=number[row.timestamp_ms], evidence=()) for row in rows]
+        self.assertEqual(truth, read(numbered)[0])
+
     def test_an_unread_score_in_overtime_invents_no_round(self):
         rows, truth = play(0, TWELVE_ALL + [0, 1, 1, 1])
         unread = [replace(row, left_score=None, right_score=None) if row.evidence else row for row in rows]
@@ -173,6 +180,12 @@ class OneMapTests(unittest.TestCase):
         self.assertEqual(self.truth, facts)
         self.assertFalse(any(row.state == BroadcastState.LIVE_OBSERVER_FEED and row.start_ms < (pause + 9) * 1_000
                              and row.end_ms > pause * 1_000 for row in found.intervals))
+
+    def test_a_name_read_as_one_letter_does_not_cut_the_map(self):
+        rows, truth = play(0, whole_map(random.Random(5)))
+        last = end_of(rows) - 60
+        rows = [replace(row, left_team_name="H") if last < row.timestamp_ms / 1_000 < last + 20 else row for row in rows]
+        self.assertEqual(truth, read(rows)[0])
 
     def test_a_file_that_starts_in_the_middle_of_a_map_is_read(self):
         rows = [row for row in self.rows if row.timestamp_ms >= self.truth[8][0] - SETUP_S * 1_000]

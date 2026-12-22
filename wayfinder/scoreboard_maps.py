@@ -215,7 +215,10 @@ def _same_board(rows: Sequence[HUDSignal], following: HUDSignal) -> bool:
 
 
 def _names(row: HUDSignal) -> Names | None:
-    return (row.left_team_name, row.right_team_name) if row.left_team_name and row.right_team_name else None
+    """Both team names. No team is called by one letter: that is the rest of a name that was not read."""
+
+    names = (row.left_team_name or "", row.right_team_name or "")
+    return names if min(map(len, names)) > 1 else None
 
 
 def _state(row: HUDSignal) -> object:
