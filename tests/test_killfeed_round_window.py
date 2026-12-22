@@ -167,9 +167,10 @@ class RoundWindowTests(unittest.TestCase):
             with self.subTest(name=name):
                 found, unknowns = report(*shown)
                 self.assertEqual(len(found), int(expected is None))
-                self.assertEqual(len(unknowns), int(expected is not None), unknowns)
+                self.assertEqual(len(unknowns), 2 * int(expected is not None), unknowns)
                 if expected:
-                    self.assertIn(f"Alpha killing Charlie at {expected} was left out", unknowns[0])
+                    self.assertIn("no kills were read that can be counted", unknowns[0])
+                    self.assertIn(f"Alpha killing Charlie at {expected} was left out", unknowns[1])
 
     def test_one_kill_counts_once_when_reads_fail_and_are_then_missed(self):
         for step_ms in (100, STEP_MS):

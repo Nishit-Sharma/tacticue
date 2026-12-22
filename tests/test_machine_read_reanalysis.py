@@ -266,6 +266,22 @@ class ReanalysisTests(ReanalysisCase):
                 break
         self.assertEqual((seen, stopped), ({False, True}, False))
 
+    def test_no_notice_of_a_new_analysis_is_in_the_earlier_report(self):
+        built = self.recording.built
+        # The new analysis is saved, and then its report too, but it is not published.
+        for owner, moment in ((workflow.LocalWorkflowService, "_build_dossier"), (WayfinderStore, "set_source_publication")):
+            for earlier, new in (("plain", "late"), ("late", "plain")):
+                with self.subTest(moment=moment, earlier=earlier):
+                    self.recording.start()
+                    self.recording.analyze(earlier)
+                    before = built.dossier()
+                    with mock.patch.object(workflow, "_unmatched_scoreboard", return_value=["A new notice."]):
+                        with mock.patch.object(owner, moment, side_effect=Crash), self.assertRaises(Crash):
+                            self.recording.analyze(new)
+                        self.assertEqual(built.dossier(), before)
+                        self.recording.analyze(new)
+                    self.assertIn("A new notice.", json.dumps(built.dossier()))
+
     def test_a_corrected_map_is_left_alone_with_a_plain_reason(self):
         for name, first in (("rounds", self.recording.analyze), ("no rounds", self.recording.analyze_as_the_old_code)):
             with self.subTest(saved=name):

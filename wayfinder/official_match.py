@@ -646,8 +646,11 @@ def check_rounds(rows: Iterable[Mapping[str, Any]], record: Mapping[str, Any], t
     """Compare the Rounds of one map with the official record.
 
     Every Round gets what differs, and the winner and score where the app read none. Its own readings stay as they are.
+    A map without a single kill says why itself, so its kills are not compared.
     """
 
+    rows = list(rows)
+    kills_read = kills_read and any(_kills(row["observations"]) for row in rows)
     keys, rounds, left = record["team_keys"], record["rounds"], record["left"]
     scores = _scores(rounds)
     checked, numbers = [], {"agreed": [], "differ": [], "filled": [], "partly_read": []}
@@ -697,11 +700,15 @@ def _side_difference(row: Mapping[str, Any], official: Mapping[str, Any], keys: 
     return [f"The app read {name_of[target_key]} on {row['side']}, but in the official record they were on {side}"]
 
 
+def _kills(observations: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    return [row["attributes"]["vision_value"] for row in observations if row["attributes"].get("vision_kind") == "kill"]
+
+
 def _kill_differences(observations: Iterable[Mapping[str, Any]], official: Mapping[str, Any], *,
                       hidden: bool) -> tuple[list[str], list[str]]:
     """What differs, and what the app could not have read because play was hidden."""
 
-    kills = [row["attributes"]["vision_value"] for row in observations if row["attributes"].get("vision_kind") == "kill"]
+    kills = _kills(observations)
     rows = []
     for role, field in (("killer", "kills"), ("victim", "deaths")):
         names = {_plain(name): name for name in (*(row[role] for row in kills if row.get(role)), *official[field])}

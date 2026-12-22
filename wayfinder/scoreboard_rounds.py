@@ -42,7 +42,9 @@ MAX_RECAP_S = 60
 NO_CLOCK_LIVE_MS = 3_000
 _CONFIDENCE = 0.85
 # Kills are sampled up to a second apart and seen twice, so one just before a cut can be missed too.
-_KILLS_MISSING = "Kills there or in the two seconds before may be missing."
+KILLS_MISSING = "Kills there or in the two seconds before may be missing."
+# The reason for a map that was not read at all. It covers the kills too, so the app gives no second one.
+NOTHING_READ = "no rounds or kills were read"
 
 _Value = TypeVar("_Value", bound=Hashable)
 Score = tuple[int, int]
@@ -123,6 +125,8 @@ def read_timeline(
     gaps: list[CriticalAmbiguity] = []
     views: list[tuple[int, int, int]] = []
     numbers = sorted(boards)
+    if numbers and numbers[0] > 1:
+        unknowns = (_missing_start(boards, numbers[0]), *unknowns)
     for index, number in enumerate(numbers):
         board = boards[number]
         following = boards.get(number + 1)
@@ -210,7 +214,7 @@ def read_timeline(
             since, until = sorted((since, until))
             reason = f"{_hidden(readings, since, until)}, so the moment this round ended is unknown."
             if _left_screen(absent, last_ms, until):
-                reason += f" {_KILLS_MISSING}"
+                reason += f" {KILLS_MISSING}"
             gaps.append(_gap("round_end_not_shown", number, since, until, reason))
         ended_ms = end.after.timestamp_ms if end else new_score_ms
         if ended_ms is not None:
@@ -224,7 +228,7 @@ def read_timeline(
                     away.append((left_ms, min(back_ms, ended_ms + AFTER_END_MS)))
             if away:
                 gaps.append(_gap("after_end_not_shown", number, away[0][0], away[-1][1], (
-                    f"The scoreboard is not on screen right after this round, from {_spans(away)}. {_KILLS_MISSING}")))
+                    f"The scoreboard is not on screen right after this round, from {_spans(away)}. {KILLS_MISSING}")))
         if winner is None:
             gaps.append(_gap("winner_not_shown", number, last_ms, next_seen or end_ms, (
                 f"The new score after this round {_doubt(doubtful[number])}, so its winner is unknown." if number in doubtful
@@ -243,8 +247,19 @@ def read_timeline(
         ]
         if cuts:
             gaps.append(_gap("view_interrupted", number, cuts[0][0], cuts[-1][1],
-                             f"The scoreboard is not on screen during the round at {_spans(cuts)}. {_KILLS_MISSING}"))
+                             f"The scoreboard is not on screen during the round at {_spans(cuts)}. {KILLS_MISSING}"))
     return ScoreboardTimeline(_intervals(views, start_ms, end_ms), tuple(signals), tuple(gaps), unknowns)
+
+
+def _missing_start(boards: Mapping[int, _Board], first: int) -> str:
+    """Say which Rounds were played before the first one that was read."""
+
+    row = next((row for number in sorted(boards) for row in boards[number].rows
+                if row.score and row.score in (boards[number].score_before, boards[number].score_after)), None)
+    known = (f"score read is {row.score[0]}-{row.score[1]}, at {_clock(row.timestamp_ms)}" if row else
+             f"round read is round {first}, at {_clock(boards[first].rows[0].timestamp_ms)}")
+    missing = "Round 1 was" if first == 2 else f"Rounds 1 {'and' if first == 3 else 'to'} {first - 1} were"
+    return f"The first {known}. {missing} played before that, but not shown in this recording, or could not be read."
 
 
 def _doubt(other: Score | None) -> str:
@@ -269,7 +284,7 @@ def _choose_map(
             return None, ()
         return None, (
             f"This recording shows {len(shown.maps)} maps: {spans}. The app cannot tell which of them is the one to "
-            "read, so no rounds or kills were read. Cut the recording so that it holds only that map, and analyze it again.",
+            f"read, so {NOTHING_READ}. Cut the recording so that it holds only that map, and analyze it again.",
         )
     chosen, unknowns = possible[0], []
     if len(shown.maps) > 1:

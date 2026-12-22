@@ -88,6 +88,7 @@ class MachineReadStateTests(unittest.TestCase):
 
 
 STEP_MS = 500
+LEFT_OUT = "Ascent: no kills were read that can be counted. The rounds say which kills were left out, and why."
 
 
 def kills(rows, *shown):
@@ -137,9 +138,10 @@ class MachineReadKillTests(unittest.TestCase):
         rows = hide(play(0, [0]), 6, 15)
         found, _observations, unknowns = report(rows, (FIRST, 2_000, 5_000))
         self.assertEqual([], found)
-        self.assertEqual(1, len(unknowns), unknowns)
-        self.assertIn("Ascent round 1: a killfeed row that shows Alpha killing Charlie at 0:00:02.000 was left out", unknowns[0])
-        self.assertIn("did not show live play yet", unknowns[0])
+        self.assertEqual(LEFT_OUT, unknowns[0])
+        self.assertEqual(2, len(unknowns), unknowns)
+        self.assertIn("Ascent round 1: a killfeed row that shows Alpha killing Charlie at 0:00:02.000 was left out", unknowns[1])
+        self.assertIn("did not show live play yet", unknowns[1])
 
     def test_a_replay_of_a_counted_kill_before_proven_live_play_is_not_named(self):
         rows = hide(play(0, [0, 1]), 45, 50)
@@ -159,10 +161,11 @@ class MachineReadKillTests(unittest.TestCase):
                 rows, back_ms = hide(play(0, [0]), *hidden), hidden[1] * 1_000
                 found, _observations, unknowns = report(rows, (FIRST, onset_ms, onset_ms + 5_000))
                 self.assertEqual([], found)
-                self.assertEqual(1, len(unknowns), unknowns)
-                self.assertIn("Alpha killing Charlie", unknowns[0])
-                self.assertIn("already on screen when the scoreboard came into view", unknowns[0])
-                self.assertIn(f"between 0:00:{(back_ms - 5_100) / 1_000:06.3f} and 0:00:{back_ms / 1_000:06.3f}", unknowns[0])
+                self.assertEqual(LEFT_OUT, unknowns[0])
+                self.assertEqual(2, len(unknowns), unknowns)
+                self.assertIn("Alpha killing Charlie", unknowns[1])
+                self.assertIn("already on screen when the scoreboard came into view", unknowns[1])
+                self.assertIn(f"between 0:00:{(back_ms - 5_100) / 1_000:06.3f} and 0:00:{back_ms / 1_000:06.3f}", unknowns[1])
 
     def test_any_hidden_part_leaves_no_wrong_time_and_no_silent_loss(self):
         pairs = [(killer, victim) for killer in (ALPHA, BRAVO) for victim in (CHARLIE, DELTA)]
