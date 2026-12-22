@@ -1812,7 +1812,7 @@ class LocalWorkflowService:
                 )
             return self.artifacts.put_bytes(
                 json.dumps(found.saved(source_sha256), sort_keys=True).encode(),
-                "application/vnd.wayfinder.scoreboard-layout+json",
+                "application/vnd.wayfinder.scoreboard-recognition+json",
             )
 
         try:
@@ -1831,11 +1831,26 @@ class LocalWorkflowService:
         if not isinstance(saved, Mapping):
             raise RuntimeError("the saved scoreboard layout is unavailable or altered")
         if saved["layouts"]:
-            return self._artifact_path(stage.artifact)
-        width, height = saved["recognition"]["picture"]
+            # The hash of this file is part of every saved analysis, so it holds only what the analysis depends on.
+            layout_file = self.artifacts.put_bytes(
+                json.dumps({key: saved[key] for key in ("schema_version", "layouts")}, sort_keys=True).encode(),
+                "application/vnd.wayfinder.scoreboard-layout+json",
+            )
+            self.store.register_artifact(layout_file)
+            layout_path = self.artifacts.resolve(layout_file)
+            if file_sha256(layout_path) != layout_file.sha256:
+                raise RuntimeError("the saved scoreboard layout is unavailable or altered")
+            return layout_path
+        recognition = saved["recognition"]
+        width, height = recognition["picture"]
         if (width, height) not in SIZES:
             return (f"This recording's picture is {width} by {height}, so no rounds or kills were read. The app reads "
                     "scoreboards at 1920 by 1080 and 1280 by 720. Get the recording at one of these sizes, then run it again.")
+        counted = [row["counted"] for row in recognition["counts"].values() if row["counted"]]
+        if len(counted) == 1:
+            return (f"Only {counted[0]} of the {recognition['pictures']} pictures the app looked at clearly show a scoreboard it "
+                    "knows. That is too little play to be certain, so no rounds or kills were read. Use a recording of the full "
+                    "map, in the original full picture without a stream overlay, then run it again.")
         return ("This recording's scoreboard layout is not known yet, so no rounds or kills were read. The app knows the "
                 "scoreboards of most official VCT broadcasts since 2023, but not the Chinese league's own. If this is one "
                 "of them, use the original full picture, without a stream overlay, black bars or cropping, then run it again.")

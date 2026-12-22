@@ -14,12 +14,12 @@ from tests.killfeed_video import players
 from tests.recognized_video import CHAMPIONS, LEAGUE, TYPES, draw, unlisted_app
 from tests.scoreboard_video import app, board_at
 from tests.test_scoreboard_workflow import UNKNOWN_LAYOUT
-from wayfinder.domain import StageRun
+from wayfinder.domain import Artifact, MapGame, StageRun
 from wayfinder.extraction.contract import Frame
 from wayfinder.extraction.hud import HUDSignal
 from wayfinder.extraction.killfeed import killfeed_pixels
 from wayfinder.extraction.killfeed_onset import killfeed_picture
-from wayfinder.extraction.layout_recognition import SCOREBOARD_TYPES, count_pictures, decide, scoreboard_in_place
+from wayfinder.extraction.layout_recognition import LAYOUT_RULE_VERSION, SCOREBOARD_TYPES, count_pictures, decide, scoreboard_in_place
 from wayfinder.extraction.layouts import load_layout_registry
 
 
@@ -76,6 +76,35 @@ class RecognizedRecordingTests(unittest.TestCase):
                 built.analysis()
             self.assertEqual(len(recorded(built)), 2)
 
+    def test_a_new_rule_with_the_same_regions_keeps_a_corrected_map_working(self):
+        with unlisted_app(rows=ROWS, regions=TYPES[LEAGUE]) as built:
+            built.analysis()
+            with built.store.session() as session:
+                game_id = session.scalar(select(MapGame.id))
+            built.service().apply_correction(
+                correction_kind="map_revision", map_game_id=game_id, target_id=game_id,
+                replacement={"official_map": "Bind"}, reason="seen", author="reviewer",
+            )
+            before = built.dossier()
+            with (
+                mock.patch("backend.workflow.LAYOUT_RULE_VERSION", "layout-recognition@next"),
+                mock.patch("wayfinder.extraction.layout_recognition.LAYOUT_RULE_VERSION", "layout-recognition@next"),
+            ):
+                source = built.run()["sources"][0]
+            self.assertEqual(source["status"], "completed", source["error"])
+            self.assertEqual([row["recognition"]["rule"] for row in recorded(built)], [LAYOUT_RULE_VERSION, "layout-recognition@next"])
+            self.assertEqual(built.dossier(), before)
+
+    def test_an_altered_layout_file_stops_the_run(self):
+        with unlisted_app(rows=ROWS, regions=TYPES[LEAGUE]) as built:
+            built.analysis()
+            with built.store.session() as session:
+                artifact = session.scalar(select(Artifact).where(Artifact.media_type == "application/vnd.wayfinder.scoreboard-layout+json"))
+            path = built.service()._artifact_path(artifact)
+            path.write_bytes(path.read_bytes() + b" ")
+            source = built.run()["sources"][0]
+            self.assertEqual((source["status"], source["error"]), ("failed", "the saved scoreboard layout is unavailable or altered"))
+
     def test_no_kill_is_read_while_the_scoreboard_is_away(self):
         # The second row shows only between the two rounds, when the scoreboard is not on screen.
         with unlisted_app(rows=((8, 12), (18.3, 20.3)), regions=TYPES[LEAGUE]) as built:
@@ -104,9 +133,16 @@ class RefusedRecordingTests(unittest.TestCase):
                 self.assertIn(UNKNOWN_LAYOUT, built.dossier()["machine_read_rounds"]["unknowns"])
                 self.assertEqual([row["layouts"] for row in recorded(built)], [[]])
 
-    def test_a_recording_that_shows_too_little_play_is_refused(self):
-        with unlisted_app(rows=ROWS, regions=TYPES[LEAGUE], board=lambda s: board_at(s) if 8 <= s < 16 else None) as built:
-            self.assert_refused(built, UNKNOWN_LAYOUT)
+    def test_a_known_scoreboard_with_too_little_play_is_refused_with_that_reason(self):
+        for name in TYPES:
+            with self.subTest(name=name), unlisted_app(
+                rows=ROWS, regions=TYPES[name], board=lambda s: board_at(s) if 8 <= s < 16 else None
+            ) as built:
+                self.assert_refused(built, (
+                    "Only 8 of the 36 pictures the app looked at clearly show a scoreboard it knows. That is too little play "
+                    "to be certain, so no rounds or kills were read. Use a recording of the full map, in the original full "
+                    "picture without a stream overlay, then run it again."
+                ))
 
     def test_a_picture_of_another_size_is_refused_with_its_size(self):
         with unlisted_app(regions=TYPES[LEAGUE], size=(640, 360)) as built:

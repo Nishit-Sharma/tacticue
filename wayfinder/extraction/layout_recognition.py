@@ -72,7 +72,7 @@ class Recognition:
         return (self.width, self.height) in SIZES
 
     def saved(self, source_sha256: str) -> dict[str, Any]:
-        """The decision as a layout file that names this one recording, or no layout at all."""
+        """The decision: the contents of a layout file that names this one recording, or no layout, and the numbers."""
 
         types = json.loads(SCOREBOARD_TYPES.read_text(encoding="utf-8"))
         return {
@@ -162,7 +162,7 @@ def count_pictures(readings: Sequence[HUDSignal], step_ms: int) -> dict[str, int
 
 
 def scoreboard_in_place(frame: Frame, layout: LayoutProfile) -> bool:
-    """Whether the score digits and the round label sit exactly where this type has them, at its size.
+    """Whether the score digits and the round label sit where this type has them, at its size, within a few lines.
 
     Another type cuts the digits. A moved or resized picture can pass every other test, but its
     killfeed is then somewhere else.
