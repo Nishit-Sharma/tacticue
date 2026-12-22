@@ -16,6 +16,10 @@ KILLFEED_WINDOW_RULE_VERSION = "killfeed-window@1.0"
 KILLFEED_POST_OUTCOME_GRACE_MS = 7_000
 # Nobody can be killed before the barriers drop; the allowance covers an imprecise live start.
 KILLFEED_PRE_LIVE_GRACE_MS = 2_000
+# Rows stay up for 4.8 to 5.0 seconds on both reviewed broadcasts.
+MAX_ROW_MS = 5_100
+# Two sightings of one pair this close together are one row: nobody returns that fast.
+SAME_ROW_MS = 200
 # The broadcast first shows the outcome, then cuts to replays. Over the 20 rounds of a reviewed full
 # map, the earliest replayed row appeared 5.0 seconds after the outcome and the next ones 6.6 and
 # 7.0. Two seconds of that are left for an imprecise outcome mark.
@@ -52,6 +56,8 @@ def settle_kills(
 
     kept, left_out = [], []
     counted: dict[int, set[tuple[str, str]]] = {}
+    last_onset: dict[tuple[str, str], int] = {}
+    last_rows: dict[tuple[int, tuple[str, str]], DetectedFact] = {}
     named: set[tuple[int, tuple[str, str]]] = set()
     for fact in sorted(facts, key=lambda row: (row.timestamp_ms, row.detection_id)):
         value = fact.value
@@ -60,6 +66,9 @@ def settle_kills(
             kept.append(fact)
             continue
         pair = (value.killer.casefold(), value.victim.casefold())
+        if fact.timestamp_ms - last_onset.get(pair, -SAME_ROW_MS - 1) <= SAME_ROW_MS:
+            continue
+        last_onset[pair] = fact.timestamp_ms
         here = counted.setdefault(owner.number, set())
         reason = _outside(owner, fact.timestamp_ms)
         if reason:
@@ -77,10 +86,20 @@ def settle_kills(
         else:
             here.add(pair)
             kept.append(_while_live(fact, value, owner, owner_at))
+            last_rows[owner.number, pair] = kept[-1]
             continue
         if not explained:
             named.add((owner.number, pair))
             left_out.append(LeftOutRow(fact, owner.number, reason))
+    for (number, pair), fact in last_rows.items():
+        seen_ms = fact.end_ms - 1
+        if (
+            seen_ms - fact.timestamp_ms > MAX_ROW_MS
+            and (number, pair) not in named
+            and can_return(fact.value, roster)
+        ):
+            reason = "the row of their earlier kill should have been gone by then, so it may be a second kill"
+            left_out.append(LeftOutRow(replace(fact, timestamp_ms=seen_ms), number, reason))
     return tuple(kept), tuple(left_out)
 
 

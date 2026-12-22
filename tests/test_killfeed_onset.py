@@ -1,12 +1,13 @@
 """A kill is timed by the first frame that shows its row, not by the first frame that is read."""
 import unittest
+from functools import lru_cache
 
 import cv2
 import numpy as np
 
 from wayfinder.extraction import ObservationContext, ObservationKind, TeamRole
 from wayfinder.extraction.contract import ContractError, Frame
-from wayfinder.extraction.killfeed import KillfeedReader, OCRBox, OCRRead, RosterPlayer
+from wayfinder.extraction.killfeed import KillfeedReader, OCRBox, OCRRead, RosterPlayer, _UnreadableOCR
 from wayfinder.extraction.layouts import LayoutProfile, LayoutRegion, LayoutRegistry, NormalizedROI
 from wayfinder.extraction.vision import VisionAccumulator
 from tests.test_killfeed_round_window import LIVE_MS, NEXT_SETUP_MS, game_state
@@ -36,6 +37,29 @@ def portrait(row, name, *, gray):
     row[:, WIDTH - 60 : WIDTH - 5] = cv2.resize(face, (55, ROW), interpolation=cv2.INTER_CUBIC)
 
 
+@lru_cache(maxsize=256)
+def background(timestamp_ms):
+    """The game behind the feed keeps moving."""
+
+    noise = np.random.default_rng(timestamp_ms).integers(20, 90, (12, 28), dtype=np.uint8)
+    return cv2.cvtColor(cv2.resize(noise, (WIDTH, HEIGHT), interpolation=cv2.INTER_CUBIC), cv2.COLOR_GRAY2BGR)
+
+
+@lru_cache(maxsize=None)
+def row_picture(killer, victim, knockdown, bands):
+    row = np.empty((ROW, WIDTH, 3), dtype=np.uint8)
+    row[:, :340] = (80, 80, 210) if bands else (70, 70, 70)
+    row[:, 340:] = (160, 180, 100) if bands else (90, 90, 90)
+    portrait(row, victim, gray=not bands)
+    if knockdown:
+        cv2.circle(row, (300, 16), 16, (240, 240, 240), 2, cv2.LINE_AA)
+    else:
+        cv2.rectangle(row, (270, 12), (315, 18), (235, 235, 235), -1)
+    for text, x in ((f"AA {killer}", 70), (f"BB {victim}", 370)):
+        cv2.putText(row, text, (x, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (240, 240, 240), 2, cv2.LINE_AA)
+    return row
+
+
 class Scene:
     """Rows are (killer, victim, shown from, shown until, readable from), newest at the bottom.
 
@@ -43,31 +67,24 @@ class Scene:
     """
 
     def __init__(self, *rows, bands=True, spoiled=(), glare_from=None, until_ms=NEXT_SETUP_MS,
-                 from_ms=LIVE_MS, fails_after=None):
+                 from_ms=LIVE_MS, fails_after=None, players=PLAYERS, state=None, step_ms=STEP_MS,
+                 failed=(), missed=frozenset()):
         self.rows, self.bands, self.spoiled, self.glare_from, self.until_ms = (
             rows, bands, spoiled, glare_from, until_ms
         )
         self.fails_after = fails_after
-        self.from_ms = from_ms
+        self.from_ms, self.step_ms = from_ms, step_ms
+        self.players, self.state = players, state or game_state()
+        # Samples where text recognition fails, and (row, sample) pairs where it finds no name.
+        self.failed, self.missed = failed, missed
 
     def visible(self, timestamp_ms):
         return [row for row in self.rows if row[2] <= timestamp_ms < row[3]]
 
     def frame(self, timestamp_ms):
-        # The game behind the feed keeps moving.
-        noise = np.random.default_rng(timestamp_ms).integers(20, 90, (12, 28), dtype=np.uint8)
-        pixels = cv2.cvtColor(cv2.resize(noise, (WIDTH, HEIGHT), interpolation=cv2.INTER_CUBIC), cv2.COLOR_GRAY2BGR)
+        pixels = background(timestamp_ms).copy()
         for slot, (killer, victim, _start, _end, _readable, *kind) in enumerate(self.visible(timestamp_ms)):
-            row = pixels[TOP + slot * 38 : TOP + slot * 38 + ROW]
-            row[:, :340] = (80, 80, 210) if self.bands else (70, 70, 70)
-            row[:, 340:] = (160, 180, 100) if self.bands else (90, 90, 90)
-            portrait(row, victim, gray=not self.bands)
-            if kind:
-                cv2.circle(row, (300, 16), 16, (240, 240, 240), 2, cv2.LINE_AA)
-            else:
-                cv2.rectangle(row, (270, 12), (315, 18), (235, 235, 235), -1)
-            for text, x in ((f"AA {killer}", 70), (f"BB {victim}", 370)):
-                cv2.putText(row, text, (x, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (240, 240, 240), 2, cv2.LINE_AA)
+            pixels[TOP + slot * 38 : TOP + slot * 38 + ROW] = row_picture(killer, victim, bool(kind), self.bands)
         if self.glare_from is not None and timestamp_ms >= self.glare_from:
             # Rows are see-through, so a bright wall behind them lights up one end.
             glare = np.clip(np.linspace(-400, 190, WIDTH), 0, None).astype(np.uint8)
@@ -87,9 +104,12 @@ class Scene:
         now = [0]
 
         def readable():
-            return [(slot, row) for slot, row in enumerate(self.visible(now[0])) if row[4] <= now[0]]
+            return [(slot, row) for slot, row in enumerate(self.visible(now[0])) 
+                    if row[4] <= now[0] and (row, now[0]) not in self.missed]
 
         def whole(_pixels, _roster):
+            if now[0] in self.failed:
+                raise _UnreadableOCR("request failed")
             return tuple(
                 OCRBox(name, 0.99, x, (TOP + slot * 38) / HEIGHT, width, ROW / HEIGHT)
                 for slot, row in readable()
@@ -108,13 +128,13 @@ class Scene:
                                 row_presence=lambda pixels: float(pixels.min(axis=2).max() > 200))
         accumulator = VisionAccumulator(
             ObservationContext(SOURCE, SOURCE, "1", "Ascent", "ascent-2025-01", "Target", "Opponent"),
-            game_state(), tuple(PLAYERS.values()), LayoutRegistry((LAYOUT,)),
+            self.state, tuple(self.players.values()), LayoutRegistry((LAYOUT,)),
             {"source_sha256": SOURCE, "contract_version": "1.0", "contract_hash": "c" * 64,
              "layout_registry_hash": "d" * 64, "detector_hashes": {}, "template_hashes": {},
              "model_hashes": {}, "temporal_rule_versions": {}},
             reader, None, None, None, None, None,
         )
-        for timestamp_ms in range(self.from_ms, self.until_ms, STEP_MS):
+        for timestamp_ms in range(self.from_ms, self.until_ms, self.step_ms):
             now[0] = timestamp_ms
             accumulator.observe(self.frame(timestamp_ms))
         self.looked = []
@@ -238,6 +258,21 @@ class KillOnsetTests(unittest.TestCase):
                 self.assertKills(
                     Scene(("Alpha", "Charlie", 40_000, 44_900, 0), ("Alpha", "Charlie", second_ms, second_ms + 4_900, 0)),
                     ("Alpha", "Charlie", 40_000), ("Alpha", "Charlie", second_ms),
+                )
+
+    def test_two_rows_with_the_same_names_first_read_together_both_count(self):
+        self.assertKills(
+            Scene(("Alpha", "Charlie", 40_000, 44_900, 43_000), ("Alpha", "Charlie", 42_600, 47_500, 0)),
+            ("Alpha", "Charlie", 40_000), ("Alpha", "Charlie", 42_600),
+        )
+
+    def test_a_row_that_appears_while_reads_fail_is_counted_once_it_can_be_read(self):
+        for start_ms in (41_000, 42_300):
+            with self.subTest(start_ms=start_ms):
+                self.assertKills(
+                    Scene(("Bravo", "Delta", 39_000, 43_900, 0), ("Alpha", "Charlie", start_ms, start_ms + 4_900, 0),
+                          failed=range(40_400, 42_001)),
+                    ("Bravo", "Delta", 39_000), ("Alpha", "Charlie", start_ms),
                 )
 
     def test_a_row_that_freezes_on_screen_counts_once(self):

@@ -304,6 +304,14 @@ class KillfeedReader:
                 for row in rows
             ]
         unique = {row.key: row for row in rows}
+        # The same opponent can kill a revived player while the first row still shows.
+        above = {
+            row.key: row
+            for row in rows
+            if row.image is not None
+            and row is not unique[row.key]
+            and row.top < unique[row.key].top
+        }
         new_keys = unique.keys() - self._known_keys
         if new_keys:
             onset = (
@@ -328,7 +336,8 @@ class KillfeedReader:
             self._pending_structure_ms = None
         self._cache_key = cache_key if bounds else None
         self._cache_timestamp_ms = frame.timestamp_ms if bounds else None
-        self._cache_rows = tuple(unique.values()) if bounds else ()
+        shown = (*above.values(), *unique.values())
+        self._cache_rows = shown if bounds else ()
         self._cache_signatures = signatures
         return KillfeedSample(
             frame.source_id,
@@ -337,7 +346,7 @@ class KillfeedReader:
             coverage,
             layout.layout_id,
             layout.layout_version,
-            tuple(unique.values()),
+            shown,
         )
 
     def _read_row(
@@ -548,8 +557,11 @@ class RowSighting:
     first_ms: int
     read_ms: int
     last_ms: int
-    # An earlier row with the same names that should have left the screen by now.
+    # An earlier row with the same names, if there is one.
     follows: RowSighting | None = None
+    # Whether two rows with these names were on screen at once, and this is the lower or the upper one.
+    beside: bool = False
+    upper: bool = False
 
 
 @dataclass
@@ -608,9 +620,8 @@ class KillfeedTracker:
         keys = {row.key for row in sample.rows}
         if self._prime or moved:
             for row in sample.rows:
-                # A new round's first rows may be the last kills of the round before. Only a picture
-                # can show when they appeared.
-                if row.key not in self._blocked and (self._prime or row.image is None):
+                # Only a picture can show when a row appeared that was there as reading began again.
+                if row.key not in self._blocked and row.image is None:
                     self._blocked[row.key] = self._see(row, sample, sample.timestamp_ms)
             self._prime = False
         # One missed read does not make a new row: it stays blocked until it must have left the screen.
@@ -623,48 +634,84 @@ class KillfeedTracker:
             if sample.timestamp_ms - active.last_ms > self.max_gap_ms:
                 emitted.extend(self._finalize(key))
 
+        upper: dict[tuple[object, ...], KillfeedRow] = {}
+        lowest = {row.key: row for row in sample.rows}
         for row in sample.rows:
+            if row is not lowest[row.key]:
+                upper[row.key] = row
+        for row in lowest.values():
             blocked, active = self._blocked.get(row.key), self._active.get(row.key)
             earlier = active.sighting if active else blocked
+            above = upper.get(row.key)
             follows = None
             if (
-                earlier is not None
+                (earlier is not None or above is not None)
                 and row.image is not None
-                and sample.timestamp_ms - earlier.first_ms > KILLFEED_ROW_LIFE_MS
+                and self._is_another(earlier, sample.timestamp_ms, above is not None)
             ):
-                # No row lasts this long, so this should be another one with the same names.
                 follows = earlier
                 self._blocked.pop(row.key, None)
                 if active is not None:
                     emitted.extend(self._finalize(row.key))
                 blocked = active = None
+                if above is not None:
+                    # Either row may be the earlier one. The second look tells, by when each appeared.
+                    follows = self._start(above, sample, follows, upper=True)
+                    emitted.extend(self._finalize(row.key))
             if blocked is not None:
                 blocked.last_ms = sample.timestamp_ms
                 continue
             if active is None:
                 if self._misread_knockdown(row, keys, sample.timestamp_ms):
                     continue
-                if row.first_seen_ms is not None and row.first_seen_ms > sample.timestamp_ms:
-                    raise ContractError("killfeed row first-seen time cannot be in the future")
-                first_ms = (
-                    row.first_seen_ms
-                    if row.first_seen_ms is not None
-                    and sample.timestamp_ms - row.first_seen_ms <= self.max_gap_ms
-                    else sample.timestamp_ms
-                )
-                self._active[row.key] = _ActiveRow(
-                    row,
-                    first_ms,
-                    sample.timestamp_ms,
-                    _bounded_evidence(row.evidence),
-                    row.confidence,
-                    self._see(row, sample, first_ms, follows),
-                )
+                self._start(row, sample, follows, beside=above is not None)
             else:
                 active.last_ms = active.sighting.last_ms = sample.timestamp_ms
                 active.confidence = min(active.confidence, row.confidence)
                 active.evidence = _bounded_evidence(active.evidence, row.evidence)
         return tuple(emitted)
+
+    def _start(
+        self,
+        row: KillfeedRow,
+        sample: KillfeedSample,
+        follows: RowSighting | None,
+        *,
+        beside: bool = False,
+        upper: bool = False,
+    ) -> RowSighting:
+        if row.first_seen_ms is not None and row.first_seen_ms > sample.timestamp_ms:
+            raise ContractError("killfeed row first-seen time cannot be in the future")
+        first_ms = (
+            row.first_seen_ms
+            if row.first_seen_ms is not None
+            and sample.timestamp_ms - row.first_seen_ms <= self.max_gap_ms
+            else sample.timestamp_ms
+        )
+        sighting = self._see(row, sample, first_ms, follows, beside=beside, upper=upper)
+        self._active[row.key] = _ActiveRow(
+            row,
+            first_ms,
+            sample.timestamp_ms,
+            _bounded_evidence(row.evidence),
+            row.confidence,
+            sighting,
+        )
+        return sighting
+
+    @staticmethod
+    def _is_another(earlier: RowSighting | None, timestamp_ms: int, beside: bool) -> bool:
+        """Say whether a row must be another one than the earlier row with the same names.
+
+        No row lasts longer than its life, and `beside` means that two are on screen at once.
+        """
+
+        def expired(row: RowSighting) -> bool:
+            return timestamp_ms - row.first_ms > KILLFEED_ROW_LIFE_MS
+
+        if earlier is None or expired(earlier):
+            return True
+        return beside and not (earlier.beside and earlier.follows and not expired(earlier.follows))
 
     def _see(
         self,
@@ -672,9 +719,10 @@ class KillfeedTracker:
         sample: KillfeedSample,
         first_ms: int,
         follows: RowSighting | None = None,
+        **seen: bool,
     ) -> RowSighting:
         read_ms = sample.timestamp_ms
-        sighting = RowSighting(row, sample.round_id, first_ms, read_ms, read_ms, follows)
+        sighting = RowSighting(row, sample.round_id, first_ms, read_ms, read_ms, follows, **seen)
         if row.image is not None:
             self.rows_seen.append(sighting)
         return sighting
@@ -734,6 +782,9 @@ class KillfeedTracker:
             last_visible_ms=active.last_ms,
         )
         detection_id = kill_detection_id(source_id, round_id, active.first_ms, value)
+        if detection_id in self.sightings:
+            # Two rows with the same names, first read together.
+            detection_id = kill_detection_id(source_id, round_id, active.first_ms, value, second=True)
         self.sightings[detection_id] = active.sighting
         fact = DetectedFact(
             detection_id,
@@ -756,9 +807,9 @@ class KillfeedTracker:
 
 
 def kill_detection_id(
-    source_id: str, round_id: str, first_seen_ms: int, value: CombatEvent
+    source_id: str, round_id: str, first_seen_ms: int, value: CombatEvent, *, second: bool = False
 ) -> str:
-    identity = ":".join((source_id, round_id, str(first_seen_ms), value.killer, value.victim))
+    identity = ":".join((source_id, round_id, str(first_seen_ms), value.killer, value.victim, *("second",) * second))
     return hashlib.sha256(identity.casefold().encode()).hexdigest()
 
 

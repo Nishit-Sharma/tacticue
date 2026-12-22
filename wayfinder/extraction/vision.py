@@ -774,7 +774,7 @@ class VisionAccumulator:
             unproven=self.look_back.unproven() if self.look_back else frozenset(
                 detection_id
                 for detection_id, seen in self.killfeed.sightings.items()
-                if seen.follows is not None
+                if seen.follows is not None and not seen.beside
             ),
         )
         self.facts = list(kept)

@@ -24,23 +24,26 @@ STEP_MS = 800
 LIVE_MS, OUTCOME_MS, NEXT_SETUP_MS, NEXT_LIVE_MS = 30_000, 60_000, 70_000, 98_000
 
 
-def game_state():
+def game_state(times=(LIVE_MS, OUTCOME_MS, NEXT_SETUP_MS, NEXT_LIVE_MS, 120_000), end_ms=122_000):
+    """Two rounds; `times` holds live start, outcome, next buy phase, next live start and last outcome."""
+
+    live_ms, outcome_ms, next_setup_ms, next_live_ms, last_outcome_ms = times
     signals = [
         RoundSignal(timestamp, kind, "reviewed", number, reviewed=True)
         for timestamp, kind, number in (
             (2_000, RoundSignalKind.SETUP, 1),
-            (LIVE_MS, RoundSignalKind.LIVE_START, 1),
-            (OUTCOME_MS, RoundSignalKind.ROUND_OUTCOME, 1),
-            (NEXT_SETUP_MS, RoundSignalKind.SETUP, 2),
-            (NEXT_LIVE_MS, RoundSignalKind.LIVE_START, 2),
-            (120_000, RoundSignalKind.FINAL_ROUND_OUTCOME, 2),
+            (live_ms, RoundSignalKind.LIVE_START, 1),
+            (outcome_ms, RoundSignalKind.ROUND_OUTCOME, 1),
+            (next_setup_ms, RoundSignalKind.SETUP, 2),
+            (next_live_ms, RoundSignalKind.LIVE_START, 2),
+            (last_outcome_ms, RoundSignalKind.FINAL_ROUND_OUTCOME, 2),
         )
     ]
     return reconstruct_game_state(
         (
             BroadcastInterval(0, 2_000, BroadcastState.PRE_MAP, 1.0),
-            BroadcastInterval(2_000, 122_000, BroadcastState.LIVE_OBSERVER_FEED, 1.0),
-            BroadcastInterval(122_000, 123_000, BroadcastState.MAP_END, 1.0),
+            BroadcastInterval(2_000, end_ms, BroadcastState.LIVE_OBSERVER_FEED, 1.0),
+            BroadcastInterval(end_ms, end_ms + 1_000, BroadcastState.MAP_END, 1.0),
         ),
         signals,
     )

@@ -31,6 +31,8 @@ MAX_DIP_MS = 250
 # On one reviewed full map a fully shown row scores 0.79 or more. Other rows score 0.61 or less there
 # and 0.37 or less on a second broadcast.
 MIN_MATCH = 0.70
+# The score of a frame that clearly shows the older row with the same names, but not the row itself.
+ABSENT = -1.0
 # The victim side is always covered by the row itself, however short the row is.
 _VICTIM_SIDE = 0.62
 _SHIFT_PX = 3
@@ -169,28 +171,31 @@ class KillfeedLookBack:
         scores = {}
         for timestamp in sorted(places, reverse=True):
             highest = look.top - look.template.height * _HEIGHT_SLACK
-            found = [row for row in places[timestamp] if row.same_row and row.top >= highest]
-            shown = [row for row in found if row.score >= MIN_MATCH]
-            if shown:
-                # The other row with the same names is above this one if it is older, and below if newer.
-                pick = max if look.sighting.follows else min
-                place = pick(shown, key=lambda row: row.top)
-                look.top = place.top
-                look.second |= any(
-                    row.same_row
-                    and row.score >= MIN_MATCH
-                    and row.top < look.top - look.template.height / 2
-                    for row in places[timestamp]
+            named = [row for row in places[timestamp] if row.same_row and row.score >= MIN_MATCH]
+            if len(named) == 1 and (look.second or look.sighting.beside):
+                # Going back, the older row with the same names outlasts this one.
+                scores[timestamp] = ABSENT
+                continue
+            shown = [row for row in named if row.top >= highest]
+            if not shown:
+                scores[timestamp] = max(
+                    (row.score for row in places[timestamp] if row.same_row and row.top >= highest),
+                    default=0.0,
                 )
-            else:
-                place = max(found, key=lambda row: row.score, default=None)
-            scores[timestamp] = place.score if place else 0.0
+                continue
+            # The other row with the same names is above this one if it is older, and below if newer.
+            pick = max if look.sighting.follows and not look.sighting.upper else min
+            place = pick(shown, key=lambda row: row.top)
+            look.top, scores[timestamp] = place.top, place.score
+            look.second |= any(row.top < place.top - look.template.height / 2 for row in named)
         return scores
 
     @staticmethod
     def _advance(look: _Look, times: tuple[int, ...], scores: Mapping[int, float]) -> None:
         for timestamp in sorted(scores, reverse=True):
-            if look.matched_ms - timestamp > MAX_DIP_MS and scores[timestamp] < MIN_MATCH:
+            if scores[timestamp] == ABSENT or (
+                look.matched_ms - timestamp > MAX_DIP_MS and scores[timestamp] < MIN_MATCH
+            ):
                 look.searched_ms, look.done = timestamp, True
                 return
             if scores[timestamp] >= MIN_MATCH:
@@ -208,8 +213,11 @@ class KillfeedLookBack:
 
         def proven(look: _Look) -> bool:
             follows = look.sighting.follows
+            if look.sighting.upper:
+                return look.matched_ms > look.searched_ms
             return (
                 follows is None
+                or look.sighting.beside
                 or look.second
                 or look.matched_ms > look.searched_ms
                 and look.matched_ms >= onsets.get(id(follows), follows.first_ms) + MIN_ROW_MS
