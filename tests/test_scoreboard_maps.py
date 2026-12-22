@@ -297,6 +297,15 @@ class WrongScoreTests(unittest.TestCase):
         live = [row for row in found.intervals if row.state == BroadcastState.LIVE_OBSERVER_FEED]
         self.assertFalse(any(row.start_ms < (end + 42) * 1_000 and row.end_ms > (end + 18) * 1_000 for row in live))
 
+    def test_a_recap_at_the_same_clock_after_a_score_misread_up_to_the_end_is_left_out(self):
+        # The next score was read 5 seconds early. The clock of the recap goes on where the clock was before that.
+        end = self.truth[11][1] // 1_000
+        clock = next(row.timer_seconds for row in self.rows if row.timestamp_ms == (end - 6) * 1_000)
+        view = [shown(i, 11, (6, 4), clock - i) for i in range(30)]
+        _facts, found = self.assert_facts(paused(misread(self.rows, end - 5, 5, self.truth[11][3]), end + AFTER_S, view))
+        live = [row for row in found.intervals if row.state == BroadcastState.LIVE_OBSERVER_FEED]
+        self.assertFalse(any(row.start_ms < (end + 48) * 1_000 and row.end_ms > (end + 18) * 1_000 for row in live))
+
     def test_a_misread_overtime_score_changes_nothing(self):
         rows, truth = play(0, TWELVE_ALL + [0, 1, 1, 0, 0, 0])
         for number, score in ((25, (13, 12)), (26, (14, 12)), (27, (14, 13)), (30, (16, 14))):

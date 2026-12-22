@@ -387,6 +387,8 @@ def _went_on(before: _Standing, ahead: _Standing, back: _Standing) -> bool | Non
         clock <= SETUP_CLOCK_MAX_S for _moment, clock in first_clocks)
     if back.clocks:
         left = _break_ms(ahead, back) > VIEW_BRIDGE_MS
+        # A clock that was gone before the scoreboard left does not come back in the same Round.
+        ended = ended or left and bool(ahead.clocks) and ahead.last_ms - ahead.clocks[-1][0] > VIEW_BRIDGE_MS
         return not (ended and (first_clocks or left)) and _runs_on(before.clocks, back.clocks)
     return False if ended and ahead.last_ms - ahead.first_ms > OLD_LABEL_MS else None
 
