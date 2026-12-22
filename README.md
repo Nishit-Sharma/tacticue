@@ -125,11 +125,6 @@ works. When something that looks like a killfeed row stays on screen for a secon
 more and its names are never read, the report lists that Round and time under its
 unknowns. Sometimes that is only a wall behind the killfeed.
 
-Each kill is timed by a second look for the first frame that shows its row. A row whose
-place on screen could not be found can't be looked for, so its kill keeps the time its
-names were first read. The report names each such kill, because that time can be up to
-five seconds late.
-
 - **Which kills count:** a kill counts when its row first appears between the start
   of the live round and seven seconds after the outcome, when the next buy phase
   begins. Rows from up to two seconds before the live start also count, in case the
@@ -178,6 +173,8 @@ five seconds late.
   less exact. Without macOS text recognition there is
   no second look: each kill is timed at the first checked frame where its names could
   be read, which can be later than the kill.
+  The same happens to a single row whose place on screen was not found. The report names
+  every kill timed that way, because its time can be up to five seconds late.
 - **Evidence clips:** a detected event is left out when no complete clip can be cut
   for it. The report names the event, the players, the time and the reason. A trade is
   left out together with a kill it rests on. A reviewed event without a clip, or a file
