@@ -7,7 +7,7 @@ import { flushSync } from "react-dom";
 import { evidenceArtifactHref, isDossier } from "@/lib/schema";
 import {
   appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPlainClick, killCountText, patternState, roundIdFromHash,
-  roundsByMap, roundTimesText, scoreText, winnerText,
+  roundsByMap, roundTimesText, scoreText, teamFromAddress, winnerText,
 } from "./page-state";
 
 const STAGE_ORDER = ["setup", "opening", "mid_round", "commitment", "resolution"];
@@ -502,7 +502,7 @@ function VetoTrends({ trends }) {
 export default function DossierPage() {
   const params = useParams();
   const searchParams = useSearchParams();
-  const team = typeof params?.team === "string" ? params.team : "";
+  const team = teamFromAddress(params?.team);
   const metaWindow = searchParams.get("meta_window_id") || "";
   const [dossier, setDossier] = React.useState(null);
   const [loading, setLoading] = React.useState(Boolean(team && metaWindow));
@@ -564,6 +564,7 @@ export default function DossierPage() {
         {dossier ? <span className="status-badge" data-status={dossier.partial ? "partial" : "ready"}>{dossier.partial ? "Partial dossier" : "Ready"}</span> : null}
       </header>
 
+      {team === null ? <div role="alert" className="alert" data-tone="error">The team name in this address is not readable. <Link href="/upload">Open the dossier from its batch</Link> again.</div> : null}
       {!metaWindow ? <div role="alert" className="alert" data-tone="warning">A Meta Window is required. <Link href="/upload">Start an ingest batch</Link> with the correct competitive phase.</div> : null}
       {loading ? <div role="status" className="panel panel-body">Loading evidence-backed dossier…</div> : null}
       {error ? <div role="alert" className="alert" data-tone="error">{error}</div> : null}
