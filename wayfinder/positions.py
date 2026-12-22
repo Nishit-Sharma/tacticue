@@ -38,7 +38,9 @@ NO_MINIMAP = "no minimap on screen"
 NOT_SEEN = "not seen"
 TWO_PLACES = "two places look alike"
 CHECK_ROSTER = "check the roster"
+LIST_DISAGREES = "check the roster: several icons are nobody's on the list"
 KILLS_DISAGREE = "the picture does not match the kill list"
+SIDE_HIDDEN = "the outline hides the team colour"
 
 MIN_FIT, MIN_FIT_LEAD = 0.22, 1.8
 MIN_SHARE = 0.06
@@ -360,9 +362,24 @@ def match_icons(
 
     clear = {p: f for p, f in found.items() if f[0] >= MIN_SCORE and f[3] < NEAR_EQUAL * f[0]}
     strangers = _strangers(spots, shares, agents, players, [f for f in found.values() if f[0] >= MIN_SCORE], middle)
+    # The player the camera follows has a cream outline, which can hide the team colour. An icon read as the
+    # other team's is that player's if they are nowhere else and their own best place is this very icon.
+    outlined = {}
+    for stranger in strangers:
+        for player, (_, x, y, _) in found.items():
+            same_agent = player.agent == stranger.agent and player.side != stranger.side
+            here = np.hypot(x - stranger.x, y - stranger.y) < SAME_ICON
+            if player.alive and player not in clear and same_agent and here:
+                outlined[player] = stranger
+    clear |= {player: (s.score, s.x, s.y, 0.0) for player, s in outlined.items()}
+    strangers = tuple(s for s in strangers if s not in outlined.values())
     dead_shown = tuple(p.name for p in players if not p.alive and p in clear)
     if len(dead_shown) > 1:
         return replace(_all_unknown(players, KILLS_DISAGREE, minimap), dead_shown=dead_shown, strangers=strangers)
+    # One stranger leaves the others believable. Two mean a wrong list, such as one with the sides swapped, and
+    # then an agent both teams picked would be given to the wrong player without any sign of it.
+    if len(strangers) > 1:
+        return replace(_all_unknown(players, LIST_DISAGREES, minimap), dead_shown=dead_shown, strangers=strangers)
     places = []
     for player in players:
         if not player.alive:
@@ -370,7 +387,8 @@ def match_icons(
         side_strangers = [s for s in strangers if s.side == player.side]
         if player in clear:
             score, x, y, _ = clear[player]
-            places.append(Place(player, SEEN, "", x, y, *ground.fit.to_plan(x, y), score))
+            reason = SIDE_HIDDEN if player in outlined else ""
+            places.append(Place(player, SEEN, reason, x, y, *ground.fit.to_plan(x, y), score))
             continue
         score = found.get(player, (0.0,))[0]
         reason = NOT_SEEN if score < MIN_SCORE else TWO_PLACES
@@ -432,16 +450,16 @@ class Reader:
 def roster_doubts(readings: Sequence[Reading], least: int = 3) -> dict[str, list]:
     """Signs over many moments that the list is wrong: agents seen who are not on it, players never seen."""
     strangers: dict[tuple[str, str], int] = {}
-    seen: dict[Player, list[int]] = {}
+    seen: dict[tuple[str, str], list[bool]] = {}  # by name, because teams change sides
     for reading in readings:
         for key in {(s.side, s.agent) for s in reading.strangers}:
             strangers[key] = strangers.get(key, 0) + 1
         for place in reading.places:
-            if place.reason not in (NOT_LIVE, NO_MINIMAP, KILLS_DISAGREE):
-                seen.setdefault(replace(place.player, alive=True), []).append(place.state == SEEN)
+            if place.reason not in (NOT_LIVE, NO_MINIMAP, KILLS_DISAGREE, LIST_DISAGREES):
+                seen.setdefault((place.player.name, place.player.agent), []).append(place.state == SEEN)
     return {
         "not_on_the_list": sorted((*key, count) for key, count in strangers.items() if count >= least),
-        "never_seen": sorted(p.name for p, hits in seen.items() if len(hits) >= least and not any(hits)),
+        "never_seen": sorted(name for (name, _), hits in seen.items() if len(hits) >= least and not any(hits)),
     }
 
 

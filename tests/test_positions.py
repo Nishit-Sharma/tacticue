@@ -60,8 +60,11 @@ TEAM = [Player("a1", "ash", "attacker"), Player("a2", "birch", "attacker"),
 SPOTS = {"a1": (110.0, 130.0), "a2": (300.0, 330.0), "d1": (330.0, 150.0), "d2": (160.0, 300.0)}
 
 
-def network_answer(icons):
-    """What the network gives for icons at (side, agent, x, y, how sure it is a player)."""
+def network_answer(icons, doubt=0.0):
+    """What the network gives for icons at (side, agent, x, y, how sure it is a player).
+
+    `doubt` is the chance it gives to the other team.
+    """
     kind = np.zeros((3, ROWS, COLUMNS), np.float32)
     kind[0] = 1
     likeness = np.zeros((len(AGENTS), ROWS, COLUMNS), np.float32)
@@ -71,6 +74,8 @@ def network_answer(icons):
         kind[(slice(None), *spot)] = 0
         kind[(0, *spot)] = 1 - sure
         kind[(1 + positions.SIDES.index(side), *spot)] = sure
+        kind[(2 - positions.SIDES.index(side), *spot)] = doubt
+        kind[(0, *spot)] -= doubt
         likeness[(slice(None), *spot)] = 0
         likeness[(AGENTS.index(agent), *spot)] = 12
     return kind, likeness
@@ -137,6 +142,23 @@ class MatchIconsTest(unittest.TestCase):
                     self.assertIn(missing.agent, place.reason)
                 else:
                     self.assertLess(np.hypot(place.x - SPOTS[name][0], place.y - SPOTS[name][1]), 3)
+
+    def test_an_outline_that_hides_the_team_colour_does_not_make_a_stranger(self) -> None:
+        # a2 is an attacker and birch is on no other list, but the icon looks like a defender's
+        icons = [icon for icon in icons_of(TEAM) if icon[1] != "birch"] + [("defender", "birch", *SPOTS["a2"], 0.8)]
+        reading = match_icons(*network_answer(icons, doubt=0.15), AGENTS, TEAM, GROUND)
+        place = places(reading)["a2"]
+        self.assertEqual((place.state, place.reason, reading.strangers), (SEEN, positions.SIDE_HIDDEN, ()))
+        self.assertLess(np.hypot(place.x - SPOTS["a2"][0], place.y - SPOTS["a2"][1]), 3)
+        # With no doubt about the team it stays a stranger
+        reading = match_icons(*network_answer(icons), AGENTS, TEAM, GROUND)
+        self.assertEqual((places(reading)["a2"].state, len(reading.strangers)), (UNKNOWN, 1))
+
+    def test_a_list_with_the_sides_swapped_places_nobody(self) -> None:
+        swapped = [replace(p, side="defender" if p.side == "attacker" else "attacker") for p in TEAM]
+        reading = match_icons(*network_answer(icons_of(TEAM)), AGENTS, swapped, GROUND)
+        self.assertGreater(len(reading.strangers), 1)
+        self.assertEqual({(p.state, p.reason) for p in reading.places}, {(UNKNOWN, positions.LIST_DISAGREES)})
 
     def test_two_near_equal_places_are_unknown(self) -> None:
         icons = icons_of(TEAM) + [("attacker", "ash", 330.0, 200.0, 0.95)]
@@ -238,6 +260,10 @@ class OverTimeTest(unittest.TestCase):
         reading = match_icons(*network_answer(icons_of(TEAM)), AGENTS, wrong, GROUND)
         self.assertEqual(roster_doubts([reading] * 2), {"not_on_the_list": [], "never_seen": []})
         self.assertEqual(roster_doubts([reading] * 3), {"not_on_the_list": [("attacker", "ash", 3)], "never_seen": ["wrong"]})
+        swapped = [replace(p, side="defender" if p.side == "attacker" else "attacker") for p in wrong]
+        turned = [("defender" if side == "attacker" else "attacker", *rest) for side, *rest in icons_of(TEAM)]
+        later = match_icons(*network_answer(turned), AGENTS, swapped, GROUND)
+        self.assertEqual(roster_doubts([reading] * 3 + [later] * 3)["never_seen"], ["wrong"])
 
 
 class PicturesTest(unittest.TestCase):
