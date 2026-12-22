@@ -159,6 +159,20 @@ class RecordedContext:
             self.context.facts, meta_window_id=meta_window_id
         )
 
+    def report_team(self, typed: str) -> str:
+        """The recorded key of the team this name means. A name of no team, or of several, stays as typed."""
+
+        key = self.metadata.resolve_team(typed)
+        return typed if key is None or key.casefold() == typed.casefold() else key
+
+    def team_doubt(self, typed: str) -> str | None:
+        """Why this name does not mean exactly one recorded team."""
+
+        teams = [self.team_name(key) for key in self.metadata.teams_named(typed)]
+        if len(teams) > 1:
+            return f'"{typed}" can mean {" or ".join(teams)}. Type the full team name.'
+        return None if teams else f'"{typed}" matches no team in the recorded match data.'
+
     def team_name(self, team_key: str) -> str:
         """The team's recorded name, or the key when the providers give none or disagree."""
 

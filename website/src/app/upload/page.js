@@ -175,7 +175,7 @@ function UploadWorkflow() {
 
   const availableGames = Array.isArray(batch?.map_games) ? batch.map_games : [];
   const batchWindow = metaWindows.find((row) => row.id === batch?.meta_window_id);
-  const dossierHref = `/dossier/${encodeURIComponent(batch?.target_team || targetTeam)}?meta_window_id=${encodeURIComponent(batch?.meta_window_id || metaWindow)}`;
+  const dossierHref = `/dossier/${encodeURIComponent(batch?.target_team_name || batch?.target_team || targetTeam)}?meta_window_id=${encodeURIComponent(batch?.meta_window_id || metaWindow)}`;
 
   return (
     <main id="main-content" className="workflow-page">
@@ -306,7 +306,7 @@ function UploadWorkflow() {
             <div className="panel-body stack">
               <div>
                 <div className="section-label">Target Team</div>
-                <strong>{batch.target_team}</strong>
+                <strong>{batch.target_team_name || batch.target_team}</strong>
               </div>
               <div>
                 <div className="section-label">Meta Window</div>

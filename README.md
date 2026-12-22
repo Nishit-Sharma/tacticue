@@ -46,7 +46,7 @@ That one command starts FastAPI and Next.js. SQLite and the artifact directory a
 created on demand; Postgres, Redis, Celery, Docker, accounts, and cloud services are
 not part of the local runtime.
 
-Open [http://localhost:3000/upload](http://localhost:3000/upload). Add one local path or supported YouTube/Twitch URL per line, choose the Target Team and one exact Meta Window recorded from the checked-in VLR and rib.gg provider snapshots, then submit. The page reports every source/stage independently and exposes associated Map Games without waiting for the rest of a long broadcast. Free text is not accepted as proof of an exact Patch Window x Competition Phase.
+Open [http://localhost:3000/upload](http://localhost:3000/upload). Add one local path or supported YouTube/Twitch URL per line, enter the Target Team by any recorded name (`FNC`, `Fnatic`, `Movistar KOI`), choose one exact Meta Window recorded from the checked-in VLR and rib.gg provider snapshots, then submit. The page reports every source/stage independently and exposes associated Map Games without waiting for the rest of a long broadcast. Free text is not accepted as proof of an exact Patch Window x Competition Phase.
 
 Submitting opens `/upload?batch=<batch-id>`. Keep that address to reopen the saved
 batch after a reload or navigation. Reopening reads its existing state without

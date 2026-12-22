@@ -69,7 +69,7 @@ def machine_read_report(
                 unknowns.append(f"{shown_map}: the rounds the app read are not shown, because a person changed which "
                                 "teams play on this map.")
                 continue
-            shown, gaps = _map_rounds(session, game, rows, own, teams, target_team, recording, intact)
+            shown, gaps = _map_rounds(session, game, rows, own, teams, recording, intact)
             rounds.extend(shown)
             unknowns.extend(gaps)
         unknowns.extend(reasons)
@@ -125,6 +125,7 @@ def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: s
     known = context.team_name(others[0]) if len(recorded) == 2 and len(others) == 1 else game.series.opponent
     return {
         "key": target_key,
+        "target_team": context.team_name(target_key) if target_key in recorded else target_team,
         "opponent": corrected.get("opponent", known),
         "official_map": corrected.get("official_map", game.official_map),
         # With the target team itself named as the opponent, nothing says whose rounds and kills these are.
@@ -134,7 +135,7 @@ def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: s
 
 def _map_rounds(
     session: Any, game: MapGame, rows: list[Mapping[str, Any]], reasons: list[str], teams: Mapping[str, Any],
-    target_team: str, recording: str, intact: Callable[[set[str]], set[str]],
+    recording: str, intact: Callable[[set[str]], set[str]],
 ) -> tuple[list[dict[str, Any]], list[str]]:
     kills = [_kills(row) for row in rows]
     clips = {sha for found in kills for kill in found for sha in kill["evidence_ids"]}
@@ -172,7 +173,7 @@ def _map_rounds(
             "map_game_id": str(game.id),
             "official_map": shown_map,
             "recording": recording,
-            "target_team": target_team,
+            "target_team": teams["target_team"],
             "opponent": teams["opponent"],
             "round_number": number,
             "side": row["side"] if row["side"] in ("attack", "defense") else None,

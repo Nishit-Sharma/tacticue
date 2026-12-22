@@ -232,6 +232,9 @@ class LocalWorkflowService:
         if len(window) > 256:
             raise ValueError("Meta Window must be 256 characters or fewer")
         self.recorded_context.resolve_window(window)
+        if len(self.recorded_context.metadata.teams_named(team)) > 1:
+            raise ValueError(self.recorded_context.team_doubt(team))
+        team = self.recorded_context.report_team(team)
 
         batch_id = str(uuid.uuid4())
         job_key = self._batch_key(batch_id)
@@ -558,17 +561,20 @@ class LocalWorkflowService:
         else:
             status = "completed"
 
+        team = str(batch_run.input_json.get("target_team", ""))
         return {
             "id": batch_id,
             "status": status,
             "progress": round(100 * terminal / len(sources)) if sources else 100,
-            "target_team": batch_run.input_json.get("target_team", ""),
+            "target_team": team,
+            "target_team_name": self.recorded_context.team_name(
+                self.recorded_context.metadata.resolve_team(team) or team),
             "meta_window_id": batch_run.input_json.get("meta_window_id", ""),
             "partial": status == "partial",
             "sources": sources,
             "map_games": self._map_games(
                 sources,
-                target_team=str(batch_run.input_json.get("target_team", "")),
+                target_team=team,
                 meta_window_id=str(batch_run.input_json.get("meta_window_id", "")),
             ),
             "error": batch_run.error,
@@ -598,6 +604,8 @@ class LocalWorkflowService:
                     yield run, payload, map_game_ids
 
     def dossier(self, *, target_team: str, meta_window_id: str) -> dict[str, Any]:
+        doubt = [text] if (text := self.recorded_context.team_doubt(target_team)) else []
+        target_team = self.recorded_context.report_team(target_team)
         published, publication_version, unpublished = self._publication_state(target_team, meta_window_id)
         with self.store.session() as session:
             runs = list(
@@ -683,6 +691,7 @@ class LocalWorkflowService:
                     ) if text not in moved),
                     *(["Source analysis is incomplete; not all Map Games are published"] if pending_publication else []),
                     *unpublished,
+                    *(doubt if not payload["round_explorer"]["rounds"] else []),
                 ]))
                 if blocked:
                     unknowns = list(payload["unknowns"])
@@ -722,7 +731,7 @@ class LocalWorkflowService:
             "machine_read_rounds": {"rounds": [], "unknowns": []},
             "veto_forecast": None,
             "veto_trends": [],
-            "unknowns": ["Analysis is incomplete or awaiting critical review"] +
+            "unknowns": [*doubt, "Analysis is incomplete or awaiting critical review"] +
                 (["Reviewed round evidence is unbound, altered, or no longer wholly live"] if unverified_round_evidence else []) +
                 (["Source analysis is incomplete; not all Map Games are published", *unpublished] if unpublished else []),
             "partial": True,
@@ -2321,9 +2330,9 @@ class LocalWorkflowService:
         target_team: str,
         source_sha256: str,
     ) -> MetadataCatalog:
-        reviewed = metadata_catalog(manifest, target_team)
-        aliases = dict(self.recorded_context.metadata.aliases)
-        aliases.update(reviewed.aliases)
+        reviewed = metadata_catalog(manifest, "")
+        aliases = {**self.recorded_context.metadata.aliases, **reviewed.aliases}
+        aliases = {**metadata_catalog({}, target_team).aliases, **aliases}
         series = {row.key: row for row in self.recorded_context.metadata.series}
         series.update({row.key: row for row in reviewed.series})
         return MetadataCatalog(

@@ -65,7 +65,7 @@ class ReportTests(unittest.TestCase):
         ):
             with self.subTest(round=number):
                 self.assertEqual((row["official_map"], row["round_number"], row["reviewed"]), ("Ascent", number, False))
-                self.assertEqual((row["target_team"], row["opponent"]), ("Fnatic", "Movistar KOI"))
+                self.assertEqual((row["target_team"], row["opponent"]), ("FNATIC", "Movistar KOI"))
                 self.assertEqual((row["winner"], row["side"]), (winner, "defense"))
                 for name, (target, opponent) in (("score_before", before), ("score_after", after)):
                     self.assertEqual(row[name], {"target_team": target, "opponent": opponent})
@@ -100,7 +100,7 @@ class ReportTests(unittest.TestCase):
     def test_the_other_team_of_the_same_recording_gets_its_own_view_of_the_scores(self):
         self.assertEqual(self.built.run(team="KOI")["sources"][0]["status"], "completed")
         first, second = self.rounds("KOI")
-        self.assertEqual((first["target_team"], first["opponent"]), ("KOI", "FNATIC"))
+        self.assertEqual((first["target_team"], first["opponent"]), ("Movistar KOI", "FNATIC"))
         self.assertEqual((first["winner"], second["winner"]), ("opponent", "target_team"))
         self.assertEqual(first["score_after"], {"target_team": 0, "opponent": 1})
         self.assertEqual({kill["killer_team"] for row in (first, second) for kill in row["kills"]}, {"opponent"})
