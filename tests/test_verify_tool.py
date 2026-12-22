@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import itertools
 import json
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import unittest
 from pathlib import Path
 
 
 VERIFY = Path(__file__).resolve().parents[1] / "tools" / "verify.py"
+CHECKS = VERIFY.parents[1] / ".github" / "workflows" / "checks.yml"
 GOOD = "import unittest\nclass A(unittest.TestCase):\n    def test_1(self): pass\n"
 FAILING = GOOD.replace("pass", "self.fail('a real fault')")
 
@@ -35,6 +39,28 @@ def verify(files, *arguments):
 
 def report(output):
     return json.loads(output[output.index("\n{\n"):])["checks"][0]["tests"]
+
+
+class RequiredCheckTest(unittest.TestCase):
+    def test_only_two_good_jobs_with_the_same_complete_shares_are_green(self):
+        # GitHub runs a step with "bash -e", which does not stop at every command that fails.
+        text = CHECKS.read_text(encoding="utf-8").split("\n  checks:\n")[1]
+        step = textwrap.dedent(text.split("- run: |\n")[1].split("        env:\n")[0])
+        complete = {f"shares-{part}": "3 same" for part in (1, 2, 3)}
+        lists = {
+            "complete": complete,
+            "one missing": {**complete, "shares-2": ""},
+            "one different": {**complete, "shares-2": "3 other"},
+            "none": {},
+        }
+        results = ("success", "failure", "cancelled", "skipped", "")
+        for backend, website, (name, shares) in itertools.product(results, results, lists.items()):
+            with self.subTest(backend=backend, website=website, shares=name):
+                done = subprocess.run(
+                    ["bash", "-e", "-c", step], capture_output=True, check=False,
+                    env={**os.environ, "BACKEND": backend, "WEBSITE": website, "SHARES": json.dumps(shares)},
+                )
+                self.assertEqual((backend, website, name) == ("success", "success", "complete"), done.returncode == 0)
 
 
 class VerifyToolTest(unittest.TestCase):

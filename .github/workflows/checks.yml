@@ -105,7 +105,8 @@ jobs:
     steps:
       - run: |
           echo "backend: $BACKEND, website: $WEBSITE, shares: $SHARES"
-          [ "$BACKEND" = success ] && [ "$WEBSITE" = success ]
+          [ "$BACKEND" = success ]
+          [ "$WEBSITE" = success ]
           # Every part must have shared out the same list of tests, or a test could be left to nobody.
           jq -e 'map(select(. != "")) as $parts | ($parts | unique | length) == 1
             and ($parts | length) == ($parts[0] | split(" ")[0] | tonumber)' <<< "$SHARES"
