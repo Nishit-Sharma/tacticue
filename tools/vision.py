@@ -625,7 +625,6 @@ def run_real_vod(
     runtime_manifest: Path | None = None,
     runtime_manifest_sha256: str | None = None,
     runtime_cache: Path | None = None,
-    _reviewed_scenario: Callable | None = None,
 ) -> dict[str, object]:
     """Run the existing ingest-to-dossier path in an isolated local store."""
 
@@ -732,8 +731,6 @@ def run_real_vod(
             detector_coverage = _stage_coverage_for_games(detector_stages, game_ids)
             detector_stage_ok = all(any(row.map_game_id == game_id and row.stage_key == "vision_detections"
                 and row.status == "completed" and not row.stale for row in detector_stages) for game_id in game_ids) and bool(game_ids)
-            if _reviewed_scenario is not None:
-                _reviewed_scenario(service, game_ids)
             applied_labels = (
                 _apply_reviewed_labels(service, game_ids, labels)
                 if labels is not None
