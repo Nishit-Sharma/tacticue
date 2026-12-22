@@ -748,6 +748,7 @@ class VisionAccumulator:
                 (owner := round_at(self.game_state, earlier_ms)) is not None
                 and owner == round_at(self.game_state, read_ms)
             ),
+            rows_seen=self.killfeed.rows_seen,
         )
         look_back.run(
             visit,

@@ -21,6 +21,7 @@ PLAYERS = {
     for name, role, agent in (
         ("Alpha", TeamRole.TARGET, "Jett"), ("Bravo", TeamRole.TARGET, "Sova"),
         ("Charlie", TeamRole.OPPONENT, "Omen"), ("Delta", TeamRole.OPPONENT, "Raze"),
+        ("Echo", TeamRole.OPPONENT, "KAY/O"),
     )
 }
 STEP_MS, NEAR_MS = 800, 100
@@ -36,7 +37,10 @@ def portrait(row, name, *, gray):
 
 
 class Scene:
-    """Rows are (killer, victim, shown from, shown until, readable from), newest at the bottom."""
+    """Rows are (killer, victim, shown from, shown until, readable from), newest at the bottom.
+
+    A row that ends in "knockdown" carries the ring of a player who can still be revived.
+    """
 
     def __init__(self, *rows, bands=True, spoiled=(), glare_from=None):
         self.rows, self.bands, self.spoiled, self.glare_from = rows, bands, spoiled, glare_from
@@ -48,11 +52,15 @@ class Scene:
         # The game behind the feed keeps moving.
         noise = np.random.default_rng(timestamp_ms).integers(20, 90, (12, 28), dtype=np.uint8)
         pixels = cv2.cvtColor(cv2.resize(noise, (WIDTH, HEIGHT), interpolation=cv2.INTER_CUBIC), cv2.COLOR_GRAY2BGR)
-        for slot, (killer, victim, *_times) in enumerate(self.visible(timestamp_ms)):
+        for slot, (killer, victim, _start, _end, _readable, *kind) in enumerate(self.visible(timestamp_ms)):
             row = pixels[TOP + slot * 38 : TOP + slot * 38 + ROW]
             row[:, :340] = (80, 80, 210) if self.bands else (70, 70, 70)
             row[:, 340:] = (160, 180, 100) if self.bands else (90, 90, 90)
             portrait(row, victim, gray=not self.bands)
+            if kind:
+                cv2.circle(row, (300, 16), 16, (240, 240, 240), 2, cv2.LINE_AA)
+            else:
+                cv2.rectangle(row, (270, 12), (315, 18), (235, 235, 235), -1)
             for text, x in ((f"AA {killer}", 70), (f"BB {victim}", 370)):
                 cv2.putText(row, text, (x, 23), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (240, 240, 240), 2, cv2.LINE_AA)
         if self.glare_from is not None and timestamp_ms >= self.glare_from:
@@ -64,7 +72,12 @@ class Scene:
         return Frame(SOURCE, timestamp_ms, timestamp_ms // 20, WIDTH, HEIGHT, pixels)
 
     def kills(self):
-        """Read the round every 800 ms, take the second look, and return each kill's start."""
+        """Return the start of each victim's kill."""
+
+        return {victim: start_ms for _killer, victim, start_ms in self.starts()}
+
+    def starts(self):
+        """Read the round every 800 ms, take the second look, and return (killer, victim, start) in order."""
 
         now = [0]
 
@@ -107,8 +120,8 @@ class Scene:
                 visitor(self.frame(timestamp_ms))
 
         accumulator.trace_kill_onsets(visit)
-        return {row.value.victim: row.start_ms for row in accumulator.finish().observations
-                if row.kind == ObservationKind.KILL}
+        return [(row.value.killer, row.value.victim, row.start_ms) for row in accumulator.finish().observations
+                if row.kind == ObservationKind.KILL]
 
 
 class KillOnsetTests(unittest.TestCase):
@@ -143,6 +156,39 @@ class KillOnsetTests(unittest.TestCase):
             Scene(("Alpha", "Charlie", 40_000, 45_000, 0), ("Alpha", "Delta", 43_300, 48_300, 0)),
             Charlie=40_000, Delta=43_300,
         )
+
+    def assertKills(self, scene, *expected):
+        found = scene.starts()
+        self.assertEqual([row[:2] for row in found], [row[:2] for row in expected])
+        for (_killer, _victim, start_ms), row in zip(found, expected):
+            self.assertLessEqual(abs(start_ms - row[2]), NEAR_MS, (found, expected))
+
+    def test_a_revived_player_killed_by_somebody_else_keeps_both_times(self):
+        self.assertKills(
+            Scene(("Alpha", "Charlie", 40_000, 45_000, 0), ("Bravo", "Charlie", 42_600, 47_600, 0)),
+            ("Alpha", "Charlie", 40_000), ("Bravo", "Charlie", 42_600),
+        )
+
+    def test_a_death_after_a_knockdown_is_not_timed_at_the_knockdown(self):
+        for killer in ("Alpha", "Bravo"):
+            for readable_ms in (0, 45_200):
+                with self.subTest(killer=killer, readable_ms=readable_ms):
+                    self.assertKills(
+                        Scene(("Alpha", "Echo", 40_000, 45_000, 0, "knockdown"),
+                              ("Bravo", "Delta", 41_200, 46_200, 0),
+                              (killer, "Echo", 42_600, 47_600, readable_ms)),
+                        ("Bravo", "Delta", 41_200), (killer, "Echo", 42_600),
+                    )
+
+    def test_a_row_that_takes_the_place_of_one_with_the_same_victim_is_told_apart(self):
+        # The top row leaves, the middle one moves up, and the new row enters where the middle one was.
+        for older, kind in (("Alpha", ()), ("Bravo", ("knockdown",))):
+            with self.subTest(older=older):
+                victim = "Echo" if kind else "Charlie"
+                found = Scene(("Alpha", "Delta", 38_100, 43_100, 0),
+                              (older, victim, 40_000, 45_000, 0, *kind),
+                              ("Bravo", victim, 43_200, 48_200, 0)).starts()
+                self.assertLessEqual(abs(found[-1][2] - 43_200), NEAR_MS, found)
 
     def test_a_flash_shorter_than_a_quarter_second_does_not_cut_the_row_short(self):
         self.assertStarts(

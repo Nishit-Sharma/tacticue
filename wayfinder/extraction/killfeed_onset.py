@@ -3,6 +3,10 @@
 The first pass samples a whole map sparsely, and a row can be on screen for a while before
 its names are readable. The look-back matches the picture of the row as it was first read
 against denser earlier frames, so it needs no further text recognition.
+
+Two rows can name the same victim, such as a knockdown and the death after it. A new row always
+enters below the older ones and only ever moves up, so going back in time it may only be found at
+its height or lower. Where that cannot tell two rows apart, their whole pictures are compared.
 """
 from __future__ import annotations
 
@@ -10,7 +14,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Mapping
 
 from .contract import Frame
-from .killfeed import RowSighting, kill_detection_id
+from .killfeed import KillfeedRow, RowSighting, kill_detection_id
 from .layouts import LayoutProfile, crop_region
 from .observations import DetectedFact
 
@@ -28,15 +32,47 @@ MIN_MATCH = 0.70
 # The victim side is always covered by the row itself, however short the row is.
 _VICTIM_SIDE = 0.62
 _SHIFT_PX = 3
+# How far a row's height may wander between frames without it being another row.
+_HEIGHT_SLACK = 0.3
 _DETAIL_PX = 3.0
+
+
+@dataclass
+class _Template:
+    """The parts of a row's picture that are looked for in other frames."""
+
+    victim: Any
+    whole: Any
+    trim: int
+    height: int
+
+    @classmethod
+    def of(cls, row: KillfeedRow) -> _Template:
+        detail = _detail(row.image)
+        height, width = detail.shape[:2]
+        trim = max(1, round(height * 0.1))
+        inner = detail[trim : height - trim, : width - _SHIFT_PX]
+        return cls(inner[:, int(width * _VICTIM_SIDE) :], inner[:, _SHIFT_PX:], trim, height)
+
+
+@dataclass(frozen=True)
+class _Place:
+    """Where a frame shows the victim side of a row, and whether the whole row fits too."""
+
+    top: int
+    score: float
+    same_row: bool = True
 
 
 @dataclass
 class _Look:
     sighting: RowSighting
-    template: Any
+    template: _Template
+    top: int
     matched_ms: int
     searched_ms: int
+    # Pictures of other rows with this victim that were on screen around the same time.
+    others: tuple[_Template, ...] = ()
     done: bool = False
 
 
@@ -48,12 +84,28 @@ class KillfeedLookBack:
         sightings: Mapping[str, RowSighting],
         *,
         same_round: Callable[[int, int], bool],
+        rows_seen: Iterable[RowSighting] = (),
     ) -> None:
         self._same_round = same_round
+        rows_seen = tuple(rows_seen)
         self._looks = {
-            detection_id: _Look(row, _victim_side(_detail(row.image)), row.read_ms, row.read_ms)
-            for detection_id, row in sightings.items()
-            if row.image is not None
+            detection_id: _Look(
+                seen,
+                _Template.of(seen.row),
+                seen.row.top,
+                seen.read_ms,
+                seen.read_ms,
+                tuple(
+                    _Template.of(other.row)
+                    for other in rows_seen
+                    if other.row.key != seen.row.key
+                    and other.row.victim == seen.row.victim
+                    and other.last_ms >= seen.read_ms - 2 * LOOK_BACK_MS
+                    and other.read_ms <= seen.read_ms + LOOK_BACK_MS
+                ),
+            )
+            for detection_id, seen in sightings.items()
+            if seen.row.image is not None
         }
 
     def run(
@@ -64,9 +116,9 @@ class KillfeedLookBack:
         """Visit earlier frames in stages until every row has a first frame."""
 
         while plan := self._plan():
-            scores: dict[str, dict[int, float]] = {detection_id: {} for detection_id in plan}
+            places: dict[str, dict[int, list[_Place]]] = {detection_id: {} for detection_id in plan}
 
-            def score(frame: Frame) -> None:
+            def find(frame: Frame) -> None:
                 profile = layout(frame)
                 waiting = [
                     detection_id
@@ -78,13 +130,14 @@ class KillfeedLookBack:
                     return
                 pixels = _detail(killfeed_picture(frame, profile))
                 for detection_id in waiting:
-                    scores[detection_id][frame.timestamp_ms] = _match(
-                        pixels, self._looks[detection_id].template
+                    places[detection_id][frame.timestamp_ms] = _places(
+                        pixels, self._looks[detection_id]
                     )
 
-            visit(tuple(sorted({value for times in plan.values() for value in times})), score)
+            visit(tuple(sorted({value for times in plan.values() for value in times})), find)
             for detection_id, times in plan.items():
-                self._advance(self._looks[detection_id], times, scores[detection_id])
+                look = self._looks[detection_id]
+                self._advance(look, times, self._follow(look, places[detection_id]))
 
     def _plan(self) -> dict[str, tuple[int, ...]]:
         plan = {}
@@ -103,6 +156,24 @@ class KillfeedLookBack:
             else:
                 look.done = True
         return plan
+
+    @staticmethod
+    def _follow(look: _Look, places: Mapping[int, list[_Place]]) -> dict[int, float]:
+        """Score each frame by the row itself, never by an older row above it."""
+
+        scores = {}
+        for timestamp in sorted(places, reverse=True):
+            highest = look.top - look.template.height * _HEIGHT_SLACK
+            found = [row for row in places[timestamp] if row.same_row and row.top >= highest]
+            shown = [row for row in found if row.score >= MIN_MATCH]
+            if shown:
+                # A later row for the same victim would be below this one.
+                place = min(shown, key=lambda row: row.top)
+                look.top = place.top
+            else:
+                place = max(found, key=lambda row: row.score, default=None)
+            scores[timestamp] = place.score if place else 0.0
+        return scores
 
     @staticmethod
     def _advance(look: _Look, times: tuple[int, ...], scores: Mapping[int, float]) -> None:
@@ -153,14 +224,33 @@ def _detail(image: Any) -> Any:
     return pixels - cv2.GaussianBlur(pixels, (0, 0), _DETAIL_PX)
 
 
-def _victim_side(image: Any) -> Any:
-    height, width = image.shape[:2]
-    trim = max(1, round(height * 0.1))
-    return image[trim : height - trim, int(width * _VICTIM_SIDE) : width - _SHIFT_PX]
+def _places(pixels: Any, look: _Look) -> list[_Place]:
+    """Find every height that shows the row's victim, best match first."""
+
+    template = look.template
+    heights = _match(pixels, template.victim).max(axis=1)
+    places: list[_Place] = []
+    while True:
+        line = int(heights.argmax())
+        score = float(heights[line])
+        if places and score < MIN_MATCH:
+            return places
+        top = line - template.trim
+        same_row = score < MIN_MATCH or not look.others or _whole_match(
+            pixels, template, top
+        ) >= max(_whole_match(pixels, other, top) for other in look.others)
+        places.append(_Place(top, score, same_row))
+        heights[max(0, line - template.height // 2) : line + template.height // 2 + 1] = -1.0
 
 
-def _match(pixels: Any, template: Any) -> float:
-    """Best match at any height, because rows move up as older ones leave."""
+def _whole_match(pixels: Any, template: _Template, top: int) -> float:
+    reach = template.height // 4
+    band = pixels[max(0, top - reach) : top + template.height + reach]
+    return float(_match(band, template.whole).max()) if len(band) >= len(template.whole) else -1.0
+
+
+def _match(pixels: Any, template: Any) -> Any:
+    """Compare a right-aligned part of a row at every height."""
 
     import cv2
     import numpy as np
@@ -168,4 +258,4 @@ def _match(pixels: Any, template: Any) -> float:
     strip = np.ascontiguousarray(
         pixels[:, pixels.shape[1] - template.shape[1] - 2 * _SHIFT_PX :]
     )
-    return float(cv2.matchTemplate(strip, np.ascontiguousarray(template), cv2.TM_CCOEFF_NORMED).max())
+    return cv2.matchTemplate(strip, np.ascontiguousarray(template), cv2.TM_CCOEFF_NORMED)

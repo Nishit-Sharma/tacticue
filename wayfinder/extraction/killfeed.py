@@ -114,6 +114,8 @@ class KillfeedRow:
     first_seen_ms: int | None = None
     knockdown: bool = False
     image: Any = field(default=None, compare=False, repr=False)
+    # Height of the picture's first line inside the killfeed.
+    top: int = field(default=0, compare=False)
 
     def __post_init__(self) -> None:
         if self.first_seen_ms is not None and (
@@ -281,10 +283,7 @@ class KillfeedReader:
                     for row_pixels in crops
                     if (row := self._read_row(row_pixels, players)) is not None
                 ]
-                rows = [
-                    replace(row, image=self._named_row_image(pixels, row, roi_reads or (), players))
-                    for row in rows
-                ]
+                rows = [self._with_named_image(pixels, row, roi_reads or (), players) for row in rows]
             else:
                 rows = self._read_roi_rows(crops, bounds, roi_reads, players, pixels.shape[0])
         except _UnreadableOCR:
@@ -402,6 +401,7 @@ class KillfeedReader:
         roi_height: int,
     ) -> list[KillfeedRow]:
         rows = []
+        padding = _row_padding(roi_height, self.row_count)
         for pixels, (start, end) in zip(crops, bounds):
             matching = tuple(
                 read
@@ -446,17 +446,18 @@ class KillfeedReader:
                     ),
                     knockdown=_is_knockdown(victim_player, pixels),
                     image=pixels.copy(),
+                    top=max(0, start - padding),
                 )
             )
         return rows
 
-    def _named_row_image(
+    def _with_named_image(
         self,
         pixels: Any,
         row: KillfeedRow,
         reads: tuple[OCRBox, ...],
         roster: tuple[RosterPlayer, ...],
-    ) -> Any:
+    ) -> KillfeedRow:
         """Cut out a row whose color band was not found, using where its victim's name was read."""
 
         centers = [
@@ -467,11 +468,12 @@ class KillfeedReader:
             and match[1] == row.victim
         ]
         if len(centers) != 1:
-            return None
+            return row
         height = pixels.shape[0]
         half = height / self.row_count * 0.4
         center = centers[0] * height
-        return pixels[max(0, round(center - half)) : min(height, round(center + half))].copy()
+        top = max(0, round(center - half))
+        return replace(row, image=pixels[top : min(height, round(center + half))].copy(), top=top)
 
     def _read_player(
         self,
@@ -529,13 +531,14 @@ class KillfeedReader:
         )
 
 
-@dataclass(frozen=True)
+@dataclass
 class RowSighting:
     """The first readable picture of a row, kept so its first appearance can be found."""
 
+    row: KillfeedRow
     round_id: str
     read_ms: int
-    image: Any = field(compare=False, repr=False)
+    last_ms: int
 
 
 @dataclass
@@ -545,7 +548,7 @@ class _ActiveRow:
     last_ms: int
     evidence: list[str]
     confidence: float
-    read_ms: int
+    sighting: RowSighting
 
 
 class KillfeedTracker:
@@ -562,6 +565,8 @@ class KillfeedTracker:
         self._last_ms: int | None = None
         self._counted: set[tuple[object, ...]] = set()
         self.sightings: dict[str, RowSighting] = {}
+        # Every row with a picture, also the ones that are not kills.
+        self.rows_seen: list[RowSighting] = []
 
     def observe(
         self,
@@ -634,13 +639,19 @@ class KillfeedTracker:
                     sample.timestamp_ms,
                     _bounded_evidence(row.evidence),
                     row.confidence,
-                    sample.timestamp_ms,
+                    self._see(row, sample),
                 )
             else:
-                active.last_ms = sample.timestamp_ms
+                active.last_ms = active.sighting.last_ms = sample.timestamp_ms
                 active.confidence = min(active.confidence, row.confidence)
                 active.evidence = _bounded_evidence(active.evidence, row.evidence)
         return tuple(emitted)
+
+    def _see(self, row: KillfeedRow, sample: KillfeedSample) -> RowSighting:
+        sighting = RowSighting(row, sample.round_id, sample.timestamp_ms, sample.timestamp_ms)
+        if row.image is not None:
+            self.rows_seen.append(sighting)
+        return sighting
 
     def flush(self) -> tuple[DetectedFact, ...]:
         return tuple(self._finalize_all())
@@ -659,7 +670,7 @@ class KillfeedTracker:
         if twin is None or twin_key in keys:
             return False
         if row.knockdown:
-            if timestamp_ms - twin.read_ms <= KNOCKDOWN_MISREAD_MS:
+            if timestamp_ms - twin.sighting.read_ms <= KNOCKDOWN_MISREAD_MS:
                 del self._active[twin_key]
                 self._counted.discard(twin_key)
             return False
@@ -691,7 +702,7 @@ class KillfeedTracker:
             last_visible_ms=active.last_ms,
         )
         detection_id = kill_detection_id(source_id, round_id, active.first_ms, value)
-        self.sightings[detection_id] = RowSighting(round_id, active.read_ms, row.image)
+        self.sightings[detection_id] = active.sighting
         fact = DetectedFact(
             detection_id,
             source_id,
@@ -951,7 +962,7 @@ def _localized_row_crops(
         candidates = []
     bounds = tuple(max(candidates, default=(0.0, []), key=lambda row: row[0])[1][:row_count])
     if bounds:
-        padding = max(1, round(expected_height * 0.05))
+        padding = _row_padding(height, row_count)
         return (
             tuple(
                 pixels[max(0, start - padding) : min(height, end + padding)]
@@ -968,6 +979,10 @@ def _localized_row_crops(
         ),
         (),
     )
+
+
+def _row_padding(height: int, row_count: int) -> int:
+    return max(1, round(height / row_count * 0.05))
 
 
 def _row_crops(pixels: Any, row_count: int) -> tuple[Any, ...]:
