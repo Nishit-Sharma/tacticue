@@ -22,7 +22,8 @@ from wayfinder.extraction.killfeed import OCRBox
 from wayfinder.extraction.layout_recognition import SCOREBOARD_TYPES
 from wayfinder.extraction.layouts import load_layout_registry
 from wayfinder.official_match import (
-    Match, NoMatch, ShownMap, check_rounds, choose, find_match, killfeed_texts, match_file, official_maps, picked, shown_map,
+    Match, NoMatch, ShownMap, check_rounds, choose, find_match, killfeed_texts, map_part, match_file, matches_file, official_maps, picked,
+    shown_map,
 )
 from wayfinder.scoreboard_maps import OVERTIME_LABEL
 from wayfinder.recorded_context import default_recorded_context
@@ -373,6 +374,106 @@ class SavedMatchTests(unittest.TestCase):
         self.assertEqual((match.official.ordinal, match.left, match.chosen_by), (2, 1, "person"))
         with self.assertRaisesRegex(ValueError, "no finished map 5"):
             picked(self.data, seen, self.series, 5, [self.pair[0]["name"]])
+
+
+class SeveralSavedMatchesTests(unittest.TestCase):
+    """The saved matches of one recording with several maps."""
+
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.rng, self.service, self.sha = random.Random(12), Service(), "ab" * 32
+        self.pair = [team(self.rng, 1), team(self.rng, 2)]
+        self.series = [self.add(date) for date in ("2031-07-25T17:00:00Z", "2031-07-26T17:00:00Z")]
+        self.data = self.service.data(folder.name)
+        self.context = default_recorded_context(ROOT, self.data.matches)
+
+    def add(self, date, **event):
+        return self.service.add(self.pair, [game(self.rng, self.pair, ordinal, name=name)
+                                            for ordinal, name in ((1, "ascent"), (2, "bind"), (3, "lotus"))], date=date, **event)
+
+    def part(self, place, series, ordinal, **options):
+        """The map at this place in the recording, as an hour of it."""
+
+        official = official_maps(self.service.series[series], self.service.states[series])[ordinal - 1]
+        seen = replace(shown(self.rng, official, 1), start_ms=place * 3_600_000, end_ms=place * 3_600_000 + 3_000_000)
+        return map_part(Match(official, 1), seen, data=self.data, context=self.context, window=None, closest=(), **options)
+
+    def saved(self, *places, left_out=()):
+        parts = [self.part(place, *asked) for place, asked in enumerate(places)]
+        return matches_file(self.sha, [part for part, _snapshot in parts], left_out, [row for _part, row in parts])
+
+    def test_every_map_is_found_by_its_recording_and_its_own_place(self):
+        left = {"start_ms": 7_200_000, "end_ms": 9_000_000, "reason": "No official match fits", "closest": []}
+        context = self.context.reloaded(self.saved((self.series[0], 1), (self.series[0], 3), left_out=[left]))
+        key = f"grid-{self.series[0]}"
+        self.assertEqual(context.source_maps(self.sha), {(key, 1), (key, 3)})
+        self.assertEqual([context.official_record(self.sha, key, ordinal)["official_map"] for ordinal in (1, 3)], ["Ascent", "Lotus"])
+        self.assertIsNone(context.official_record(self.sha, key, 2))
+        self.assertIsNone(context.official_record(self.sha), "no map was named")
+        self.assertIsNone(context.source_binding(self.sha), "no match belongs to the whole recording")
+        self.assertEqual(context.source_binding(self.sha, key, 3).start_ms, 3_600_000)
+        self.assertEqual([(row.map_ordinal, row.start_ms, row.end_ms) for row in context.source_segments(self.sha)],
+                         [(1, 0, 3_000_000), (3, 3_600_000, 6_600_000)])
+        self.assertTrue(context.is_official(self.sha))
+        self.assertEqual(context.source_window(self.sha).patch_window_id, "patch-31.07")
+        self.assertEqual(context.several_official(self.sha)["left_out"], [left])
+
+    def test_maps_of_two_series_of_one_event_count_together(self):
+        context = self.context.reloaded(self.saved((self.series[0], 1), (self.series[1], 1)))
+        self.assertEqual(len(context.source_maps(self.sha)), 2)
+        self.assertEqual(context.source_window(self.sha).competition_phase_id, "vct-nowhere-stage-2-2031-regular-season")
+
+    def test_a_series_that_comes_twice_keeps_the_team_tags_of_both(self):
+        first, second = (self.part(place, self.series[0], place + 1)[1] for place in (0, 1))
+        first["match"]["teams"][0]["aliases"].append("OLDTAG")
+        snapshot, = matches_file(self.sha, [self.part(0, self.series[0], 1)[0]], [], [first, second])["snapshots"]
+        self.assertEqual(snapshot["match"]["teams"][0]["aliases"], [self.pair[0]["tag"], "OLDTAG"])
+
+    def test_a_file_that_contradicts_itself_is_refused_as_a_whole(self):
+        elsewhere = self.add("2031-03-02T17:00:00Z", event="VCT Elsewhere - Stage 1 2031 (Playoffs: Final)")
+        good = self.saved((self.series[0], 1), (self.series[0], 2))
+        self.assertEqual(len(self.context.reloaded(good).source_maps(self.sha)), 2)
+        before = self.context.reloaded()
+
+        def changed(change):
+            saved = json.loads(json.dumps(good))
+            change(saved)
+            return saved
+
+        damaged = {
+            "a map without rounds": changed(lambda row: row["maps"][1]["record"].update(rounds=[])),
+            "no maps": changed(lambda row: row.update(maps=[])),
+            "a record without its score": changed(lambda row: row["maps"][1]["record"].pop("score")),
+            "parts that overlap": changed(lambda row: row["maps"][1].update(start_ms=2_000_000)),
+            "a part that ends before it starts": changed(lambda row: row["maps"][1].update(end_ms=3_600_000)),
+            "one official map twice": self.saved((self.series[0], 1), (self.series[0], 1)),
+            "two events": self.saved((self.series[0], 1), (elsewhere, 1)),
+            "a series nobody knows": changed(lambda row: row.update(snapshots=[])),
+            "a left-out map without a reason": changed(lambda row: row.update(
+                left_out=[{"start_ms": 8_000_000, "end_ms": 9_000_000, "reason": None, "closest": []}])),
+            "no text at all": "{",
+        }
+        for name, saved in damaged.items():
+            with self.subTest(name):
+                self.data.save(self.data.matches / f"{self.sha}.json", saved)
+                if isinstance(saved, str):
+                    (self.data.matches / f"{self.sha}.json").write_text(saved)
+                with self.assertLogs("wayfinder.recorded_context", "WARNING"):
+                    context = self.context.reloaded()
+                self.assertEqual((context.source_maps(self.sha), context.several_official(self.sha)), (set(), None))
+                self.assertEqual((context.context.facts, context.windows), (before.context.facts, before.windows))
+                self.assertEqual(context.refused_matches, {self.sha})
+
+    def test_a_reviewed_recording_keeps_its_own_parts(self):
+        reviewed = next(rows for rows in self.context._source_bindings.values() if len(rows) > 1)
+        sha = next(key for key, rows in self.context._source_bindings.items() if rows is reviewed)
+        self.sha, second = sha, reviewed[1]
+        part, _snapshot = self.part(0, self.series[0], 2, reviewed=second)
+        context = self.context.reloaded(matches_file(sha, [part], [], []))
+        self.assertEqual(context.source_segments(sha), reviewed)
+        self.assertFalse(context.is_official(sha))
+        self.assertEqual(context.official_record(sha, second.series_key, second.map_ordinal), part["record"])
 
 
 class CheckingTests(unittest.TestCase):

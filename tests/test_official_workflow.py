@@ -375,7 +375,7 @@ class OfficialWorkflowTests(unittest.TestCase):
             second, digest = second_recording(built)
             batches = [built.run(), built.run(second)]
             service, inside = built.service(), []
-            keep = service._keep_one_match
+            keep = service._keep_matches
 
             def keep_after_the_other(*arguments):
                 if not inside:
@@ -383,7 +383,7 @@ class OfficialWorkflowTests(unittest.TestCase):
                     service.pick_match(batches[1]["id"], 0, built.series[0], 1)
                 return keep(*arguments)
 
-            with mock.patch.object(service, "_keep_one_match", keep_after_the_other):
+            with mock.patch.object(service, "_keep_matches", keep_after_the_other):
                 service.pick_match(batches[0]["id"], 0, built.series[1], 1)
             self.assertEqual([service.recorded_context.official_record(sha)["series_id"] for sha in (built.digest, digest)],
                              [built.series[1], built.series[0]])
@@ -425,7 +425,7 @@ class OfficialWorkflowTests(unittest.TestCase):
         with setup() as built:
             built.run()
             service, asked = built.service(), []
-            keep = service._keep_one_match
+            keep = service._keep_matches
             for sha256 in ("aa" * 32, "ff" * 32):
                 service.official.save(service.official.matches / f"{sha256}.json", {})
 
@@ -437,7 +437,7 @@ class OfficialWorkflowTests(unittest.TestCase):
 
             other = sqlite3.connect(built.store.database_path)
             with (mock.patch.object(service.recorded_context, "is_official", lambda sha256: True),
-                  mock.patch.object(service, "_keep_one_match", count), contextlib.closing(other)):
+                  mock.patch.object(service, "_keep_matches", count), contextlib.closing(other)):
                 for locked, matches in ((True, 1), (False, 3)):
                     with self.subTest(locked=locked), self.assertLogs("backend.workflow", "WARNING") as logged:
                         asked.clear()

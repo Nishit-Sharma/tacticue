@@ -460,7 +460,7 @@ class LocalWorkflowService:
         else:
             with self.store.process_lock("source", sha256):
                 try:
-                    self._keep_one_match(sha256, self.recorded_context)
+                    self._keep_matches(sha256, self.recorded_context)
                 except _MatchInUse as error:
                     reason = str(error)
         window = self.recorded_context.source_window(sha256)
@@ -502,13 +502,13 @@ class LocalWorkflowService:
         if changed.official_record(sha256) is None:
             return "The official match of this recording could not be used", ()
         try:
-            self._keep_one_match(sha256, changed, saved)
+            self._keep_matches(sha256, changed, saved)
         except _MatchInUse as error:
             return str(error), ()
         return None, ()
 
-    def _keep_one_match(self, sha256: str, context: RecordedContext, saved: Mapping[str, Any] | None = None) -> None:
-        """Take every other match of this recording out of all reports, and save the new one, all of it or nothing.
+    def _keep_matches(self, sha256: str, context: RecordedContext, saved: Mapping[str, Any] | None = None) -> None:
+        """Take every other match of this recording out of all reports, and save the new ones, all of it or nothing.
 
         Raises _MatchInUse, and changes nothing, when a person has corrected or reviewed a map of another match."""
 
@@ -516,12 +516,12 @@ class LocalWorkflowService:
         with self.store.session() as session:
             session.execute(text("BEGIN IMMEDIATE"))
             source_id = session.scalar(select(Source.id).where(Source.content_sha256 == sha256))
-            binding, window = context.source_binding(sha256), context.source_window(sha256)
+            window, maps = context.source_window(sha256), context.source_maps(sha256)
             if context.is_official(sha256):
                 games = list(session.scalars(select(MapGame).join(Series).join(Segment).where(Segment.source_id == source_id)))
                 report = lambda game: (game.series.target_team.casefold(), str(game.metadata_json.get("meta_window_id", "")))
                 others = [game for game in games
-                          if (game.series.external_id, game.ordinal) != (binding.series_key, binding.map_ordinal)]
+                          if (game.series.external_id, game.ordinal) not in maps]
                 for game in others:
                     try:
                         _refuse_reviewed(session, game)
@@ -566,7 +566,7 @@ class LocalWorkflowService:
                 # Another running app that holds the recording finishes its own change.
                 with self.store.process_lock("source", path.stem, blocking=False):
                     if self.recorded_context.is_official(path.stem):
-                        self._keep_one_match(path.stem, self.recorded_context)
+                        self._keep_matches(path.stem, self.recorded_context)
             except Exception as error:
                 logger.warning("an earlier match of a recording was not taken out of its reports: %s", error)
                 if isinstance(error, OperationalError) and "database is locked" in str(error.orig):
@@ -1803,12 +1803,13 @@ class LocalWorkflowService:
                 if prepared_candidate != candidate:
                     raise RuntimeError("reviewed index changed after validation")
             elif scoreboard.seen:
+                names = catalog.among(candidate.team_keys) if catalog.source_segments else catalog
                 timeline = read_timeline(
                     scoreboard.readings,
                     start_ms=candidate.start_ms,
                     end_ms=candidate.end_ms,
                     side_colors=dict(scoreboard.layout.side_colors),
-                    resolve_team=catalog.resolve_team,
+                    resolve_team=names.resolve_team,
                     match_teams=candidate.team_keys,
                     target=catalog.resolve_team(target_team),
                 )
@@ -2255,7 +2256,8 @@ class LocalWorkflowService:
         """Compare one map's Rounds with the official record of this recording, when there is one."""
 
         context = self.recorded_context
-        record, binding = context.official_record(source_sha256), context.source_binding(source_sha256)
+        record, binding = (ask(source_sha256, candidate.series_key, candidate.ordinal)
+                           for ask in (context.official_record, context.source_binding))
         if record is None or binding is None or (binding.series_key, binding.map_ordinal) != (
                 candidate.series_key, candidate.ordinal):
             return rows, []
@@ -2876,16 +2878,15 @@ class LocalWorkflowService:
         series = {row.key: row for row in self.recorded_context.metadata.series}
         series.update({row.key: row for row in reviewed.series})
         binding = self.recorded_context.source_binding(source_sha256)
-        if binding is not None and binding.series_key in series:
-            # Several teams can share a tag. On this recording it means one of the two that play.
-            teams = series[binding.series_key].teams
-            aliases = {name: tuple(key for key in keys if key in teams) or keys for name, keys in aliases.items()}
+        segments = self.recorded_context.source_segments(source_sha256)
+        teams = {team for row in ([binding] if binding is not None else segments) if row.series_key in series
+                 for team in series[row.series_key].teams}
         return MetadataCatalog(
             aliases=aliases,
             series=tuple(series.values()),
             source_binding=binding,
-            source_segments=self.recorded_context.source_segments(source_sha256),
-        )
+            source_segments=segments,
+        ).among(teams)
 
     def _round_contexts(
         self,

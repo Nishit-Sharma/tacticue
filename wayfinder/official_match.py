@@ -21,9 +21,10 @@ from .extraction.contract import ContractError, Frame
 from .extraction.decode import DecodePlan, visit_selective
 from .extraction.hud import HUDSignal
 from .extraction.layouts import LayoutProfile
+from .indexer import SourceBinding
 from .meta import MetaWindow
 from .official_data import OfficialData, OfficialDataUnavailable, readable_map
-from .recorded_context import RecordedContext
+from .recorded_context import ONE_MAP, SEVERAL_MAPS, RecordedContext
 from .scoreboard_maps import find_maps, is_final_score, only_this_map
 
 
@@ -66,6 +67,9 @@ class ShownMap:
     several: bool = False
     # The moments that show the scoreboard of this map.
     seen_ms: tuple[int, ...] = ()
+    # The part of the recording that belongs to this map, when it has several.
+    start_ms: int = 0
+    end_ms: int = 0
 
     @property
     def finished(self) -> bool:
@@ -293,26 +297,76 @@ def match_file(source_sha256: str, match: Match, shown: ShownMap, *, data: Offic
                window: MetaWindow | None, closest: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     """The match of a recording in the form RecordedContext reads. closest is what a person can choose instead."""
 
+    saved: dict[str, Any] = {"schema_version": ONE_MAP, "source_sha256": source_sha256,
+                             "record": _record(match, context=context, closest=closest)}
+    if context.source_binding(source_sha256) is None or context.is_official(source_sha256):
+        binding, snapshot = _series(match, shown, data=data, context=context, window=window)
+        if snapshot:
+            saved["snapshot"] = snapshot
+        saved["binding"] = {"source_sha256": source_sha256, **binding}
+    return saved
+
+
+def map_part(match: Match, shown: ShownMap, *, data: OfficialData, context: RecordedContext, window: MetaWindow | None,
+             closest: Sequence[Mapping[str, Any]], reviewed: SourceBinding | None = None
+             ) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """One map of a recording with several, and its series as recorded match data when the app does not know it yet.
+
+    reviewed is the map that a reviewed file names for this part of the recording."""
+
+    binding, snapshot = _series(match, shown, data=data, context=context, window=window)
+    if reviewed is not None:
+        binding, snapshot = {**binding, "series_key": reviewed.series_key, "map_ordinal": reviewed.map_ordinal}, None
+    return {"start_ms": shown.start_ms, "end_ms": shown.end_ms, "binding": binding,
+            "record": _record(match, context=context, closest=closest)}, snapshot
+
+
+def matches_file(source_sha256: str, maps: Iterable[Mapping[str, Any]], left_out: Iterable[Mapping[str, Any]],
+                 snapshots: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """The matches of a recording with several maps in the form RecordedContext reads.
+
+    A series can come more than once in snapshots. The last one counts, with the team tags of all of them."""
+
+    maps = sorted(maps, key=lambda row: row["start_ms"])
+    used, series = {row["binding"]["series_key"] for row in maps}, {}
+    for snapshot in snapshots:
+        match = snapshot["match"]
+        earlier = {team["id"]: team["aliases"] for team in series.get(match["series_key"], {}).get("match", {}).get("teams", ())}
+        teams = [{**team, "aliases": list(dict.fromkeys((*earlier.get(team["id"], ()), *team["aliases"])))}
+                 for team in match["teams"]]
+        if match["series_key"] in used:
+            series[match["series_key"]] = {**snapshot, "match": {**match, "teams": teams}}
+    return {"schema_version": SEVERAL_MAPS, "source_sha256": source_sha256, "maps": maps,
+            "left_out": sorted(left_out, key=lambda row: row["start_ms"]), "snapshots": list(series.values())}
+
+
+def _record(match: Match, *, context: RecordedContext, closest: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     official = match.official
-    keys = [context.metadata.resolve_team(name) or name.casefold() for name in official.teams]
-    record = {
-        **official.to_dict(), "team_keys": keys, "left": match.left, "chosen_by": match.chosen_by,
+    return {
+        **official.to_dict(), "team_keys": _team_keys(official, context), "left": match.left, "chosen_by": match.chosen_by,
         "closest": [official.to_dict(), *(row for row in closest if row != official.to_dict())],
         "rounds": [{"winner": row.winner, "sides": list(row.sides), "kills": dict(row.kills), "deaths": dict(row.deaths)}
                    for row in official.rounds],
     }
-    saved: dict[str, Any] = {"schema_version": "1.0", "source_sha256": source_sha256, "record": record}
-    if context.source_binding(source_sha256) is None or context.is_official(source_sha256):
-        series_key = context.recorded_series(keys, official.ordinal, official.official_map, official.scores[-1], official.date)
-        if series_key is None:
-            series_key = f"{PROVIDER}-{official.series_id}"
-            saved["snapshot"] = _snapshot(match, shown, keys, series_key, data=data, window=window)
-        saved["binding"] = {
-            "source_sha256": source_sha256, "series_key": series_key, "map_ordinal": official.ordinal, "provider": PROVIDER,
+
+
+def _team_keys(official: OfficialMap, context: RecordedContext) -> list[str]:
+    return [context.metadata.resolve_team(name) or name.casefold() for name in official.teams]
+
+
+def _series(match: Match, shown: ShownMap, *, data: OfficialData, context: RecordedContext,
+            window: MetaWindow | None) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    """Which recorded map this official map is, and its series as recorded match data unless a reviewed file has it."""
+
+    official, keys = match.official, _team_keys(match.official, context)
+    series_key = context.recorded_series(keys, official.ordinal, official.official_map, official.scores[-1], official.date)
+    snapshot = None
+    if series_key is None:
+        series_key = f"{PROVIDER}-{official.series_id}"
+        snapshot = _snapshot(match, shown, keys, series_key, data=data, window=window)
+    return {"series_key": series_key, "map_ordinal": official.ordinal, "provider": PROVIDER,
             "provider_match_id": official.series_id, "provider_game_id": f"{official.series_id}:{official.ordinal}",
-            "source_url": SOURCE_URL,
-        }
-    return saved
+            "source_url": SOURCE_URL}, snapshot
 
 
 def _snapshot(match: Match, shown: ShownMap, keys: Sequence[str], series_key: str, *, data: OfficialData,
