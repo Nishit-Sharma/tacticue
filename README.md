@@ -141,9 +141,11 @@ more and its names are never read, the report lists that Round and time under it
 unknowns. Sometimes that is only a wall behind the killfeed.
 
 - **Who killed whom:** the name on the left of a row is the killer and the name on the right
-  is the victim. A row that does not clearly show two different players gives no kill. Neither
-  does a row with two teammates: it is usually one bringing the other back to life. A real kill
-  of a teammate is not counted either.
+  is the victim. A row that does not clearly show two different players gives no kill.
+- **Two teammates in one row:** this is usually one bringing the other back to life, so it is never
+  counted. Some abilities can kill a teammate, though. When the row stays for a second or more, shows
+  no ring and its left player is not Sage, the report names both players and the time, so that a
+  person can check it.
 - **Misread names:** a name with one or two letters taken for look-alikes, such as I for l, is
   still accepted. When the text could just as well be another player of either team, it stays unread.
 - **Which kills count:** a kill counts when its row first appears between the start
@@ -184,10 +186,12 @@ unknowns. Sometimes that is only a wall behind the killfeed.
     on screen or has just left it, the two rows can look like one. The second kill is
     then left out. It is usually named, with a time that can be a few seconds early.
     It is not named if the names were often unreadable at that moment.
-- **KAY/O:** a KAY/O who is knocked down can be revived, so that row is not a kill.
-  His real death afterwards is. If the picture cuts away within about 1.5 seconds of
-  his knockdown row, a death shown there can be hard to tell from that row. It is then
-  left out and named.
+- **A ring beside the victim:** a white ring just left of the victim's name says that they may
+  come back. For KAY/O, knocked down in his ultimate, and Phoenix, who returns from his, the game
+  counts no death, so that row is not a kill. Their real death afterwards is. If the picture cuts
+  away within about 1.5 seconds of such a row, a death shown there can be hard to tell from that
+  row. It is then left out and named. For any other agent, or when the agent is not known, the kill
+  counts and the report asks a person to check it.
 - **Kill times:** after the first pass, the app takes a second look at the five
   seconds before each row was read, ten frames per second, and times the kill at the
   first frame from which the row stays on screen. If the killfeed is hidden for a

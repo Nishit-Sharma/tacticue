@@ -31,6 +31,7 @@ from .decode import DecodePlan, visit_selective
 from .killfeed import (
     KILLFEED_ROW_LIFE_MS,
     KILLFEED_RULE_VERSION,
+    MAY_COME_BACK,
     KillfeedReader,
     KillfeedSample,
     KillfeedTracker,
@@ -837,12 +838,18 @@ class VisionAccumulator:
         ) | (self.look_back.already_shown() if self.look_back else frozenset())
 
     def _named_rows(self) -> tuple[tuple[int, int], ...]:
-        """Return when each row that was ever read was on screen, also where its names were not readable."""
+        """Return when each row that was ever read was on screen, also where its names were not readable.
+
+        Two teammates can be a misread name, so such a row stands only for the time it was read.
+        """
 
         starts = {id(seen): self.shown_from.get(key, seen.first_ms) for key, seen in self.killfeed.sightings.items()}
         rows = {id(seen): seen for seen in (*self.killfeed.rows_seen, *self.killfeed.sightings.values())}
         return tuple(
-            (starts.get(key, seen.first_ms), max(seen.last_ms, seen.read_ms + KILLFEED_ROW_LIFE_MS))
+            (
+                starts.get(key, seen.first_ms),
+                seen.last_ms if seen.row.teammates else max(seen.last_ms, seen.read_ms + KILLFEED_ROW_LIFE_MS),
+            )
             for key, seen in rows.items()
         )
 
@@ -905,6 +912,31 @@ class VisionAccumulator:
             else ()
         )
 
+    def _kills_to_check(self) -> tuple[str, ...]:
+        """Name the rows whose picture leaves open whether they are kills: a sign of a return, or two teammates."""
+
+        returns = [
+            f"{self.context.official_map} round {round_at(self.game_state, fact.timestamp_ms).number}: the row that "
+            f"shows {fact.value.killer} killing {fact.value.victim} at {moment_text(fact.timestamp_ms)} has a sign that "
+            f"{fact.value.victim} may have come back. It is counted as a kill, so check whether it was one"
+            for fact in self.facts
+            if MAY_COME_BACK in fact.evidence
+        ]
+        teammates: dict[tuple[int, str, str], str] = {}
+        for seen in sorted(self.killfeed.teammate_rows, key=lambda seen: seen.first_ms):
+            lasted_ms = seen.last_ms - seen.first_ms
+            if seen.comes_back or lasted_ms < UnnamedRows.MIN_MS or not self._can_count(seen.first_ms):
+                continue
+            number = round_at(self.game_state, seen.first_ms).number
+            killer, victim = seen.row.killer.player, seen.row.victim.player
+            teammates.setdefault(
+                (number, killer, victim),
+                f"{self.context.official_map} round {number}: a killfeed row shows two teammates, {killer} and {victim}, "
+                f"at {moment_text(seen.first_ms)}, without a sign that {killer} brought {victim} back. It is not "
+                f"counted, so check whether {killer} killed {victim}",
+            )
+        return (*returns, *teammates.values())
+
     def finish(self) -> VisionExtractionResult:
         left_out, late = self._settle_kills(), self._late_kills()
         if self.ability_samples and self.ability_rules and self.patch_window_id:
@@ -921,6 +953,7 @@ class VisionAccumulator:
                 *self.unnamed_rows.notices(self.context.official_map, self._named_rows()),
                 *late,
                 *left_out,
+                *self._kills_to_check(),
             ),
         )
 

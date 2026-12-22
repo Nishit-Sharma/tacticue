@@ -51,11 +51,14 @@ def background(timestamp_ms):
 
 
 @lru_cache(maxsize=None)
-def row_picture(killer, victim, knockdown, bands):
+def row_picture(killer, victim, knockdown, bands, teammates=False):
     row = np.empty((ROW, WIDTH, 3), dtype=np.uint8)
-    row[:, :340] = (80, 80, 210) if bands else (70, 70, 70)
+    row[:, :340] = ((160, 180, 100) if teammates else (80, 80, 210)) if bands else (70, 70, 70)
     row[:, 340:] = (160, 180, 100) if bands else (90, 90, 90)
     portrait(row, victim, gray=not bands)
+    if knockdown and teammates:
+        # Around the ring of a revive the row is nearly as light as the ring.
+        row[:, 270:330] = (205, 215, 205)
     if knockdown:
         cv2.circle(row, (300, 16), 16, (240, 240, 240), 2, cv2.LINE_AA)
     else:
@@ -68,7 +71,8 @@ def row_picture(killer, victim, knockdown, bands):
 class Scene:
     """Rows are (killer, victim, shown from, shown until, readable from), newest at the bottom.
 
-    A row that ends in "knockdown" carries the ring of a player who can still be revived.
+    A row that ends in "knockdown" carries the ring of a player who can still be revived. Between two
+    teammates that is the row of the revive.
     """
 
     def __init__(self, *rows, bands=True, spoiled=(), glare_from=None, until_ms=NEXT_SETUP_MS,
@@ -95,7 +99,11 @@ class Scene:
     def frame(self, timestamp_ms):
         pixels = background(timestamp_ms).copy()
         for slot, (killer, victim, _start, _end, _readable, *kind) in enumerate(self.visible(timestamp_ms)):
-            pixels[TOP + slot * 38 : TOP + slot * 38 + ROW] = row_picture(killer, victim, bool(kind), self.bands)
+            pixels[TOP + slot * 38 : TOP + slot * 38 + ROW] = row_picture(
+                killer, victim, bool(kind), self.bands,
+                killer in self.players and victim in self.players
+                and self.players[killer].team_role == self.players[victim].team_role,
+            )
         if any(start <= timestamp_ms < end for start, end in self.soft):
             # The wall behind the feed is busy and as bright as the text, so the rows match only in part.
             busy = np.random.default_rng(timestamp_ms).integers(0, 255, (HEIGHT // 2, WIDTH // 2, 3), dtype=np.uint8)
