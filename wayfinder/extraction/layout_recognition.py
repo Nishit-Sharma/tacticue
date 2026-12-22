@@ -22,7 +22,7 @@ from .decode import DecodePlan, visit_selective
 from .hud import HUDSignal
 from .killfeed import prove_text_recognition
 from .layouts import LayoutProfile, crop_region, frame_pixel_array, load_layout_registry
-from .scoreboard import TEXT_FAILED, OCRFunction, ScoreboardReader
+from .scoreboard import TEXT_FAILED, OCRFunction, ScoreboardReader, score_fits
 
 
 LAYOUT_RULE_VERSION = "layout-recognition@1.2"
@@ -219,8 +219,7 @@ def _shapes(light: Any, threshold: float) -> Any:
 def _follows_the_rules(row: HUDSignal) -> bool:
     if row.round_number is None or row.score is None:
         return False
-    # Just after a Round the new score already shows beside the old number.
-    return row.round_number - sum(row.score) in {0, 1} and {row.left_team_color, row.right_team_color} == {"red", "green"}
+    return score_fits(row.score, row.round_number) and {row.left_team_color, row.right_team_color} == {"red", "green"}
 
 
 def _teams(row: HUDSignal) -> tuple[str, str] | None:

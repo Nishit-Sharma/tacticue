@@ -130,7 +130,7 @@ class ScoreboardReaderTest(unittest.TestCase):
                 row, asked = shown(text, box("0:45", 0.54, "round"), score)
                 self.assertEqual((True, number, 45, (3, 8), "MKOI"), (
                     row.overlay_present, row.round_number, row.timer_seconds, row.score, row.left_team_name))
-                self.assertEqual([("en-US", True), ("zh-Hans", False)], asked)
+                self.assertEqual([("en-US", True), ("zh-Hans", False)], asked[:2])
         # Another word is no label, a lost one is unread, and without both side colors nothing is asked in Chinese.
         for text in ("暂停", "ROUND 12", "OVERTIME"):
             self.assertIs(False, shown(text, score)[0].overlay_present)
@@ -138,6 +138,28 @@ class ScoreboardReaderTest(unittest.TestCase):
         row, asked = shown("回合12", score, left=(50, 50, 50))
         self.assertIs(False, row.overlay_present)
         self.assertNotIn("zh-Hans", [language for language, _sheet in asked])
+
+    def test_a_score_that_does_not_fit_a_chinese_label_is_read_again_alone(self):
+        def shown(first, second, language="zh-Hans", label="回合14"):
+            looked = []
+
+            def ocr(pixels, asked="en-US"):
+                if asked != "en-US":
+                    return (OCRBox(label, 0.9, 0.2, 0.3, 0.5, 0.4),)
+                looked.append(pixels.shape[:2])
+                return (*TEAMS, box("ROUND 14", 0.09, "round"), box(first, 0.02, "score")) if len(looked) == 1 else (
+                    OCRBox(second, 0.9, 0.0, 0.2, 0.9, 0.5),)
+
+            row = ScoreboardReader(replace(LAYOUT, label_language=language), ocr=ocr).read(picture())
+            return row.score, len(looked)
+
+        self.assertEqual(((7, 6), 2), shown("SCORE 1 TO 6", "SCORE 7 TO 6"))
+        # The second reading counts only when it fits, and a score that fits is not read again.
+        self.assertEqual(((1, 6), 2), shown("SCORE 1 TO 6", "SCORE 1 TO 8"))
+        for score in ("SCORE 7 TO 6", "SCORE 8 TO 6"):
+            self.assertEqual(1, shown(score, "SCORE 1 TO 1")[1])
+        self.assertEqual(((1, 6), 1), shown("SCORE 1 TO 6", "SCORE 7 TO 6", label="回合"))
+        self.assertEqual(((1, 6), 1), shown("SCORE 1 TO 6", "SCORE 7 TO 6", language="en-US"))
 
     def test_an_english_label_is_never_read_in_chinese(self):
         asked = []

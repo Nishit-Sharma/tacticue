@@ -93,7 +93,8 @@ class ScoreboardReader:
         colors = _color(cells[_SCORES[0]]), _color(cells[_SCORES[1]])
         sides = None not in colors and colors[0] != colors[1]
         text = " ".join(box.text for box in label)
-        if self.layout.label_language == "zh-Hans":
+        chinese = self.layout.label_language == "zh-Hans"
+        if chinese:
             # Only this one cell is read in Chinese, because the names and the score are read worse that way.
             try:
                 text = _in_english(self._text(_label_picture(gray["scoreboard_round"]), "zh-Hans")) if sides else ""
@@ -108,10 +109,13 @@ class ScoreboardReader:
         score = _score(scores)
         if score is None:
             # Beside the other rows a lone digit is sometimes lost. The line alone keeps it.
-            try:
-                score = _score(sorted(self._text(sheet[slice(*_SCORE_ROW)]), key=lambda box: box.x))
-            except _UnreadableOCR:
-                pass
+            score = self._score_line(sheet[slice(*_SCORE_ROW)])
+        number = int(shown[1] or 0) or None if shown else None
+        if chinese and score and number and not score_fits(score, number):
+            # The narrow 7 of 2025 is often read as a 1. In a smaller line of its own it rarely is.
+            line = cv2.resize(sheet[slice(*_SCORE_ROW)], None, fx=0.75, fy=0.75, interpolation=cv2.INTER_AREA)
+            again = self._score_line(line)
+            score = again if again and score_fits(again, number) else score
         if unread:
             return HUDSignal(frame.timestamp_ms, overlay_present=None if score else False)
         middle = 0.5
@@ -128,10 +132,16 @@ class ScoreboardReader:
             right_team_name=" ".join(right) or None,
             left_team_color=colors[0],
             right_team_color=colors[1],
-            round_number=int(shown[1] or 0) or None if shown else None,
+            round_number=number,
             confidence=0.85,
             evidence=("scoreboard_ocr", OVERTIME_LABEL) if overtime else ("scoreboard_ocr",),
         )
+
+    def _score_line(self, line: Any) -> tuple[int, int] | None:
+        try:
+            return _score(sorted(self._text(line), key=lambda box: box.x))
+        except _UnreadableOCR:
+            return None
 
     def _text(self, pixels: Any, *language: str) -> tuple[OCRBox, ...]:
         boxes = self._ocr(pixels, *language)
@@ -267,6 +277,12 @@ def _is_like(word: str, wanted: str, same: int) -> bool:
 def _score(boxes: Iterable[OCRBox]) -> tuple[int, int] | None:
     shown = _SCORE.match(_digits(" ".join(box.text for box in boxes)))
     return (int(shown[1]), int(shown[2])) if shown else None
+
+
+def score_fits(score: tuple[int, int], number: int) -> bool:
+    """Whether this score can show in this Round. Just after it, the new score is beside the old number."""
+
+    return number - sum(score) in {0, 1}
 
 
 def _digits(text: str) -> str:
