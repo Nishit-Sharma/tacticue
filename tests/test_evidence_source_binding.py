@@ -12,7 +12,7 @@ from sqlalchemy import select
 
 from backend.workflow import LocalWorkflowService
 from tests.test_end_to_end import _reviewed_manifest, _video
-from wayfinder.artifacts import ArtifactReference, ArtifactStore
+from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import Artifact, GroundTruthCorrection, Round, SourceEvidence, StateInterval
 from wayfinder.extraction.clips import ClipSpec, regenerate_clip
 from wayfinder.store import WayfinderStore

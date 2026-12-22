@@ -1,8 +1,6 @@
 import os
 from pathlib import Path
 
-from sqlalchemy.orm import DeclarativeBase
-
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.store import WayfinderStore
 
@@ -19,10 +17,3 @@ artifact_store = ArtifactStore(
     )
 )
 engine = store.engine
-SessionLocal = store.SessionLocal
-
-
-class Base(DeclarativeBase):
-    pass
-
-
