@@ -106,7 +106,7 @@ def list_review_items(map_game_id: Optional[int] = None, include_resolved: bool 
     try:
         return [
             item.to_dict()
-            for item in ReviewService(store).review_items(
+            for item in ReviewService(store).review_list(
                 map_game_id=map_game_id, include_resolved=include_resolved
             )
         ]
@@ -165,7 +165,7 @@ def get_batch(batch_id: str):
 @app.get("/workflow/review")
 def workflow_review(map_game_id: Optional[int] = None):
     try:
-        items = ReviewService(store).review_items(map_game_id=map_game_id)
+        items = ReviewService(store).review_list(map_game_id=map_game_id)
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     return {

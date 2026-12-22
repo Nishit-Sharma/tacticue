@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Iterable, Mapping
 
@@ -59,6 +59,13 @@ class ReviewItem:
     effect: str | None = None
     # Why no correction to this item can be saved.
     not_correctable: str | None = None
+    round_number: int | None = None
+    # How many frames an item about unreadable frames covers.
+    frame_count: int | None = None
+    # Every key that names this item: its own, and that of the detection joined into a kill.
+    keys: tuple[str, ...] = ()
+    # The item of the detection that a kill was made from.
+    detection_key: str | None = None
 
     @property
     def resolved(self) -> bool:
@@ -83,6 +90,9 @@ class ReviewItem:
             "competing_facts": list(self.competing_facts),
             "effect": self.effect,
             "not_correctable": self.not_correctable,
+            "round_number": self.round_number,
+            "frame_count": self.frame_count,
+            "keys": list(self.keys or (self.key,)),
         }
 
 
@@ -110,12 +120,20 @@ class ReviewService:
     def review_items(
         self, *, map_game_id: int | None = None, include_resolved: bool = False
     ) -> list[ReviewItem]:
+        """One item for each saved row that a correction can name."""
+        return [item for item in self._all_items(map_game_id) if include_resolved or not item.resolved]
+
+    def review_list(
+        self, *, map_game_id: int | None = None, include_resolved: bool = False
+    ) -> list[ReviewItem]:
+        """What a person goes through: the review items with each kill once."""
+        # Joined before the resolved ones are left out, so a decided kill does not come back as its detection.
+        return [item for item in _join_kills(self._all_items(map_game_id)) if include_resolved or not item.resolved]
+
+    def _all_items(self, map_game_id: int | None) -> list[ReviewItem]:
         with self.store.session() as session:
-            games, runs, corrections = _review_scope(
-                session, [map_game_id] if map_game_id is not None else None
-            )
-            items = _review_items(session, games, runs, corrections)
-            return [item for item in items if include_resolved or not item.resolved]
+            return _review_items(session, *_review_scope(
+                session, [map_game_id] if map_game_id is not None else None))
 
     def validate_round_evidence(self, map_game_ids: Iterable[int]) -> None:
         with self.store.session() as session:
@@ -538,6 +556,7 @@ def _review_items(
     for detection, game_id in rows:
         detections[game_id].append(detection)
     artifact_sha256 = set(session.scalars(select(Artifact.sha256)))
+    round_numbers = _round_numbers(games, corrections)
     items = []
     for game in games:
         items.extend(_metadata_items(game.id, None, game.metadata_json, resolved))
@@ -556,9 +575,53 @@ def _review_items(
         if not _is_reviewed_by_a_person(game):
             items.extend(_not_read_items(game.id, extraction))
         items.extend(_vision_items(
-            game.id, resolved, extraction, _extracted_by(extraction, detections[game.id]), artifact_sha256
+            game.id, resolved, extraction, _extracted_by(extraction, detections[game.id]), artifact_sha256, round_numbers
         ))
-    return items
+    return [replace(item, round_number=round_numbers.get(item.round_id)) for item in items]
+
+
+def _round_numbers(games: Iterable[MapGame], corrections: list[GroundTruthCorrection]) -> dict[int, int]:
+    """The number of every Round, as corrected."""
+    renumbered = {row.target_id for row in corrections if row.target_type == "rounds" and "number" in row.replacement_json}
+    return {round_.id: effective_replacement(corrections, target_type="rounds", target_id=round_.id)["number"]
+            if round_.id in renumbered else round_.number for game in games for round_ in game.rounds}
+
+
+def _join_kills(items: list[ReviewItem]) -> list[ReviewItem]:
+    """Show a kill and the detection it was made from as one item.
+
+    The kill leads, because it is what the report counts and what holds a map back: the item is open until the kill
+    itself is decided. A correction can still name either one.
+    """
+    found = {item.key: item for item in items if item.kind == "vision_detection"}
+    kills: dict[str, ReviewItem] = {}
+    for item in items:
+        if item.detection_key in found:
+            kills.setdefault(item.detection_key, item)
+    joined = {kill.key for kill in kills.values()}
+    result = []
+    for item in items:
+        kill = kills.get(item.key)
+        if kill is not None:
+            result.append(_joined_kill(kill, item))
+        elif item.key not in joined:
+            result.append(item)
+    return result
+
+
+def _joined_kill(kill: ReviewItem, detection: ReviewItem) -> ReviewItem:
+    evidence = {row["id"]: row for row in (*kill.source_evidence, *detection.source_evidence)}
+    return replace(
+        kill,
+        source_evidence=tuple(evidence.values()),
+        competing_facts=tuple(
+            {**fact, "label": label, "correction_kind": item.correction_kind, "target_id": item.target_id,
+             "review_item_key": item.key}
+            for item, label in ((kill, "Kill"), (detection, "Killfeed row it was read from"))
+            for fact in item.competing_facts
+        ),
+        keys=(kill.key, detection.key),
+    )
 
 
 def _metadata_items(
@@ -639,6 +702,59 @@ def _mapping_rows(value: Any) -> tuple[dict[str, Any], ...]:
     return tuple(dict(row) for row in value if isinstance(row, Mapping))
 
 
+# Samples are at least this far apart, and only samples this close are saved as one row.
+_SHORTEST_STEP_MS = 100
+# No map is long enough to be sampled more thinly than this.
+_LONGEST_STEP_MS = 2_000
+
+
+def coverage_spans(rows: Iterable[Mapping[str, Any]]) -> list[tuple[list[Mapping[str, Any]], int]]:
+    """Join neighbouring frames of one lane that say the same, and count the frames of each span.
+
+    Expects every sampled frame of a map in time order, because a frame that says something else ends a span, as does a
+    stretch without samples. A frame picked out for a person, or one without a time, stays alone.
+    """
+    lanes = defaultdict(list)
+    for row in rows:
+        lanes[json.dumps(row.get("lane"))].append(row)
+    # The step is not saved, so the most common one counts. Pictures are a few milliseconds off, hence the rounding.
+    steps = Counter()
+    for lane in lanes.values():
+        steps[_SHORTEST_STEP_MS] += sum(_frame_count(row) - 1 for row in lane)
+        for gap in map(_gap_ms, lane, lane[1:]):
+            if gap is not None:
+                steps[max(1, round(gap / _SHORTEST_STEP_MS)) * _SHORTEST_STEP_MS] += 1
+    step = min(min(steps, key=lambda value: (-steps[value], value), default=_SHORTEST_STEP_MS), _LONGEST_STEP_MS)
+    spans = []
+    for lane in lanes.values():
+        previous = None
+        for row in lane:
+            gap = None if previous is None else _gap_ms(previous, row)
+            if (gap is not None and gap < step * 1.5 and not row.get("review_candidate")
+                    and not previous.get("review_candidate")
+                    and all(row.get(key) == previous.get(key) for key in ("coverage", "reason"))):
+                spans[-1].append(row)
+            else:
+                spans.append([row])
+            previous = row
+    return [(span, sum(map(_frame_count, span))) for span in spans]
+
+
+def _last_frame_ms(row: Mapping[str, Any]) -> int | None:
+    start_ms, end_ms = _optional_int(row.get("timestamp_ms")), _optional_int(row.get("end_ms"))
+    return start_ms if start_ms is None or end_ms is None else max(start_ms, end_ms - 1)
+
+
+def _gap_ms(before: Mapping[str, Any], after: Mapping[str, Any]) -> int | None:
+    last_ms, next_ms = _last_frame_ms(before), _optional_int(after.get("timestamp_ms"))
+    return None if last_ms is None or next_ms is None or next_ms < last_ms else next_ms - last_ms
+
+
+def _frame_count(row: Mapping[str, Any]) -> int:
+    last_ms = _last_frame_ms(row)
+    return 1 if last_ms is None else 1 + round((last_ms - row["timestamp_ms"]) / _SHORTEST_STEP_MS)
+
+
 def _needs_attention(row: Mapping[str, Any]) -> bool:
     """Whether a coverage row asks for a look, or names a stretch that could not be read.
 
@@ -701,51 +817,16 @@ def _vision_items(
     extraction: StageRun | None,
     detections: list[Detection],
     artifact_sha256: set[str],
+    round_numbers: Mapping[int, int],
 ) -> list[ReviewItem]:
-    items = [
-        ReviewItem(
-            _item_key(
-                map_game_id,
-                None,
-                "vision_coverage",
-                index,
-                row.get("timestamp_ms"),
-                row.get("lane"),
-            ),
-            map_game_id,
-            None,
-            "vision_coverage",
-            str(row.get("lane", "unknown")),
-            (
-                str(row["reason"])
-                if isinstance(row.get("reason"), str) and row["reason"].strip()
-                else f"Vision coverage is {row.get('coverage', 'unknown')}"
-            ),
-            _optional_int(row.get("timestamp_ms")),
-            _optional_int(row.get("end_ms")),
-            False,
-            source_evidence=(
-                (
-                    {
-                        "id": f"frame:{row['frame_sha256']}",
-                        "label": "Source frame",
-                        "role": "frame",
-                        "timestamp_ms": row.get("timestamp_ms"),
-                        "frame_url": f"/api/workflow/evidence/{row['frame_sha256']}",
-                    },
-                )
-                if isinstance(row.get("frame_sha256"), str)
-                and row["frame_sha256"] in artifact_sha256
-                and is_sha256(row["frame_sha256"])
-                else ()
-            ),
-            effect="Coverage remains explicit and does not create a gameplay fact.",
-        )
-        for index, row in enumerate(
-            extraction.input_json.get("coverage", ()) if extraction else ()
-        )
-        if isinstance(row, Mapping) and _needs_attention(row)
-    ]
+    index, rows = {}, []
+    for number, row in enumerate(extraction.input_json.get("coverage", ()) if extraction else ()):
+        if isinstance(row, Mapping):
+            index[id(row)] = number
+            rows.append(row)
+    spans = [(index[id(span[0])], span, frames) for span, frames in coverage_spans(rows) if _needs_attention(span[0])]
+    items = [_coverage_item(map_game_id, number, span, frames, artifact_sha256)
+             for number, span, frames in sorted(spans, key=lambda value: value[0])]
     for detection in detections:
         items.append(
             _vision_item(
@@ -763,8 +844,10 @@ def _vision_items(
                 resolved=resolved,
                 critical=False,
                 artifact_sha256=artifact_sha256,
+                round_numbers=round_numbers,
             )
         )
+        detection_key = items[-1].key if detection.label == "kill" else None
         for observation in detection.observations:
             items.append(
                 _vision_item(
@@ -782,9 +865,68 @@ def _vision_items(
                     resolved=resolved,
                     critical=observation.kind in {"ability_use", "kill", "objective"},
                     artifact_sha256=artifact_sha256,
+                    round_numbers=round_numbers,
+                    detection_key=detection_key if observation.kind == "kill" else None,
                 )
             )
     return items
+
+
+def _coverage_item(
+    map_game_id: int, index: int, span: list[Mapping[str, Any]], frames: int, artifact_sha256: set[str]
+) -> ReviewItem:
+    """One stretch of neighbouring frames. Its key is that of its first frame, whose place in the saved list is index."""
+    first = span[0]
+    return ReviewItem(
+        _item_key(map_game_id, None, "vision_coverage", index, first.get("timestamp_ms"), first.get("lane")),
+        map_game_id,
+        None,
+        "vision_coverage",
+        str(first.get("lane", "unknown")),
+        (
+            str(first["reason"])
+            if isinstance(first.get("reason"), str) and first["reason"].strip()
+            else f"Vision coverage is {first.get('coverage', 'unknown')}"
+        ),
+        _optional_int(first.get("timestamp_ms")),
+        _optional_int(span[-1].get("end_ms")),
+        False,
+        source_evidence=tuple(
+            {
+                "id": f"frame:{digest}",
+                "label": "Source frame",
+                "role": "frame",
+                "timestamp_ms": row.get("timestamp_ms"),
+                "frame_url": f"/api/workflow/evidence/{digest}",
+            }
+            for row in span
+            if isinstance(digest := row.get("frame_sha256"), str) and digest in artifact_sha256 and is_sha256(digest)
+        ),
+        effect="Coverage remains explicit and does not create a gameplay fact.",
+        # A frame picked out for a person has something to look at.
+        not_correctable=None if first.get("review_candidate") else
+        "The app could not read this, so there is nothing to correct.",
+        frame_count=frames,
+    )
+
+
+def _player(value: Any, unread: str = "someone (name unread)") -> str:
+    return _optional_text(value) or unread
+
+
+def _fact_title(kind: str, value: Any, round_number: int | None, timestamp_ms: int) -> str | None:
+    """Name a kill or trade by who took part, its Round and its time in the recording."""
+    if kind not in {"kill", "trade"} or not isinstance(value, Mapping):
+        return None
+    if kind == "kill":
+        who = f"{_player(value.get('killer'), 'Someone (name unread)')} killed {_player(value.get('victim'))}"
+    else:
+        who = (f"Trade: {_player(value.get('trader'))} killed {_player(value.get('traded_player'))}, "
+               f"who had killed {_player(value.get('traded_victim'))}")
+    minutes, seconds = divmod(timestamp_ms // 1_000, 60)
+    hours, minutes = divmod(minutes, 60)
+    clock = f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
+    return ", ".join([who, *([f"round {round_number}"] if round_number is not None else []), clock])
 
 
 def _vision_item(
@@ -800,6 +942,8 @@ def _vision_item(
     resolved: Mapping[str | None, int],
     critical: bool,
     artifact_sha256: set[str],
+    round_numbers: Mapping[int, int],
+    detection_key: str | None = None,
 ) -> ReviewItem:
     sample = target.raw_sample if isinstance(target, Detection) else target.detection.raw_sample
     key = _item_key(map_game_id, round_id, kind, target.id)
@@ -837,10 +981,17 @@ def _vision_item(
                 "frame_url": f"/api/workflow/evidence/{sample.artifact.sha256}",
             }
         )
+    start_ms, end_ms = sample.timestamp_ms, int(payload.get("end_ms", sample.timestamp_ms + 1))
+    if isinstance(target, Observation):
+        # A trade happens at its second kill, up to seconds after the kill whose sample it is saved with.
+        start_ms, end_ms = target.source_timestamp_ms, _optional_int(target.value_json.get("end_ms")) or end_ms
     coverage = payload.get("coverage")
     machine_read = _is_machine_read(sample.state_interval.round)
     name = f"{code.replace('_', ' ')} {kind.removeprefix('vision_')}"
-    message = f"{name.capitalize()} read by the app" if machine_read else f"Review {name}"
+    message = _fact_title(
+        code, (original.get("value_json") or original.get("output_json") or {}).get("value"),
+        round_numbers.get(round_id), start_ms,
+    ) or (f"{name.capitalize()} read by the app" if machine_read else f"Review {name}")
     return ReviewItem(
         key,
         map_game_id,
@@ -848,8 +999,8 @@ def _vision_item(
         kind,
         code,
         message,
-        sample.timestamp_ms,
-        int(payload.get("end_ms", sample.timestamp_ms + 1)),
+        start_ms,
+        end_ms,
         critical and not machine_read,
         resolved.get(key),
         correction_kind,
@@ -867,6 +1018,7 @@ def _vision_item(
         ),
         "Not counted in the report." if machine_read else "Recomputes this Map Game from append-only Ground Truth.",
         _MACHINE_READ if machine_read else None,
+        detection_key=detection_key,
     )
 
 
