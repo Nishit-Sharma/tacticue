@@ -101,14 +101,32 @@ store to generate new clips; existing artifacts are not automatically replaced.
 
 The Round explorer uses live stage intervals only. Replay and replay-transition wall time is excluded, and Setup through Resolution remains visible alongside Reaction and Pivot evidence.
 
-Tesseract calls in automatic broadcast indexing and killfeed extraction have a
-two-second deadline. A timed-out read contributes no recognized text or kill
-fact. Killfeed timeouts record unreadable coverage, so a row that persists across
-the gap cannot be counted again as a new kill. A timeout does not manufacture a
-Round or stop the other sources in a batch.
-Native killfeed OCR failures also record unreadable coverage. A successful native
-read with no text avoids per-crop OCR, including frames without localized team
-color bands; unavailable native OCR and unlocalized text retain the crop fallback.
+### Reading kills from the video
+
+Player names in the killfeed are read with the text recognition built into macOS,
+or with Tesseract where that is missing. Before a video is read, the app checks
+that text recognition works by reading a test image, and waits up to two minutes
+for macOS to load it. If the check keeps failing, that video stops with an error
+that says so, and no result is saved for it. Other videos in the batch continue.
+
+If text recognition works but fails on some frames, the rest of the video is still
+read. The report lists each affected Round under its unknowns, with the time span
+and the number of frames, because kills there may be missing. A row that stays on
+screen across such a gap is counted once. One Tesseract read may take at most two
+seconds; a slower one counts as a failed frame.
+
+- **Which kills count:** kills count from the start of the live round until seven
+  seconds after its outcome, when the next buy phase begins. Rows that appear in the
+  buy phase, or that repeat a counted kill after the outcome, are replays and are
+  left out.
+- **KAY/O:** a KAY/O who is knocked down can be revived, so that row is not a kill.
+  His real death afterwards is.
+- **Kill times:** after the first pass, the app looks at the five seconds before each
+  row was read, ten frames per second, and times the kill at the first frame that
+  shows the row.
+- **Evidence clips:** a detected event is left out when no complete clip can be cut
+  for it, and the report names the event and the reason. A reviewed event without a
+  clip, or a file that no longer matches its recorded hash, stops the video instead.
 
 ## Local API
 
