@@ -251,7 +251,7 @@ class LegacyUpgradeTests(RecoveryCase):
         readiness = self.readiness()
         self.assertFalse(readiness.ready)
         self.assertEqual(readiness.blocking_review_item_keys, ('tactical_baseline_ambiguous',))
-        with self.assertRaisesRegex(ValueError, 'ambiguous uncorrected baselines'):
+        with self.assertRaisesRegex(ValueError, 'analyzed again without being published; rerun it'):
             self.side()
         self.assertEqual(self.correction_ids(), [])
         self.assertEqual(self.readiness().stale_stage_keys, ())

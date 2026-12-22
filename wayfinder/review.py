@@ -147,11 +147,6 @@ class ReviewService:
             _validate_scope(session, game, target_type, target)
             corrections = list(session.scalars(select(GroundTruthCorrection).where(
                 GroundTruthCorrection.map_game_id == map_game_id).order_by(GroundTruthCorrection.id)))
-            # Recomputation reads every corrected Map Game in the report, so none may be ambiguous.
-            for scoped in scope:
-                if scoped.id in published and (scoped.id == game.id or session.scalar(select(GroundTruthCorrection.id).where(
-                        GroundTruthCorrection.map_game_id == scoped.id).limit(1)) is not None):
-                    tactical_baseline(session, scoped)
             # The first correction settles which extraction every rerun must repeat.
             if not corrections or correction_kind in {"detection", "observation"}:
                 extraction = published_extraction(published[game.id], session.scalars(
@@ -160,6 +155,11 @@ class ReviewService:
                         extraction, target if correction_kind == "detection" else target.detection):
                     raise ValueError("this detection is not part of the published analysis; "
                                      "reload the review page and review the detection shown there")
+            # Recomputation reads every corrected Map Game in the report, so none may be ambiguous.
+            for scoped in scope:
+                if scoped.id in published and (scoped.id == game.id or session.scalar(select(GroundTruthCorrection.id).where(
+                        GroundTruthCorrection.map_game_id == scoped.id).limit(1)) is not None):
+                    tactical_baseline(session, scoped)
             reviewed_replacement = replacement_for_revision(
                 corrections, supersedes_id=supersedes_id, replacement=replacement_json)
             if review_item_key is not None:
