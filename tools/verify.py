@@ -41,6 +41,9 @@ TEST_SECONDS = Path(__file__).with_name("test_seconds.json")
 TEST_PROCESS = """
 import faulthandler, json, os, pathlib, sys, unittest, warnings
 answers = os.fdopen(os.dup(1), "w")
+# A program that a test starts reads the standard input of this process, and could take the name of the next unit.
+names = os.fdopen(os.dup(0))
+os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
 log = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND)
 os.dup2(log, 1)
 os.dup2(log, 2)
@@ -78,7 +81,7 @@ if loader.errors:
     sys.exit("\\n".join(loader.errors))
 print(json.dumps({name: len(tests) for name, tests in units.items()}), file=answers, flush=True)
 
-for line in sys.stdin:
+for line in names:
     faulthandler.dump_traceback_later(hung_after, exit=True)
     os.ftruncate(log, 0)
     with warnings.catch_warnings():

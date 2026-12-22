@@ -100,6 +100,12 @@ class VerifyToolTest(unittest.TestCase):
                 self.assertIn("Timeout (0:00:03)!", output)
                 self.assertIn("ok     tests.test_aa_good.A.test_1", output)
 
+    def test_a_program_that_a_test_leaves_behind_takes_no_test(self):
+        leaves = GOOD.replace("pass", "import subprocess; subprocess.Popen(['cat'], stdout=subprocess.DEVNULL)")
+        code, output = verify({"tests/test_a_first.py": leaves, "tests/test_b.py": GOOD, "tests/test_c.py": GOOD}, "--jobs", "1", "--time-limit", "5")
+        self.assertEqual(0, code, output)
+        self.assertIn('"ran": 4', output)
+
     def test_a_new_skip_fails(self):
         skipped = {"tests/test_b.py": GOOD.replace("pass", "self.skipTest('no tesseract')")}
         self.assertEqual(0, verify(skipped)[0])
