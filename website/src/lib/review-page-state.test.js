@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { formatTime, itemForHash, noEvidenceText, placeText } from "../app/review/page-state.js";
+import { coverageText, decisionText, formatTime, itemForHash, noEvidenceText, placeText } from "../app/review/page-state.js";
 
 test("times read like the titles, also past an hour", () => {
   assert.equal(formatTime(487_900), "8:07");
   assert.equal(formatTime(3_599_999), "59:59");
   assert.equal(formatTime(4_087_000), "1:08:07");
-  assert.equal(formatTime(null), "Timestamp unknown");
+  assert.equal(formatTime(null), "Time unknown");
 });
 
 test("an item names its round by number, and a span its start, end and frames", () => {
@@ -27,6 +27,14 @@ test("a link that names either entry of a kill finds the kill", () => {
 
 test("only an item someone can settle asks for evidence it lacks", () => {
   assert.equal(noEvidenceText({ kind: "vision_coverage", not_correctable: "Nothing to correct." }), null);
-  assert.match(noEvidenceText({ kind: "critical_boundary", not_correctable: null }), /Treat this boundary as unknown/);
+  assert.match(noEvidenceText({ kind: "critical_boundary", not_correctable: null }), /Check the recording at this time/);
   assert.equal(noEvidenceText({ kind: "vision_observation", not_correctable: "Not reviewed." }), "No clip or picture was saved for this.");
+});
+
+test("a part someone already decided says so, and an undecided one says nothing", () => {
+  assert.equal(decisionText("reject"), "Already rejected");
+  assert.equal(decisionText("edit"), "Already corrected");
+  assert.equal(decisionText(null), null);
+  assert.equal(coverageText("visible"), "On screen");
+  assert.equal(coverageText("hidden"), "Not clearly on screen");
 });

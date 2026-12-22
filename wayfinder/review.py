@@ -30,6 +30,7 @@ from .domain import (
 from .extraction.contract import CoverageState
 from .extraction.vision import NO_READER_REASONS
 from .pipeline import downstream_stages_for_correction, recompute_keys
+from .review_text import CHECK_FIRST, NOT_COUNTED, UNKNOWN_STRETCH, UPDATES_THE_REPORT, coverage_text, plain, plain_row
 from .stage_input import StageInput
 from .store import WayfinderStore
 from .corrections import (
@@ -66,6 +67,8 @@ class ReviewItem:
     keys: tuple[str, ...] = ()
     # The item of the detection that a kill was made from.
     detection_key: str | None = None
+    # What was already decided about the detection this was made from, and what the report does with it.
+    note: str | None = None
 
     @property
     def resolved(self) -> bool:
@@ -93,6 +96,7 @@ class ReviewItem:
             "round_number": self.round_number,
             "frame_count": self.frame_count,
             "keys": list(self.keys or (self.key,)),
+            "note": self.note,
         }
 
 
@@ -575,7 +579,8 @@ def _review_items(
         if not _is_reviewed_by_a_person(game):
             items.extend(_not_read_items(game.id, extraction))
         items.extend(_vision_items(
-            game.id, resolved, extraction, _extracted_by(extraction, detections[game.id]), artifact_sha256, round_numbers
+            game.id, resolved, extraction, _extracted_by(extraction, detections[game.id]), artifact_sha256, round_numbers,
+            corrections,
         ))
     return [replace(item, round_number=round_numbers.get(item.round_id)) for item in items]
 
@@ -616,7 +621,7 @@ def _joined_kill(kill: ReviewItem, detection: ReviewItem) -> ReviewItem:
         source_evidence=tuple(evidence.values()),
         competing_facts=tuple(
             {**fact, "label": label, "correction_kind": item.correction_kind, "target_id": item.target_id,
-             "review_item_key": item.key}
+             "review_item_key": item.key, "resolved_by_correction_id": item.resolved_by_correction_id}
             for item, label in ((kill, "Kill"), (detection, "Killfeed row it was read from"))
             for fact in item.competing_facts
         ),
@@ -656,10 +661,24 @@ def _metadata_items(
             code = str(value.get("code", kind))
             # Nobody can resolve what is open about Rounds the app read itself, so it holds nothing back.
             blocks = critical and not metadata.get("machine_read") and code != "machine_read_rounds"
-            message = str(value.get("message", code))
+            message = plain(str(value.get("message", code)))
             start_ms = _optional_int(value.get("start_ms"))
             end_ms = _optional_int(value.get("end_ms"))
             key = _item_key(map_game_id, round_id, kind, code, start_ms, end_ms)
+            evidence = tuple(map(plain_row, _mapping_rows(value.get("source_evidence", value.get("evidence", [])))))
+            choices = tuple(map(plain_row, _mapping_rows(value.get("competing_facts", value.get("candidates", [])))))
+            effect = _optional_text(value.get("effect"))
+            effect = plain(effect) if effect else None
+            not_correctable = (_MACHINE_READ if metadata.get("machine_read") else
+                               _MACHINE_READ_MAP if code == "machine_read_rounds" else None)
+            if not_correctable:
+                # There is nothing to decide, so a moment without a picture says no more than the item's own times.
+                evidence = tuple(row for row in evidence if row.get("clip_url") or row.get("frame_url"))
+                effect = NOT_COUNTED
+            elif not choices:
+                evidence = tuple({name: text for name, text in row.items() if text != CHECK_FIRST} for row in evidence)
+                if effect == UPDATES_THE_REPORT:
+                    effect = "Holds this map back until it is settled."
             items.append(
                 ReviewItem(
                     key,
@@ -674,10 +693,10 @@ def _metadata_items(
                     resolved.get(key),
                     _optional_text(value.get("correction_kind")),
                     _optional_int(value.get("target_id")),
-                    _mapping_rows(value.get("source_evidence", value.get("evidence", []))),
-                    _mapping_rows(value.get("competing_facts", value.get("candidates", []))),
-                    _optional_text(value.get("effect")),
-                    _MACHINE_READ if metadata.get("machine_read") else None,
+                    evidence,
+                    choices,
+                    effect,
+                    not_correctable,
                 )
             )
     return items
@@ -818,7 +837,11 @@ def _vision_items(
     detections: list[Detection],
     artifact_sha256: set[str],
     round_numbers: Mapping[int, int],
+    corrections: list[GroundTruthCorrection],
 ) -> list[ReviewItem]:
+    decided = {(target_type, target_id): effective_replacement(corrections, target_type=target_type, target_id=target_id)
+               for target_type, target_id in {(row.target_type, row.target_id) for row in corrections}
+               if target_type in {"detections", "observations"}}
     index, rows = {}, []
     for number, row in enumerate(extraction.input_json.get("coverage", ()) if extraction else ()):
         if isinstance(row, Mapping):
@@ -845,6 +868,7 @@ def _vision_items(
                 critical=False,
                 artifact_sha256=artifact_sha256,
                 round_numbers=round_numbers,
+                decided=decided,
             )
         )
         detection_key = items[-1].key if detection.label == "kill" else None
@@ -866,6 +890,7 @@ def _vision_items(
                     critical=observation.kind in {"ability_use", "kill", "objective"},
                     artifact_sha256=artifact_sha256,
                     round_numbers=round_numbers,
+                    decided=decided,
                     detection_key=detection_key if observation.kind == "kill" else None,
                 )
             )
@@ -883,18 +908,14 @@ def _coverage_item(
         None,
         "vision_coverage",
         str(first.get("lane", "unknown")),
-        (
-            str(first["reason"])
-            if isinstance(first.get("reason"), str) and first["reason"].strip()
-            else f"Vision coverage is {first.get('coverage', 'unknown')}"
-        ),
+        coverage_text(first),
         _optional_int(first.get("timestamp_ms")),
         _optional_int(span[-1].get("end_ms")),
         False,
         source_evidence=tuple(
             {
                 "id": f"frame:{digest}",
-                "label": "Source frame",
+                "label": "Picture from the recording",
                 "role": "frame",
                 "timestamp_ms": row.get("timestamp_ms"),
                 "frame_url": f"/api/workflow/evidence/{digest}",
@@ -902,7 +923,7 @@ def _coverage_item(
             for row in span
             if isinstance(digest := row.get("frame_sha256"), str) and digest in artifact_sha256 and is_sha256(digest)
         ),
-        effect="Coverage remains explicit and does not create a gameplay fact.",
+        effect=UNKNOWN_STRETCH,
         # A frame picked out for a person has something to look at.
         not_correctable=None if first.get("review_candidate") else
         "The app could not read this, so there is nothing to correct.",
@@ -914,19 +935,46 @@ def _player(value: Any, unread: str = "someone (name unread)") -> str:
     return _optional_text(value) or unread
 
 
-def _fact_title(kind: str, value: Any, round_number: int | None, timestamp_ms: int) -> str | None:
-    """Name a kill or trade by who took part, its Round and its time in the recording."""
-    if kind not in {"kill", "trade"} or not isinstance(value, Mapping):
-        return None
+def _fact_title(kind: str, value: Any, round_number: int | None, timestamp_ms: int, *, detection: bool = False) -> str:
+    """Name a kill or trade by who took part, and anything else by its kind, with its Round and time in the recording."""
+    value = value if isinstance(value, Mapping) else {}
     if kind == "kill":
         who = f"{_player(value.get('killer'), 'Someone (name unread)')} killed {_player(value.get('victim'))}"
-    else:
+    elif kind == "trade":
         who = (f"Trade: {_player(value.get('trader'))} killed {_player(value.get('traded_player'))}, "
                f"who had killed {_player(value.get('traded_victim'))}")
+    else:
+        who = f"{_noun(kind).capitalize()}{' as first read' if detection else ''}"
     minutes, seconds = divmod(timestamp_ms // 1_000, 60)
     hours, minutes = divmod(minutes, 60)
     clock = f"{hours}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes}:{seconds:02d}"
     return ", ".join([who, *([f"round {round_number}"] if round_number is not None else []), clock])
+
+
+def _noun(kind: str) -> str:
+    return "spike event" if kind == "objective" else kind.replace("_", " ")
+
+
+def _edited(kind: str, saved: Mapping[str, Any], edit: Mapping[str, Any]) -> tuple[str, Mapping[str, Any]]:
+    """The kind and saved value after a decision about it, read as recomputation reads it."""
+    if edit.get("decision") != "edit":
+        return kind, saved
+    payload = edit.get("value_json", edit.get("output_json"))
+    payload = payload if isinstance(payload, Mapping) else None
+    kind = edit.get("kind", edit.get("label", (payload or {}).get("kind", (payload or {}).get("label")))) or kind
+    return str(kind), saved if payload is None else {**saved, "kind": kind, "value": payload.get("value", payload)}
+
+
+def _decided_note(kind: str, decisions: set[Any]) -> str | None:
+    """Say what was already decided about the detection an observation was made from."""
+    noun = _noun(kind)
+    source = f"The {'killfeed row' if kind in {'kill', 'trade'} else 'reading'} behind this {noun} was already"
+    if "reject" in decisions:
+        return f"{source} rejected, so the report leaves this {noun} out."
+    if "edit" in decisions:
+        return f"{source} corrected. " + (
+            "The names here may be out of date." if kind == "trade" else "The title shows the corrected version.")
+    return f"{source} accepted." if "accept" in decisions else None
 
 
 def _vision_item(
@@ -943,6 +991,7 @@ def _vision_item(
     critical: bool,
     artifact_sha256: set[str],
     round_numbers: Mapping[int, int],
+    decided: Mapping[tuple[str, int], Mapping[str, Any]],
     detection_key: str | None = None,
 ) -> ReviewItem:
     sample = target.raw_sample if isinstance(target, Detection) else target.detection.raw_sample
@@ -960,7 +1009,7 @@ def _vision_item(
             evidence.append(
                 {
                     "id": f"{role}:{digest}",
-                    "label": role.replace("_", " ").title(),
+                    "label": {"clip": "Clip", "crop": "Picture"}.get(role, f"Picture {role}"),
                     "role": role,
                     "timestamp_ms": sample.timestamp_ms,
                     "clip_url" if role == "clip" else "frame_url": (
@@ -975,7 +1024,7 @@ def _vision_item(
         evidence.append(
             {
                 "id": f"sample:{sample.artifact.sha256}",
-                "label": "Source crop",
+                "label": "Picture",
                 "role": "crop",
                 "timestamp_ms": sample.timestamp_ms,
                 "frame_url": f"/api/workflow/evidence/{sample.artifact.sha256}",
@@ -987,11 +1036,28 @@ def _vision_item(
         start_ms, end_ms = target.source_timestamp_ms, _optional_int(target.value_json.get("end_ms")) or end_ms
     coverage = payload.get("coverage")
     machine_read = _is_machine_read(sample.state_interval.round)
-    name = f"{code.replace('_', ' ')} {kind.removeprefix('vision_')}"
-    message = _fact_title(
-        code, (original.get("value_json") or original.get("output_json") or {}).get("value"),
-        round_numbers.get(round_id), start_ms,
-    ) or (f"{name.capitalize()} read by the app" if machine_read else f"Review {name}")
+    shown_kind, note, current = code, None, {}
+    effect = NOT_COUNTED if machine_read else UPDATES_THE_REPORT
+    if isinstance(target, Observation):
+        shown = saved = original["value_json"]
+        # The report leaves an observation out when any detection behind it was rejected.
+        ids = saved.get("supporting_detection_row_ids")
+        behind = [decided["detections", row_id]
+                  for row_id in dict.fromkeys([target.detection_id, *(ids if isinstance(ids, list) else ())])
+                  if ("detections", row_id) in decided]
+        decisions = {row.get("decision") for row in behind}
+        note = _decided_note(code, decisions)
+        if "reject" in decisions:
+            effect = f"Settles this {_noun(code)}. The report leaves it out either way."
+        # The edit of a kill's detection holds the names of that kill, not those of a trade it was part of.
+        for edit in [*(behind if code != "trade" else ()), decided.get(("observations", target.id), {})]:
+            shown_kind, shown = _edited(shown_kind, shown, edit)
+        if shown is not saved:
+            current = {"current": {"kind": shown_kind, "value_json": dict(shown)}}
+    else:
+        shown_kind, shown = _edited(code, original["output_json"], decided.get(("detections", target.id), {}))
+    message = _fact_title(shown_kind, shown.get("value"), round_numbers.get(round_id), start_ms,
+                          detection=isinstance(target, Detection))
     return ReviewItem(
         key,
         map_game_id,
@@ -1009,16 +1075,19 @@ def _vision_item(
         (
             {
                 "id": f"{correction_kind}:{target.id}",
-                "label": "Detected fact",
+                "label": "What the app read",
                 "replacement": {"decision": "accept"},
                 "original": original,
+                **current,
+                "decision": decided.get((target.__tablename__, target.id), {}).get("decision"),
                 "confidence": confidence,
                 "coverage": coverage,
             },
         ),
-        "Not counted in the report." if machine_read else "Recomputes this Map Game from append-only Ground Truth.",
+        effect,
         _MACHINE_READ if machine_read else None,
         detection_key=detection_key,
+        note=note,
     )
 
 
@@ -1066,6 +1135,7 @@ def _load_target(session: Any, target_type: str, target_id: int) -> Any:
 
 
 _MACHINE_READ = "The app read this round itself and nobody has reviewed it, so it cannot be corrected."
+_MACHINE_READ_MAP = "The app read these rounds itself and nobody has reviewed them, so they cannot be corrected."
 
 
 def _is_machine_read(round_: Round | None) -> bool:

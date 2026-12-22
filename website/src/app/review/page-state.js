@@ -1,6 +1,6 @@
 // Positions in a recording, written the same way as in the titles the analyzer sends.
 export function formatTime(ms) {
-  if (!Number.isFinite(ms)) return "Timestamp unknown";
+  if (!Number.isFinite(ms)) return "Time unknown";
   const seconds = Math.floor(ms / 1000);
   const minutes = Math.floor(seconds / 60);
   const two = (value) => String(value).padStart(2, "0");
@@ -29,5 +29,20 @@ export function itemForHash(items, hash) {
 export function noEvidenceText(item) {
   if (item.kind === "vision_detection" || item.kind === "vision_observation") return "No clip or picture was saved for this.";
   if (item.not_correctable) return null;
-  return "No source frame or clip was attached. Treat this boundary as unknown until it is reviewed in the VOD.";
+  return "No clip or picture was saved for this. Check the recording at this time before you decide.";
+}
+
+export function confidenceText(confidence) {
+  return Number.isFinite(confidence) ? `${Math.round(confidence * 100)}% confidence` : "Confidence not saved";
+}
+
+// Whether the place this was read from was in view.
+export function coverageText(coverage) {
+  if (coverage === "visible") return "On screen";
+  return coverage ? "Not clearly on screen" : "Not saved whether it was on screen";
+}
+
+// What a person already decided about one part of an item.
+export function decisionText(decision) {
+  return { accept: "Already accepted", edit: "Already corrected", reject: "Already rejected" }[decision] || null;
 }

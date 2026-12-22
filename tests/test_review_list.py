@@ -1,17 +1,34 @@
+import importlib
+import os
 import random
+import sys
 import tempfile
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
 
-from backend.main import workflow_review
+from backend.workflow import _actionable_map_ambiguity, _actionable_round_ambiguity
 from tests.test_vision_workflow import NOT_READ, _coverage_row, _map_with_coverage
 from wayfinder.domain import Detection, MapGame, Observation, RawSample, Round, Segment, Series, Source, StateInterval
 from wayfinder.review import ReviewService, coverage_spans
+from wayfinder.review_text import CHECK_FIRST, coverage_text
 from wayfinder.store import WayfinderStore
 
 UNREADABLE = "killfeed ROI or OCR unreadable"
+UNREADABLE_TEXT = "The app could not read the killfeed here, so kills may be missing."
+NO_READER_TEXT = "The app had no text reader for the killfeed here, so kills may be missing."
+MACHINE_READ = "The app read this round itself and nobody has reviewed it, so it cannot be corrected."
+
+
+def _main():
+    """The app, without opening the default database: another test process may be creating it."""
+    if "backend.main" not in sys.modules:
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, {
+                "WAYFINDER_DB_PATH": str(Path(directory) / "app.sqlite3"),
+                "WAYFINDER_ARTIFACTS_PATH": str(Path(directory) / "artifacts")}):
+            importlib.import_module("backend.main")
+    return sys.modules["backend.main"]
 
 
 @contextmanager
@@ -51,10 +68,10 @@ def _map_with_kills(kills, *, round_number=4, round_metadata=None):
 
 
 class KillTests(unittest.TestCase):
-    def decide(self, service, game_id, fact, decision):
+    def decide(self, service, game_id, fact, decision, **changes):
         return service.apply_correction(
             correction_kind=fact["correction_kind"], map_game_id=game_id, target_id=fact["target_id"],
-            replacement={"decision": decision}, reason="Checked in the clip.", author="analyst",
+            replacement={"decision": decision, **changes}, reason="Checked in the clip.", author="analyst",
             review_item_key=fact["review_item_key"])
 
     def test_a_kill_is_one_item_with_everything_both_entries_had(self):
@@ -66,8 +83,9 @@ class KillTests(unittest.TestCase):
                              [kill.competing_facts[0]["original"], detection.competing_facts[0]["original"]])
             self.assertEqual({row["id"] for row in item.source_evidence},
                              {row["id"] for row in (*kill.source_evidence, *detection.source_evidence)})
-            with patch("backend.main.store", service.store):
-                shown = workflow_review(map_game_id=game_id)
+            main = _main()
+            with patch.object(main, "store", service.store):
+                shown = main.workflow_review(map_game_id=game_id)
             self.assertEqual([(row["key"], row["keys"], row["round_number"]) for row in shown["items"]],
                              [(kill.key, [kill.key, detection.key], 4)])
             self.assertEqual(shown["critical_count"], 1)
@@ -87,6 +105,42 @@ class KillTests(unittest.TestCase):
                 self.assertEqual([row.key for row in service.review_list(map_game_id=game_id)], [] if settled else [item.key])
                 everything = service.review_list(map_game_id=game_id, include_resolved=True)
                 self.assertEqual([row.key for row in everything], [item.key])
+
+    def test_a_kill_shows_what_was_already_decided_about_its_detection(self):
+        trade = {"traded_victim": "nataNk", "traded_player": "Alfajer", "trader": "baddyG"}
+        first_read = "Alfajer killed nataNk, round 4, 0:05"
+        cases = (
+            ("accept", {}, first_read, "was already accepted.", "was already accepted."),
+            ("reject", {}, first_read, "was already rejected, so the report leaves this kill out.",
+             "was already rejected, so the report leaves this trade out."),
+            ("edit", {"output_json": {"value": {"killer": "Alfajer", "victim": "Filu"}}},
+             "Alfajer killed Filu, round 4, 0:05",
+             "was already corrected. The title shows the corrected version.",
+             "was already corrected. The names here may be out of date."),
+        )
+        for decision, changes, title, note, trade_note in cases:
+            with self.subTest(decision), _map_with_kills(
+                    [(5_000, "Alfajer", "nataNk", ("trade", 6_000, trade))]) as (service, game_id, _round):
+                before, _trade = service.review_list(map_game_id=game_id)
+                self.assertEqual((before.message, before.note, [fact["decision"] for fact in before.competing_facts]),
+                                 (first_read, None, [None, None]))
+                saved = self.decide(service, game_id, before.competing_facts[1], decision, **changes)
+                item, traded = service.review_list(map_game_id=game_id)
+                self.assertEqual((item.key, item.message, item.critical), (before.key, title, True))
+                self.assertEqual(item.note, f"The killfeed row behind this kill {note}")
+                self.assertEqual(traded.note, f"The killfeed row behind this trade {trade_note}")
+                self.assertEqual("leaves it out either way" in item.effect, decision == "reject")
+                kill, row = item.competing_facts
+                self.assertEqual([(fact["decision"], fact["resolved_by_correction_id"]) for fact in (kill, row)],
+                                 [(None, None), (decision, saved.id)])
+                # What the app first read stays, and editing the kill starts from the corrected names.
+                self.assertEqual([fact["original"] for fact in (kill, row)],
+                                 [fact["original"] for fact in before.competing_facts])
+                self.assertEqual("current" in kill, decision == "edit")
+                if decision == "edit":
+                    self.decide(service, game_id, kill, "edit", value_json=kill["current"]["value_json"])
+                    settled = service.review_list(map_game_id=game_id, include_resolved=True)[0]
+                    self.assertEqual((settled.message, settled.resolved), (title, True))
 
     def test_a_title_names_who_took_part_the_round_and_the_time(self):
         trade = {"traded_victim": "nataNk", "traded_player": "Alfajer", "trader": "baddyG"}
@@ -117,6 +171,49 @@ class KillTests(unittest.TestCase):
             self.assertEqual((item.message, item.round_number), ("Boaster killed flyuh, round 5, 0:05", 5))
 
 
+class NoticeTests(unittest.TestCase):
+    def test_no_notice_says_both_that_it_cannot_be_settled_and_that_it_changes_something(self):
+        open_rounds = [_actionable_round_ambiguity({"code": code, "message": message, "start_ms": 5_000, "end_ms": 5_001}, 1)
+                       for code, message in (("missing_live_start", "Live start is not corroborated."),
+                                             ("lost_game_state", "replay_transition interrupts official live-play evidence."))]
+        for machine_read, expected in (
+            (True, [(MACHINE_READ, "Not counted in the report.", choices, None) for choices in (1, 0)]),
+            (False, [(None, "Updates this map and its report.", 1, CHECK_FIRST),
+                     (None, "Holds this map back until it is settled.", 0, None)]),
+        ):
+            metadata = {"critical_ambiguities": open_rounds, **({"machine_read": True} if machine_read else {})}
+            with self.subTest(machine_read), _map_with_kills([], round_metadata=metadata) as (service, game_id, round_id):
+                items = [item for item in service.review_list(map_game_id=game_id) if item.round_id == round_id]
+                self.assertEqual([(item.not_correctable, item.effect, len(item.competing_facts),
+                                   next((row.get("observation") for row in item.source_evidence), None))
+                                  for item in items], expected)
+                self.assertEqual([item.message for item in items],
+                                 ["The moment this round went live is not confirmed.",
+                                  "The live game was off screen during this round (replay transition)."])
+                self.assertEqual([item.critical for item in items], [not machine_read] * 2)
+
+    def test_the_notice_about_rounds_the_app_read_says_it_cannot_be_corrected(self):
+        row = _actionable_map_ambiguity({"code": "machine_read_rounds", "message": "The app read these rounds.",
+                                         "start_ms": 0, "end_ms": 1})
+        with _map_with_coverage((), {"critical_ambiguities": [row]}) as (store, game_id):
+            item, = ReviewService(store).review_list(map_game_id=game_id)
+            self.assertIn("cannot be corrected", item.not_correctable)
+            self.assertEqual((item.effect, item.source_evidence, item.critical), ("Not counted in the report.", (), False))
+
+    def test_every_reason_a_reader_saves_has_plain_words_and_an_unknown_one_is_kept(self):
+        def text(reason, lane="killfeed", coverage="unreadable"):
+            return coverage_text(_coverage_row(0, lane, coverage, reason))
+
+        self.assertEqual(text("no canonical live Round owner", coverage="non_live"),
+                         "No round was live here, so the app did not read the killfeed.")
+        self.assertEqual(text("reviewed objective ROI sampled", "objective", "hidden"),
+                         "The spike was not on screen here, so plants and defuses may be missing.")
+        self.assertEqual(text("selective vision decode failed closed: no such file"),
+                         "The app could not open the video here, so it did not read the killfeed and kills may be missing. "
+                         "Saved reason: no such file")
+        self.assertEqual(text("something new"), f"{UNREADABLE_TEXT} Saved reason: something new")
+
+
 class SpanTests(unittest.TestCase):
     def test_unreadable_frames_are_listed_as_spans_with_their_frames(self):
         def frames(times, reason=UNREADABLE, lane="killfeed", coverage="unreadable"):
@@ -136,13 +233,14 @@ class SpanTests(unittest.TestCase):
             service = ReviewService(store)
             items = [item for item in service.review_list(map_game_id=game_id) if item.code not in NOT_READ]
             self.assertEqual([(item.code, item.message, item.start_ms, item.end_ms, item.frame_count) for item in items], [
-                ("killfeed", UNREADABLE, 0, 5_401, 10),
-                ("objective", "no unique reviewed layout match", 0, 2_401, 5),
-                ("round_ownership", "look", 0, 1, 1),
-                ("round_ownership", "look", 600, 601, 1),
-                ("killfeed", UNREADABLE, 6_600, 8_404, 4),
-                ("killfeed", "roster OCR unavailable", 9_004, 9_606, 2),
-                ("killfeed", "roster OCR unavailable", 11_400, 12_601, 3),
+                ("killfeed", UNREADABLE_TEXT, 0, 5_401, 10),
+                ("objective", "The app does not know this broadcast layout, so it did not read the spike here "
+                 "and plants and defuses may be missing.", 0, 2_401, 5),
+                ("round_ownership", "Picture saved so that a person can check which round it belongs to.", 0, 1, 1),
+                ("round_ownership", "Picture saved so that a person can check which round it belongs to.", 600, 601, 1),
+                ("killfeed", UNREADABLE_TEXT, 6_600, 8_404, 4),
+                ("killfeed", NO_READER_TEXT, 9_004, 9_606, 2),
+                ("killfeed", NO_READER_TEXT, 11_400, 12_601, 3),
             ])
             self.assertEqual([bool(item.not_correctable) for item in items], [item.code != "round_ownership" for item in items])
             self.assertEqual(service.readiness(game_id).blocking_review_item_keys, ())
