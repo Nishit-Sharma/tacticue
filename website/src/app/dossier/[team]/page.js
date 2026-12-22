@@ -413,7 +413,7 @@ function AppRounds({ part }) {
       <div className="panel-header"><div className="section-label">Not reviewed</div><h2 id="app-rounds-heading">Rounds read by the app</h2></div>
       <div className="panel-body stack">
         {part.rounds.length ? (
-          <div className="alert" data-tone="warning">The app read this from the recording and nobody has checked it. Watch the clip before you rely on a kill. Nothing here is counted anywhere else in this report.</div>
+          <div className="alert" data-tone="warning">The app read this from the recording and nobody has checked it. Watch the clip before you rely on a kill. These rounds and kills are not counted anywhere else in this report. Only the map itself is, under Map playbooks.</div>
         ) : null}
         <Unknowns values={part.unknowns} />
         {roundsByMap(part.rounds).map((rounds) => {

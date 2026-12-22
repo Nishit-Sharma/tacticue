@@ -1,13 +1,16 @@
 """Corrections and recomputation never treat a round the app read itself as reviewed."""
 from __future__ import annotations
 
+import json
 import unittest
 
 from sqlalchemy import func, select
 
 from backend.recompute import _latest_dossier
 from tests.scoreboard_video import app
+from tests.test_end_to_end import _reviewed_manifest
 from wayfinder.domain import Detection, GroundTruthCorrection, MapGame, Observation, Round, StageRun, StateInterval
+from wayfinder.review import ReviewService
 
 
 class MachineReadCorrectionTests(unittest.TestCase):
@@ -50,6 +53,16 @@ class MachineReadCorrectionTests(unittest.TestCase):
                     self.correct(kind, target_id, replacement)
                 self.assertEqual(self.saved(), saved)
 
+    def test_the_review_page_is_told_which_items_cannot_be_corrected_and_why(self):
+        items = [item.to_dict() for item in ReviewService(self.built.store, self.built.artifacts).review_items()]
+        kills = [item for item in items if item["kind"] in {"vision_detection", "vision_observation"}]
+        self.assertEqual(len(kills), len(self.ids(Detection)) + len(self.ids(Observation)))
+        for item in kills:
+            with self.subTest(kind=item["kind"], target=item["target_id"]):
+                with self.assertRaises(ValueError) as refused:
+                    self.correct(item["correction_kind"], item["target_id"], {"decision": "accept"})
+                self.assertEqual(item["not_correctable"], str(refused.exception))
+
     def test_the_map_itself_can_be_corrected_and_its_report_is_rebuilt_without_the_unreviewed_rounds(self):
         game_id = self.ids(MapGame)[0]
         self.correct("map_revision", game_id, {"official_map": "Bind"})
@@ -61,6 +74,25 @@ class MachineReadCorrectionTests(unittest.TestCase):
         self.assertEqual((truth["rounds"], truth["state_intervals"]), ([], []))
         # Its kills cannot be reviewed, so they do not hold the rebuilt report back.
         self.assertIn(str(game_id), built.dossier().get("effective_ground_truth", {}))
+
+
+class ReviewedFileAfterwardsTests(unittest.TestCase):
+    def test_a_reviewed_file_added_later_is_refused_in_plain_words_and_changes_nothing(self):
+        with app() as built:
+            built.analysis()
+            before = built.dossier()
+            companion = built.source.with_name(f"{built.source.name}.wayfinder.json")
+            companion.write_text(json.dumps(_reviewed_manifest(built.digest)))
+            source, = built.run()["sources"]
+            self.assertEqual((source["status"], source["error"]), (
+                "failed", "The app analyzed this recording by itself before it had this reviewed file, and it cannot "
+                "combine the two. The file was not used, and the earlier result was kept. To run this recording again, "
+                "remove the file. To use the file, start the app with a new, empty data folder. The README says how."))
+            self.assertEqual(built.dossier(), before)
+            companion.unlink()
+            source, = built.run()["sources"]
+            self.assertEqual((source["status"], source["error"]), ("completed", None))
+            self.assertEqual(built.dossier(), before)
 
 
 class MissingReviewedBaselineTests(unittest.TestCase):

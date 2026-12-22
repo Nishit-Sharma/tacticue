@@ -1272,8 +1272,12 @@ class LocalWorkflowService:
                 if previous.get("review_status") == "reviewed":
                     raise ContractError("This recording was reviewed by a person, but its companion file was not found. "
                                         "The reviewed rounds were kept.")
-            elif (previous.get("review_status") != "reviewed" or
-                  manifest_digest({k: v for k, v in previous.items() if k != "unknowns"}) !=
+            elif previous.get("review_status") != "reviewed":
+                raise ContractError(
+                    "The app analyzed this recording by itself before it had this reviewed file, and it cannot combine the "
+                    "two. The file was not used, and the earlier result was kept. To run this recording again, remove the "
+                    "file. To use the file, start the app with a new, empty data folder. The README says how.")
+            elif (manifest_digest({k: v for k, v in previous.items() if k != "unknowns"}) !=
                   manifest_digest({k: v for k, v in revision.items() if k != "unknowns"})):
                 raise ContractError("reviewed companion revision requires correction-aware reconciliation: structural conflict")
             else:

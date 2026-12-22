@@ -42,6 +42,17 @@ function ReviewItem({ item, onSaved }) {
   const targetId = selected?.target_id || item.target_id;
   const canCorrect = correctionKind && Number.isInteger(targetId) && (visionReview ? Boolean(decision) : selected?.replacement);
 
+  const detectorFact = visionReview ? (
+    <section className="fact-evidence" aria-labelledby={`fact-${item.key}`}>
+      <div className="fact-meta">
+        <h3 id={`fact-${item.key}`}>Detector fact</h3>
+        <span>{Number.isFinite(selected?.confidence) ? `${Math.round(selected.confidence * 100)}% confidence` : "Confidence unavailable"}</span>
+        <span>Coverage: {selected?.coverage || "unknown"}</span>
+      </div>
+      <pre>{JSON.stringify(selected?.original || {}, null, 2)}</pre>
+    </section>
+  ) : null;
+
   async function submit(event) {
     event.preventDefault();
     setMessage("");
@@ -105,12 +116,13 @@ function ReviewItem({ item, onSaved }) {
     <details className="review-item" open={item.critical}>
       <summary>
         <span className="status-line">
-          <span className="status-badge" data-status={item.critical ? "critical" : "unknown"}>{item.critical ? "Critical" : "Review"}</span>
+          <span className="status-badge" data-status={item.critical ? "critical" : "unknown"}>{item.critical ? "Critical" : item.not_correctable ? "View only" : "Review"}</span>
           <strong>{item.message}</strong>
           <span className="muted mono">Map Game {item.map_game_id}{item.round_id ? ` · Round ${item.round_id}` : ""}</span>
         </span>
       </summary>
       <div className="detail-body stack">
+        {item.not_correctable ? <p className="alert" data-tone="warning">{item.not_correctable}</p> : null}
         <div className="metric-grid">
           <div className="metric"><span className="section-label">Start</span><strong>{formatTime(item.start_ms)}</strong></div>
           <div className="metric"><span className="section-label">End</span><strong>{formatTime(item.end_ms)}</strong></div>
@@ -127,18 +139,11 @@ function ReviewItem({ item, onSaved }) {
           )}
         </section>
 
-        {choices.length ? (
+        {item.not_correctable ? detectorFact : choices.length ? (
           <form className="stack" onSubmit={submit} noValidate>
             {visionReview ? (
               <>
-                <section className="fact-evidence" aria-labelledby={`fact-${item.key}`}>
-                  <div className="fact-meta">
-                    <h3 id={`fact-${item.key}`}>Detector fact</h3>
-                    <span>{Number.isFinite(selected?.confidence) ? `${Math.round(selected.confidence * 100)}% confidence` : "Confidence unavailable"}</span>
-                    <span>Coverage: {selected?.coverage || "unknown"}</span>
-                  </div>
-                  <pre>{JSON.stringify(selected?.original || {}, null, 2)}</pre>
-                </section>
+                {detectorFact}
                 <fieldset className="decision-grid" aria-describedby={`status-${item.key}`}>
                   <legend className="field-label">Review decision</legend>
                   {["accept", "edit", "reject"].map((value, index) => (
