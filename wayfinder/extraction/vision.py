@@ -36,10 +36,11 @@ from .killfeed import (
     KillfeedTracker,
     RosterPlayer,
     _localized_row_crops,
+    killfeed_pixels,
 )
 from .killfeed_onset import LOOK_BACK_MS, KillfeedLookBack
 from .killfeed_rounds import KILLFEED_WINDOW_RULE_VERSION, in_kill_window, settle_kills
-from .layouts import LayoutRegistry, crop_region, identify_layout, load_layout_registry
+from .layouts import LayoutRegistry, identify_layout, load_layout_registry
 from .objective import (
     OBJECTIVE_RULE_VERSION,
     ObjectiveIndicator,
@@ -523,8 +524,12 @@ def extract_candidate(
     meta_window_id: str,
     recorded_context: Any,
     adapters: Mapping[str, Any],
+    layout_path: Path | None = None,
 ) -> VisionExtractionResult:
+    """Read one map. `layout_path` names the layout file when the picture gave the layout, not the file's hash."""
+
     root = Path(__file__).resolve().parents[2]
+    layout_path = layout_path or _layout_path(root, source_sha256)
     if source_sha256 == _CHAMPIONS_SOURCE:
         reader = adapters.get("killfeed_reader")
         if reader is not None and reader is adapters.get("_builtin_killfeed_reader"):
@@ -535,7 +540,7 @@ def extract_candidate(
             "template_hashes": {**adapters.get("template_hashes", {}),
                 "killfeed_reader": file_sha256(root / "wayfinder/extraction/champions_killfeed.py"),
                 "killfeed_base": file_sha256(root / "wayfinder/extraction/killfeed.py")}}
-    provenance_value = provenance(root, source_sha256, adapters)
+    provenance_value = provenance(root, source_sha256, adapters, layout_path)
     window = recorded_context.resolve_window(meta_window_id)
     source_binding = recorded_context.source_binding(
         source_sha256, candidate.series_key, candidate.ordinal
@@ -555,7 +560,7 @@ def extract_candidate(
     opponent = next((team for team in candidate.team_keys if team.casefold() != target_team.casefold()), "Unknown")
     try:
         revision = recorded_context.maps.resolve(official_map, source_date=window.start.date(), patch_window_id=window.patch_window_id)
-        registry = load_layout_registry(_layout_path(root, source_sha256))
+        registry = load_layout_registry(layout_path)
     except (OSError, ValueError) as error:
         return unavailable(source_sha256, provenance_value, candidate.start_ms, f"reviewed layout or map revision is unavailable: {error}")
     requested = tuple(
@@ -717,8 +722,8 @@ class VisionAccumulator:
         self.unnamed_rows = UnnamedRows()
         self.look_back: KillfeedLookBack | None = None
         self.look_back_error: str | None = None
-        # The first frame of each row that the second look traced, by the first id of its kill.
-        self.onsets: dict[str, int] = {}
+        # The first moment each row that the second look traced may have been on screen, by the first id of its kill.
+        self.shown_from: dict[str, int] = {}
         self.objective = ObjectiveTracker()
         self.ability_samples: list[AbilityTimelineSample] = []
         self.first_timestamp_ms: int | None = None
@@ -766,7 +771,7 @@ class VisionAccumulator:
         self.facts.extend(self.killfeed.observe(kill))
         if self.killfeed_reader and kill.coverage == CoverageState.VISIBLE:
             self.unnamed_rows.observe(
-                kill, crop_region(frame, layout, "killfeed").pixels, owner.number, self._live_from(frame.timestamp_ms)
+                kill, killfeed_pixels(frame, layout), owner.number, self._live_from(frame.timestamp_ms)
             )
 
         objective = (
@@ -812,9 +817,8 @@ class VisionAccumulator:
         except (ContractError, OSError, RuntimeError, ValueError) as error:
             self.look_back_error = str(error)
             return
-        moved = look_back.apply(self.facts)
-        self.onsets = {old.detection_id: new.timestamp_ms for old, new in zip(self.facts, moved)}
-        self.facts = list(moved)
+        self.shown_from = look_back.shown_from()
+        self.facts = list(look_back.apply(self.facts))
         self.look_back = look_back
 
     def _live_from(self, timestamp_ms: int) -> int:
@@ -835,7 +839,7 @@ class VisionAccumulator:
     def _named_rows(self) -> tuple[tuple[int, int], ...]:
         """Return when each row that was ever read was on screen, also where its names were not readable."""
 
-        starts = {id(seen): self.onsets.get(key, seen.first_ms) for key, seen in self.killfeed.sightings.items()}
+        starts = {id(seen): self.shown_from.get(key, seen.first_ms) for key, seen in self.killfeed.sightings.items()}
         rows = {id(seen): seen for seen in (*self.killfeed.rows_seen, *self.killfeed.sightings.values())}
         return tuple(
             (starts.get(key, seen.first_ms), max(seen.last_ms, seen.read_ms + KILLFEED_ROW_LIFE_MS))
@@ -1006,7 +1010,7 @@ def validate_provenance(value: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any]) -> dict[str, Any]:
+def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any], layout_path: Path) -> dict[str, Any]:
     ability_rules = adapters.get("ability_rules")
     rules = {"killfeed": KILLFEED_RULE_VERSION, "killfeed_window": KILLFEED_WINDOW_RULE_VERSION, "objective": OBJECTIVE_RULE_VERSION}
     if isinstance(ability_rules, AbilityRuleSet):
@@ -1017,7 +1021,7 @@ def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any]) -> d
             "source_sha256": source_sha256,
             "contract_version": CONTRACT_VERSION,
             "contract_hash": file_sha256(root / "wayfinder/extraction/contract.py"),
-            "layout_registry_hash": file_sha256(_layout_path(root, source_sha256)),
+            "layout_registry_hash": file_sha256(layout_path),
             "detector_hashes": {name: file_sha256(root / f"wayfinder/extraction/{name}.py") for name in ("abilities", "killfeed", "killfeed_onset", "killfeed_rounds", "objective", "observations")},
             "template_hashes": hashes("template_hashes"),
             "model_hashes": hashes("model_hashes"),

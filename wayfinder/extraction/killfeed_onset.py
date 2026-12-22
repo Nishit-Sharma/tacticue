@@ -14,8 +14,8 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Mapping
 
 from .contract import Frame
-from .killfeed import KILLFEED_ROW_LIFE_MS, KillfeedRow, RowSighting, kill_detection_id
-from .layouts import LayoutProfile, crop_region
+from .killfeed import KILLFEED_ROW_LIFE_MS, KillfeedRow, RowSighting, kill_detection_id, killfeed_pixels
+from .layouts import LayoutProfile
 from .observations import DetectedFact
 
 
@@ -31,6 +31,11 @@ MAX_DIP_MS = 250
 # On one reviewed full map a fully shown row scores 0.79 or more. Other rows score 0.61 or less there
 # and 0.37 or less on a second broadcast.
 MIN_MATCH = 0.70
+# A soft picture or a bright wall can hold a shown row under MIN_MATCH: 11 % of the frames on a 720p copy
+# of that map. Only a score under this one proves that the row is not there; in between, a frame says
+# nothing. Frames from before a row appeared score 0.33 or less on four broadcasts, and all but one of
+# 3,677 frames that show their row on the 720p copy score 0.46 or more.
+MAX_ABSENT = 0.40
 # The score of a frame that clearly shows the older row with the same names, but not the row itself.
 ABSENT = -1.0
 # The victim side is always covered by the row itself, however short the row is.
@@ -75,12 +80,12 @@ class _Look:
     top: int
     matched_ms: int
     searched_ms: int
-    # The earliest frame that was compared. A frame's own time can differ a little from the time asked for.
-    looked_ms: int
     # Pictures of other rows with this victim that were on screen around the same time.
     others: tuple[_Template, ...] = ()
     # An older row with the same names showed above this one.
     second: bool = False
+    # Every frame from here back to the last one compared clearly lacks the row. None if that one may show it.
+    absent_ms: int | None = None
     done: bool = False
     # The look ended where the live footage begins, not at a frame without the row.
     at_edge: bool = False
@@ -104,7 +109,6 @@ class KillfeedLookBack:
                 seen,
                 _Template.of(seen.row),
                 seen.row.top,
-                seen.read_ms,
                 seen.read_ms,
                 seen.read_ms,
                 tuple(
@@ -199,24 +203,39 @@ class KillfeedLookBack:
     @staticmethod
     def _advance(look: _Look, times: tuple[int, ...], scores: Mapping[int, float]) -> None:
         for timestamp in sorted(scores, reverse=True):
-            look.looked_ms = min(look.looked_ms, timestamp)
-            if scores[timestamp] == ABSENT or (
-                look.matched_ms - timestamp > MAX_DIP_MS and scores[timestamp] < MIN_MATCH
-            ):
+            score = scores[timestamp]
+            if score >= MAX_ABSENT:
+                look.absent_ms = None
+                if score >= MIN_MATCH:
+                    look.matched_ms = timestamp
+                continue
+            if look.absent_ms is None:
+                look.absent_ms = timestamp
+            if score == ABSENT or look.absent_ms + LOOK_STEP_MS - timestamp > MAX_DIP_MS:
                 look.searched_ms, look.done = timestamp, True
                 return
-            if scores[timestamp] >= MIN_MATCH:
-                look.matched_ms = timestamp
         look.searched_ms = times[0]
 
     def already_shown(self) -> frozenset[str]:
-        """Return the kills whose row was there in every look back to where their live footage began."""
+        """Return the kills whose row no frame clearly lacks, back to where their live footage began."""
 
         return frozenset(
             self._moved.get(detection_id, detection_id)
             for detection_id, look in self._looks.items()
-            if look.at_edge and look.matched_ms == look.looked_ms
+            if look.at_edge and look.absent_ms is None
         )
+
+    def shown_from(self) -> dict[str, int]:
+        """Return the first moment each row may have been on screen, by the first id of its kill.
+
+        That is before its first matched frame only when no frame clearly lacks the row, back to where its
+        live footage began. Elsewhere the frames before it may show another row that looks alike.
+        """
+
+        return {
+            detection_id: look.searched_ms if look.at_edge and look.absent_ms is None else look.matched_ms
+            for detection_id, look in self._looks.items()
+        }
 
     def unproven(self) -> frozenset[str]:
         """Return the kills that may be an earlier row with the same names, still on screen.
@@ -230,7 +249,7 @@ class KillfeedLookBack:
         def proven(look: _Look) -> bool:
             follows = look.sighting.follows
             if look.sighting.upper:
-                return look.matched_ms > look.searched_ms
+                return look.absent_ms is not None
             # A knockdown's icon can also turn unclear while its row fades, so its time must be over.
             life_ms = KILLFEED_ROW_LIFE_MS if look.sighting.unclear else MIN_ROW_MS
             return (
@@ -239,7 +258,7 @@ class KillfeedLookBack:
                 # The row above can also be the one that the earlier row itself followed.
                 or look.second
                 and not follows.beside
-                or look.matched_ms > look.searched_ms
+                or look.absent_ms is not None
                 and look.matched_ms >= onsets.get(id(follows), follows.first_ms) + life_ms
             )
 
@@ -274,7 +293,7 @@ class KillfeedLookBack:
 def killfeed_picture(frame: Frame, layout: LayoutProfile) -> Any:
     """Return the killfeed as BGR, so both decode backends compare alike."""
 
-    pixels = crop_region(frame, layout, "killfeed").pixels
+    pixels = killfeed_pixels(frame, layout)
     return pixels[:, :, ::-1] if frame.pixel_format == "rgb24" else pixels
 
 

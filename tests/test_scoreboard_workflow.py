@@ -22,6 +22,11 @@ from wayfinder.extraction.killfeed import TextRecognitionUnavailable
 
 
 NO_ROUND_NUMBER = "No round number could be read from the scoreboard in any frame, so no rounds or kills were read."
+UNKNOWN_LAYOUT = (
+    "This recording's scoreboard layout is not known yet, so no rounds or kills were read. The app knows the "
+    "scoreboards of most official VCT broadcasts since 2023, but not the Chinese league's own. If this is one "
+    "of them, use the original full picture, without a stream overlay, black bars or cropping, then run it again."
+)
 
 
 class ScoreboardWorkflowTests(unittest.TestCase):
@@ -220,9 +225,7 @@ class UnreadableScoreboardTests(unittest.TestCase):
     def test_unknown_layout(self):
         with app() as built:
             layout_file(built.layouts, "0" * 64)
-            self.assert_unread(built, (
-                "The app does not know the screen layout of this recording, so no rounds or kills were read."
-            ))
+            self.assert_unread(built, UNKNOWN_LAYOUT)
 
     def test_layout_without_scoreboard_cells(self):
         with app() as built:
@@ -306,7 +309,7 @@ class UnreadableScoreboardTests(unittest.TestCase):
             layout_file(built.layouts, "0" * 64)
             source = built.run()["sources"][0]
             self.assertEqual(source["status"], "failed")
-            self.assertIn("does not know the screen layout", source["error"])
+            self.assertIn(UNKNOWN_LAYOUT, source["error"])
             self.assertIn("The rounds from the earlier run were kept.", source["error"])
             self.assertEqual(built.dossier(), before)
             self.assertEqual(len(first["machine_read_rounds"]), 2)

@@ -103,6 +103,20 @@ store to generate new clips; existing artifacts are not automatically replaced.
 
 The Round explorer uses live stage intervals only. Replay and replay-transition wall time is excluded, and Setup through Resolution remains visible alongside Reaction and Pivot evidence.
 
+### Recognizing the broadcast
+
+The app knows the two scoreboards of most official VCT broadcasts since 2023, but not
+the Chinese league's own. It looks at about 150 pictures spread over the
+recording and uses a scoreboard only when it is certain. Otherwise it reads no rounds or
+kills, and the report says why: the scoreboard is not known, too little play was shown, or
+the picture has another size than 1920 by 1080 or 1280 by 720. Choose 1080p where you can.
+The decision is saved with the recording and used again until the rule changes.
+
+Use the original full picture. One that was clearly moved, cropped or resized is refused, but
+a small change can pass. In tests on four recordings, some copies moved by up to 20 pixels
+or resized to between 94 and 106 percent were accepted. On the one recording whose kills were
+read from such copies, no kill or score was wrong, but in one copy one of six kills was missed.
+
 ### Reading kills from the video
 
 Player names in the killfeed are read with the text recognition built into macOS,
@@ -132,10 +146,10 @@ unknowns. Sometimes that is only a wall behind the killfeed.
 - **Rounds the app read itself:** the same rules apply. When the broadcast does not
   show the start of such a round, kills count from the first moment the scoreboard
   proves live play. When it does not show the end, no row is left out for being late.
-  A row that was already on screen when the scoreboard came into view is left out, and
-  the report names it with the span its kill must be from. When the scoreboard leaves
-  while kills still count, the report says that kills there may be missing. After a
-  restart, only play after the last start counts.
+  A row that was already on screen when the scoreboard came into view, or that no picture
+  since then clearly lacks, is left out, and the report names it with the span its kill
+  must be from. When the scoreboard leaves while kills still count, the report says that
+  kills there may be missing. After a restart, only play after the last start counts.
 - **One map at a time:** a scoreboard of another match, or of an old round, does not
   change the map being read, and neither does a score that is misread for some seconds:
   a score that falls back was not this map's. When nothing shows whether the round went on

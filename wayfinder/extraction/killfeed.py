@@ -231,7 +231,7 @@ class KillfeedReader:
             )
         players = _validated_roster(roster)
         try:
-            pixels = crop_region(frame, layout, "killfeed").pixels
+            pixels = killfeed_pixels(frame, layout)
         except ContractError:
             self._cache_key, self._cache_timestamp_ms, self._cache_rows = None, None, ()
             self._cache_signatures = ()
@@ -979,6 +979,19 @@ def _valid_ocr(value: object) -> bool:
         return True
     except ContractError:
         return False
+
+
+def killfeed_pixels(frame: Frame, layout: LayoutProfile) -> Any:
+    """Cut out the killfeed, enlarged as its layout asks. Small names are read better that way."""
+
+    pixels = crop_region(frame, layout, "killfeed").pixels
+    if layout.killfeed_scale == 1:
+        return pixels
+    import cv2
+
+    return cv2.resize(
+        pixels, None, fx=layout.killfeed_scale, fy=layout.killfeed_scale, interpolation=cv2.INTER_CUBIC
+    )
 
 
 def _pixel_hash(pixels: Any) -> str:

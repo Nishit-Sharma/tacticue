@@ -1,4 +1,5 @@
 """A kill is timed by the first frame that shows its row, not by the first frame that is read."""
+import random
 import unittest
 from functools import lru_cache
 
@@ -11,6 +12,8 @@ from wayfinder.extraction.killfeed import KillfeedReader, OCRBox, OCRRead, Roste
 from wayfinder.extraction.layouts import LayoutProfile, LayoutRegion, LayoutRegistry, NormalizedROI
 from wayfinder.extraction.vision import VisionAccumulator
 from tests.test_killfeed_round_window import LIVE_MS, NEXT_SETUP_MS, game_state
+from tests.test_machine_read_rounds import state as machine_read
+from tests.test_scoreboard_rounds import hide, play
 
 
 SOURCE = "a" * 64
@@ -26,6 +29,8 @@ PLAYERS = {
     )
 }
 STEP_MS, NEAR_MS = 800, 100
+# At this strength a shown row matches at 0.59 to 0.67, as on a soft 720p broadcast.
+SOFT = 0.4
 
 
 def portrait(row, name, *, gray):
@@ -68,7 +73,7 @@ class Scene:
 
     def __init__(self, *rows, bands=True, spoiled=(), glare_from=None, until_ms=NEXT_SETUP_MS,
                  from_ms=LIVE_MS, fails_after=None, players=PLAYERS, state=None, step_ms=STEP_MS,
-                 failed=(), missed=frozenset(), joined=False):
+                 failed=(), missed=frozenset(), soft=(), blurred=(), joined=False):
         self.rows, self.bands, self.spoiled, self.glare_from, self.until_ms = (
             rows, bands, spoiled, glare_from, until_ms
         )
@@ -77,6 +82,10 @@ class Scene:
         self.players, self.state = players, state or game_state()
         # Samples where text recognition fails, and (row, sample) pairs where it finds no name.
         self.failed, self.missed = failed, missed
+        # Spans where the rows can be read but match only in part.
+        self.soft = soft
+        # Spans where the picture is so blurred that a row still shows its color band but matches at about 0.62.
+        self.blurred = blurred
         # Whether both names of a row come back as one text, so nothing says where the victim's name is.
         self.joined = joined
 
@@ -87,10 +96,17 @@ class Scene:
         pixels = background(timestamp_ms).copy()
         for slot, (killer, victim, _start, _end, _readable, *kind) in enumerate(self.visible(timestamp_ms)):
             pixels[TOP + slot * 38 : TOP + slot * 38 + ROW] = row_picture(killer, victim, bool(kind), self.bands)
+        if any(start <= timestamp_ms < end for start, end in self.soft):
+            # The wall behind the feed is busy and as bright as the text, so the rows match only in part.
+            busy = np.random.default_rng(timestamp_ms).integers(0, 255, (HEIGHT // 2, WIDTH // 2, 3), dtype=np.uint8)
+            busy = cv2.resize(busy, (WIDTH, HEIGHT), interpolation=cv2.INTER_LINEAR)
+            pixels = cv2.addWeighted(pixels, 1 - SOFT, busy, SOFT, 0)
         if self.glare_from is not None and timestamp_ms >= self.glare_from:
             # Rows are see-through, so a bright wall behind them lights up one end.
             glare = np.clip(np.linspace(-400, 190, WIDTH), 0, None).astype(np.uint8)
             pixels = cv2.add(pixels, np.repeat(np.tile(glare, (HEIGHT, 1))[:, :, None], 3, axis=2))
+        if any(start <= timestamp_ms < end for start, end in self.blurred):
+            pixels = cv2.GaussianBlur(pixels, (0, 0), 2.5)
         if any(start <= timestamp_ms < end for start, end in self.spoiled):
             pixels[:] = 255
         return Frame(SOURCE, timestamp_ms, timestamp_ms // 20, WIDTH, HEIGHT, pixels)
@@ -301,6 +317,18 @@ class KillOnsetTests(unittest.TestCase):
                     Scene(("Alpha", "Charlie", 40_000, 58_000, 0), spoiled=spoiled), ("Alpha", "Charlie", 40_000)
                 )
 
+    def test_a_row_that_may_be_the_earlier_one_behind_weak_frames_is_left_out_and_named(self):
+        # The first row outlasts its time. Every older frame the second look compares matches only in part.
+        frozen, soft = ("Alpha", "Charlie", 40_000, 48_000, 0), ((40_600, 45_000),)
+        newer = ("Alpha", "Charlie", 45_600, 50_500, 0)
+        for name, rows in (("alone", (frozen,)), ("above a new row with the same names", (frozen, newer))):
+            with self.subTest(name=name):
+                scene = Scene(*rows, soft=soft)
+                self.assertKills(scene, *(row[:3] for row in rows))
+                self.assertEqual(len(scene.unknowns), 1, scene.unknowns)
+                self.assertIn("Alpha killing Charlie at 0:00:45.000 was left out", scene.unknowns[0])
+                self.assertIn("an earlier row with the same names may still have been on screen", scene.unknowns[0])
+
     def test_a_failed_second_look_keeps_every_kill_at_its_first_read(self):
         for frames_before_it_fails in (0, 1, 15):
             with self.subTest(frames=frames_before_it_fails):
@@ -339,6 +367,15 @@ class KillOnsetTests(unittest.TestCase):
         self.assertStarts(scene, Charlie=40_300)
         self.assertEqual(scene.unknowns, ())
 
+    def test_a_row_that_is_never_read_keeps_its_notice_when_a_similar_row_takes_its_place(self):
+        scene = Scene(("Alpha", "Charlie", 40_300, 45_200, 99_000), ("Alpha", "Delta", 45_200, 50_100, 45_800))
+        self.assertEqual(scene.starts(), [("Alpha", "Delta", 45_200)])
+        self.assertEqual(
+            scene.unknowns,
+            ("Ascent round 1: what looks like a killfeed row could not be read from 0:00:40 to 0:00:44, "
+             "so a kill there may be missing",),
+        )
+
     def test_two_rows_with_the_same_names_on_screen_together_need_no_notice(self):
         scene = Scene(("Alpha", "Charlie", 40_000, 44_900, 0), ("Alpha", "Charlie", 41_300, 46_200, 0))
         self.assertEqual(len(scene.starts()), 2)
@@ -358,6 +395,78 @@ class KillOnsetTests(unittest.TestCase):
         scene = Scene(row, missed={(row, ms) for ms in range(42_000, 45_000)})
         self.assertStarts(scene, Charlie=40_000)
         self.assertEqual(scene.unknowns, ())
+
+
+class ScoreboardReturnTests(unittest.TestCase):
+    """The scoreboard of a round the app read itself is away from 16 to 22 seconds."""
+
+    BACK_MS, END_MS = 22_000, 29_000
+
+    def scene(self, *rows, **options):
+        return Scene(*rows, state=machine_read(hide(play(0, [0]), 16, 22)), from_ms=self.BACK_MS, until_ms=self.END_MS, **options)
+
+    def assertNamed(self, scene, killer, victim):
+        self.assertTrue(
+            any(f"{killer} killing {victim}" in text and "already on screen when the scoreboard came into view" in text
+                for text in scene.unknowns),
+            scene.unknowns,
+        )
+
+    def test_a_row_that_was_already_shown_is_named_although_its_first_frames_match_weakly(self):
+        for name, soft in (("first frame", (22_000, 22_100)), ("first two frames", (22_000, 22_200)),
+                           ("300 ms later on", (22_200, 22_500))):
+            with self.subTest(name=name):
+                scene = self.scene(("Alpha", "Charlie", 19_500, 24_400, 22_800), soft=(soft,))
+                self.assertEqual(scene.starts(), [])
+                self.assertNamed(scene, "Alpha", "Charlie")
+
+    def test_a_named_row_gets_no_second_notice_for_the_time_it_could_not_be_read(self):
+        blurred, readable = ((22_000, 24_400),), 24_500
+        named = self.scene(("Alpha", "Charlie", 20_500, 25_400, readable), blurred=blurred)
+        self.assertEqual(named.starts(), [])
+        self.assertNamed(named, "Alpha", "Charlie")
+        self.assertEqual(len(named.unknowns), 1, named.unknowns)
+        # A row below it that is never read still gets its notice.
+        both = self.scene(("Alpha", "Charlie", 21_500, 26_400, readable), ("Bravo", "Delta", 21_500, 26_400, 99_000), blurred=blurred)
+        self.assertEqual(both.starts(), [])
+        self.assertNamed(both, "Alpha", "Charlie")
+        self.assertEqual(len(both.unknowns), 2, both.unknowns)
+        self.assertIn("could not be read from 0:00:24 to 0:00:26", both.unknowns[0])
+
+    def test_a_row_that_appears_right_after_the_return_keeps_its_time(self):
+        for soft in ((), ((22_400, 22_600),)):
+            with self.subTest(soft=soft):
+                scene = self.scene(("Alpha", "Charlie", 22_300, 27_200, 0), soft=soft)
+                (_killer, _victim, start_ms), = scene.starts()
+                self.assertLessEqual(abs(start_ms - 22_300), NEAR_MS)
+                self.assertEqual(scene.unknowns, ())
+
+    def test_any_weak_stretch_leaves_no_wrong_time_and_no_silent_loss(self):
+        for seed in range(60):
+            rng = random.Random(seed)
+            onset = rng.randrange(18_500, 25_000, 100)
+            readable = max(onset, self.BACK_MS) + rng.randrange(0, 1_600, 100)
+            begin = rng.randrange(self.BACK_MS, 24_000, 100)
+            soft = begin, begin + rng.randrange(100, 900, 100)
+            sampled = next(value for value in range(self.BACK_MS, self.END_MS, STEP_MS) if value >= readable)
+            if sampled >= onset + 4_900:
+                continue
+            with self.subTest(seed=seed, onset=onset, readable=readable, soft=soft):
+                scene = self.scene(("Alpha", "Charlie", onset, onset + 4_900, readable), soft=(soft,))
+                found = scene.starts()
+                if not found:
+                    self.assertLessEqual(onset, max(self.BACK_MS, soft[1]))
+                    self.assertNamed(scene, "Alpha", "Charlie")
+                    continue
+                (_killer, _victim, start_ms), = found
+                self.assertGreaterEqual(onset, self.BACK_MS)
+                if soft[0] <= sampled < soft[1]:
+                    # The picture to look for is itself weak, so clear frames before it match weakly too.
+                    self.assertTrue(onset <= start_ms <= sampled, start_ms)
+                elif soft[0] <= onset < soft[1]:
+                    self.assertTrue(onset <= start_ms <= soft[1], start_ms)
+                else:
+                    self.assertLessEqual(abs(start_ms - onset), NEAR_MS)
 
 
 if __name__ == "__main__":

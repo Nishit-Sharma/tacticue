@@ -61,7 +61,8 @@ from wayfinder.extraction.hud import HUDSignal
 from wayfinder.extraction.killfeed import TextRecognitionUnavailable
 from wayfinder.extraction.layouts import LayoutProfile, crop_region, frame_pixel_array, load_layout_registry
 from wayfinder.extraction.observations import ExtractedObservation, ObservationKind
-from wayfinder.extraction import scoreboard as scoreboard_reader
+from wayfinder.extraction import layout_recognition, scoreboard as scoreboard_reader
+from wayfinder.extraction.layout_recognition import LAYOUT_RULE_VERSION, SCOREBOARD_TYPES, SIZES, recognize_layout
 from wayfinder.extraction.scoreboard import (
     SCOREBOARD_READER_VERSION,
     TEXT_FAILED,
@@ -152,6 +153,8 @@ class _Scoreboard:
 
     readings: tuple[HUDSignal, ...] = ()
     layout: LayoutProfile | None = None
+    # The layout file that was used, when it is not the one for the recording's hash.
+    layout_path: Path | None = None
     key: str = ""
     summary: Mapping[str, object] = field(default_factory=dict)
     unknowns: tuple[str, ...] = ()
@@ -174,6 +177,10 @@ class _IncompleteReadings(RuntimeError):
     def __init__(self, message: str, saved: Mapping[str, Any]):
         super().__init__(message)
         self.saved = saved
+
+
+class _UnreadPictures(RuntimeError):
+    """Text recognition failed where it could have changed the decision, so the decision is not saved."""
 
 
 class LocalWorkflowService:
@@ -331,7 +338,7 @@ class LocalWorkflowService:
         with self.store.session() as session:
             game_ids = set(session.scalars(select(MapGame.id).join(Series).join(Segment).where(Segment.source_id == source_id)))
             runs = list(session.scalars(select(StageRun).where(StageRun.status == "running")))
-            source_stages = {"reviewed_override_manifest", "reviewed_companion_revision", "scoreboard_readings", "broadcast_index", "automatic_broadcast_index"}
+            source_stages = {"reviewed_override_manifest", "reviewed_companion_revision", "scoreboard_layout", "scoreboard_readings", "broadcast_index", "automatic_broadcast_index"}
             map_stages = {"canonical_game_state", "deep_observations", "tactical_claims", "tactical_baseline", "vision_detections", "vision_observations"}
             for run in runs:
                 inputs = run.input_json or {}
@@ -1593,6 +1600,7 @@ class LocalWorkflowService:
                 target_team=target_team,
                 meta_window_id=meta_window_id,
                 replacement=replacements.get(game_id),
+                layout_path=scoreboard.layout_path,
             )
             if state.machine_read_rounds:
                 rows, gaps = self._machine_read_result(candidate, state, machine_contexts, candidate_observations, target_team)
@@ -1708,14 +1716,25 @@ class LocalWorkflowService:
 
         layout_path = _layout_path(Path(__file__).resolve().parents[1], source_sha256)
         known = [row for row in load_layout_registry(layout_path).layouts if source_sha256 in row.source_sha256]
+        recognized_path = None
+        if not known:
+            recognized = self._recognize_layout(
+                source_path=source_path,
+                source_id=source_id,
+                source_sha256=source_sha256,
+                readable_end_ms=readable_end_ms,
+                job_key=job_key,
+            )
+            if isinstance(recognized, str):
+                return _Scoreboard(unknowns=(recognized,))
+            layout_path = recognized_path = recognized
+            known = list(load_layout_registry(layout_path).layouts)
         layout = next((row for row in known if supports_scoreboard(row)), None)
         if layout is None:
-            return _Scoreboard(unknowns=((
+            return _Scoreboard(unknowns=(
                 "The app does not know where the scoreboard is in this recording's screen layout, "
-                "so no rounds or kills were read."
-                if known
-                else "The app does not know the screen layout of this recording, so no rounds or kills were read."
-            ),))
+                "so no rounds or kills were read.",
+            ))
         inputs = {
             "reader": SCOREBOARD_READER_VERSION,
             "reader_sha256": file_sha256(Path(scoreboard_reader.__file__)),
@@ -1769,8 +1788,73 @@ class LocalWorkflowService:
             unknowns.append(
                 "No round number could be read from the scoreboard in any frame, so no rounds or kills were read."
             )
-        return _Scoreboard(readings, layout, key, saved["summary"], tuple(unknowns),
+        return _Scoreboard(readings, layout, recognized_path, key, saved["summary"], tuple(unknowns),
                            sum(TEXT_FAILED in row.conflicts for row in readings))
+
+    def _recognize_layout(
+        self, *, source_path: Path, source_id: int, source_sha256: str, readable_end_ms: int, job_key: str
+    ) -> Path | str:
+        """Recognise the scoreboard type from the picture once. Return its layout file, or why there is none."""
+
+        inputs = {
+            "rule": LAYOUT_RULE_VERSION,
+            "rule_sha256": file_sha256(Path(layout_recognition.__file__)),
+            "reader_sha256": file_sha256(Path(scoreboard_reader.__file__)),
+            "types_sha256": file_sha256(SCOREBOARD_TYPES),
+            "source_sha256": source_sha256,
+        }
+
+        def decide() -> ArtifactReference:
+            found = recognize_layout(source_path, source_sha256=source_sha256, end_ms=readable_end_ms + 1)
+            if found.layout_id is None and found.unread:
+                raise _UnreadPictures(
+                    f"Text recognition failed in {found.unread} of the {found.pictures} pictures used to recognize this "
+                    "recording's scoreboard, so no rounds or kills were read. Run the analysis again."
+                )
+            return self.artifacts.put_bytes(
+                json.dumps(found.saved(source_sha256), sort_keys=True).encode(),
+                "application/vnd.wayfinder.scoreboard-recognition+json",
+            )
+
+        try:
+            stage = self.runner.run_stage(
+                job_key=job_key,
+                stage_key="scoreboard_layout",
+                idempotency_key=f"scoreboard-layout:{_digest(json.dumps(inputs, sort_keys=True))}",
+                input_json={"source_id": source_id, **inputs},
+                operation=decide,
+            )
+        except (ScoreboardUnavailable, TextRecognitionUnavailable) as error:
+            return f"No rounds or kills were read: {str(error).rstrip('.')}."
+        except _UnreadPictures as error:
+            return str(error)
+        saved = self._artifact_json(stage.artifact.id, verify=True)
+        if not isinstance(saved, Mapping):
+            raise RuntimeError("the saved scoreboard layout is unavailable or altered")
+        if saved["layouts"]:
+            # The hash of this file is part of every saved analysis, so it holds only what the analysis depends on.
+            layout_file = self.artifacts.put_bytes(
+                json.dumps({key: saved[key] for key in ("schema_version", "layouts")}, sort_keys=True).encode(),
+                "application/vnd.wayfinder.scoreboard-layout+json",
+            )
+            self.store.register_artifact(layout_file)
+            layout_path = self.artifacts.resolve(layout_file)
+            if file_sha256(layout_path) != layout_file.sha256:
+                raise RuntimeError("the saved scoreboard layout is unavailable or altered")
+            return layout_path
+        recognition = saved["recognition"]
+        width, height = recognition["picture"]
+        if (width, height) not in SIZES:
+            return (f"This recording's picture is {width} by {height}, so no rounds or kills were read. The app reads "
+                    "scoreboards at 1920 by 1080 and 1280 by 720. Get the recording at one of these sizes, then run it again.")
+        counted = [row["counted"] for row in recognition["counts"].values() if row["counted"]]
+        if len(counted) == 1:
+            return (f"Only {counted[0]} of the {recognition['pictures']} pictures the app looked at clearly show a scoreboard it "
+                    "knows. That is too little play to be certain, so no rounds or kills were read. Use a recording of the full "
+                    "map, in the original full picture without a stream overlay, then run it again.")
+        return ("This recording's scoreboard layout is not known yet, so no rounds or kills were read. The app knows the "
+                "scoreboards of most official VCT broadcasts since 2023, but not the Chinese league's own. If this is one "
+                "of them, use the original full picture, without a stream overlay, black bars or cropping, then run it again.")
 
     def _has_machine_read_rounds(self, map_game_ids: list[int]) -> bool:
         with self.store.session() as session:
@@ -1820,6 +1904,7 @@ class LocalWorkflowService:
         target_team: str,
         meta_window_id: str,
         replacement: tuple[ArtifactReference, int] | None,
+        layout_path: Path | None,
     ) -> tuple[tuple[AnalysisObservation, ...], dict[str, int], tuple[str, ...]]:
         result = extract_vision_candidate(
             source_path=source_path,
@@ -1832,8 +1917,9 @@ class LocalWorkflowService:
             meta_window_id=meta_window_id,
             recorded_context=self.recorded_context,
             adapters=self.vision_adapters,
+            layout_path=layout_path,
         )
-        result = self._materialize_vision_crops(result, source_path)
+        result = self._materialize_vision_crops(result, source_path, layout_path)
 
         clip_by_observation: dict[str, str] = {}
         clip_by_detection: dict[str, str] = {}
@@ -1903,7 +1989,7 @@ class LocalWorkflowService:
         ), persisted["baselines"], (*result.unknowns, *refused.values())
 
     def _materialize_vision_crops(
-        self, result: VisionExtractionResult, source_path: Path
+        self, result: VisionExtractionResult, source_path: Path, layout_path: Path | None = None
     ) -> VisionExtractionResult:
         requests: dict[int, list[tuple[str, str, str, str, str]]] = {}
         for fact in result.facts:
@@ -1940,7 +2026,9 @@ class LocalWorkflowService:
             return result
         if file_sha256(source_path) != result.provenance["source_sha256"]:
             raise ContractError("vision crop source content changed after extraction")
-        layout_path = _layout_path(Path(__file__).resolve().parents[1], result.provenance["source_sha256"])
+        layout_path = layout_path or _layout_path(
+            Path(__file__).resolve().parents[1], result.provenance["source_sha256"]
+        )
         if file_sha256(layout_path) != result.provenance["layout_registry_hash"]:
             raise ContractError("vision layout registry changed after extraction")
         layouts = {
@@ -2793,6 +2881,7 @@ class LocalWorkflowService:
             key
             for key in (
                 "reviewed_override_manifest",
+                "scoreboard_layout",
                 "scoreboard_readings",
                 "automatic_broadcast_index",
                 "broadcast_index",
@@ -2967,11 +3056,8 @@ class LocalWorkflowService:
                 row.update(readiness[row["id"]].to_dict())
         return rows
 
-    def _artifact_json(self, artifact_id: int | None, *, verify: bool = False) -> Any:
-        artifact = self.store.artifact(artifact_id) if artifact_id is not None else None
-        if artifact is None:
-            return None
-        path = self.artifacts.resolve(
+    def _artifact_path(self, artifact: Artifact) -> Path:
+        return self.artifacts.resolve(
             ArtifactReference(
                 artifact.sha256,
                 artifact.relative_path,
@@ -2979,6 +3065,12 @@ class LocalWorkflowService:
                 artifact.media_type,
             )
         )
+
+    def _artifact_json(self, artifact_id: int | None, *, verify: bool = False) -> Any:
+        artifact = self.store.artifact(artifact_id) if artifact_id is not None else None
+        if artifact is None:
+            return None
+        path = self._artifact_path(artifact)
         try:
             content = path.read_bytes()
             if verify and (len(content) != artifact.size_bytes or hashlib.sha256(content).hexdigest() != artifact.sha256):
