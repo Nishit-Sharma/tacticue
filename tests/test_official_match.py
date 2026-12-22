@@ -12,7 +12,7 @@ from pathlib import Path
 from tests.official_matches import Service, game, team
 from wayfinder.extraction.hud import HUDSignal
 from wayfinder.official_match import (
-    Match, NoMatch, ShownMap, check_rounds, choose, find_match, official_maps, picked, save_match, shown_map,
+    Match, NoMatch, ShownMap, check_rounds, choose, find_match, match_file, official_maps, picked, shown_map,
 )
 from wayfinder.recorded_context import default_recorded_context
 
@@ -145,6 +145,48 @@ class FindingTests(unittest.TestCase):
         self.assertIsInstance(choose(shown_map(readings[: len(maps[0].scores) * 6]), maps), Match)
         self.assertIn("more than one map", choose(shown_map(readings), maps).reason)
 
+    def test_one_unreadable_map_does_not_block_its_team(self):
+        damages = {
+            "no name": lambda row: row.update(map={"name": None}), "no map": lambda row: row.pop("map"),
+            "no teams": lambda row: row.update(teams=None), "no players": lambda row: row["teams"][0].pop("players"),
+            "no rounds": lambda row: row.update(segments=None), "odd round": lambda row: row["segments"].append(None),
+            "odd kills": lambda row: row["segments"][0]["teams"][0]["players"][0].update(kills="3"),
+        }
+        for name, damage in damages.items():
+            for same_series in (False, True):
+                with self.subTest(damage=name, same_series=same_series), tempfile.TemporaryDirectory() as folder:
+                    rng = random.Random(9)
+                    service, pair = Service(), [team(rng, 1), team(rng, 2)]
+                    good, odd = game(rng, pair, 1), game(rng, pair, 2 if same_series else 1)
+                    key = service.add(pair, [good, odd] if same_series else [good])
+                    if not same_series:
+                        service.add(pair, [odd])
+                    official, *_rest = official_maps(service.series[key], service.states[key])
+                    damage(odd)
+                    data, seen = service.data(folder), shown(rng, official, 0)
+                    match = find_match(data, seen, [pair[0]["name"]])
+                    self.assertIsInstance(match, Match)
+                    self.assertEqual((match.official.series_id, match.official.ordinal), (key, 1))
+                    saved = match_file("ab" * 32, match, seen, data=data, context=default_recorded_context(ROOT), window=None,
+                                       closest=())
+                    self.assertEqual([row["ordinal"] for row in saved["snapshot"]["match"]["maps"]], [1])
+
+    def test_it_tells_how_many_matches_were_checked(self):
+        rng = random.Random(10)
+        service, maps = league(rng, teams=3, meetings=2)
+        told = []
+        with tempfile.TemporaryDirectory() as folder:
+            find_match(service.data(folder), shown(rng, maps[0], 0, tags="none"), [maps[0].teams[0]],
+                       lambda done, total: told.append((done, total)))
+        self.assertEqual(told, [(number, 4) for number in range(5)])
+
+    def test_a_found_match_comes_with_others_to_choose_from(self):
+        rng = random.Random(11)
+        _service, maps = league(rng, teams=2, meetings=4)
+        match = choose(shown(rng, maps[3], 0), maps)
+        self.assertIs(match.closest[0], maps[3])
+        self.assertEqual(len(match.closest), 5)
+
     def test_an_incomplete_official_map_is_never_used(self):
         rng = random.Random(4)
         for damage in ("round missing", "no winner", "score differs", "not finished"):
@@ -178,7 +220,8 @@ class SavedMatchTests(unittest.TestCase):
         maps = official_maps(self.service.series[self.series], self.service.states[self.series])
         seen = shown(self.rng, maps[ordinal - 1], 1)
         match = find_match(self.data, seen, [self.pair[0]["name"]])
-        save_match(self.data.matches, sha or self.sha, match, seen, data=self.data, context=self.context, window=window)
+        self.data.save(self.data.matches / f"{sha or self.sha}.json", match_file(
+            sha or self.sha, match, seen, data=self.data, context=self.context, window=window, closest=()))
         return maps[ordinal - 1], self.context.reloaded()
 
     def test_a_saved_match_gives_teams_players_map_and_event(self):
@@ -196,6 +239,26 @@ class SavedMatchTests(unittest.TestCase):
         self.assertEqual(window.patch_window_id, "patch-31.07")
         # The kill reader needs a revision for the map, also for one that no reviewed file knows.
         context.maps.resolve("Newmap", source_date=window.start.date(), patch_window_id=window.patch_window_id)
+
+    def test_a_reviewed_match_of_another_event_is_not_this_one(self):
+        # The same teams, map, place and score as a reviewed match.
+        series = "vct-emea-2025-stage2-koi-fnatic"
+        reviewed, window = self.context.map_game_context(series, 1), self.context._series_window(series)
+        teams = list(reviewed["scores"])
+        played = lambda date: self.context.recorded_series(
+            teams, 1, reviewed["official_map"], [reviewed["scores"][key] for key in teams], date)
+        self.assertEqual(played(window.start.isoformat()), series)
+        self.assertIsNone(played("2031-07-25T17:00:00Z"))
+        self.assertIsNone(played(window.end.isoformat()))
+
+    def test_a_match_that_is_not_saved_yet_can_be_tried(self):
+        _official, context = self.save()
+        saved = json.loads((self.data.matches / f"{self.sha}.json").read_text())
+        changed = context.reloaded({**saved, "record": {**saved["record"], "chosen_by": "person"}})
+        self.assertEqual(changed.official_record(self.sha)["chosen_by"], "person")
+        with self.assertLogs("wayfinder.recorded_context", "WARNING"):
+            self.assertIsNone(context.reloaded({**saved, "record": {}}).official_record(self.sha))
+        self.assertEqual(context.reloaded().official_record(self.sha), saved["record"])
 
     def test_the_reviewed_windows_and_facts_stay_the_same(self):
         _official, context = self.save()
@@ -256,7 +319,7 @@ class CheckingTests(unittest.TestCase):
             killers = [name for name, count in row.kills.items() for _ in range(count)]
             victims = [name for name, count in row.deaths.items() for _ in range(count)]
             rows.append({
-                "number": number, "winner": self.keys[row.winner], "side": row.sides[0],
+                "number": number, "winner": self.keys[row.winner], "side": row.sides[0], "critical_ambiguities": [],
                 "score_before": list(self.official.scores[number - 1][::-1]), "score_after": list(self.official.scores[number][::-1]),
                 "observations": [{"attributes": {"vision_kind": "kill", "vision_value": {"killer": killer, "victim": victim}}}
                                  for killer, victim in zip(killers, victims, strict=True)],
@@ -270,7 +333,7 @@ class CheckingTests(unittest.TestCase):
         checked, summary = self.check(self.rows())
         self.assertEqual(summary["agreed"], [row["number"] for row in checked])
         self.assertEqual((summary["differ"], summary["filled"], summary["not_read"]), ([], [], []))
-        self.assertTrue(all(row["official"] == {"differences": [], "winner": None, "score_before": None, "score_after": None}
+        self.assertTrue(all(row["official"] == {"differences": [], "unread": [], "winner": None, "score_before": None, "score_after": None}
                             for row in checked))
 
     def test_a_difference_is_named_on_its_own_round_and_changes_no_reading(self):
@@ -307,6 +370,26 @@ class CheckingTests(unittest.TestCase):
         self.assertIsNone(checked[3]["official"]["score_before"])
         self.assertEqual((summary["filled"], summary["differ"]), ([4], []))
         self.assertNotIn(4, summary["agreed"])
+
+    def test_a_kill_is_not_read_where_play_was_hidden_and_a_kill_too_many_still_differs(self):
+        for code, hidden in (("view_interrupted", True), ("live_start_not_shown", True), ("live_play_not_shown", True),
+                             ("round_end_not_shown", True), ("after_end_not_shown", False), ("side_not_shown", False)):
+            for extra in (False, True):
+                with self.subTest(code=code, extra=extra):
+                    rows = self.rows()
+                    rows[4]["critical_ambiguities"] = [{"code": code, "message": "x"}]
+                    kill = rows[4]["observations"].pop()["attributes"]["vision_value"]
+                    if extra:
+                        rows[4]["observations"] += [{"attributes": {"vision_kind": "kill", "vision_value": {
+                            "killer": "nobody", "victim": kill["victim"]}}}]
+                    checked, summary = self.check(rows)
+                    unread = hidden and not extra
+                    self.assertEqual((summary["partly_read"], summary["differ"]), ([5], []) if unread else ([], [5]))
+                    self.assertNotIn(5, summary["agreed"])
+                    official = checked[4]["official"]
+                    self.assertEqual((bool(official["unread"]), bool(official["differences"])), (unread, not unread))
+                    if unread:
+                        self.assertIn(f"{kill['killer']}: 1 kill", official["unread"])
 
     def test_rounds_that_were_not_read_are_listed_and_unread_kills_are_not_a_difference(self):
         rows = [row for row in self.rows() if row["number"] not in {2, 5}]

@@ -179,25 +179,31 @@ systems. Everything else works without a key.
   in 19 with one that does not fit, and both teams must be known from their tags or from
   two player names each. Otherwise the report says why, and the Ingest page lists the
   closest matches for you to choose from. A recording with several maps is not compared.
+- **Changing the match:** open the batch, expand its source and use "Change match". The
+  reports then hold only the match you chose. The app refuses when a person has corrected
+  or reviewed a map of the match the recording had until now.
 - **Differences:** the report names each one on its Round. Nothing the app read is changed.
   Only a winner and score the video does not show are taken from the official record, and
-  the Round says so. A correction by a person always wins.
+  the Round says so. A correction by a person always wins. Kills of a Round whose play the
+  recording hides, for example behind a replay, are named as not read, not as a difference.
 - **Offline:** official answers are saved in `data/official/`, so a report opens without
   internet. Delete that folder to remove them. Reports already made keep the comparison.
 - **GRID's terms** apply to your key and to the saved data. They allow non-commercial use
-  and ask for the credit that the app shows with the data. Read them before you share any.
+  and ask for the credit that the app shows on every page once it has saved such data. Read
+  them before you share any.
 
 ## Local API
+
+Every request that changes something must be sent as `application/json`.
 
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/health` | Check local SQLite connectivity and execution mode. |
 | `GET` | `/workflow/meta-windows` | List exact recorded Patch Window x Competition Phase choices and roster revisions. |
-| `POST` | `/workflow/batches` | Submit `sources`, `target_team`, and `meta_window_id`; returns a batch immediately. An empty `meta_window_id` means the event of the match the app finds. |
-Every request that changes something must be sent as `application/json`.
-
+| `POST` | `/workflow/batches` | Submit `sources`, `target_team`, and `meta_window_id`; returns a batch immediately. An empty `meta_window_id` means the event of the match the app finds, and is refused without a GRID key. |
 | `POST` | `/workflow/batches/{id}/official-match` | Choose the official map (`series_id`, `ordinal`) for the recording `source`, and start its batch again. |
 | `GET` | `/workflow/official-data` | Say whether a GRID key is saved. |
+| `GET` | `/workflow/official-data/credit` | Say whether anything from GRID is saved, so that a page must show its credit. |
 | `POST` | `/workflow/official-data/key` | Try a GRID key and save it when it works. |
 | `GET` | `/workflow/batches/{batch_id}` | Read per-source/stage progress and progressively available Map Games. |
 | `GET` | `/workflow/review` | List unresolved ambiguity records and correction evidence. |

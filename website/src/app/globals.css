@@ -724,11 +724,21 @@ button:disabled {
 }
 
 .official-credit {
+  width: min(100% - 2rem, 90rem);
+  margin: 0 auto;
+  padding: 1rem 0 2rem;
+  border-top: 1px solid var(--v-line);
   display: flex;
   align-items: center;
   gap: 0.75rem;
   color: var(--muted);
   font-size: 0.875rem;
+}
+
+@media (max-width: 30rem) {
+  .official-credit {
+    width: min(100% - 1rem, 90rem);
+  }
 }
 
 /* The logo is black, so it keeps a light ground of its own. */
@@ -781,7 +791,7 @@ button:disabled {
   margin-top: 0.35rem;
 }
 
-.match-choice label > span {
+.match-text {
   display: grid;
   gap: 0.15rem;
 }

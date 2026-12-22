@@ -220,6 +220,11 @@ def official_data_status():
     return {"key_saved": workflow.official.has_key()}
 
 
+@app.get("/workflow/official-data/credit")
+def official_data_credit():
+    return {"needed": workflow.shows_official_data()}
+
+
 @app.post("/workflow/official-data/key")
 async def enter_official_data_key(request: Request):
     # Read by hand, because the usual check of the request repeats what was sent in its error.

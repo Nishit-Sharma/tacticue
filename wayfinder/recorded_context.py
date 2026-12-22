@@ -36,10 +36,13 @@ class RecordedContext:
         map_registry: Path | str,
         source_bindings: Iterable[Path | str] = (),
         official: Path | None = None,
+        changed: Mapping[str, Any] | None = None,
     ):
+        """changed is an official match that is not saved yet. It counts instead of the saved one of its recording."""
+
         snapshots, source_bindings = tuple(snapshots), tuple(source_bindings)
-        self.reloaded = lambda: RecordedContext(
-            snapshots, map_registry=map_registry, source_bindings=source_bindings, official=official)
+        self.reloaded = lambda changed=None: RecordedContext(
+            snapshots, map_registry=map_registry, source_bindings=source_bindings, official=official, changed=changed)
         normalized = [
             normalize_snapshot(json.loads(Path(path).read_text(encoding="utf-8")))
             for path in snapshots
@@ -56,9 +59,12 @@ class RecordedContext:
         self._validate_maps()
         self._reviewed_series = {row.key for row in self.metadata.series}
         self._official: dict[str, Mapping[str, Any]] = {}
-        for path in sorted(official.glob("*.json")) if official is not None else ():
+        saved = {path.name: path.read_text for path in official.glob("*.json")} if official is not None else {}
+        if changed is not None:
+            saved[f"{changed['source_sha256']}.json"] = lambda **_options: json.dumps(changed)
+        for _name, read in sorted(saved.items()):
             try:
-                self._add_official(json.loads(path.read_text(encoding="utf-8")))
+                self._add_official(json.loads(read(encoding="utf-8")))
             except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
                 # One damaged file must not keep the app from starting. The app looks for that match again.
                 logger.warning("a saved official match cannot be used (%s)", type(error).__name__)

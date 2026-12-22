@@ -168,4 +168,10 @@ test("the official record is optional, and a damaged one is refused", () => {
     assert.equal(source({ reason: "Several fit", closest: [{ ...closest, ...damage }] }), false, JSON.stringify(damage));
   }
   assert.equal(source({ reason: "Several fit" }), false);
+  const match = { ...closest, chosen_by: "app" };
+  assert.equal(source({ reason: null, closest: [closest], match }), true);
+  assert.equal(source({ reason: null, closest: [closest], match: null }), true);
+  for (const damage of [{ teams: "A" }, { chosen_by: "nobody" }, { chosen_by: undefined }]) {
+    assert.equal(source({ reason: null, closest: [closest], match: { ...match, ...damage } }), false, JSON.stringify(damage));
+  }
 });

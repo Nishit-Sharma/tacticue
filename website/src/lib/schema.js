@@ -43,13 +43,15 @@ export function isWorkflowBatch(value) {
 }
 
 function isOfficialMatch(value) {
-  return isRecord(value) && orNull(isText)(value.reason) && Array.isArray(value.closest) && value.closest.every((row) => (
+  const isMatch = (row) => (
     isRecord(row) &&
     ["series_id", "official_map", "date", "event"].every((key) => isText(row[key])) &&
     Number.isInteger(row.ordinal) &&
     isPair(row.teams, isText) &&
     isPair(row.score, Number.isInteger)
-  ));
+  );
+  return isRecord(value) && orNull(isText)(value.reason) && Array.isArray(value.closest) && value.closest.every(isMatch) &&
+    (value.match == null || (isMatch(value.match) && ["app", "person"].includes(value.match.chosen_by)));
 }
 
 export function isReviewQueue(value) {

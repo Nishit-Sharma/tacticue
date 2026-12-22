@@ -2,17 +2,6 @@
 
 import React from "react";
 
-/** GRID's terms ask for this wherever its data is on screen. */
-export function OfficialCredit() {
-  return (
-    <div className="official-credit">
-      {/* eslint-disable-next-line @next/next/no-img-element -- a small local SVG needs no image service */}
-      <img src="/grid-logo.svg" alt="GRID" width="57" height="36" />
-      <p>Official Riot Esports Data powered by GRID. TactiCue and any product on it are not endorsed or sponsored by Riot Games or GRID.</p>
-    </div>
-  );
-}
-
 /** Enter the GRID key once. It goes to the local analyzer, which keeps it in this computer's private place. */
 export function OfficialDataPanel() {
   const [saved, setSaved] = React.useState(null);
@@ -22,6 +11,8 @@ export function OfficialDataPanel() {
   const [error, setError] = React.useState("");
   const [status, setStatus] = React.useState("");
   const inputRef = React.useRef(null);
+  const changeRef = React.useRef(null);
+  const focusChange = React.useRef(false);
 
   React.useEffect(() => {
     let cancelled = false;
@@ -36,6 +27,13 @@ export function OfficialDataPanel() {
   }, []);
 
   React.useEffect(() => { if (editing) inputRef.current?.focus(); }, [editing]);
+
+  // The form is gone after saving or cancelling, so the keyboard goes on at the button that opens it again.
+  React.useEffect(() => {
+    if (!focusChange.current || !saved || editing) return;
+    focusChange.current = false;
+    changeRef.current?.focus();
+  }, [saved, editing]);
 
   async function save(event) {
     event.preventDefault();
@@ -57,6 +55,7 @@ export function OfficialDataPanel() {
       const payload = await response.json();
       if (!response.ok) throw new Error(payload.detail || "The key was not saved. Try again.");
       setKey("");
+      focusChange.current = true;
       setSaved(true);
       setEditing(false);
       setStatus("GRID accepted the key, and it is saved.");
@@ -76,7 +75,7 @@ export function OfficialDataPanel() {
         {saved && !editing ? (
           <div className="status-line">
             <strong>A GRID key is saved.</strong>
-            <button type="button" className="secondary-button" onClick={() => { setStatus(""); setEditing(true); }}>Change key</button>
+            <button ref={changeRef} type="button" className="secondary-button" onClick={() => { setStatus(""); setEditing(true); }}>Change key</button>
           </div>
         ) : null}
         {saved === false || editing ? (
@@ -99,25 +98,37 @@ export function OfficialDataPanel() {
             <small id="grid-key-help" className="muted">Kept in this computer’s private key storage, not in the reports. Get one at grid.gg/riot-open-access.</small>
             <div className="status-line">
               <button type="submit" className="secondary-button" aria-disabled={saving}>{saving ? "Checking key…" : "Save key"}</button>
-              {editing ? <button type="button" className="secondary-button" onClick={() => { setEditing(false); setKey(""); setError(""); }}>Cancel</button> : null}
+              {editing ? <button type="button" className="secondary-button" onClick={() => { focusChange.current = true; setEditing(false); setKey(""); setError(""); }}>Cancel</button> : null}
             </div>
           </form>
         ) : null}
         <div id="grid-key-error" role={error ? "alert" : undefined} className={error ? "alert" : undefined} data-tone="error">{error}</div>
         <div role="status" className="muted">{status}</div>
-        <OfficialCredit />
       </div>
     </section>
   );
 }
 
-/** Why no official match was used for a recording, and the closest ones for a person to choose from. */
+function MatchText({ match }) {
+  return (
+    <span className="match-text">
+      <strong>{match.official_map}: {match.teams[0]} {match.score[0]} : {match.score[1]} {match.teams[1]}</strong>
+      <span className="muted">Map {match.ordinal}, {match.date}, {match.event}</span>
+    </span>
+  );
+}
+
+/** The official match of a recording, or why it has none, and the closest ones for a person to choose from. */
 export function MatchChoice({ batchId, source, onChosen }) {
   const [chosen, setChosen] = React.useState("");
   const [sending, setSending] = React.useState(false);
   const [error, setError] = React.useState("");
-  const match = source.official_match;
-  if (!match?.reason) return null;
+  const found = source.official_match;
+  if (!found || (!found.reason && !found.match)) return null;
+  const { match } = found;
+  const reason = found.reason?.replace(/\.$/, "");
+  const id = (row) => `${row.series_id}/${row.ordinal}`;
+  const others = found.closest.filter((row) => !match || id(row) !== id(match));
 
   async function choose(event) {
     event.preventDefault();
@@ -144,30 +155,45 @@ export function MatchChoice({ batchId, source, onChosen }) {
     }
   }
 
+  const form = others.length ? (
+    <form className="stack" onSubmit={choose} noValidate>
+      <fieldset className="match-choice">
+        <legend>Which match does this recording show?</legend>
+        {others.map((row) => (
+          <label key={id(row)}>
+            <input type="radio" name={`match-${source.index}`} value={id(row)} checked={chosen === id(row)} onChange={() => { setChosen(id(row)); setError(""); }} />
+            <MatchText match={row} />
+          </label>
+        ))}
+      </fieldset>
+      {error ? <div role="alert" className="alert" data-tone="error">{error}</div> : null}
+      <button type="submit" className="secondary-button" aria-disabled={sending}>{sending ? "Starting…" : "Use this match and analyze again"}</button>
+    </form>
+  ) : null;
+
+  if (!match) {
+    return (
+      <div className="stack">
+        <p>Not compared with the official record: {reason}.</p>
+        {form}
+      </div>
+    );
+  }
   return (
     <div className="stack">
-      <p>Not compared with the official record: {match.reason.replace(/\.$/, "")}.</p>
-      {match.closest.length ? (
-        <form className="stack" onSubmit={choose} noValidate>
-          <fieldset className="match-choice">
-            <legend>Which match does this recording show?</legend>
-            {match.closest.map((row) => {
-              const value = `${row.series_id}/${row.ordinal}`;
-              return (
-                <label key={value}>
-                  <input type="radio" name={`match-${source.index}`} value={value} checked={chosen === value} onChange={() => { setChosen(value); setError(""); }} />
-                  <span>
-                    <strong>{row.official_map}: {row.teams[0]} {row.score[0]} : {row.score[1]} {row.teams[1]}</strong>
-                    <span className="muted">Map {row.ordinal}, {row.date}, {row.event}</span>
-                  </span>
-                </label>
-              );
-            })}
-          </fieldset>
-          {error ? <div role="alert" className="alert" data-tone="error">{error}</div> : null}
-          <button type="submit" className="secondary-button" aria-disabled={sending}>{sending ? "Starting…" : "Use this match and analyze again"}</button>
-          <OfficialCredit />
-        </form>
+      <div>
+        <p>{match.chosen_by === "person" ? "Official match, chosen by a person:" : "Official match, found by the app:"}</p>
+        <MatchText match={match} />
+      </div>
+      {reason ? <p className="muted">When this batch ran: {reason}.</p> : null}
+      {form ? (
+        <details>
+          <summary>Change match</summary>
+          <div className="detail-body stack">
+            <p className="muted">The reports then use only the match you choose. The rounds read for the present match are replaced.</p>
+            {form}
+          </div>
+        </details>
       ) : null}
     </div>
   );

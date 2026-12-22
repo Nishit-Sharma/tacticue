@@ -4,7 +4,6 @@ import Link from "next/link";
 import { useParams, useSearchParams } from "next/navigation";
 import React from "react";
 import { flushSync } from "react-dom";
-import { OfficialCredit } from "@/components/official-data";
 import { evidenceArtifactHref, isDossier } from "@/lib/schema";
 import {
   appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPlainClick, killCountText, patternState, roundIdFromHash,
@@ -448,7 +447,6 @@ function AppRounds({ part }) {
             </article>
           );
         })}
-        {part.official_credit ? <OfficialCredit /> : null}
       </div>
     </section>
   );

@@ -40,8 +40,7 @@ def machine_read_report(
     rounds: list[dict[str, Any]] = []
     unknowns: list[str] = []
     official: list[dict[str, Any]] = []
-    # The report names players and teams from the official record, even where a person corrected the map since.
-    credit = False
+    compared = False
     moved: set[str] = set()
     for publication in session.scalars(select(SourcePublication).where(
             SourcePublication.target_team == target_team.casefold(),
@@ -51,7 +50,7 @@ def machine_read_report(
             continue
         reasons = [text for text in analysis.get("unknowns", []) if text != NO_COMPANION]
         moved.update(reasons)
-        credit = credit or bool(analysis.get("official_record"))
+        compared = compared or bool(analysis.get("official_record"))
         records = {str(row["map_game_id"]): row for row in analysis.get("official_record", ())}
         by_game: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
         for row in analysis["machine_read_rounds"]:
@@ -89,8 +88,8 @@ def machine_read_report(
             unknowns.extend(gaps)
         unknowns.extend(reasons)
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns))}
-    if credit:
-        part.update(official_record=official, official_credit=True)
+    if compared:
+        part["official_record"] = official
     return part, moved
 
 
@@ -102,6 +101,8 @@ def _agreement(record: Mapping[str, Any]) -> str:
         parts.append(f"{_rounds(record['differ'])} {'differs' if len(record['differ']) == 1 else 'differ'}.")
     if record["filled"]:
         parts.append(f"{_rounds(record['filled'])}: the recording does not show the winner, so it is from the official record.")
+    if record["partly_read"]:
+        parts.append(f"{_rounds(record['partly_read'])}: part of the play is hidden, so not every kill was read.")
     if record["not_read"]:
         parts.append(f"{_rounds(record['not_read'])}: not read from this recording.")
     if not record["kills_compared"]:
@@ -162,6 +163,14 @@ def _map_key(game: MapGame | None) -> tuple[str, int] | None:
     return (game.series.external_id, game.ordinal) if game is not None and game.series.external_id else None
 
 
+def opponent_name(context: RecordedContext, game: MapGame, target_key: str) -> str:
+    """The other team's full name when the match is known, or else what was read."""
+
+    recorded = next((row.teams for row in context.metadata.series if row.key == game.series.external_id), ())
+    others = [team for team in recorded if team.casefold() != target_key]
+    return context.team_name(others[0]) if len(recorded) == 2 and len(others) == 1 else game.series.opponent
+
+
 def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: str) -> dict[str, Any]:
     corrected = effective_replacement(
         session.scalars(select(GroundTruthCorrection).where(GroundTruthCorrection.map_game_id == game.id)),
@@ -169,12 +178,10 @@ def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: s
     key = lambda name: (context.metadata.resolve_team(name) or name).casefold()
     target_key = key(target_team)
     recorded = next((row.teams for row in context.metadata.series if row.key == game.series.external_id), ())
-    others = [team for team in recorded if team.casefold() != target_key]
-    known = context.team_name(others[0]) if len(recorded) == 2 and len(others) == 1 else game.series.opponent
     return {
         "key": target_key,
         "target_team": context.team_name(target_key) if target_key in recorded else target_team,
-        "opponent": corrected.get("opponent", known),
+        "opponent": corrected.get("opponent", opponent_name(context, game, target_key)),
         "official_map": corrected.get("official_map", game.official_map),
         # With the target team itself named as the opponent, nothing says whose rounds and kills these are.
         "corrected": not corrected.keys().isdisjoint({"opponent", "official_map"}),
@@ -226,6 +233,9 @@ def _map_rounds(
         if filled:
             winner = filled
             messages.append("The recording does not show who won this round. The winner is from the official record.")
+        if official and official["unread"]:
+            messages.append(f"Not read, because the recording hides part of this round: {', '.join(official['unread'])} in the "
+                            "official record.")
         if official and (official["score_before"] or official["score_after"]):
             before = before or _official_score(official["score_before"], teams["key"])
             after = after or _official_score(official["score_after"], teams["key"])

@@ -14,7 +14,7 @@ from difflib import SequenceMatcher
 from functools import cached_property, lru_cache
 from itertools import accumulate, count, groupby, pairwise, takewhile
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from .extraction import killfeed
 from .extraction.contract import ContractError, Frame
@@ -50,6 +50,8 @@ _NUMBERED = re.compile(r"\s*\(\d+\)$")
 _TOKEN = re.compile(r"[\W_]+")
 _SIDES = {"attacker": "attack", "defender": "defense"}
 _AGENTS = {"kay/o": "Kayo"}
+# With one of these gaps, the app did not see all the play of a Round. A kill it lacks there was not read.
+_HIDDEN_PLAY = {"live_start_not_shown", "live_play_not_shown", "round_end_not_shown", "view_interrupted"}
 # These events are one competition phase. A league stage has a regular season and playoffs, which are two.
 _ONE_PHASE = re.compile(r"masters|champions", re.IGNORECASE)
 
@@ -114,6 +116,8 @@ class Match:
     # Which official team is on the left of the scoreboard, or None when the picture does not prove it.
     left: int | None
     chosen_by: str = "app"
+    # The maps that fit best, this one included, for a person who knows better.
+    closest: tuple[OfficialMap, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -210,8 +214,11 @@ def official_maps(series: Mapping[str, Any], state: Mapping[str, Any] | None) ->
     return tuple(found)
 
 
-def find_match(data: OfficialData, shown: ShownMap, team_names: Sequence[str]) -> Match | NoMatch:
-    """Find the one official map of this team that fits what the recording shows."""
+def find_match(data: OfficialData, shown: ShownMap, team_names: Sequence[str],
+               checked: Callable[[int, int], None] = lambda done, total: None) -> Match | NoMatch:
+    """Find the one official map of this team that fits what the recording shows.
+
+    checked is told how many matches were looked at so far, and how many there are to look at."""
 
     team_ids = _team_ids(data, team_names)
     if not team_ids:
@@ -221,9 +228,15 @@ def find_match(data: OfficialData, shown: ShownMap, team_names: Sequence[str]) -
     # Without a readable tag of the other team, every match of this team has to be looked at.
     rest = [row for row in series if row not in likely]
     result: Match | NoMatch = NoMatch(f"No official match of {team_names[0]} fits")
+    done = 0
     for rows in (likely, rest):
         if rows:
-            maps = [row for one in rows for row in official_maps(one, data.rounds(one["id"]))]
+            total, maps = done + len(rows), []
+            for one in rows:
+                checked(done, total)
+                maps.extend(official_maps(one, data.rounds(one["id"])))
+                done += 1
+            checked(done, total)
             result = choose(shown, maps)
             if isinstance(result, Match) or result.closest:
                 return result
@@ -251,7 +264,7 @@ def choose(shown: ShownMap, maps: Sequence[OfficialMap]) -> Match | NoMatch:
     if not _teams_known(shown, row):
         return NoMatch("The scores fit one official map, but the app could not read enough names to be sure of both teams",
                        closest, needs_names=True)
-    return Match(row, left)
+    return Match(row, left, closest=tuple(dict.fromkeys(official for _wrong, official, _left in ranked))[:CLOSEST])
 
 
 def fit(shown: ShownMap, official: OfficialMap, left: int) -> int:
@@ -277,14 +290,15 @@ def picked(data: OfficialData, shown: ShownMap, series_id: str, ordinal: int, te
     return Match(official, None if list(wrong.values()).count(wrong[left]) > 1 else left, "person")
 
 
-def save_match(folder: Path, source_sha256: str, match: Match, shown: ShownMap, *, data: OfficialData,
-               context: RecordedContext, window: MetaWindow | None) -> None:
-    """Keep the match of a recording, in the form RecordedContext reads."""
+def match_file(source_sha256: str, match: Match, shown: ShownMap, *, data: OfficialData, context: RecordedContext,
+               window: MetaWindow | None, closest: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The match of a recording in the form RecordedContext reads. closest is what a person can choose instead."""
 
     official = match.official
     keys = [context.metadata.resolve_team(name) or name.casefold() for name in official.teams]
     record = {
         **official.to_dict(), "team_keys": keys, "left": match.left, "chosen_by": match.chosen_by,
+        "closest": [official.to_dict(), *(row for row in closest if row != official.to_dict())],
         "rounds": [{"winner": row.winner, "sides": list(row.sides), "kills": dict(row.kills), "deaths": dict(row.deaths)}
                    for row in official.rounds],
     }
@@ -299,7 +313,7 @@ def save_match(folder: Path, source_sha256: str, match: Match, shown: ShownMap, 
             "provider_match_id": official.series_id, "provider_game_id": f"{official.series_id}:{official.ordinal}",
             "source_url": SOURCE_URL,
         }
-    data.save(folder / f"{source_sha256}.json", saved)
+    return saved
 
 
 def _snapshot(match: Match, shown: ShownMap, keys: Sequence[str], series_key: str, *, data: OfficialData,
@@ -373,9 +387,10 @@ def check_rounds(rows: Iterable[Mapping[str, Any]], record: Mapping[str, Any], t
     scores = [(0, 0)]
     for row in rounds:
         scores.append((scores[-1][0] + (row["winner"] == 0), scores[-1][1] + (row["winner"] == 1)))
-    checked, numbers = [], {"agreed": [], "differ": [], "filled": []}
+    checked, numbers = [], {"agreed": [], "differ": [], "filled": [], "partly_read": []}
     for row in rows:
         number, taken = row["number"], {"winner": None, "score_before": None, "score_after": None}
+        unread: list[str] = []
         if not 1 <= number <= len(rounds):
             differences = [f"The official record has only {len(rounds)} rounds"]
         else:
@@ -397,10 +412,12 @@ def check_rounds(rows: Iterable[Mapping[str, Any]], record: Mapping[str, Any], t
                     differences.append(f"The app read the score {read[0]}:{read[1]} {when} this round, but in the official "
                                        f"record it is {shown[0]}:{shown[1]}")
             if kills_read:
-                differences += _kill_differences(row["observations"], official)
-        kind = "differ" if differences else "filled" if taken["winner"] else "agreed"
+                hidden = any(gap["code"] in _HIDDEN_PLAY for gap in row["critical_ambiguities"])
+                different, unread = _kill_differences(row["observations"], official, hidden=hidden)
+                differences += different
+        kind = "differ" if differences else "filled" if taken["winner"] else "partly_read" if unread else "agreed"
         numbers[kind].append(number)
-        checked.append({**row, "official": {"differences": differences, **taken}})
+        checked.append({**row, "official": {"differences": differences, "unread": unread, **taken}})
     found = {row["number"] for row in checked}
     return checked, {
         "official_map": record["official_map"], "teams": record["teams"], "event": record["event"], "date": record["date"],
@@ -417,18 +434,21 @@ def _side_difference(row: Mapping[str, Any], official: Mapping[str, Any], keys: 
     return [f"The app read {name_of[target_key]} on {row['side']}, but in the official record they were on {side}"]
 
 
-def _kill_differences(observations: Iterable[Mapping[str, Any]], official: Mapping[str, Any]) -> list[str]:
+def _kill_differences(observations: Iterable[Mapping[str, Any]], official: Mapping[str, Any], *,
+                      hidden: bool) -> tuple[list[str], list[str]]:
+    """What differs, and what the app could not have read because play was hidden."""
+
     kills = [row["attributes"]["vision_value"] for row in observations if row["attributes"].get("vision_kind") == "kill"]
-    differences = []
+    rows = []
     for role, field in (("killer", "kills"), ("victim", "deaths")):
         names = {_plain(name): name for name in (*(row[role] for row in kills if row.get(role)), *official[field])}
         read = Counter(_plain(row[role]) for row in kills if row.get(role))
         recorded = {_plain(name): count for name, count in official[field].items()}
-        for player, name in sorted(names.items()):
-            if read[player] != recorded.get(player, 0):
-                differences.append(f"{name}: the app counted {_count(read[player], field)}, the official record "
-                                   f"{recorded.get(player, 0)}")
-    return differences
+        rows += [(name, field, read[player], recorded.get(player, 0)) for player, name in sorted(names.items())]
+    if hidden and all(read <= recorded for _name, _field, read, recorded in rows):
+        return [], [f"{name}: {_count(recorded - read, field)}" for name, field, read, recorded in rows if read < recorded]
+    return [f"{name}: the app counted {_count(read, field)}, the official record {recorded}"
+            for name, field, read, recorded in rows if read != recorded], []
 
 
 def _count(number: int, field: str) -> str:

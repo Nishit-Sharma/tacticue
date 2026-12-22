@@ -9,6 +9,7 @@ import { isWorkflowBatch } from "@/lib/schema";
 const TERMINAL = new Set(["completed", "partial", "failed"]);
 const STAGE_LABELS = {
   source_probe: "Read source metadata",
+  official_match: "Find the official match",
   source_acquire: "Acquire source locally",
   reviewed_override_manifest: "Validate reviewed override",
   automatic_broadcast_index: "Index decoded broadcast candidates",
@@ -19,16 +20,22 @@ function StatusBadge({ status }) {
   return <span className="status-badge" data-status={status}>{status}</span>;
 }
 
+function searchStep(row) {
+  return row.stages.find((stage) => stage.key === "official_match" && stage.status === "running");
+}
+
 function SourceProgress({ row, batch, onChosen }) {
   const finished = TERMINAL.has(batch.status);
+  const search = searchStep(row);
   return (
-    <details className="source-row" open={finished && Boolean(row.official_match?.closest.length) ? true : undefined}>
+    <details className="source-row" open={finished && Boolean(row.official_match?.closest.length) && !row.official_match.match ? true : undefined}>
       <summary>
         <span className="status-line">
-          <StatusBadge status={row.status} />
+          <StatusBadge status={search ? "running" : row.status} />
           <strong>Source {row.index + 1}</strong>
           <span className="muted mono">{row.progress}%</span>
         </span>
+        {search ? <span className="muted">Looking for the official match. {search.detail}</span> : null}
       </summary>
       <div className="detail-body stack">
         <div className="mono">{row.source}</div>
@@ -296,7 +303,7 @@ function UploadWorkflow() {
                 </div>
               ) : null}
               <div role="status" aria-live="polite" className="muted">
-                {batch.status === "processing" ? `Processing ${batch.sources.length} sources. ${availableGames.length} Map Games available.` : `Batch ${batch.status}. ${availableGames.length} Map Games available.`}
+                {batch.status === "processing" ? `Processing ${batch.sources.length} sources. ${batch.sources.some(searchStep) ? "Looking for the official match. " : ""}${availableGames.length} Map Games available.` : `Batch ${batch.status}. ${availableGames.length} Map Games available.`}
               </div>
             </div>
           </section>
@@ -318,7 +325,7 @@ function UploadWorkflow() {
                     <li key={game.id}>
                       <span className="status-line">
                         <StatusBadge status={game.ready ? "ready" : "partial"} />
-                        <span>{game.official_map} vs {game.opponent}</span>
+                        <span>{game.official_map} vs {game.opponent_name || game.opponent}</span>
                       </span>
                     </li>
                   ))}

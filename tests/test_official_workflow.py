@@ -5,8 +5,10 @@ many scores are enough. tests/test_official_match.py covers the real number.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import random
+import shutil
 import unittest
 from contextlib import contextmanager
 from unittest import mock
@@ -19,6 +21,7 @@ from tests.scoreboard_video import KILL_ROWS, app, recognize
 from tests.test_machine_read_report import correct, games
 from wayfinder.extraction.vision import load_production_vision_adapters
 
+ELSEWHERE = {"event": "VCT Elsewhere - Stage 1 2031 (Playoffs: Final)", "date": "2031-03-02T17:00:00Z"}
 EVENT = "VCT Nowhere - Stage 2 2031 (Regular Season: Group B)"
 FOUND = "2 of {} rounds match the official record."
 
@@ -44,6 +47,34 @@ def setup(*, listed=True, kills=None, start=(1, 0), others=0, key=KEY):
             built.store, built.artifacts, vision_adapters=load_production_vision_adapters(ROOT),
             official=service.data(built.root / "official", built.key))
         yield built
+
+
+def add_match(built, *, name="bind", **event):
+    """List another match of the two teams with the scores of the recording."""
+
+    target, opponent = players()
+    teams = [{"id": "1", "name": "Movistar KOI", "tag": "MKOI", "players": opponent},
+             {"id": "2", "name": "Fnatic", "tag": "FNC", "players": target}]
+    rng = random.Random(8)
+    built.series.append(built.grid.add(teams, [game(rng, teams, 1, name=name, won=winners(rng, (1, 0)))], **event))
+
+
+def pick(built, batch, series_id):
+    service = built.service()
+    again = service.pick_match(batch["id"], 0, series_id, 1)
+    service.run_batch(again["id"])
+    return service.batch(again["id"])
+
+
+def shown(built, window, team="FNATIC"):
+    """The maps of one report, wherever they are named."""
+
+    report = built.service().dossier(target_team=team, meta_window_id=window)
+    part = report["machine_read_rounds"]
+    return {"rounds": {row["official_map"] for row in part["rounds"]}, "recordings": {row["recording"] for row in part["rounds"]},
+            "records": len(part.get("official_record", [])),
+            "playbooks": {row["official_map"] for row in report["map_playbooks"] if row["map_games"]},
+            "trends": len(report["veto_trends"]), "notes": " ".join((*part["unknowns"], *report["unknowns"]))}
 
 
 def rounds(built, batch):
@@ -113,6 +144,7 @@ class OfficialWorkflowTests(unittest.TestCase):
         for fault, key, listed, reason in (
             (None, None, True, "No GRID key has been entered."), ("refused", KEY, True, "GRID refused the key."),
             ("timeout", KEY, True, "GRID did not answer in time."), ("offline", KEY, True, "GRID could not be reached."),
+            ((200, b'{"data": {"teams": null}}'), KEY, True, "GRID's answer could not be used."),
             (None, KEY, False, "No official map fits the scores in this recording."),
         ):
             with self.subTest(fault=fault, key=bool(key), listed=listed), setup(listed=listed, key=key) as built:
@@ -130,6 +162,10 @@ class OfficialWorkflowTests(unittest.TestCase):
                                  (plain["machine_read_rounds"], []))
                 # Without an event, there is nowhere to put the result.
                 built.window = ""
+                if key is None:
+                    with self.assertRaisesRegex(ValueError, "Choose the event in Meta Window, or save a GRID key"):
+                        built.run()
+                    continue
                 batch = built.run()
                 self.assertEqual(batch["status"], "failed")
                 self.assertIn(reason.rstrip("."), batch["error"])
@@ -152,7 +188,7 @@ class OfficialWorkflowTests(unittest.TestCase):
         with setup() as built:
             first = built.run()
             asked = built.grid.asked
-            built.key, built.grid.fault = None, "offline"
+            built.key, built.grid.fault, built.window = None, "offline", first["meta_window_id"]
             self.assertEqual(rounds(built, first), rounds(built, built.run()))
             self.assertEqual(built.grid.asked, asked)
 
@@ -190,13 +226,156 @@ class OfficialWorkflowTests(unittest.TestCase):
             self.assertEqual(list(games(built)), [f"grid-{built.series[1]}"])
             self.assertIn("A person chose this match.", rounds(built, again)["official_record"][0]["text"])
 
+    def test_another_choice_leaves_only_the_present_match_in_every_report(self):
+        for event in ({}, ELSEWHERE):
+            with self.subTest(other_event=bool(event)), setup() as built:
+                add_match(built, **event)
+                batch = built.run()
+                windows = []
+                for step, (chosen, name) in enumerate(((0, "Ascent"), (1, "Bind"), (0, "Ascent"))):
+                    # The page of the last batch still offers both.
+                    batch = pick(built, batch, built.series[chosen])
+                    source, = batch["sources"]
+                    self.assertEqual((batch["status"], source["error"]), ("completed", None))
+                    self.assertEqual(list(games(built)), [f"grid-{built.series[chosen]}"])
+                    match = source["official_match"]
+                    self.assertEqual((match["match"]["series_id"], match["match"]["chosen_by"]), (built.series[chosen], "person"))
+                    self.assertEqual({row["series_id"] for row in match["closest"]}, set(built.series))
+                    windows.append(batch["meta_window_id"])
+                    now = shown(built, windows[-1])
+                    self.assertEqual((now["rounds"], now["playbooks"], now["records"]), ({name}, {name}, 1))
+                    if event and step:
+                        before = shown(built, windows[-2])
+                        self.assertEqual({key: before[key] for key in ("rounds", "playbooks", "records", "trends")},
+                                         {"rounds": set(), "playbooks": set(), "records": 0, "trends": 0})
+                        self.assertNotIn("Bind" if name == "Ascent" else "Ascent", before["notes"])
+                self.assertEqual(len(set(windows)), 2 if event else 1)
+
+    def test_another_choice_leaves_the_other_recordings_and_reaches_both_teams_reports(self):
+        with setup() as built:
+            add_match(built, **ELSEWHERE)
+            # A second file with the same pictures.
+            second = built.root / "second.mp4"
+            second.write_bytes(built.source.read_bytes() + b"\0\0\0\x10free" + bytes(8))
+            layouts = json.loads(built.layouts.read_text())
+            layouts["layouts"][0]["source_sha256"].append(hashlib.sha256(second.read_bytes()).hexdigest())
+            built.layouts.write_text(json.dumps(layouts))
+            self.assertEqual(pick(built, built.run(second), built.series[0])["status"], "completed")
+            batch = pick(built, built.run(), built.series[0])
+            window = batch["meta_window_id"]
+            self.assertEqual(built.run(team="KOI")["status"], "completed")
+            self.assertEqual(shown(built, window)["recordings"], {"map.mp4", "second.mp4"})
+            self.assertEqual(shown(built, window, "KOI")["recordings"], {"map.mp4"})
+            self.assertEqual(pick(built, batch, built.series[1])["status"], "completed")
+            now, koi = shown(built, window), shown(built, window, "KOI")
+            self.assertEqual((now["recordings"], now["playbooks"], now["records"]), ({"second.mp4"}, {"Ascent"}, 1))
+            self.assertGreater(now["trends"], 0)
+            self.assertEqual((koi["recordings"], koi["playbooks"]), (set(), set()))
+
+    def test_a_match_with_corrections_is_not_changed(self):
+        with setup() as built:
+            add_match(built, **ELSEWHERE)
+            batch = pick(built, built.run(), built.series[0])
+            game_id, = games(built).values()
+            correct(built, "map_revision", game_id, game_id, {"official_map": "Lotus"})
+            file = built.root / "official" / "matches" / f"{built.digest}.json"
+            before, saved = shown(built, batch["meta_window_id"]), file.read_bytes()
+            with self.assertRaisesRegex(ValueError, "The match was not changed, because a person has corrected or reviewed Ascent"):
+                pick(built, batch, built.series[1])
+            self.assertEqual((file.read_bytes(), games(built)), (saved, {f"grid-{built.series[0]}": game_id}))
+            self.assertEqual(shown(built, batch["meta_window_id"]), before)
+            # The same match can still be analyzed again.
+            self.assertEqual(pick(built, batch, built.series[0])["status"], "completed")
+            self.assertEqual(shown(built, batch["meta_window_id"])["rounds"], {"Lotus"})
+
+    def test_a_match_cannot_be_chosen_while_another_batch_reads_the_recording(self):
+        with setup(others=1) as built:
+            batch = built.run()
+            service = built.service()
+            service.submit_batch(sources=[str(built.source)], target_team="Fnatic", meta_window_id="")
+            with self.assertRaisesRegex(ValueError, "Wait until the other batch"):
+                service.pick_match(batch["id"], 0, built.series[1], 1)
+
+    def test_a_match_from_outside_the_chosen_event_is_not_used(self):
+        with setup() as built:
+            built.window = LocalWorkflowService(built.store, built.artifacts).meta_windows()[0]["id"]
+            batch = built.run()
+            self.assertIn("outside the event you chose", batch["sources"][0]["official_match"]["reason"])
+            self.assertEqual((games(built), rounds(built, batch).get("official_record")), ({}, None))
+            # Without an event the match is used, and then the recording has no place in a report of the first one.
+            chosen, built.window = built.window, ""
+            self.assertEqual(built.run()["status"], "completed")
+            built.window = chosen
+            batch = built.run()
+            self.assertIn("from another event than the one of this report", batch["sources"][0]["error"])
+            self.assertEqual(rounds(built, batch)["rounds"], [])
+
+    def test_the_page_can_tell_how_far_the_search_is(self):
+        with setup(others=1) as built:
+            seen, service, answer = [], built.service(), built.grid.post
+
+            def post(*question):
+                batch = service.batch(batch_id, include_results=False)
+                source, = batch["sources"]
+                stage = next(row for row in source["stages"] if row["key"] == "official_match")
+                seen.append((batch["status"], stage["status"], stage["detail"], source["progress"] < 100))
+                return answer(*question)
+
+            service.official._post = post
+            batch_id = service.submit_batch(sources=[str(built.source)], target_team="Fnatic", meta_window_id="")["id"]
+            service.run_batch(batch_id)
+            self.assertEqual({(status, stage, unfinished) for status, stage, _detail, unfinished in seen},
+                             {("processing", "running", True)})
+            said = [detail for _status, _stage, detail, _unfinished in seen]
+            self.assertIn("0 of 2 matches checked. Waiting for GRID.", said)
+            self.assertIn("1 of 2 matches checked. Waiting for GRID.", said)
+            stage = next(row for row in service.batch(batch_id)["sources"][0]["stages"] if row["key"] == "official_match")
+            self.assertEqual(stage, {"key": "official_match", "status": "completed", "error": None})
+
+    def test_the_credit_is_needed_as_soon_as_anything_from_grid_is_saved(self):
+        with setup(key=None) as built:
+            built.window = built.service().meta_windows()[0]["id"]
+            self.assertEqual(built.run()["sources"][0]["official_match"]["closest"], [])
+            self.assertFalse(built.service().shows_official_data(), "without a key nothing comes from GRID")
+        with setup(others=1) as built:
+            built.run()
+            self.assertFalse(any((built.root / "official").glob("matches/*.json")))
+            self.assertTrue(built.service().shows_official_data(), "the closest matches are GRID's")
+        with setup() as built:
+            built.run()
+            self.assertTrue(built.service().shows_official_data())
+            shutil.rmtree(built.root / "official")
+            self.assertTrue(built.service().shows_official_data(), "the finished report keeps its comparison")
+
+    def test_the_batch_and_the_report_spell_the_opponent_the_same(self):
+        with setup() as built:
+            batch = built.run()
+            row, = batch["map_games"]
+            self.assertEqual({row["opponent_name"]}, {row["opponent"] for row in rounds(built, batch)["rounds"]})
+            self.assertEqual(row["opponent_name"], "Movistar KOI")
+            correct(built, "identity", row["id"], row["id"], {"opponent": "GIANTX"})
+            row, = built.service().batch(batch["id"])["map_games"]
+            self.assertEqual({row["opponent_name"]}, {row["opponent"] for row in rounds(built, batch)["rounds"]})
+
+    def test_a_round_with_hidden_play_says_its_kills_were_not_read(self):
+        with setup() as built:
+            built.recognize = recognize(KILL_ROWS, hidden=((24, 30),))
+            part = rounds(built, built.run())
+            second = part["rounds"][1]
+            self.assertEqual((second["kills"], second["official"]["differences"]), ([], []))
+            self.assertTrue(any(text.startswith("Not read, because the recording hides part of this round:")
+                                for text in second["unknowns"]))
+            text = part["official_record"][0]["text"]
+            self.assertIn("Round 2: part of the play is hidden, so not every kill was read.", text)
+            self.assertNotIn("differ", text)
+
     def test_a_person_who_corrects_the_map_wins_over_the_official_record(self):
         with setup() as built:
             batch = built.run()
             game_id, = games(built).values()
             correct(built, "map_revision", game_id, game_id, {"official_map": "Bind"})
             part = rounds(built, batch)
-            self.assertEqual((part["official_record"], part["official_credit"]), ([], True))
+            self.assertEqual(part["official_record"], [])
             self.assertTrue(all(row["official"] is None for row in part["rounds"]))
 
 
