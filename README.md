@@ -132,7 +132,10 @@ seconds; a slower one counts as a failed frame.
   while kills still count, the report says that kills there may be missing. After a
   restart, only play after the last start counts.
 - **One map at a time:** a scoreboard of another match, or of an old round, does not
-  change the map being read. When a recording shows more than one map, the report names
+  change the map being read, and neither does a score that is misread for some seconds:
+  a score that falls back was not this map's. When nothing shows whether the round went on
+  or had ended, the report says that the moment it ended is unknown. A last score read for
+  five seconds or less is named, because nothing after it confirms it. When a recording shows more than one map, the report names
   each with its times. The app reads the one between the two registered teams if there is
   only one; otherwise it reads none and says why. When the last score read is not a final
   score, the report says the map is not finished in the recording. Overtime rounds are read
