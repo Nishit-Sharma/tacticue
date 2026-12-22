@@ -281,9 +281,11 @@ class ReviewService:
             for item in _review_items(session, games, runs, corrections):
                 if item.critical and not item.resolved:
                     blocking[item.map_game_id].append(item.key)
-            latest = defaultdict(dict)
+            # A later attempt that did not finish leaves the last completed stage in force.
+            completed = defaultdict(dict)
             for run in runs:
-                latest[run.map_game_id][run.stage_key] = run
+                if run.status == "completed" and not run.stale:
+                    completed[run.map_game_id][run.stage_key] = run
             required = defaultdict(dict)
             for correction in corrections:
                 for key in correction.stale_stage_keys:
@@ -292,10 +294,10 @@ class ReviewService:
                     )
             result = []
             for game in games:
-                stages = latest[game.id]
+                stages = completed[game.id]
                 stale = tuple(sorted(
                     key for key, revision in required[game.id].items()
-                    if key not in stages or stages[key].stale or stages[key].status != "completed"
+                    if key not in stages
                     or type((stages[key].input_json or {}).get("correction_id")) is not int
                     or stages[key].input_json["correction_id"] < revision
                 ))
