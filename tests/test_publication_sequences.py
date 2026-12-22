@@ -18,7 +18,7 @@ from tests.test_end_to_end import _reviewed_manifest
 from wayfinder.analysis.tactics import TacticalRound
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import (
-    Artifact, Detection, GroundTruthCorrection, MapGame, Observation, Round, SourceEvidence, SourcePublication,
+    Artifact, Detection, GroundTruthCorrection, MapGame, Round, SourceEvidence, SourcePublication,
 )
 from wayfinder.extraction import vision
 from wayfinder.extraction.clips import ClipSpec, EvidenceClip

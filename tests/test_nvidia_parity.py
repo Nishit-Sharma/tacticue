@@ -9,7 +9,6 @@ from wayfinder.accel.nvidia import (
     CPU_PROVIDER,
     CUDA_PROVIDER,
     TENSORRT_PROVIDER,
-    NVDECReport,
     NvidiaArtifact,
     NvidiaError,
     NvidiaHardwareGate,

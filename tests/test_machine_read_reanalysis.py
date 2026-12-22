@@ -14,7 +14,6 @@ from backend import workflow
 from tests.scoreboard_video import KILL_ROWS, app, board_at, layout_file, recognize
 from tests.test_end_to_end import _reviewed_manifest
 from wayfinder import domain
-from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import (
     Detection,
     GroundTruthCorrection,

@@ -16,13 +16,12 @@ from wayfinder.extraction.observations import (
     AbilityState,
     DetectedFact,
     DetectorVersion,
-    IdentityBinding,
     ObservationKind,
     TeamRole,
 )
 from wayfinder.extraction.vision import load_production_vision_adapters
 from wayfinder.extraction.vision import VisionExtractionResult
-from wayfinder.extraction.layouts import Crop, load_layout_registry
+from wayfinder.extraction.layouts import load_layout_registry
 from wayfinder.extraction.contract import CoverageState, Frame
 from wayfinder.store import WayfinderStore
 from wayfinder.recorded_context import default_recorded_context
