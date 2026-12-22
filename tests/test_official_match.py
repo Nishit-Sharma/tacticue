@@ -8,12 +8,23 @@ import unittest
 from collections import Counter, defaultdict
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
+
+import numpy as np
 
 from tests.official_matches import Service, game, team
+from tests.recognized_video import LEAGUE, TYPES, draw
+from wayfinder.extraction import killfeed
+from wayfinder.extraction.contract import Frame
+from wayfinder.extraction.decode import DecodePlan
 from wayfinder.extraction.hud import HUDSignal
+from wayfinder.extraction.killfeed import OCRBox
+from wayfinder.extraction.layout_recognition import SCOREBOARD_TYPES
+from wayfinder.extraction.layouts import load_layout_registry
 from wayfinder.official_match import (
-    Match, NoMatch, ShownMap, check_rounds, choose, find_match, match_file, official_maps, picked, shown_map,
+    Match, NoMatch, ShownMap, check_rounds, choose, find_match, killfeed_texts, match_file, official_maps, picked, shown_map,
 )
+from wayfinder.scoreboard_maps import OVERTIME_LABEL
 from wayfinder.recorded_context import default_recorded_context
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -50,6 +61,33 @@ def shown(rng, official, left, *, late=0, stop=99, missing=0.0, wrong=0, tags="b
             names.append(name)
     read = {"both": (official.tags[left], official.tags[1 - left]), "one": (official.tags[left], None), "none": (None, None)}
     return ShownMap(dict(sorted(scores.items())), read[tags], tuple(names))
+
+
+def broadcast(official, tags, insert=None):
+    """The scoreboard of a whole map, read every second. insert puts another scoreboard after one round, as
+    (round, seconds, score, tags)."""
+
+    readings, moment = [], 0
+
+    def show(seconds, score=None, number=0, names=tags, clock=lambda second: None):
+        nonlocal moment
+        for second in range(seconds):
+            readings.append(HUDSignal(timestamp_ms=moment, overlay_present=False) if score is None else HUDSignal(
+                timestamp_ms=moment, overlay_present=True, round_number=number if number <= 24 else None,
+                left_score=score[0], right_score=score[1], left_team_name=names[0], right_team_name=names[1],
+                timer_seconds=clock(second), confidence=0.9,
+                evidence=("scoreboard_ocr", OVERTIME_LABEL) if number > 24 else ("scoreboard_ocr",)))
+            moment += 1_000
+
+    for number, (before, after) in enumerate(zip(official.scores, official.scores[1:]), 1):
+        show(60, before, number, clock=lambda second: 30 - second if second < 30 else 130 - second)
+        show(5, after, number)
+        if insert and number == insert[0]:
+            show(insert[1], insert[2], sum(insert[2]) + 1, insert[3], lambda second: 50)
+        else:
+            show(8)
+    show(6, official.scores[-1], len(official.rounds))
+    return readings
 
 
 FAULTS = {
@@ -134,16 +172,55 @@ class FindingTests(unittest.TestCase):
     def test_a_recording_with_two_maps_is_refused(self):
         rng = random.Random(3)
         _service, maps = league(rng, teams=2, meetings=1)
-        readings, at = [], 0
-        for official in maps[:2]:
-            for score in official.scores:
-                for _ in range(6):
-                    readings.append(HUDSignal(timestamp_ms=at, overlay_present=True, round_number=sum(score) + 1,
-                                              left_score=score[0], right_score=score[1], left_team_name=official.tags[0], right_team_name=official.tags[1],
-                                              confidence=0.9))
-                    at += 1_000
-        self.assertIsInstance(choose(shown_map(readings[: len(maps[0].scores) * 6]), maps), Match)
-        self.assertIn("more than one map", choose(shown_map(readings), maps).reason)
+        first, second = (broadcast(official, official.tags) for official in maps[:2])
+        self.assertIsInstance(choose(shown_map(first), maps), Match)
+        after = first[-1].timestamp_ms + 1_000
+        both = [*first, *(replace(row, timestamp_ms=row.timestamp_ms + after) for row in second)]
+        self.assertIn("more than one map", choose(shown_map(both), maps).reason)
+
+    def test_a_recap_or_a_replay_does_not_hide_the_match(self):
+        rng = random.Random(4)
+        service, pair = Service(), [team(rng, 1), team(rng, 2)]
+        for won in ([0, 1] * 11 + [0, 1, 0, 0], [0] * 6 + [1] * 6 + [0, 1] * 3 + [0] * 4):
+            service.add(pair, [game(rng, pair, 1, won=won)])
+        maps = [row for key, series in service.series.items() for row in official_maps(series, service.states[key])]
+        others = ("QQQ", "ZZZ")
+        for official in maps:
+            own = official.tags
+            for name, insert in {
+                "a recap of another match": (4, 6, (11, 8), others), "a long one": (4, 30, (11, 8), others),
+                "an earlier map of the same teams": (4, 30, (13, 4), own), "a replay of round 2": (10, 8, official.scores[1], own),
+            }.items():
+                with self.subTest(name, rounds=len(official.rounds)):
+                    readings = broadcast(official, own, insert)
+                    seen = shown_map(readings)
+                    match = choose(seen, maps)
+                    self.assertIsInstance(match, Match, getattr(match, "reason", None))
+                    self.assertIs(match.official, official)
+                    elsewhere = {row.timestamp_ms for row in readings if row.score == insert[2] and row.timer_seconds == 50}
+                    self.assertEqual(len(elsewhere), insert[1])
+                    if insert[3] == others:
+                        self.assertFalse(elsewhere.intersection(seen.seen_ms), "names there are of other players")
+
+    def test_names_are_read_in_the_same_picture_as_the_kills(self):
+        layout = next(row for row in load_layout_registry(SCOREBOARD_TYPES).layouts if row.layout_id == LEAGUE)
+        layout = replace(layout, width=1280, height=720, killfeed_scale=1.5)
+        frame = Frame("generated", 0, 0, 1280, 720, draw(9, regions=TYPES[LEAGUE], rows=((8, 12),)))
+        asked = []
+
+        def look(_source, plan, visit, **_kwargs):
+            asked.append(plan)
+            visit(frame)
+
+        def read(pixels, _roster):
+            asked.append(pixels)
+            return (OCRBox("someone", 0.9, 0.1, 0.1, 0.2, 0.1),)
+
+        with mock.patch("wayfinder.official_match.visit_selective", look), mock.patch.object(killfeed, "_apple_vision_ocr", read):
+            texts = killfeed_texts(Path("map.mp4"), source_sha256="ab" * 32, layout=layout, times=(9_000,))
+        self.assertEqual(texts, ("someone",))
+        self.assertEqual(asked[0], DecodePlan.requested(timestamps_ms=(9_000,)))
+        self.assertTrue(np.array_equal(asked[1], killfeed.killfeed_pixels(frame, layout)))
 
     def test_one_unreadable_map_does_not_block_its_team(self):
         damages = {

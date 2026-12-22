@@ -483,7 +483,7 @@ class LocalWorkflowService:
         found = picked(self.official, shown, *choice, names) if choice else find_match(self.official, shown, names, checked)
         if isinstance(found, NoMatch) and found.needs_names:
             shown = replace(shown, names=killfeed_texts(
-                path, source_sha256=sha256, layout=scoreboard.layout, readings=scoreboard.readings))
+                path, source_sha256=sha256, layout=scoreboard.layout, times=shown.seen_ms))
             found = find_match(self.official, shown, names, checked)
         if isinstance(found, NoMatch):
             return found.reason, found.closest

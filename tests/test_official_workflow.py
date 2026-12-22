@@ -17,13 +17,17 @@ import unittest
 from contextlib import contextmanager
 from unittest import mock
 
+from sqlalchemy import select
+
 from backend.machine_read import _rounds
 from backend.workflow import LocalWorkflowService
 from tests.killfeed_video import ROOT, players
 from tests.official_matches import KEY, Service, game, team, winners
-from tests.scoreboard_video import KILL_ROWS, app, recognize
+from tests.scoreboard_video import KILL_ROWS, app, board_at, recognize
 from tests.test_machine_read_report import correct, games
+from wayfinder.domain import Round
 from wayfinder.extraction.vision import load_production_vision_adapters
+from wayfinder.review import ReviewService
 
 ELSEWHERE = {"event": "VCT Elsewhere - Stage 1 2031 (Playoffs: Final)", "date": "2031-03-02T17:00:00Z"}
 EVENT = "VCT Nowhere - Stage 2 2031 (Regular Season: Group B)"
@@ -186,6 +190,34 @@ class OfficialWorkflowTests(unittest.TestCase):
                 self.assertIn(reason.rstrip("."), batch["error"])
                 self.assertIn("hoose the event yourself", batch["error"])
                 self.assertNotIn(KEY, json.dumps(batch))
+
+    def test_a_short_recap_of_another_match_does_not_stop_the_search(self):
+        def board(second):
+            if 14.6 <= second < 15:
+                return None
+            return (20, (11, 8), 50) if 15 <= second < 21.4 else board_at(second)
+
+        with setup() as built:
+            built.recognize = recognize(KILL_ROWS, board=board)
+            batch = built.run()
+            self.assertEqual((batch["status"], batch["error"]), ("completed", None))
+            self.assertIsNone(batch["sources"][0]["official_match"]["reason"])
+            self.assertEqual([row["round_number"] for row in rounds(built, batch)["rounds"]], [1, 2])
+
+    def test_the_official_record_does_not_make_a_map_look_reviewed(self):
+        # The end of round 2 is hidden, so the report takes its winner from the official record.
+        with setup() as built, mock.patch("wayfinder.official_match.MIN_SCORES", 1):
+            built.recognize = recognize(KILL_ROWS, hidden=((29.5, 40),))
+            batch = built.run()
+            part = rounds(built, batch)
+            self.assertEqual(len(part["official_record"]), 1)
+            self.assertIn("winner", part["rounds"][1]["official"]["used_for"])
+            game_id, = games(built).values()
+            codes = [row.code for row in ReviewService(built.store).review_items(map_game_id=game_id)]
+            self.assertEqual(sorted(code for code in codes if code.endswith("_not_read")), ["abilities_not_read", "spike_not_read"])
+            with built.store.session() as session:
+                saved = list(session.scalars(select(Round).where(Round.map_game_id == game_id)))
+                self.assertEqual([row.metadata_json.get("machine_read") for row in saved], [True, True])
 
     def test_rounds_in_a_row_are_named_as_a_run(self):
         self.assertEqual([_rounds(row) for row in ([4], [4, 5], [1, 3, 4, 5, 9], [3, 4, 5, 6])],

@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from difflib import SequenceMatcher
 from functools import cached_property, lru_cache
-from itertools import accumulate, count, groupby, pairwise, takewhile
+from itertools import accumulate, count, takewhile
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -20,11 +20,11 @@ from .extraction import killfeed
 from .extraction.contract import ContractError, Frame
 from .extraction.decode import DecodePlan, visit_selective
 from .extraction.hud import HUDSignal
-from .extraction.layouts import LayoutProfile, crop_region
+from .extraction.layouts import LayoutProfile
 from .meta import MetaWindow
 from .official_data import OfficialData, OfficialDataUnavailable, readable_map
 from .recorded_context import RecordedContext
-from .scoreboard_rounds import is_final_score
+from .scoreboard_maps import find_maps, is_final_score, only_this_map
 
 
 Score = tuple[int, int]
@@ -39,9 +39,6 @@ MIN_AGREEMENT = 0.8
 TAG_MATCH = 0.8
 # So many players of each team must be named in the killfeed to know both teams from it.
 MIN_PLAYERS_NAMED = 2
-# So many rounds fewer, read so many times in a row, mean that another map has started.
-RESTART = 5
-STEADY_READS = 5
 # A kill stays in the killfeed for about five seconds, so frames over the whole map show every player often.
 NAME_FRAMES = 60
 CLOSEST = 5
@@ -65,8 +62,10 @@ class ShownMap:
     scores: Mapping[int, Score]
     tags: tuple[str | None, str | None] = (None, None)
     names: tuple[str, ...] = ()
-    # The score started again from the beginning, so the recording has more than one map.
+    # The recording has more than one map.
     several: bool = False
+    # The moments that show the scoreboard of this map.
+    seen_ms: tuple[int, ...] = ()
 
     @property
     def finished(self) -> bool:
@@ -129,13 +128,16 @@ class NoMatch:
     needs_names: bool = False
 
 
-def shown_map(readings: Iterable[HUDSignal], names: Iterable[str] = ()) -> ShownMap:
+def shown_map(readings: Sequence[HUDSignal]) -> ShownMap:
+    """What the readings of a recording say about its one map, without recaps of other maps and replays."""
+
+    found_maps = find_maps(readings)
+    if len(found_maps.maps) == 1:
+        readings = only_this_map(readings, found_maps, found_maps.maps[0])
+    readings = [row for row in readings if row.overlay_present]
     seen: dict[int, Counter[Score]] = defaultdict(Counter)
-    order: list[int] = []
     tags: tuple[Counter[str], Counter[str]] = Counter(), Counter()
     for row in readings:
-        if not row.overlay_present:
-            continue
         for found, tag in zip(tags, (row.left_team_name, row.right_team_name)):
             if tag:
                 found[tag] += 1
@@ -144,9 +146,6 @@ def shown_map(readings: Iterable[HUDSignal], names: Iterable[str] = ()) -> Shown
         finished = sum(row.score)
         if row.round_number is None or row.round_number - finished in {0, 1}:
             seen[finished][row.score] += 1
-            order.append(finished)
-    # A short misread is not a new map.
-    steady = [finished for finished, rows in groupby(order) if sum(1 for _ in rows) >= STEADY_READS]
     scores = {0: (0, 0)}
     for finished, counts in seen.items():
         score, count = counts.most_common(1)[0]
@@ -154,22 +153,21 @@ def shown_map(readings: Iterable[HUDSignal], names: Iterable[str] = ()) -> Shown
             scores[finished] = score
     return ShownMap(
         dict(sorted(scores.items())),
-        tuple(found.most_common(1)[0][0] if found else None for found in tags), tuple(names),
-        any(later <= earlier - RESTART for earlier, later in pairwise(steady)),
+        tuple(found.most_common(1)[0][0] if found else None for found in tags),
+        several=len(found_maps.maps) > 1, seen_ms=tuple(row.timestamp_ms for row in readings),
     )
 
 
 def killfeed_texts(source: Path, *, source_sha256: str, layout: LayoutProfile,
-                   readings: Sequence[HUDSignal]) -> tuple[str, ...]:
-    """Every text in the killfeed in some frames of the whole recording. Empty where macOS cannot read text."""
+                   times: Sequence[int]) -> tuple[str, ...]:
+    """Every text in the killfeed at some of these moments. Empty where macOS cannot read text."""
 
-    times = [row.timestamp_ms for row in readings if row.overlay_present]
     times = times[:: max(1, len(times) // NAME_FRAMES)]
     texts: dict[str, None] = {}
 
     def read(frame: Frame) -> None:
         try:
-            boxes = killfeed._apple_vision_ocr(crop_region(frame, layout, "killfeed").pixels, ())
+            boxes = killfeed._apple_vision_ocr(killfeed.killfeed_pixels(frame, layout), ())
         except (ContractError, killfeed._UnreadableOCR):
             return
         texts.update(dict.fromkeys(box.text for box in boxes or ()))
