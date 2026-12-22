@@ -375,6 +375,11 @@ button:disabled {
   background: #0d1117;
 }
 
+/* A linked item stops below the page header. */
+.review-item {
+  scroll-margin-top: 5rem;
+}
+
 .source-row > summary,
 .review-item > summary,
 .claim > summary,
