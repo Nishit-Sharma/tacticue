@@ -119,6 +119,27 @@ class ScoreboardRoundsTest(unittest.TestCase):
                 _rounds, gaps = read(rows)
                 self.assertEqual(reported, "after_end_not_shown" in gaps.get(1, {}))
 
+    def test_every_hidden_moment_in_which_kills_count_is_reported(self):
+        """Every cut, and every two short cuts near the end, of a round that is live from 10 s and won at 30 s."""
+
+        whole = play(0, [0]) + [board(35 + i, 1, (1, 0), None) for i in range(5)] + play(40, [1], first=2, score=(1, 0))
+        cuts = [((start, end),) for start in range(10, 39) for end in range(start + 1, 41)]
+        short = [(start, start + length) for start in range(26, 38) for length in (1, 2, 3)]
+        cuts += [(one, two) for one in short for two in short if one[1] < two[0]]
+        for unread_s in (0, 1, 3):
+            shown = replace(whole, 30, 30 + unread_s, lambda row: board(row.timestamp_ms / 1_000, 1, None, None))
+            for spans in cuts:
+                rows = shown
+                for span in spans:
+                    rows = hide(rows, *span)
+                timeline = read_timeline(rows, start_ms=0, end_ms=76_000, side_colors=COLORS,
+                                         resolve_team={"AAA": "alpha", "BBB": "beta"}.get, target="alpha")
+                said = [(gap.start_ms, gap.end_ms) for gap in timeline.gaps if gap.round_number == 1 and any(
+                    text in gap.message for text in ("may be missing", "were not counted", "were not read"))]
+                for second in (second for span in spans for second in range(*span) if second < 37):
+                    if not any(start <= second * 1_000 < end for start, end in said):
+                        self.fail(f"score unread for {unread_s} s, hidden {spans}: nothing said about {second} s")
+
     def test_a_round_seen_only_in_setup_states_no_live_play(self):
         rounds, gaps = read(hide(play(0, [0, 1]), 45, 70))
         self.assertNotIn(RoundSignalKind.LIVE_PLAY, rounds[2])
