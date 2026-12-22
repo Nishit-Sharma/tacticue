@@ -217,8 +217,12 @@ without a key.
   for it again. One report covers one event: the one you choose, or else the one with the
   most maps. When two events have as many, the app asks you.
 - **Changing the match:** open the batch, expand its source and use "Change match". The
-  reports then hold only the match you chose, for that map when the recording has several. The app refuses when a person has corrected
-  or reviewed a map of the match the recording had until now.
+  reports then hold only the match you chose, for that map when the recording has several.
+  Your newest choice counts: another map that had the same official map loses it, and the
+  page tells you which one. The app itself never replaces a match you chose. When the
+  recording no longer shows the map you chose it for, the report names that choice. The app
+  refuses when a person has corrected or reviewed a map that would lose its match or move to
+  another part of the recording.
 - **Differences:** the report names each one on its Round. Nothing the app read is changed.
   Only a winner and score the video does not show are taken from the official record, and
   the Round says so. A correction by a person always wins. Kills of a Round whose play the
