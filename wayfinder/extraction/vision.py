@@ -30,6 +30,7 @@ from .champions_killfeed import ChampionsKillfeedReader
 from .decode import DecodePlan, visit_selective
 from .killfeed import (
     KILLFEED_POST_OUTCOME_GRACE_MS,
+    KILLFEED_PRE_LIVE_GRACE_MS,
     KILLFEED_RULE_VERSION,
     KillfeedReader,
     KillfeedSample,
@@ -705,9 +706,16 @@ class VisionAccumulator:
             self.killfeed.observe(
                 kill,
                 allow_new_rows=(
+                    owner.live_start_ms is None
+                    or frame.timestamp_ms >= owner.live_start_ms - KILLFEED_PRE_LIVE_GRACE_MS
+                )
+                and (
                     owner.resolution_ms is None
                     or frame.timestamp_ms
                     <= owner.resolution_ms + KILLFEED_POST_OUTCOME_GRACE_MS
+                ),
+                allow_repeats=(
+                    owner.resolution_ms is None or frame.timestamp_ms < owner.resolution_ms
                 ),
             )
         )

@@ -21,7 +21,10 @@ from .observations import (
 
 
 KILLFEED_RULE_VERSION = "killfeed-row@1.11"
-KILLFEED_POST_OUTCOME_GRACE_MS = 2_000
+# The game keeps counting kills for the seven seconds between the outcome and the next buy phase.
+KILLFEED_POST_OUTCOME_GRACE_MS = 7_000
+# Nobody can be killed before the barriers drop; the allowance covers an imprecise live start.
+KILLFEED_PRE_LIVE_GRACE_MS = 2_000
 TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
 _NAME_OCR = "--psm 7 --oem 3"
@@ -513,10 +516,21 @@ class KillfeedTracker:
         self._blocked: set[tuple[object, ...]] = set()
         self._prime = False
         self._last_ms: int | None = None
+        self._counted: set[tuple[object, ...]] = set()
 
     def observe(
-        self, sample: KillfeedSample, *, allow_new_rows: bool = True
+        self,
+        sample: KillfeedSample,
+        *,
+        allow_new_rows: bool = True,
+        allow_repeats: bool = True,
     ) -> tuple[DetectedFact, ...]:
+        """Track one sample.
+
+        Without `allow_repeats`, a pair already counted in this round cannot count again:
+        once the round is decided, such a row belongs to a replay.
+        """
+
         if self._last_ms is not None and sample.timestamp_ms < self._last_ms:
             raise ContractError("killfeed samples must be ordered")
         self._last_ms = sample.timestamp_ms
@@ -533,6 +547,7 @@ class KillfeedTracker:
         elif self._context != context:
             emitted.extend(self._finalize_all())
             self._context, self._blocked, self._prime = context, set(), True
+            self._counted = set()
         if coverage != CoverageState.VISIBLE:
             emitted.extend(self._finalize_all())
             self._blocked, self._prime = set(), True
@@ -553,7 +568,9 @@ class KillfeedTracker:
                 continue
             active = self._active.get(row.key)
             if active is None:
-                if not allow_new_rows:
+                if not allow_new_rows or (not allow_repeats and row.key in self._counted):
+                    # A row that arrives while it cannot be a kill stays out for as long as it shows.
+                    self._blocked.add(row.key)
                     continue
                 if self._misread_knockdown(row, keys, sample.timestamp_ms):
                     continue
@@ -565,6 +582,7 @@ class KillfeedTracker:
                     and sample.timestamp_ms - row.first_seen_ms <= self.max_gap_ms
                     else sample.timestamp_ms
                 )
+                self._counted.add(row.key)
                 self._active[row.key] = _ActiveRow(
                     row,
                     first_ms,
@@ -597,6 +615,7 @@ class KillfeedTracker:
         if row.knockdown:
             if timestamp_ms - twin.read_ms <= KNOCKDOWN_MISREAD_MS:
                 del self._active[twin_key]
+                self._counted.discard(twin_key)
             return False
         return timestamp_ms - twin.last_ms <= KNOCKDOWN_MISREAD_MS
 

@@ -57,7 +57,9 @@ ROSTER = (
 
 class KillfeedVisionTests(unittest.TestCase):
     def test_killfeed_allows_the_reviewed_hud_settlement_window(self):
-        self.assertEqual(KILLFEED_POST_OUTCOME_GRACE_MS, 2_000)
+        # The game counts kills for seven seconds after the outcome, and the official totals of
+        # two reviewed matches include them.
+        self.assertEqual(KILLFEED_POST_OUTCOME_GRACE_MS, 7_000)
 
     def test_presence_gate_requires_both_broadcast_team_colors(self):
         row = np.zeros((36, 100, 3), dtype=np.uint8)
