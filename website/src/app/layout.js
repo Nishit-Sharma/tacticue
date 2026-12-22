@@ -18,7 +18,7 @@ export default function RootLayout({ children }) {
           <div className="nav-inner">
             <Link href="/" className="brand">TactiCue <span>Local</span></Link>
             <nav aria-label="Primary" className="nav-links">
-              <Link href="/">Analyses</Link>
+              <Link href="/">Home</Link>
               <Link href="/upload">Ingest</Link>
               <Link href="/review">Review</Link>
             </nav>
