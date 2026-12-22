@@ -15,7 +15,8 @@ from wayfinder.extraction import TeamRole
 from wayfinder.extraction.killfeed import RosterPlayer
 
 
-SEEDS = range(10)
+# 20005: a revived player dies to the same opponent again, and the feed freezes on that row.
+SEEDS = (*range(10), 20_005)
 SETUP_MS = 2_000
 # Rows stay up for 4.8 to 5.0 seconds, and the earliest replayed row came 5.0 seconds after an outcome.
 LIFE_MS, FIRST_REPLAY_MS = 4_900, 5_000
@@ -95,7 +96,7 @@ def generate(seed):
 
 def play(rng, match, number, first_ms, outcome_ms):
     back = {name: 0 for name in PLAYERS}
-    repeat, mine = None, []
+    repeat, mine, returned = None, [], set()
     now = first_ms + rng.randrange(0, 2_500)
     limit = outcome_ms + rng.choice((0, 2_900, 6_900))
     while now <= limit:
@@ -121,6 +122,11 @@ def play(rng, match, number, first_ms, outcome_ms):
         else:
             mine.append((number, killer, victim, now))
             wait = returns_after(rng, PLAYERS[victim]) if rng.random() < 0.6 else None
+            if victim in returned:
+                # An ultimate brings a player back, and nobody has two of those in one round.
+                wait = None
+            elif wait is not None:
+                returned.add(victim)
             back[victim] = None if wait is None else now + wait
             repeat = (killer, victim) if wait is not None else None
         now += rng.choice((rng.randrange(0, 600), rng.randrange(600, 2_500), rng.randrange(2_500, 6_000)))

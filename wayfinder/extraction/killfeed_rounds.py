@@ -11,7 +11,7 @@ from .killfeed import RosterPlayer
 from .observations import CombatEvent, DetectedFact, ObservationKind
 
 
-KILLFEED_WINDOW_RULE_VERSION = "killfeed-window@1.0"
+KILLFEED_WINDOW_RULE_VERSION = "killfeed-window@1.1"
 # The game keeps counting kills for the seven seconds between the outcome and the next buy phase.
 KILLFEED_POST_OUTCOME_GRACE_MS = 7_000
 # Nobody can be killed before the barriers drop; the allowance covers an imprecise live start.
@@ -74,8 +74,9 @@ def settle_kills(
         if reason:
             explained = pair in here or pair in counted.get(owner.number - 1, ())
         elif fact.detection_id in unproven:
-            reason = "an earlier row with the same names had not left the screen, so it may be the same kill"
-            explained = not can_return(value, roster) or (owner.number, pair) in named
+            reason = "an earlier row with the same names may still have been on screen, so it may be the same row"
+            before = pair in here or pair in counted.get(owner.number - 1, ())
+            explained = (owner.number, pair) in named or before and not can_return(value, roster)
         elif (
             pair in here
             and owner.resolution_ms is not None

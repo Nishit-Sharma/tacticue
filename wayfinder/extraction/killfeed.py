@@ -20,7 +20,7 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.12"
+KILLFEED_RULE_VERSION = "killfeed-row@1.13"
 # A row stays on screen for 4.8 to 5.0 seconds on both reviewed broadcasts.
 KILLFEED_ROW_LIFE_MS = 5_400
 TRADE_RULE_VERSION = "trade@1.0"
@@ -557,11 +557,16 @@ class RowSighting:
     first_ms: int
     read_ms: int
     last_ms: int
-    # An earlier row with the same names, if there is one.
+    # An earlier row with the same names, if there is one. For a kill it can be a knockdown whose
+    # icon may just be unclear.
     follows: RowSighting | None = None
     # Whether two rows with these names were on screen at once, and this is the lower or the upper one.
     beside: bool = False
     upper: bool = False
+
+    @property
+    def unclear(self) -> bool:
+        return self.follows is not None and self.follows.row.knockdown and not self.row.knockdown
 
 
 @dataclass
@@ -662,10 +667,12 @@ class KillfeedTracker:
                 blocked.last_ms = sample.timestamp_ms
                 continue
             if active is None:
-                if self._misread_knockdown(row, keys, sample.timestamp_ms):
-                    continue
-                self._start(row, sample, follows, beside=above is not None)
+                knockdown = self._misread_knockdown(row, keys, sample.timestamp_ms)
+                self._start(row, sample, knockdown or follows, beside=above is not None)
             else:
+                knockdown = self._misread_knockdown(row, keys, sample.timestamp_ms)
+                if active.sighting.unclear and knockdown is None:
+                    active.sighting.follows = None
                 active.last_ms = active.sighting.last_ms = sample.timestamp_ms
                 active.confidence = min(active.confidence, row.confidence)
                 active.evidence = _bounded_evidence(active.evidence, row.evidence)
@@ -732,22 +739,26 @@ class KillfeedTracker:
 
     def _misread_knockdown(
         self, row: KillfeedRow, keys: set[tuple[object, ...]], timestamp_ms: int
-    ) -> bool:
-        """Keep one knockdown row from also counting as a kill when its icon is unclear in a frame.
+    ) -> RowSighting | None:
+        """Return the knockdown that a kill row may be, when its icon is unclear in a frame.
 
         The icon can wash out over a bright background. Two rows for the same pair in one
-        frame are a real knockdown followed by a real kill.
+        frame are a real knockdown followed by a real kill. When the knockdown is read again,
+        the kill that was only an unclear icon is dropped.
         """
 
         twin_key = replace(row, knockdown=not row.knockdown).key
         twin = self._active.get(twin_key)
         if twin is None or twin_key in keys:
-            return False
+            return None
         if row.knockdown:
-            if timestamp_ms - twin.sighting.read_ms <= KNOCKDOWN_MISREAD_MS:
+            if twin.sighting.unclear or (
+                row.key not in self._active
+                and timestamp_ms - twin.sighting.read_ms <= KNOCKDOWN_MISREAD_MS
+            ):
                 del self._active[twin_key]
-            return False
-        return timestamp_ms - twin.last_ms <= KNOCKDOWN_MISREAD_MS
+            return None
+        return twin.sighting if timestamp_ms - twin.last_ms <= KNOCKDOWN_MISREAD_MS else None
 
     def _suspend(self) -> list[DetectedFact]:
         """End every row where reading breaks off, and keep them from counting again after it."""

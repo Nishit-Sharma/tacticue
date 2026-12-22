@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, Iterable, Mapping
 
 from .contract import Frame
-from .killfeed import KillfeedRow, RowSighting, kill_detection_id
+from .killfeed import KILLFEED_ROW_LIFE_MS, KillfeedRow, RowSighting, kill_detection_id
 from .layouts import LayoutProfile, crop_region
 from .observations import DetectedFact
 
@@ -215,12 +215,16 @@ class KillfeedLookBack:
             follows = look.sighting.follows
             if look.sighting.upper:
                 return look.matched_ms > look.searched_ms
+            # A knockdown's icon can also turn unclear while its row fades, so its time must be over.
+            life_ms = KILLFEED_ROW_LIFE_MS if look.sighting.unclear else MIN_ROW_MS
             return (
                 follows is None
                 or look.sighting.beside
+                # The row above can also be the one that the earlier row itself followed.
                 or look.second
+                and not follows.beside
                 or look.matched_ms > look.searched_ms
-                and look.matched_ms >= onsets.get(id(follows), follows.first_ms) + MIN_ROW_MS
+                and look.matched_ms >= onsets.get(id(follows), follows.first_ms) + life_ms
             )
 
         return frozenset(

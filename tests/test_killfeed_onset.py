@@ -210,6 +210,21 @@ class KillOnsetTests(unittest.TestCase):
                         ("Bravo", "Delta", 41_200), (killer, "Echo", 42_600),
                     )
 
+    def test_a_death_right_after_the_knockdown_row_is_counted_or_named_when_the_picture_cuts_away(self):
+        def scene(death_ms):
+            return Scene(("Alpha", "Echo", 39_600, 44_500, 0, "knockdown"),
+                         ("Alpha", "Echo", death_ms, 45_900, 0))
+
+        # The knockdown row must have been gone by then.
+        counted = scene(45_050)
+        self.assertKills(counted, ("Alpha", "Echo", 45_050))
+        self.assertEqual(counted.unknowns, ())
+        # This row may still be the knockdown with an unclear icon.
+        named = scene(44_550)
+        self.assertKills(named)
+        self.assertEqual(len(named.unknowns), 1, named.unknowns)
+        self.assertIn("Alpha killing Echo at 0:00:44.", named.unknowns[0])
+
     def test_a_row_that_takes_the_place_of_one_with_the_same_victim_is_told_apart(self):
         # The top row leaves, the middle one moves up, and the new row enters where the middle one was.
         for older, kind in (("Alpha", ()), ("Bravo", ("knockdown",))):

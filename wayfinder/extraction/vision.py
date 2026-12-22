@@ -771,11 +771,14 @@ class VisionAccumulator:
             self.facts,
             owner_at=lambda timestamp_ms: round_at(self.game_state, timestamp_ms),
             roster=self.roster,
-            unproven=self.look_back.unproven() if self.look_back else frozenset(
+            unproven=frozenset(
                 detection_id
                 for detection_id, seen in self.killfeed.sightings.items()
-                if seen.follows is not None and not seen.beside
-            ),
+                if (self.look_back is None or seen.row.image is None)
+                and seen.follows is not None
+                and not seen.beside
+            )
+            | (self.look_back.unproven() if self.look_back else frozenset()),
         )
         self.facts = list(kept)
         return tuple(
