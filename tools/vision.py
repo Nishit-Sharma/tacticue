@@ -724,9 +724,9 @@ def run_real_vod(
                 detector_games = list(session.scalars(select(MapGame).where(MapGame.id.in_(game_ids)))) if game_ids else []
                 round_numbers_before = {row.id: row.number for row in detector_rounds}
                 game_ordinals_before = {row.id: row.ordinal for row in detector_games}
-                round_windows = _sampled_round_windows(detector_rounds, session.scalars(select(StateInterval).where(
+                round_windows, sampled_times = _sampled_round_windows(detector_rounds, session.scalars(select(StateInterval).where(
                     StateInterval.round_id.in_(round_numbers_before))),
-                    probe_readable_end_ms(source, duration_ms=probe_duration_ms(source))) if len(game_ids) == 1 else {}
+                    probe_readable_end_ms(source, duration_ms=probe_duration_ms(source))) if len(game_ids) == 1 else ({}, {})
             detector_items = [item for game_id in game_ids for item in
                 ReviewService(store).review_items(map_game_id=game_id, include_resolved=True)]
             detector_coverage = _stage_coverage_for_games(detector_stages, game_ids)
@@ -906,7 +906,7 @@ def run_real_vod(
                 quality, critical_integrity = _reviewed_label_kill_evaluation(
                     predictions, labels, companion=companion_payload, coverage=detector_coverage if detector_stage_ok else (),
                     selected_map=tuple(selected_maps[0]) if len(selected_maps) == 1 else None,
-                    map_game_count=len(game_ids), round_windows=round_windows,
+                    map_game_count=len(game_ids), round_windows=round_windows, plan=sampled_times,
                     sampling_interval_ms=companion_payload.get("observation_sampling_interval_ms", 1_000) if companion_payload else 1_000,
                 )
                 report["quality"] = quality
@@ -921,6 +921,7 @@ def run_real_vod(
                     map_game_count=len(game_ids),
                     selected_map=tuple(selected_maps[0]) if len(selected_maps) == 1 else None,
                     round_windows=round_windows,
+                    plan=sampled_times,
                     sampling_interval_ms=companion_payload.get(
                         "observation_sampling_interval_ms", 1_000
                     ),
@@ -948,27 +949,31 @@ def _stage_coverage_for_games(stages, game_ids) -> tuple[dict[str, object], ...]
     )
 
 
-def _sampled_round_windows(rounds, intervals, last_frame_ms) -> dict[int, list[tuple[int, int]]]:
-    """Live windows of the Rounds the detector samples: those with a known live start, outcome and owner.
+def _sampled_round_windows(rounds, intervals, last_frame_ms):
+    """Live windows of the Rounds the detector samples, by Round, and the times it samples in each window.
 
-    The detector requests nothing after the last frame, so a window that ends while that frame is on screen
-    stops there. Containers report up to about 55 ms more; a longer tail without pictures stays in the plan.
+    These are the Rounds with a known live start, outcome and owner. The detector plans over whole windows but
+    requests nothing after the last frame, so a window that ends while that frame is on screen stops there.
+    Containers report up to about 55 ms more; a longer tail without pictures stays in the plan.
     """
     sampled = {row.id: row.number for row in rounds
         if row.live_start_ms is not None and row.resolution_ms is not None
         and all(CriticalAmbiguity(item["code"], "", 0, 0).permits_live_ownership
                 for item in row.metadata_json.get("critical_ambiguities", ()))}
-    windows = {}
-    for interval in intervals:
-        if interval.round_id in sampled and interval.broadcast_state == "live_observer_feed":
-            in_last_frame = interval.start_ms <= last_frame_ms < interval.end_ms <= last_frame_ms + 100
-            windows.setdefault(sampled[interval.round_id], []).append(
-                (interval.start_ms, last_frame_ms + 1 if in_last_frame else interval.end_ms))
-    return windows
+    live = [(sampled[row.round_id], (row.start_ms, row.end_ms)) for row in intervals
+            if row.round_id in sampled and row.broadcast_state == "live_observer_feed"]
+    planned = sampling_plan(window for _number, window in live)
+    windows, plan = {}, {}
+    for number, (start, end) in live:
+        in_last_frame = start <= last_frame_ms < end <= last_frame_ms + 100
+        window = (start, last_frame_ms + 1 if in_last_frame else end)
+        windows.setdefault(number, []).append(window)
+        plan[window] = [time for time in planned[start, end] if time < window[1]]
+    return windows, plan
 
 
 def _reviewed_label_kill_evaluation(predictions, labels, *, companion, coverage, selected_map,
-                                    round_windows, map_game_count=1, sampling_interval_ms=1_000):
+                                    round_windows, map_game_count=1, sampling_interval_ms=1_000, plan=None):
     """Compare only detector output in the explicitly reviewed, live Round scope."""
     predictions = tuple(predictions)
     kills = labels.get("killfeed_events", ())
@@ -1033,7 +1038,7 @@ def _reviewed_label_kill_evaluation(predictions, labels, *, companion, coverage,
         if kill and kill.round_number in reviewed and (kill.series_key, kill.ordinal) == selected_map)
     if companion_kills - Counter(map(reviewed_kill, truth)):
         return gated("reviewed companion and label kill truth conflict", len(scoped))
-    problem = _killfeed_sampling_problem(coverage, round_windows, reviewed)
+    problem = _killfeed_sampling_problem(coverage, round_windows, reviewed, plan)
     if problem:
         return gated(problem)
     coverage_available = True
@@ -1041,7 +1046,7 @@ def _reviewed_label_kill_evaluation(predictions, labels, *, companion, coverage,
         return gated("reviewed scope has zero kills; recall is undefined and coverage is not a complete-source assertion", len(scoped))
     quality, critical = _reviewed_kill_evaluation(scoped, truth, coverage=coverage,
         selected_map=selected_map, map_game_count=map_game_count, sampling_interval_ms=sampling_interval_ms,
-        round_windows=round_windows)
+        round_windows=round_windows, plan=plan)
     if "scope" in quality:
         quality["scope"] = "sampled killfeed in explicitly reviewed Rounds from the exact source; full-map completeness is unknown"
     return quality, critical
@@ -1051,14 +1056,18 @@ def _reviewed_label_kill_evaluation(predictions, labels, *, companion, coverage,
 _FRAME_ROUNDING_MS = 21
 
 
-def _killfeed_sampling_problem(coverage, round_windows, numbers):
-    """Say why the killfeed of these Rounds was not read at every planned sample, or return None."""
+def _killfeed_sampling_problem(coverage, round_windows, numbers, plan=None):
+    """Say why the killfeed of these Rounds was not read at every planned sample, or return None.
+
+    Without a `plan` the windows themselves are planned, as for a map that ends before its recording does.
+    """
 
     rows = [row for row in coverage if row.get("lane") == "killfeed"]
     if any(type(row.get("timestamp_ms")) is not int or type(row.get("end_ms")) is not int
            or row["end_ms"] <= row["timestamp_ms"] for row in rows):
         return "killfeed coverage has no usable interval"
-    plan = sampling_plan(window for windows in round_windows.values() for window in windows)
+    if plan is None:
+        plan = sampling_plan(window for windows in round_windows.values() for window in windows)
     for number in sorted(numbers):
         if not round_windows.get(number):
             return "live Round windows are unavailable for a measured Round"
@@ -1080,7 +1089,8 @@ def _killfeed_sampling_problem(coverage, round_windows, numbers):
 
 
 def _reviewed_kill_evaluation(
-    predictions, observations, *, coverage, selected_map, round_windows, map_game_count=1, sampling_interval_ms=1_000
+    predictions, observations, *, coverage, selected_map, round_windows, map_game_count=1, sampling_interval_ms=1_000,
+    plan=None,
 ):
     """Score detected kills; `sampling_interval_ms` is only how far apart two matching kills may be."""
     predictions = [row for row in predictions if row.get("code") == "kill"]
@@ -1102,7 +1112,7 @@ def _reviewed_kill_evaluation(
            or not any(left <= time < right for left, right in round_windows.get(number, ()))
            for number, time in events):
         return gated("reviewed event or prediction is outside its owning live Round")
-    problem = _killfeed_sampling_problem(coverage, round_windows, {number for number, _time in events})
+    problem = _killfeed_sampling_problem(coverage, round_windows, {number for number, _time in events}, plan)
     if problem:
         return gated(problem)
     if any(kill.killer is None or kill.victim is None for kill in truth):
