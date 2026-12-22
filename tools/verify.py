@@ -49,13 +49,20 @@ def names(suite):
             yield from names(test)
         else:
             yield test.id()
+loader = unittest.defaultTestLoader
 for module in sys.argv[1:]:
-    for name in names(unittest.defaultTestLoader.loadTestsFromName("tests." + module)):
+    found = list(names(loader.loadTestsFromName("tests." + module)))
+    if not found:
+        loader.errors.append(f"tests.{module} has no tests in it")
+    for name in found:
         print("test:", module, name)
+sys.exit("\\n".join(loader.errors) or 0)
 """
 RUN_TESTS = """
-import json, sys, unittest
+import json, sys, unittest, warnings
 name, report = sys.argv[1:]
+# unittest never runs the body of a plain "async def" test, or of one that yields. It only warns.
+warnings.filterwarnings("error", "It is deprecated to return a value")
 result = unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromName(name))
 with open(report, "w", encoding="utf-8") as file:
     json.dump({"ran": result.testsRun, "skipped": [[test.id(), reason] for test, reason in result.skipped]}, file)
@@ -64,12 +71,18 @@ sys.exit(not result.wasSuccessful())
 
 
 def discover_tests(environment: dict[str, str]) -> Counter[str]:
-    """Name what each test process loads, slowest first, with the number of tests in it."""
+    """Name what each test process loads, slowest first, with the number of tests in it.
 
-    modules = sorted(path.stem for path in (ROOT / "tests").glob("test_*.py"))
+    Each part makes this list for itself, so a file that cannot be imported on one machine would shift that part's share.
+    """
+
+    folder = ROOT / "tests"
+    modules = sorted(".".join(path.relative_to(folder).with_suffix("").parts) for path in folder.rglob("test_*.py"))
     listed = subprocess.run(
-        [sys.executable, "-c", LIST_TESTS, *modules], cwd=ROOT, env=environment, stdout=subprocess.PIPE, text=True, check=True,
+        [sys.executable, "-c", LIST_TESTS, *modules], cwd=ROOT, env=environment, stdout=subprocess.PIPE, text=True,
     )
+    if listed.returncode:
+        raise SystemExit("FAILED: the backend tests could not be listed, see above")
     rows = [line.split()[1:] for line in listed.stdout.splitlines() if line.startswith("test: ")]
     units = Counter(name for module, name in rows if module in SPLIT_FILES)
     units.update(f"tests.{module}" for module, _name in rows if module not in SPLIT_FILES)
