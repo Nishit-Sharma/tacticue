@@ -270,6 +270,26 @@ class WrongScoreTests(unittest.TestCase):
                     self.assertEqual(self.truth, facts)
                     self.assertEqual((), found.gaps)
 
+    def test_a_score_misread_as_the_round_goes_live_after_a_recap_of_the_same_score_changes_nothing(self):
+        view = [shown(i, 11, (6, 4), 80 - i) for i in range(17)]
+        moved = len(view) + 20
+        rows = paused(self.rows, self.truth[10][1] // 1_000 + AFTER_S, view)
+        start, end = (moment + moved * 1_000 for moment in self.truth[11][:2])
+        for score in ((7, 4), (6, 5)):
+            with self.subTest(score=score):
+                facts, _found = self.assert_facts(misread(rows, start // 1_000, 3, score))
+                self.assertEqual((start, end), facts[11][:2])
+
+    def test_a_replay_after_a_long_round_with_a_misread_score_changes_nothing(self):
+        # Once the score was misread, the clock left is too low to show by itself that the round was live.
+        rows, truth = play(5, [0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 0], live_s=lambda: 62)
+        end = truth[11][1] // 1_000
+        view = [shown(i, 11, (6, 4), 80 - i) for i in range(24)]
+        facts, found = read(paused(misread(rows, end - 10, 4, (6, 5)), end + AFTER_S, view))
+        self.assertEqual(truth[11], facts[11])
+        live = [row for row in found.intervals if row.state == BroadcastState.LIVE_OBSERVER_FEED]
+        self.assertFalse(any(row.start_ms < (end + 42) * 1_000 and row.end_ms > (end + 18) * 1_000 for row in live))
+
     def test_a_misread_overtime_score_changes_nothing(self):
         rows, truth = play(0, TWELVE_ALL + [0, 1, 1, 0, 0, 0])
         for number, score in ((25, (13, 12)), (26, (14, 12)), (27, (14, 13)), (30, (16, 14))):

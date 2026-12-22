@@ -337,7 +337,13 @@ def _without_doubtful(standings: Sequence[_Standing]) -> list[_Standing]:
         if ahead is None or sum(other.seconds for other in between) >= MAP_SECONDS // 2:
             kept.append(row)
             continue
-        went_on = _went_on(kept[place], ahead, row)
+        # Earlier views of the same score right before it belong to the same Round.
+        first = place
+        while first and kept[first - 1].score == row.score:
+            first -= 1
+        same = kept[first : place + 1]
+        before = replace(kept[place], first_ms=same[0].first_ms, is_live=any(view.is_live for view in same))
+        went_on = _went_on(before, ahead, row)
         if went_on is not False:
             del kept[place + 1 :]
         if went_on:
@@ -353,6 +359,9 @@ def _is_next(before: _Standing, after: _Standing) -> bool:
 def _went_on(before: _Standing, ahead: _Standing, back: _Standing) -> bool | None:
     """Whether the Round went on when its score came back, or None when nothing shows it."""
 
+    if _break_ms(ahead, back) <= VIEW_BRIDGE_MS and _runs_on(ahead.clocks, back.clocks):
+        # One clock ran under both scores.
+        return True
     if not before.is_live:
         # A Round that was not live yet cannot have ended at once.
         return True if back.clocks or ahead.first_ms - before.first_ms < MIN_ROUND_MS else None
