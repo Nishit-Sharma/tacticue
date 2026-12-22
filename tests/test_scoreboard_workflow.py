@@ -78,6 +78,19 @@ class ScoreboardWorkflowTests(unittest.TestCase):
             for number, text in enumerate(said, 1):
                 self.assertIn(f"round {number}: The scoreboard is not on screen right after this round", text)
 
+    def test_an_overtime_round_and_its_kills_are_found(self):
+        def late(second):
+            shown = board_at(second)
+            return shown and (shown[0] + 23, (shown[1][0] + 12, shown[1][1] + 11), shown[2])
+
+        with app() as built:
+            built.recognize = recognize(KILL_ROWS, board=late)
+            rows = built.analysis()["machine_read_rounds"]
+            self.assertEqual(
+                [(24, [12, 11], [12, 12], 1), (25, [12, 12], [13, 12], 1)],
+                [(row["number"], row["score_before"], row["score_after"], len(row["observations"])) for row in rows],
+            )
+
     def test_a_recording_that_ends_before_the_final_score_is_said_to_be_unfinished(self):
         with app() as built:
             said, = (text for text in built.analysis()["unknowns"] if "final score" in text)
