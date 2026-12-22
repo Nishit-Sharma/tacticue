@@ -4,7 +4,7 @@
     tools/positions.py fetch CACHE            Riot's pictures into CACHE, each checked against its pinned hash
     tools/positions.py pin CACHE VERSION      the same from another catalog version, and rewrite the pins
     tools/positions.py train CACHE OUT        train on made-up minimaps only, print the hash to pin
-    tools/positions.py check CACHE NETWORK    score a network on made-up minimaps, new agents included
+    tools/positions.py check CACHE NETWORK    score a network on made-up minimaps, new agents included (--new: not pinned yet)
 
 Riot's pictures and the trained network stay in CACHE, outside the repository. The network is not
 reproducible to the byte, so a new one needs a new pin and a new test.
@@ -30,16 +30,22 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from wayfinder.positions import MANIFEST
+from wayfinder.positions import MANIFEST, PositionsUnavailable
 
 CATALOG = "https://valorant.dyn.riotcdn.net/x/content-catalog/PublicContentCatalog-release-{}.zip"
+MAX_SECONDS = 120  # for one download; the largest piece is under 2 MB
 
 
-def _curl(*arguments: str) -> bytes:
-    done = subprocess.run(["curl", "--silent", "--show-error", "--fail", "--retry", "3", *arguments], capture_output=True)
-    if done.returncode:
-        raise RuntimeError(f"curl: {done.stderr.decode(errors='replace').strip()}")
-    return done.stdout
+def _curl(*arguments: str, tries: int = 3) -> bytes:
+    """The tries are counted here because Apple's curl 8.14 with --retry says "fine" after a refused connection or a 404."""
+    command = ["curl", "--silent", "--show-error", "--fail", "--connect-timeout", "10", "--max-time", str(MAX_SECONDS), *arguments]
+    for left in reversed(range(tries)):
+        done = subprocess.run(command, capture_output=True)
+        if not done.returncode:
+            return done.stdout
+        if left:
+            time.sleep(1)
+    raise PositionsUnavailable(f"could not download {arguments[-1]}: {done.stderr.decode(errors='replace').strip()}")
 
 
 class _Remote(io.RawIOBase):
@@ -48,7 +54,10 @@ class _Remote(io.RawIOBase):
     def __init__(self, url: str) -> None:
         self.url, self.at = url, 0
         head = _curl("--head", url).decode(errors="replace").lower()
-        self.size = int(re.findall(r"^content-length:\s*(\d+)", head, re.M)[-1])
+        sizes = re.findall(r"^content-length:\s*(\d+)", head, re.M)
+        if not sizes:
+            raise PositionsUnavailable(f"{url}: the server does not say how large the file is")
+        self.size = int(sizes[-1])
 
     def seekable(self) -> bool:
         return True
@@ -76,7 +85,7 @@ class _Remote(io.RawIOBase):
 def read_range(url: str, start: int, end: int) -> bytes:
     data = _curl("--range", f"{start}-{end - 1}", url)
     if len(data) != end - start:
-        raise RuntimeError(f"asked for {end - start} bytes, got {len(data)}")
+        raise PositionsUnavailable(f"asked for {end - start} bytes, got {len(data)}")
     return data
 
 
@@ -87,7 +96,7 @@ def _member(url: str, info: zipfile.ZipInfo) -> bytes:
     if info.compress_type == zipfile.ZIP_DEFLATED:
         data = zlib.decompress(data, -15)
     if zlib.crc32(data) != info.CRC:
-        raise RuntimeError(f"{info.filename}: damaged download")
+        raise PositionsUnavailable(f"{info.filename}: damaged download")
     return data
 
 
@@ -103,8 +112,7 @@ def wanted(catalog: dict, names: set[str]) -> dict:
         if all(file in names for file in files.values()):
             agents.append({"id": _agent_id(row["name"]["defaultText"]), "files": files})
     maps = [
-        {"id": _agent_id(row["name"]["defaultText"]), "files": {"plan": f"Maps/{row['id']}.png"},
-         "world": [float(row[key]) for key in ("xMultiplier", "xScalarToAdd", "yMultiplier", "yScalarToAdd")]}
+        {"id": _agent_id(row["name"]["defaultText"]), "files": {"plan": f"Maps/{row['id']}.png"}}
         for row in catalog["maps"] if float(row.get("xMultiplier") or 0) and f"Maps/{row['id']}.png" in names
     ]
     icons = [{"id": Path(name).stem.lower(), "files": {"icon": name}} for name in names
@@ -121,8 +129,11 @@ def fetch(cache: Path, version: str, rows: dict | None) -> dict:
 
     def names() -> dict:
         if not index:
-            with zipfile.ZipFile(io.BufferedReader(_Remote(url), 1 << 20)) as archive:
-                index.update({info.filename: info for info in archive.infolist()})
+            try:
+                with zipfile.ZipFile(io.BufferedReader(_Remote(url), 1 << 20)) as archive:
+                    index.update({info.filename: info for info in archive.infolist()})
+            except zipfile.BadZipFile as error:
+                raise PositionsUnavailable(f"{url} is not the catalog: {error}") from error
         return index
 
     if not pinned:
@@ -135,6 +146,8 @@ def fetch(cache: Path, version: str, rows: dict | None) -> dict:
             if path.is_file() and (not want or hashlib.sha256(path.read_bytes()).hexdigest() == want):
                 row.setdefault("sha256", {})[kind] = hashlib.sha256(path.read_bytes()).hexdigest()
                 continue
+            if file not in names():
+                raise PositionsUnavailable(f"{file} is not in catalog {version}")
             jobs.append((row, kind, path, names()[file], want))
 
     def get(job) -> None:
@@ -142,7 +155,7 @@ def fetch(cache: Path, version: str, rows: dict | None) -> dict:
         data = _member(url, info)
         got = hashlib.sha256(data).hexdigest()
         if want and got != want:
-            raise RuntimeError(f"{info.filename}: hash {got} is not the pinned {want}")
+            raise PositionsUnavailable(f"{info.filename}: hash {got} is not the pinned {want}")
         row.setdefault("sha256", {})[kind] = got
         path.parent.mkdir(parents=True, exist_ok=True)
         part = path.with_suffix(".part")
@@ -150,7 +163,11 @@ def fetch(cache: Path, version: str, rows: dict | None) -> dict:
         part.replace(path)
 
     with ThreadPoolExecutor(6) as pool:
-        list(pool.map(get, jobs))
+        try:
+            list(pool.map(get, jobs))
+        except BaseException:
+            pool.shutdown(cancel_futures=True)  # the other downloads would each wait for their own time limit
+            raise
     print(f"{len(jobs)} pictures fetched, catalog {version}, in {cache / version}")
     return rows
 
@@ -297,17 +314,21 @@ def train(
     print("sha256", hashlib.sha256(out.read_bytes()).hexdigest())
 
 
-def check(cache: Path, network: Path, scenes: int) -> dict:
-    """Score a network on made-up minimaps: agents it was trained on, agents kept back, and no player at all."""
+def check(cache: Path, network: Path, scenes: int, new: bool = False, manifest: Path = MANIFEST) -> dict:
+    """Score a network on made-up minimaps: agents it was trained on, agents kept back, and no player at all.
+
+    Only the pinned network is opened, unless `new` says it is your own newly trained one.
+    """
     import numpy as np
 
     from tools.positions_scenes import WITHHELD, Kit, make_scene
-    from wayfinder.positions import SIDES, Ground, MapFit, Pictures, Player, match_icons
+    from wayfinder.positions import SIDES, Ground, MapFit, Pictures, Player, match_icons, network_bytes
     from wayfinder.positions_net import Matcher
 
-    pictures = Pictures(cache)
+    pictures = Pictures(cache, manifest)
+    weights = network.read_bytes() if new else network_bytes(network, pictures.pins)
     kit = Kit(pictures, ())
-    matcher = Matcher(network.read_bytes(), kit.portraits)
+    matcher = Matcher(weights, kit.portraits)
     everywhere = np.zeros((64, 64, 4), np.uint8)
     everywhere[..., 3] = 255
     ground = Ground(everywhere, MapFit("any", 0, 470.0, 0.0, 0.0, 1.0))
@@ -366,7 +387,15 @@ def main() -> None:
     one.add_argument("cache", type=Path)
     one.add_argument("network", type=Path)
     one.add_argument("--scenes", type=int, default=150)
+    one.add_argument("--new", action="store_true", help="a network you just trained yourself: do not compare its hash")
     options = parser.parse_args()
+    try:
+        run(options)
+    except PositionsUnavailable as error:
+        raise SystemExit(f"tools/positions.py {options.command}: {error}") from error
+
+
+def run(options: argparse.Namespace) -> None:
     if options.command == "fetch":
         pins = json.loads(MANIFEST.read_text())
         fetch(options.cache, pins["catalog_version"], {key: pins[key] for key in ("agents", "maps", "abilities")})
@@ -384,7 +413,7 @@ def main() -> None:
         withheld = () if options.train_on_all else WITHHELD
         train(options.cache, options.out, options.steps, withheld, options.workers, options.device, options.manifest)
     elif options.command == "check":
-        for key, value in check(options.cache, options.network, options.scenes).items():
+        for key, value in check(options.cache, options.network, options.scenes, options.new).items():
             print(f"{key}: {value}")
 
 
