@@ -29,3 +29,50 @@ export function roundIdFromHash(hash) {
 export function isPlainClick(event) {
   return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
 }
+
+// The rounds the app read are the only content of a report nobody reviewed yet, so they lead it. Reviewed rounds come first
+// as soon as there are any.
+export function appRoundsPlace(dossier) {
+  const part = dossier?.machine_read_rounds;
+  if (!rows(part?.rounds).length && !rows(part?.unknowns).length) return null;
+  return rows(dossier.round_explorer?.rounds).length ? "after_reviewed" : "first";
+}
+
+export function roundsByMap(rounds) {
+  const maps = new Map();
+  for (const round of rows(rounds)) maps.set(round.map_game_id, [...(maps.get(round.map_game_id) || []), round]);
+  return [...maps.values()];
+}
+
+export function clock(ms) {
+  if (!Number.isFinite(ms)) return "unknown";
+  const seconds = Math.floor(ms / 1000);
+  const two = (value) => String(value).padStart(2, "0");
+  return `${Math.floor(seconds / 3600)}:${two(Math.floor(seconds / 60) % 60)}:${two(seconds % 60)}`;
+}
+
+export function winnerText(round) {
+  return round.winner ? `${round[round.winner]} won` : "Winner unknown";
+}
+
+export function scoreText(round) {
+  const score = round.score_after;
+  return score ? `${round.target_team} ${score.target_team} : ${score.opponent} ${round.opponent}` : "Score unknown";
+}
+
+export function killCountText(kills) {
+  return kills.length ? `${kills.length} ${kills.length === 1 ? "kill" : "kills"}` : "No kills read";
+}
+
+// end_ms is the last moment the round was seen, which is not its end.
+export function roundTimesText(round) {
+  const { live_start_ms: live, resolution_ms: end } = round;
+  if (live !== null && end !== null) return `Live from ${clock(live)} to ${clock(end)}.`;
+  if (live !== null) return `Live from ${clock(live)}, end unknown. Last seen at ${clock(round.end_ms)}.`;
+  if (end !== null) return `First seen at ${clock(round.start_ms)}, start of play unknown. Ended at ${clock(end)}.`;
+  return `Seen from ${clock(round.start_ms)} to ${clock(round.end_ms)}. Start of play and end unknown.`;
+}
+
+export function clipStartSeconds(kill) {
+  return Math.max(0, kill.timestamp_ms - kill.clip_start_ms - 2000) / 1000;
+}

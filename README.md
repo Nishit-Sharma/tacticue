@@ -97,7 +97,7 @@ store to generate new clips; existing artifacts are not automatically replaced.
 
 1. **Ingest** accepts local files and YouTube/Twitch URLs in one batch. Invalid sources fail independently.
 2. **Review** presents critical ambiguities, source evidence, competing facts, and the downstream effect before recording an append-only correction.
-3. **Dossier** presents the emergency brief, map playbooks, pattern evidence, Round explorer, and Veto Forecast. Expand a claim to inspect evidence, Observations, sample/denominator, confidence, contradictions, and unknowns.
+3. **Dossier** presents the emergency brief, map playbooks, pattern evidence, Round explorer, and Veto Forecast. Expand a claim to inspect evidence, Observations, sample/denominator, confidence, contradictions, and unknowns. **Rounds read by the app** lists, apart from everything reviewed, the Rounds and kills the app read itself, each kill with its clip. Nobody has checked them.
 
 The Round explorer uses live stage intervals only. Replay and replay-transition wall time is excluded, and Setup through Resolution remains visible alongside Reaction and Pivot evidence.
 
