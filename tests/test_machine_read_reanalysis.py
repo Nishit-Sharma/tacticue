@@ -50,8 +50,10 @@ READERS = {
     "hidden start": ({"hidden": ((4, 7.5),)}, [(1, None, 14, "fnatic"), (2, 22, 30, "koi")]),
     # The map starts later, so it also gets another key.
     "late": ({"hidden": ((0, 19),)}, [(2, 22, 30, "koi")]),
+    # The plain reader on a run where macOS fails to read the text of some frames.
+    "failed text": ({"failed": ((5, 15),)}, [(1, None, None, "fnatic"), (2, 22, 30, "koi")]),
 }
-KILLS = {"plain": {1: 1, 2: 1}, "other winner": {1: 1, 2: 1}, "hidden start": {1: 1, 2: 1}, "late": {2: 1}}
+KILLS = {"failed text": {2: 1}, "plain": {1: 1, 2: 1}, "other winner": {1: 1, 2: 1}, "hidden start": {1: 1, 2: 1}, "late": {2: 1}}
 SAVED = (Segment, domain.Series, MapGame, Round, StateInterval, RawSample, Detection, Observation)
 
 
@@ -80,8 +82,8 @@ class Recording:
 
     @contextmanager
     def reading(self, reader):
-        self.reader, self.built.recognize = reader, recognize(KILL_ROWS, **READERS[reader][0])
-        with mock.patch.object(workflow, "SCOREBOARD_READER_VERSION", f"scoreboard@{reader}"):
+        self.reader, self.built.recognize = self.will_see(reader), recognize(KILL_ROWS, **READERS[reader][0])
+        with mock.patch.object(workflow, "SCOREBOARD_READER_VERSION", f"scoreboard@{'plain' if reader == 'failed text' else reader}"):
             yield
 
     def analyze(self, reader="plain"):
@@ -141,11 +143,25 @@ class Recording:
                 select(Round.number, func.count()).select_from(Observation).join(Detection).join(RawSample)
                 .join(StateInterval).join(Round).group_by(Round.number)).tuples().all())
 
-    def rows(self):
+    def rows(self, *, rebuilt_reports=True):
         """Everything saved about maps, with the stages that belong to one."""
         with self.built.store.session() as session:
+            stages = list(session.scalars(select(StageRun.input_json).where(StageRun.map_game_id.is_not(None))))
             return [session.scalar(select(func.count()).select_from(model)) for model in SAVED] + [
-                session.scalar(select(func.count()).where(StageRun.map_game_id.is_not(None)))]
+                sum(rebuilt_reports or "correction_id" not in (inputs or {}) for inputs in stages)]
+
+    def published(self):
+        with self.built.store.session() as session:
+            return session.scalar(select(domain.SourcePublication.result_artifact_id))
+
+    def will_see(self, reader):
+        """The reader whose rounds an analysis gives. A full reading is saved, so later text failures do not touch it."""
+        if reader != "failed text":
+            return reader
+        with self.built.store.session() as session:
+            read = [row.input_json["reader"] for row in session.scalars(select(StageRun).where(
+                StageRun.stage_key == "scoreboard_readings", StageRun.status == "completed"))]
+        return "plain" if "scoreboard@plain" in read else reader
 
     def corrections(self):
         with self.built.store.session() as session:
@@ -154,9 +170,12 @@ class Recording:
 
     def correct(self, number):
         game_id, = self.games()
+        earlier = [row[0] for row in self.corrections() if "map_revision" in row[4]]
         self.built.service().apply_correction(
             correction_kind="map_revision", map_game_id=game_id, target_id=game_id,
             replacement={"map_revision": f"revision-{number}"} if number else {"official_map": "Bind"},
+            # The same fact changed again takes the place of the earlier correction, as the app asks for.
+            supersedes_id=earlier[-1] if number and earlier else None,
             reason="checked on the recording", author="analyst",
         )
 
@@ -192,7 +211,7 @@ class ReanalysisCase(unittest.TestCase):
         self.assertEqual(self.recording.kills(), KILLS[reader])
         if not self.recording.corrections():
             rounds = source["result"]["analysis"]["machine_read_rounds"]
-            self.assertEqual({row["number"]: len(row["observations"]) for row in rounds}, KILLS[reader])
+            self.assertEqual({row["number"]: len(row["observations"]) for row in rounds if row["observations"]}, KILLS[reader])
             unknowns = self.recording.built.dossier()["unknowns"]
             self.assertFalse([text for text in unknowns if "Source analysis is incomplete" in text or "is unknown: its" in text])
             game_id, = self.recording.games()
@@ -230,11 +249,7 @@ class ReanalysisTests(ReanalysisCase):
         self.assert_finished(self.recording.analyze(), "plain")
 
     def test_the_earlier_report_is_served_until_the_new_analysis_is_finished(self):
-        def published():
-            with self.recording.built.store.session() as session:
-                return session.scalar(select(domain.SourcePublication.result_artifact_id))
-
-        seen = set()
+        published, seen = self.recording.published, set()
         for sessions in range(1, 200, 6):
             with self.subTest(stopped_after=sessions):
                 self.recording.start()
@@ -318,6 +333,33 @@ class ReanalysisTests(ReanalysisCase):
         self.assertIn("no rounds could be read this time.", source["error"])
         self.assertTrue(self.matches("plain"))
 
+    def test_failed_text_reads_are_used_once_and_read_again_by_the_next_run(self):
+        source = self.recording.analyze("failed text")
+        self.assert_finished(source, "failed text")
+        said = "Text recognition failed in 14 frames of the scoreboard"
+        self.assertIn(said, " ".join(self.recording.built.dossier()["machine_read_rounds"]["unknowns"]))
+        self.assert_finished(self.recording.analyze("plain"), "plain")
+        self.assertNotIn(said, json.dumps(self.recording.built.dossier()))
+
+    def test_a_run_where_every_text_read_failed_is_repaired_by_the_next_one(self):
+        with mock.patch.dict(READERS, {"failed text": ({"failed": ((0, 99),)}, [])}):
+            self.recording.memo = {key: value for key, value in self.recording.memo.items() if "failed text" not in key}
+            self.assertEqual(self.recording.analyze("failed text")["status"], "completed")
+            self.assertEqual(self.recording.rounds(), [])
+            self.recording.memo = {key: value for key, value in self.recording.memo.items() if "failed text" not in key}
+        self.assert_finished(self.recording.analyze("plain"), "plain")
+
+    def test_failed_text_reads_do_not_replace_a_full_result(self):
+        self.recording.analyze("other winner")
+        before = self.recording.rounds(), self.recording.kills(), self.recording.rows(), self.recording.built.dossier()
+        source = self.recording.analyze("failed text")
+        self.assertEqual((source["status"], source["error"]), (
+            "failed", "Ascent: the result of the earlier run was kept, because text recognition failed in 14 frames "
+            "of the scoreboard this time. Run the analysis again."))
+        self.assertEqual(before, (self.recording.rounds(), self.recording.kills(), self.recording.rows(),
+                                  self.recording.built.dossier()))
+        self.assert_finished(self.recording.analyze("plain"), "plain")
+
 
 class GeneratedReanalysisTests(ReanalysisCase):
     """Random orders of analyzing, crashing, changing the reader and correcting."""
@@ -341,26 +383,35 @@ class GeneratedReanalysisTests(ReanalysisCase):
             trace.append("old code")
         for step in range(self.STEPS):
             action = choice.choices(("analyze", "crash", "correct"), (4, 4, 1))[0]
-            reader = choice.choice(readers)
+            reader = recording.will_see(chosen := choice.choice(readers))
             holds = lambda name: recording.rounds() == [] if name in (None, "nothing") else self.matches(name)
             if action == "analyze":
-                source = recording.analyze(reader)
-                trace.append(f"analyze {reader}: {source['status']}")
+                source = recording.analyze(chosen)
+                trace.append(f"analyze {chosen}: {source['status']}")
                 if corrections and not (holds(reader) and finished == reader):
                     self.assertEqual(source["status"], "failed", trace)
                     self.assertIn("a person has corrected this map.", source["error"], trace)
+                elif reader == "failed text" and recording.rounds() and not holds(reader):
+                    self.assertEqual(source["status"], "failed", trace)
+                    self.assertIn("the result of the earlier run was kept, because text recognition failed",
+                                  source["error"], trace)
                 else:
                     with self.subTest(seed=seed, trace=trace):
                         self.assert_finished(source, reader)
-                    rows = recording.rows()
-                    recording.analyze(reader)
-                    self.assertEqual(recording.rows(), rows, trace)
+                    # A rerun of a corrected map rebuilds its report, which must come out the same.
+                    rows, report = recording.rows(rebuilt_reports=False), recording.built.dossier()
+                    recording.analyze(chosen)
+                    self.assertEqual(recording.rows(rebuilt_reports=False), rows, trace)
+                    self.assertEqual(recording.built.dossier(), report, trace)
                     finished, crashed = reader, None
             elif action == "crash":
-                sessions = choice.randrange(20, 240)
-                stopped = recording.crash(reader, sessions)
-                trace.append(f"crash {reader} after {sessions}: {stopped}")
+                sessions, published = choice.randrange(20, 240), recording.published()
+                stopped = recording.crash(chosen, sessions)
+                trace.append(f"crash {chosen} after {sessions}: {stopped}")
                 crashed = reader
+                if recording.published() != published:
+                    # The analysis was finished before the crash, or the crash came too late to happen.
+                    finished, crashed = reader, None
             elif finished is not None:
                 try:
                     recording.correct(len(corrections))

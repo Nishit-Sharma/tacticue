@@ -82,6 +82,10 @@ fabricates facts: automatic Map Game indexing can complete while unsupported det
 remain explicit unknowns. [The deterministic end-to-end test](tests/test_end_to_end.py)
 is the compact contract example.
 
+Add the companion before the first analysis. A recording the app has already analyzed
+without one cannot take it afterwards: the run stops, and the earlier result stays. To
+use the companion then, start the app with other, empty data paths, as described above.
+
 Confirmed claims and recommendations only display when every evidence identifier
 resolves to a persisted, content-addressed frame or clip regenerated from the hashed
 source. Arbitrary companion strings and original source files are never served as
@@ -114,7 +118,8 @@ batch continue.
 If text recognition works but fails on some frames, the rest of the video is still
 read. The report lists each affected Round under its unknowns, with the time span
 and the number of frames, because kills there may be missing. A row that stays on
-screen across such a gap is counted once. One Tesseract read may take at most two
+screen across such a gap is counted once. If the text of the scoreboard could not be read in
+some frames, the next run reads it again. One Tesseract read may take at most two
 seconds; a slower one counts as a failed frame.
 
 - **Which kills count:** a kill counts when its row first appears between the start

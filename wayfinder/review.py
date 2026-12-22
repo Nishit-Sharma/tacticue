@@ -55,6 +55,8 @@ class ReviewItem:
     source_evidence: tuple[dict[str, Any], ...] = ()
     competing_facts: tuple[dict[str, Any], ...] = ()
     effect: str | None = None
+    # Why no correction to this item can be saved.
+    not_correctable: str | None = None
 
     @property
     def resolved(self) -> bool:
@@ -78,6 +80,7 @@ class ReviewItem:
             "source_evidence": list(self.source_evidence),
             "competing_facts": list(self.competing_facts),
             "effect": self.effect,
+            "not_correctable": self.not_correctable,
         }
 
 
@@ -606,6 +609,7 @@ def _metadata_items(
                     _mapping_rows(value.get("source_evidence", value.get("evidence", []))),
                     _mapping_rows(value.get("competing_facts", value.get("candidates", []))),
                     _optional_text(value.get("effect")),
+                    _MACHINE_READ if metadata.get("machine_read") else None,
                 )
             )
     return items
@@ -773,7 +777,9 @@ def _vision_item(
             }
         )
     coverage = payload.get("coverage")
-    message = f"Review {code.replace('_', ' ')} {kind.removeprefix('vision_')}"
+    machine_read = _is_machine_read(sample.state_interval.round)
+    name = f"{code.replace('_', ' ')} {kind.removeprefix('vision_')}"
+    message = f"{name.capitalize()} read by the app" if machine_read else f"Review {name}"
     return ReviewItem(
         key,
         map_game_id,
@@ -783,7 +789,7 @@ def _vision_item(
         message,
         sample.timestamp_ms,
         int(payload.get("end_ms", sample.timestamp_ms + 1)),
-        critical and not _is_machine_read(sample.state_interval.round),
+        critical and not machine_read,
         resolved.get(key),
         correction_kind,
         target.id,
@@ -798,7 +804,8 @@ def _vision_item(
                 "coverage": coverage,
             },
         ),
-        "Recomputes this Map Game from append-only Ground Truth.",
+        "Not counted in the report." if machine_read else "Recomputes this Map Game from append-only Ground Truth.",
+        _MACHINE_READ if machine_read else None,
     )
 
 
@@ -845,6 +852,9 @@ def _load_target(session: Any, target_type: str, target_id: int) -> Any:
     return target
 
 
+_MACHINE_READ = "The app read this round itself and nobody has reviewed it, so it cannot be corrected."
+
+
 def _is_machine_read(round_: Round | None) -> bool:
     return round_ is not None and bool((round_.metadata_json or {}).get("machine_read"))
 
@@ -856,7 +866,7 @@ def _refuse_machine_read(target_type: str, target: Any) -> None:
         target = detection.raw_sample.state_interval
     round_ = target if target_type == "rounds" else getattr(target, "round", None)
     if _is_machine_read(round_):
-        raise ValueError("The app read this round itself and nobody has reviewed it, so it cannot be corrected.")
+        raise ValueError(_MACHINE_READ)
 
 
 def _validate_scope(session: Any, game: MapGame, target_type: str, target: Any) -> None:

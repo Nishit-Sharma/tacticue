@@ -188,6 +188,7 @@ class VisionReviewTests(unittest.TestCase):
             observation_item = next(item for item in items if item.kind == "vision_observation")
             self.assertEqual(detection_item.target_id, detection_id)
             self.assertEqual(observation_item.target_id, observation_id)
+            self.assertEqual([item.not_correctable for item in items], [None] * len(items))
             self.assertEqual(detection_item.source_evidence[0]["clip_url"], f"/api/workflow/evidence/{clip.sha256}")
             self.assertEqual(
                 [row["role"] for row in detection_item.source_evidence[1:]],
