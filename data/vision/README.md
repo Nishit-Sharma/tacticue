@@ -10,8 +10,8 @@ that profile; an exact reviewed source hash or package ID is required.
 They differ in how high the score is printed. A recording whose hash is not listed in
 `layouts.json` is compared with both, and one is used only when many pictures follow
 the rules of the game: the Round number fits the score, the clock runs down, the side
-colors differ, the teams stay the same, and both score digits sit fully inside their
-cells. The rule is in `wayfinder/extraction/layout_recognition.py`. Each type has
+colors differ, the teams stay the same, and the score and the Round label sit exactly
+in their cells at the right size. The rule is in `wayfinder/extraction/layout_recognition.py`. Each type has
 regions for the scoreboard and the killfeed only, because the other panels differ
 between seasons. To add a type, add its regions here and check it on recordings of
 every known type: none may be accepted as another.

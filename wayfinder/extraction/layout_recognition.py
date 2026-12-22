@@ -14,6 +14,9 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+import cv2
+import numpy as np
+
 from .contract import Frame
 from .decode import DecodePlan, visit_selective
 from .hud import HUDSignal
@@ -22,14 +25,14 @@ from .layouts import LayoutProfile, crop_region, frame_pixel_array, load_layout_
 from .scoreboard import TEXT_FAILED, OCRFunction, ScoreboardReader
 
 
-LAYOUT_RULE_VERSION = "layout-recognition@1.0"
+LAYOUT_RULE_VERSION = "layout-recognition@1.1"
 SCOREBOARD_TYPES = Path(__file__).parents[2] / "data" / "vision" / "scoreboard-types.json"
 FULL_SIZE = (1920, 1080)
 SIZES = (FULL_SIZE, (1280, 720))
 
 # How the recording is sampled: this many pictures, but never closer or further apart than this.
-_PICTURES = 240
-_MIN_STEP_MS, _MAX_STEP_MS = 1_000, 10_000
+_PICTURES = 150
+_MIN_STEP_MS, _MAX_STEP_MS = 1_000, 20_000
 
 # What makes a type certain.
 MIN_COUNTED = 10
@@ -41,10 +44,15 @@ MIN_SHARE = 0.25
 MIN_LEAD = 5
 _CLOCK_TOLERANCE_S = 1.5
 
-# A digit is a bright shape at least this share of its cell high, clear of the cell's top and bottom.
-_MIN_DIGIT_HEIGHT = 0.35
+# A score digit is this share of its cell high in both types, and clear of the cell's top and bottom.
+# A picture that was shrunk or enlarged has digits of another height.
+_DIGIT_HEIGHT, _DIGIT_HEIGHT_TOLERANCE = 0.76, 0.04
 _DIGIT_MARGIN = 0.02
+_MIN_SHAPE_HEIGHT = 0.35
 _MIN_BRIGHTNESS = 150
+# The top edge of the round label is this far above the middle of its cell, as a share of the picture's height
+# (4 lines at 1080p, give or take 4). Only the edge is used, because soft letters touch and the clock is close below.
+_LABEL_TOP, _LABEL_TOLERANCE = 4 / 1080, 4 / 1080
 
 
 @dataclass(frozen=True)
@@ -112,7 +120,7 @@ def recognize_layout(
 
     def look(frame: Frame) -> None:
         for name, reader in readers.items():
-            if digits_inside(frame, reader.layout):
+            if scoreboard_in_place(frame, reader.layout):
                 if ocr is None and not any(readings.values()):
                     prove_text_recognition()
                 readings[name].append(reader.read(frame))
@@ -153,30 +161,54 @@ def count_pictures(readings: Sequence[HUDSignal], step_ms: int) -> dict[str, int
     }
 
 
-def digits_inside(frame: Frame, layout: LayoutProfile) -> bool:
-    """Whether both score digits sit fully inside their cells. A type with other cells cuts them."""
+def scoreboard_in_place(frame: Frame, layout: LayoutProfile) -> bool:
+    """Whether the score digits and the round label sit exactly where this type has them, at its size.
 
-    return all(_digit_inside(frame, layout, name) for name in ("scoreboard_left_score", "scoreboard_right_score"))
+    Another type cuts the digits. A moved or resized picture can pass every other test, but its
+    killfeed is then somewhere else.
+    """
+
+    return all(
+        _digit_in_place(frame, layout, name) for name in ("scoreboard_left_score", "scoreboard_right_score")
+    ) and _label_in_place(frame, layout)
 
 
-def _digit_inside(frame: Frame, layout: LayoutProfile, name: str) -> bool:
-    import cv2
-    import numpy as np
+def _digit_in_place(frame: Frame, layout: LayoutProfile, name: str) -> bool:
+    light, top, height = _light(frame, layout, name)
+    shapes = _shapes(light, max(_MIN_BRIGHTNESS, (float(np.median(light)) + float(light.max())) / 2))
+    tall_shapes = [row for row in shapes if row[cv2.CC_STAT_HEIGHT] > height * _MIN_SHAPE_HEIGHT]
+    if not tall_shapes:
+        return False
+    digit = max(tall_shapes, key=lambda row: row[cv2.CC_STAT_AREA])
+    first = (digit[cv2.CC_STAT_TOP] - top) / height
+    tall = digit[cv2.CC_STAT_HEIGHT] / height
+    return (
+        first > _DIGIT_MARGIN
+        and first + tall < 1 - _DIGIT_MARGIN
+        and abs(tall - _DIGIT_HEIGHT) <= _DIGIT_HEIGHT_TOLERANCE
+    )
+
+
+def _label_in_place(frame: Frame, layout: LayoutProfile) -> bool:
+    light, top, height = _light(frame, layout, "scoreboard_round")
+    rows = np.percentile(light, 90, axis=1) - float(np.median(light[top : top + height]))
+    edge = int(np.argmax(rows > rows[top : top + height].max() / 2))
+    above = (top + height / 2 - edge) / frame.height
+    return abs(above - _LABEL_TOP) <= _LABEL_TOLERANCE
+
+
+def _light(frame: Frame, layout: LayoutProfile, name: str) -> tuple[Any, int, int]:
+    """The brightness of a cell and of half its height more above and below, where the cell starts, and its height."""
 
     x, top, width, height = crop_region(frame, layout, name).source_xywh
     above = max(0, top - height // 2)
     column = np.asarray(frame_pixel_array(frame))[above : top + height + height // 2, x : x + width]
-    # Digits are white, so the darkest channel shows them alike in either channel order.
-    light = column.min(axis=2)
-    threshold = max(_MIN_BRIGHTNESS, (float(np.median(light)) + float(light.max())) / 2)
-    _count, _labels, shapes, _centers = cv2.connectedComponentsWithStats((light > threshold).astype(np.uint8))
-    tall = [row for row in shapes[1:] if row[cv2.CC_STAT_HEIGHT] > height * _MIN_DIGIT_HEIGHT]
-    if not tall:
-        return False
-    digit = max(tall, key=lambda row: row[cv2.CC_STAT_AREA])
-    first = (digit[cv2.CC_STAT_TOP] + above - top) / height
-    last = first + digit[cv2.CC_STAT_HEIGHT] / height
-    return first > _DIGIT_MARGIN and last < 1 - _DIGIT_MARGIN
+    # The text is white, so the darkest channel shows it alike in either channel order.
+    return column.min(axis=2), top - above, height
+
+
+def _shapes(light: Any, threshold: float) -> Any:
+    return cv2.connectedComponentsWithStats((light > threshold).astype(np.uint8))[2][1:]
 
 
 def _follows_the_rules(row: HUDSignal) -> bool:

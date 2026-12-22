@@ -6,6 +6,8 @@ import unittest
 from dataclasses import replace
 from unittest import mock
 
+import cv2
+import numpy as np
 from sqlalchemy import select
 
 from tests.killfeed_video import players
@@ -17,7 +19,7 @@ from wayfinder.extraction.contract import Frame
 from wayfinder.extraction.hud import HUDSignal
 from wayfinder.extraction.killfeed import killfeed_pixels
 from wayfinder.extraction.killfeed_onset import killfeed_picture
-from wayfinder.extraction.layout_recognition import SCOREBOARD_TYPES, count_pictures, decide, digits_inside
+from wayfinder.extraction.layout_recognition import SCOREBOARD_TYPES, count_pictures, decide, scoreboard_in_place
 from wayfinder.extraction.layouts import load_layout_registry
 
 
@@ -53,7 +55,7 @@ class RecognizedRecordingTests(unittest.TestCase):
                 saved, = recorded(built)
                 self.assertEqual([row["layout_id"] for row in saved["layouts"]], [name])
                 self.assertEqual(saved["layouts"][0]["source_sha256"], [built.digest])
-                self.assertEqual(saved["recognition"]["rule"], "layout-recognition@1.0")
+                self.assertEqual(saved["recognition"]["rule"], "layout-recognition@1.1")
                 counts = saved["recognition"]["counts"]
                 self.assertGreaterEqual(counts[name]["counted"], 25)
                 self.assertEqual([row["counted"] for key, row in counts.items() if key != name], [0])
@@ -171,16 +173,36 @@ class RuleTests(unittest.TestCase):
         self.assertIsNone(self.judge(play, other=play[: len(play) // 4]))
         self.assertEqual(self.judge(play, other=play[: len(play) // 10]), "one")
 
-    def test_digits_must_sit_inside_the_cells_of_their_own_type(self):
+    def test_the_scoreboard_must_sit_in_the_cells_of_its_own_type(self):
         for size in ((1280, 720), (1920, 1080)):
             for name in TYPES:
                 for second in (3, 15, 31):
                     frame = Frame("generated", 0, 0, *size, draw(second, regions=TYPES[name], size=size))
                     fits = {
-                        key: digits_inside(frame, replace(layout, width=size[0], height=size[1]))
+                        key: scoreboard_in_place(frame, replace(layout, width=size[0], height=size[1]))
                         for key, layout in LAYOUTS.items()
                     }
                     self.assertEqual(fits, {key: key == name for key in LAYOUTS}, (size, name, second))
+
+    def test_a_moved_or_resized_picture_does_not_fit_any_type(self):
+        """Its scoreboard can still be read, but its killfeed is somewhere else."""
+
+        def shown(name, size, share, down):
+            whole = draw(9, regions=TYPES[name], size=size)
+            width, height = round(size[0] * share), round(size[1] * share)
+            picture = np.full_like(whole, 40)
+            left, down = (size[0] - width) // 2, round(down * size[1] / 1080)
+            picture[down : down + height, left : left + width] = cv2.resize(
+                whole, (width, height), interpolation=cv2.INTER_AREA)[: size[1] - down]
+            frame = Frame("generated", 0, 0, *size, picture)
+            return [key for key, layout in LAYOUTS.items()
+                    if scoreboard_in_place(frame, replace(layout, width=size[0], height=size[1]))]
+
+        for size in ((1280, 720), (1920, 1080)):
+            for name in TYPES:
+                self.assertEqual(shown(name, size, 1, 0), [name])
+                for share, down in ((0.9, 0), (0.9, 4), (1, 10), (1, 12)):
+                    self.assertEqual(shown(name, size, share, down), [], (name, size, share, down))
 
     def test_both_looks_at_the_killfeed_use_the_same_size(self):
         frame = Frame("generated", 0, 0, 1280, 720, draw(9, regions=TYPES[LEAGUE], rows=ROWS))

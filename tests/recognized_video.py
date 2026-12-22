@@ -30,12 +30,24 @@ SECONDS = 36
 TYPES = {row["layout_id"]: row["regions"] for row in json.loads(SCOREBOARD_TYPES.read_text())["layouts"]}
 LEAGUE, CHAMPIONS = TYPES
 _BITS = 9
+# The round cell shows the time as small blocks. The first ones are always there, as a label's letters are.
+_MARKS = 4
+_BLOCKS = _MARKS + _BITS
 _ROW_HEIGHT, _ROW_STEP = 22, 30
 
 
 def _box(region, size):
     x, y, width, height = region
     return round(x * size[0]), round(y * size[1]), round(width * size[0]), round(height * size[1])
+
+
+def _digits(text: str, tall: int):
+    """The number in white on black, exactly `tall` lines high."""
+
+    drawn = np.zeros((120, 200), dtype=np.uint8)
+    cv2.putText(drawn, text, (20, 100), cv2.FONT_HERSHEY_SIMPLEX, 3, 255, 9)
+    x, y, width, height = cv2.boundingRect(drawn)
+    return cv2.resize(drawn[y : y + height, x : x + width], (round(width * tall / height), tall), interpolation=cv2.INTER_AREA)
 
 
 def draw(second: float, *, regions, rows=(), size=(1280, 720), shift=(0, 0), board=board_at):
@@ -49,20 +61,19 @@ def draw(second: float, *, regions, rows=(), size=(1280, 720), shift=(0, 0), boa
             x, y, width, height = _box(regions[("scoreboard_left_score", "scoreboard_right_score")[side]], size)
             x, y = x + shift[0], y + shift[1]
             frame[max(0, y - height // 2) : y + 2 * height, x : x + width] = color
-            tall = round(height * 0.72)
-            scale = cv2.getFontScaleFromHeight(cv2.FONT_HERSHEY_SIMPLEX, tall - 2, 2)
-            text = str(score[side])
-            (wide, _), _ = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
-            cv2.putText(frame, text, (x + (width - wide) // 2, y + (height + tall) // 2 - 1),
-                        cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), 2, cv2.LINE_AA)
-    # The time is always there, so the stub also knows a picture without a scoreboard. It fills less than half
+            number = _digits(str(score[side]), round(height * 0.76))
+            tall, wide = number.shape
+            top, left = y + (height - tall) // 2, x + (width - wide) // 2
+            cell = frame[max(0, top) : top + tall, left : left + wide]
+            cell[:] = np.maximum(cell, number[-cell.shape[0] :, :, None])
+    # The marks are always there, so the stub also knows a picture without a scoreboard. The blocks fill less than half
     # of the cell, because the reader takes the most common brightness of a cell for its background.
     x, y, width, height = _box(regions["scoreboard_round"], size)
     x, y = x + shift[0], y + shift[1]
-    for bit in range(_BITS + 1):
-        if bit == 0 or round(second * 10) >> (bit - 1) & 1:
-            left, right = (round(x + width * share / (_BITS + 1)) for share in (bit, bit + 1))
-            frame[max(0, y) : y + height * 2 // 5, left:right] = 255
+    for block in range(_BLOCKS):
+        if block < _MARKS or round(second * 10) >> (block - _MARKS) & 1:
+            left, right = (round(x + width * share / _BLOCKS) for share in (block, block + 1))
+            frame[max(0, y + round(height * 0.3)) : y + round(height * 0.7), left : right - 1] = 255
     x, y, width, height = _box(regions["killfeed"], size)
     for slot, (start, end) in enumerate(rows):
         if start <= second < end:
@@ -90,7 +101,7 @@ class Reader:
     def __init__(self, rows=(), *, regions, size=(1280, 720), board=board_at, failed=()):
         _x, _y, width, height = NormalizedROI(*regions["scoreboard_round"]).to_pixels(*size)
         # The sheet shows the round cell 60 lines high, from its column 20 on.
-        self.block = width * 60 / height / (_BITS + 1)
+        self.block = width * 60 / height / _BLOCKS
         self.pairs = tuple(zip(*players()))[: len(rows)]
         self.board, self.failed = board, failed
         self.feeds: list[tuple[int, int]] = []
@@ -112,11 +123,11 @@ class Reader:
         return tuple(boxes)
 
     def _scoreboard(self, sheet):
-        line = sheet[128:140, 20:320, 0].mean(axis=0) > 128
-        blocks = [bool(line[round(self.block * (bit + 0.5))]) for bit in range(_BITS + 1)]
-        if not blocks[0]:
+        line = sheet[144:156, 20:320, 0].mean(axis=0) > 128
+        blocks = [bool(line[round(self.block * (index + 0.4))]) for index in range(_BLOCKS)]
+        if not all(blocks[:_MARKS]):
             return ()
-        second = sum(1 << index for index, white in enumerate(blocks[1:]) if white) / 10
+        second = sum(1 << index for index, white in enumerate(blocks[_MARKS:]) if white) / 10
         if any(start <= second < stop for start, stop in self.failed):
             raise _UnreadableOCR("request failed")
         shown = self.board(second)
