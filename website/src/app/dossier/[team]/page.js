@@ -534,6 +534,7 @@ export default function DossierPage() {
 
   const patterns = patternState(dossier);
   const appRounds = appRoundsPlace(dossier);
+  const nothingToShow = !appRounds && !list(dossier?.round_explorer?.rounds).length;
   const appRoundsLink = <a href="#app-rounds">Read by the app</a>;
   const veto = dossier?.veto_forecast || dossier?.emergency_brief?.veto_forecast;
   return (
@@ -560,6 +561,7 @@ export default function DossierPage() {
             <a href="#veto">Veto Forecast</a><a href="#veto-trends">Veto trends</a>
           </nav>
           {dossier.partial ? <div className="alert" data-tone="warning">This dossier is partial. Critical review or analysis stages are still incomplete; unknowns remain explicit below.</div> : null}
+          {nothingToShow ? <Unknowns values={dossier.unknowns} /> : null}
           {appRounds === "first" ? <AppRounds part={dossier.machine_read_rounds} /> : null}
           <EmergencyBrief brief={dossier.emergency_brief} patterns={patterns} />
           <MapPlaybooks playbooks={dossier.map_playbooks} patterns={patterns} />
@@ -568,7 +570,7 @@ export default function DossierPage() {
           {appRounds === "after_reviewed" ? <AppRounds part={dossier.machine_read_rounds} /> : null}
           <VetoForecast forecast={veto} />
           <VetoTrends trends={dossier.veto_trends} />
-          <Unknowns values={dossier.unknowns} />
+          {nothingToShow ? null : <Unknowns values={dossier.unknowns} />}
         </div>
         </ReviewedRounds.Provider>
       ) : null}
