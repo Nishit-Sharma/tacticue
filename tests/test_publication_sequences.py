@@ -354,8 +354,13 @@ class History:
                 except ValueError:
                     # Without published baselines, a second extraction leaves nothing settled to edit from.
                     assert self.maps()[game] in self.unbound or self.altered, 'an edit during a run was refused'
-                    assert self.stored_corrections() == self.saved, 'a refused edit was saved'
-                    saved.clear()
+                    if self.stored_corrections() == self.saved:
+                        saved.clear()
+                    else:
+                        # The edit was saved, but an altered file stopped its rebuild.
+                        assert self.altered, 'a refused edit was saved'
+                        self.unfinished.add(game)
+                        self.record_saved(saved[0])
                 else:
                     if not at_once:
                         self.unfinished.add(game)
