@@ -136,10 +136,10 @@ seconds; a slower one counts as a failed frame.
 - **Rounds the app read itself:** the same rules apply. When the broadcast does not
   show the start of such a round, kills count from the first moment the scoreboard
   proves live play. When it does not show the end, no row is left out for being late.
-  A row that was already on screen when the scoreboard came into view is left out, and
-  the report names it with the span its kill must be from. When the scoreboard leaves
-  while kills still count, the report says that kills there may be missing. After a
-  restart, only play after the last start counts.
+  A row that was already on screen when the scoreboard came into view, or that no picture
+  since then clearly lacks, is left out, and the report names it with the span its kill
+  must be from. When the scoreboard leaves while kills still count, the report says that
+  kills there may be missing. After a restart, only play after the last start counts.
 - **One map at a time:** a scoreboard of another match, or of an old round, does not
   change the map being read. When a recording shows more than one map, the report names
   each with its times. The app reads the one between the two registered teams if there is
