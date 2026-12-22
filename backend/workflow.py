@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
@@ -130,6 +131,8 @@ _EVIDENCE_MEDIA_TYPES = {
     "video/webm",
     "video/x-matroska",
 }
+# Each encoder already uses several cores, so a few at a time keep the machine busy.
+_CLIP_WORKERS = 4
 
 @dataclass(frozen=True)
 class _Scoreboard:
@@ -2345,11 +2348,21 @@ class LocalWorkflowService:
         """Yield the registered clip of each request in order, or why its footage was refused."""
 
         source = VerifiedFile(source_path)
-        for spec in specs:
-            try:
-                yield self._materialize_evidence_clip(spec, source_path, source)
-            except ClipRefused as error:
-                yield error
+        pool = ThreadPoolExecutor(_CLIP_WORKERS)
+        try:
+            cuts: dict[str, Future[EvidenceClip]] = {}
+            requests = []
+            for spec in specs:
+                if spec.sha256 not in cuts:
+                    cuts[spec.sha256] = pool.submit(self._cut_evidence_clip, spec, source)
+                requests.append((spec, cuts[spec.sha256]))
+            for spec, cut in requests:
+                try:
+                    yield self._register_evidence_clip(spec, source, cut.result())
+                except ClipRefused as error:
+                    yield error
+        finally:
+            pool.shutdown(cancel_futures=True)
 
     def _cut_evidence_clip(self, spec: ClipSpec, source: VerifiedFile) -> EvidenceClip:
         source_sha256 = source.sha256()

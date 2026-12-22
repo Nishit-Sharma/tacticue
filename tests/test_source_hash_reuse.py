@@ -1,6 +1,7 @@
 """The source is hashed when a stage first uses it, and again only after the file changed."""
 import os
 import tempfile
+import threading
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
@@ -58,6 +59,25 @@ class ClipStageTests(unittest.TestCase):
                 counts[len(rows)] = len(watched[0])
         self.assertGreater(counts[1], 0)
         self.assertEqual(counts[1], counts[3])
+
+    def test_clips_are_cut_side_by_side_once_each_and_returned_in_order(self):
+        with analyzed(rows=THREE_KILLS[:1]) as (service, batch, _dossier):
+            source = Path(batch["sources"][0]["source"])
+            sha256 = artifacts.file_sha256(source)
+            first, second = (workflow.ClipSpec("1", sha256, start, start + 1_000) for start in (3_000, 4_000))
+            alone = workflow.regenerate_clip(first, source, service.artifacts)
+            both, cut, real = threading.Barrier(2, timeout=20), [], workflow.regenerate_clip
+
+            def regenerate(spec, *args, **options):
+                cut.append(spec)
+                both.wait()
+                return real(spec, *args, **options)
+
+            with mock.patch.object(workflow, "regenerate_clip", regenerate):
+                clips = list(service._evidence_clips([first, second, first], source))
+        self.assertEqual([clip.start_ms for clip in clips], [3_000, 4_000, 3_000])
+        self.assertEqual(clips[0], alone)
+        self.assertEqual(len(cut), 2)
 
     def test_a_source_altered_between_two_clips_of_a_stage_stops_it(self):
         with analyzed(rows=THREE_KILLS[:1]) as (service, batch, _dossier):
