@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
+import cv2
 import numpy as np
 
 from wayfinder.extraction.contract import Frame
@@ -22,11 +24,15 @@ def box(text, x, row):
     return OCRBox(text, 0.9, x, ROWS[row] - 0.05, 0.1, 0.1)
 
 
-def read(*boxes, left=(40, 40, 200), right=(60, 180, 60)):
-    pixels = np.zeros((1080, 1920, 3), np.uint8)
-    pixels[:, :960], pixels[:, 960:] = left, right
-    frame = Frame("x", 5_000, 1, 1920, 1080, pixels)
-    return ScoreboardReader(LAYOUT, ocr=lambda _pixels: boxes).read(frame)
+def picture(left=(40, 40, 200), right=(60, 180, 60), pixels=None):
+    if pixels is None:
+        pixels = np.zeros((1080, 1920, 3), np.uint8)
+        pixels[:, :960], pixels[:, 960:] = left, right
+    return Frame("x", 5_000, 1, 1920, 1080, pixels)
+
+
+def read(*boxes, **shown):
+    return ScoreboardReader(LAYOUT, ocr=lambda _pixels: boxes).read(picture(**shown))
 
 
 TEAMS = (box("MKOI", 0.06, "team"), box("FNC", 0.57, "team"))
@@ -45,6 +51,8 @@ class ScoreboardReaderTest(unittest.TestCase):
             ("SCORE", "3", "5"): (3, 5),
             ("SCORE \u2022O TO 1",): (0, 1),
             ("SCORE 13 TO 7",): (13, 7),
+            ("SCORE 10TO 5",): (10, 5),
+            ("SCORE 10TO12",): (10, 12),
             ("SCORE", "13"): None,
             ("SCORE 3 TO",): None,
         }.items():
@@ -60,6 +68,50 @@ class ScoreboardReaderTest(unittest.TestCase):
             with self.subTest(text=text):
                 row = read(*TEAMS, box(text, 0.09, "round"), box("SCORE 3 TO 3", 0.02, "score"))
                 self.assertEqual((True, None, (3, 3)), (row.overlay_present, row.round_number, row.score))
+
+    def test_a_score_lost_beside_the_other_rows_is_read_again_alone(self):
+        looked = []
+
+        def ocr(pixels):
+            looked.append(pixels.shape[:2])
+            whole = len(looked) == 1
+            return (box("ROUND 3", 0.09, "round"), box("SCORE", 0.02, "score"), box("TO", 0.5, "score")) if whole else (
+                OCRBox("SCORE 2", 0.9, 0.0, 0.2, 0.4, 0.5), OCRBox("TO 0", 0.9, 0.5, 0.2, 0.3, 0.5))
+
+        self.assertEqual((2, 0), ScoreboardReader(LAYOUT, ocr=ocr).read(picture()).score)
+        self.assertEqual([(300, 640), (100, 640)], looked)
+
+    def test_wide_white_digits_do_not_hide_the_side_color(self):
+        pixels = np.zeros((1080, 1920, 3), np.uint8)
+        for name, tint in (("scoreboard_left_score", (45, 40, 70)), ("scoreboard_right_score", (60, 75, 40))):
+            x, y, width, height = LAYOUT.region(name).roi.to_pixels(1920, 1080)
+            pixels[y : y + height, x : x + width] = tint
+            pixels[y + 4 : y + height - 4, x + 2 : x + width - 2] = 250
+        row = read(box("ROUND 16", 0.09, "round"), pixels=pixels)
+        self.assertEqual(("red", "green"), (row.left_team_color, row.right_team_color))
+
+    def test_reads_team_names_in_both_positions(self):
+        """With a record under it a name fills the cell. Without one it is printed lower and the cell cuts it."""
+
+        for lower in (0, 10):
+            for size in ((1920, 1080), (1280, 720)):
+                with self.subTest(lower=lower, size=size):
+                    pixels = np.zeros((1080, 1920, 3), np.uint8)
+                    for name in ("scoreboard_left_team", "scoreboard_right_team"):
+                        x, y, width, _height = LAYOUT.region(name).roi.to_pixels(1920, 1080)
+                        pixels[y + 6 + lower : y + 28 + lower, x + 10 : x + width - 10] = 250
+                        if not lower:
+                            pixels[y + 38 : y + 52, x + 10 : x + width - 10] = 150
+                    seen = []
+                    layout = replace(LAYOUT, width=size[0], height=size[1])
+                    frame = Frame("x", 0, 0, *size, cv2.resize(pixels, size, interpolation=cv2.INTER_AREA))
+                    ScoreboardReader(layout, ocr=lambda sheet: seen.append(sheet) or ()).read(frame)
+                    for x in (90, 390):
+                        letters = np.flatnonzero(seen[0][14:86, x, 0] > 200)
+                        # Both ends of the letters are inside the cell, and the record is not.
+                        self.assertGreater(letters[0], 4)
+                        self.assertLess(letters[-1], 70)
+                        self.assertGreater(len(letters), 40)
 
     def test_gray_cells_have_no_side_color(self):
         row = read(box("ROUND 7", 0.09, "round"), left=(90, 90, 90), right=(90, 90, 90))
