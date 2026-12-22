@@ -20,6 +20,7 @@ from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.analysis.tactics import TacticalRound
 from wayfinder.domain import (
+    Artifact,
     Detection,
     GroundTruthCorrection,
     RawSample,
@@ -171,21 +172,82 @@ class LegacyUpgradeTests(RecoveryCase):
                                 'the report must use the upgraded baseline, which has outcomes')
         self.assertEqual(self.correction_ids(), [1, 2])
 
-    def drop_recorded_baselines(self):
-        """Publish the same source result as written before results recorded their baselines."""
+    def rewrite_published_result(self, drop):
+        """Point the publication at the same source result without the given analysis fields."""
         with self.store.session() as session:
             publication = session.scalar(select(SourcePublication))
             result = self.service._artifact_json(publication.result_artifact_id)
-        result['analysis'].pop('baselines', None)
+        for key in drop:
+            result['analysis'].pop(key, None)
         artifact = self.store.register_artifact(
             self.artifacts.put_bytes(json.dumps(result, sort_keys=True).encode(), 'application/json'))
         with self.store.session() as session:
             session.scalar(select(SourcePublication)).result_artifact_id = artifact.id
 
+    def publish_as_24c07a6(self, *, promoted):
+        """24c07a6 recorded no baselines; when it promoted an older result, that had none of its own fields either."""
+        self.store.set_source_publication(1, 'Fnatic', self.window, 'complete',
+                                          self.source_result_id(), str(self.artifacts.root))
+        self.rewrite_published_result(['baselines', *(['companion_revision_artifact_id', 'tactical_coverage_basis',
+                                                       'source_manifest_tactical_coverage'] if promoted else [])])
+
+    def test_result_promoted_from_before_publications_is_pending_on_open_and_cannot_be_edited(self):
+        self.ingest_legacy()
+        self.publish_as_24c07a6(promoted=True)
+        self.reopen()
+        self.assertEqual(self.readiness().blocking_review_item_keys, ('source_publication_pending',))
+        with self.assertRaisesRegex(ValueError, 'source publication is incomplete'):
+            self.side()
+        self.assertEqual(self.correction_ids(), [])
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.side()
+        self.assertTrue(self.readiness().ready)
+
+    def test_result_24c07a6_published_itself_stays_ready_and_editable(self):
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.publish_as_24c07a6(promoted=False)
+        self.reopen()
+        self.assertTrue(self.readiness().ready)
+        self.side()
+        for step in ('edited', 'rerun'):
+            with self.subTest(step=step):
+                if step == 'rerun':
+                    self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+                self.assertTrue(self.readiness().ready)
+                self.assertEqual([row['side'] for row in self.dossier()['round_explorer']['rounds']],
+                                 ['defense', 'attack'])
+
+    def test_a_pending_legacy_recording_never_hides_the_report_of_a_new_one(self):
+        self.ingest_legacy()
+        with self.store.session() as session:
+            session.add(GroundTruthCorrection(correction_kind='side', map_game_id=1, target_type='rounds', target_id=1,
+                replacement_json={'side': 'defense'}, reason='legacy review', reviewer='analyst',
+                stale_stage_keys=['canonical_game_state', 'tactical_claims', 'dossier']))
+        self.assertEqual(self.run_sources(self.first)['status'], 'partial')
+        second = self.source('second.mp4', broadcast_text=True)
+        for step, sides in (('added', ['attack', 'attack']), ('edited', ['defense', 'attack']),
+                            ('both again', ['defense', 'attack']), ('reopened', ['defense', 'attack'])):
+            with self.subTest(step=step):
+                if step == 'added':
+                    self.assertEqual(self.run_sources(second)['status'], 'completed')
+                elif step == 'edited':
+                    self.side(map_game_id=2, target_id=3)
+                elif step == 'both again':
+                    self.assertEqual(self.run_sources(self.first, second)['status'], 'partial')
+                else:
+                    self.reopen()
+                dossier = self.dossier()
+                self.assertEqual([(row['map_game_id'], row['side']) for row in dossier['round_explorer']['rounds']],
+                                 [('2', side) for side in sides])
+                self.assertNotIn('blocking_map_game_ids', dossier)
+                self.assertIn('first.mp4', ' '.join(dossier['unknowns']))
+                self.assertFalse(self.readiness(1).ready)
+                self.assertTrue(self.readiness(2).ready)
+
     def test_ambiguous_baseline_is_not_ready_and_refuses_the_correction_before_saving(self):
         self.ingest_legacy()
         self.assertEqual(self.run_sources(self.first)['status'], 'completed')
-        self.drop_recorded_baselines()
+        self.rewrite_published_result(['baselines'])
         readiness = self.readiness()
         self.assertFalse(readiness.ready)
         self.assertEqual(readiness.blocking_review_item_keys, ('tactical_baseline_ambiguous',))
@@ -218,6 +280,84 @@ class LegacyUpgradeTests(RecoveryCase):
     def source_result_id(self):
         with self.store.session() as session:
             return session.scalar(select(StageRun.output_artifact_id).where(StageRun.stage_key == 'source:0'))
+
+
+class PublicationMembershipTests(RecoveryCase):
+    def test_map_found_by_a_failed_rerun_of_an_empty_scan_is_not_ready_or_editable_until_it_is_published(self):
+        reviewed = self.companion(self.first)
+        Path(f'{self.first}.wayfinder.json').unlink()
+        empty = self.run_sources(self.first)
+        self.assertEqual((empty['status'], empty['map_games']), ('completed', []))
+        self.companion(self.first, reviewed)
+        with mock.patch.object(self.service, '_extract_candidate_vision', side_effect=RuntimeError('no encoder')):
+            self.assertEqual(self.run_sources(self.first)['status'], 'partial')
+        for step in ('failed', 'reopened'):
+            with self.subTest(step=step):
+                if step == 'reopened':
+                    self.reopen()
+                self.assertEqual(self.readiness().blocking_review_item_keys, ('source_publication_pending',))
+                with self.assertRaisesRegex(ValueError, 'source publication is incomplete'):
+                    self.side()
+                self.assertEqual(self.correction_ids(), [])
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.assertTrue(self.readiness().ready)
+        self.side()
+        self.assertEqual([row['side'] for row in self.dossier()['round_explorer']['rounds']], ['defense', 'attack'])
+
+    def test_editing_a_published_map_without_readable_rounds_never_blocks_its_reruns(self):
+        scan = self.root / 'scan.mp4'
+        _video(scan, broadcast_text=True)
+        self.assertEqual(self.run_sources(scan)['status'], 'completed')
+        self.side(correction_kind='identity', replacement={'opponent': 'NRG'})
+        self.assertEqual(self.readiness().stale_stage_keys, ())
+        result = self.run_sources(scan)
+        self.assertEqual((result['status'], result['error']), ('completed', None))
+        self.assertEqual(result['map_games'][0]['opponent'], 'NRG')
+
+    def result_path(self, source_id):
+        with self.store.session() as session:
+            publication = session.scalar(select(SourcePublication).where(SourcePublication.source_id == source_id))
+            return self.artifacts.root / session.get(Artifact, publication.result_artifact_id).relative_path
+
+    def test_altered_source_result_refuses_an_edit_before_saving_until_it_is_restored(self):
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        path = self.result_path(1)
+        original = path.read_bytes()
+        path.write_bytes(original[:-1] + b'-')
+        self.assertFalse(self.readiness().ready)
+        with self.assertRaisesRegex(ValueError, 'source publication is incomplete'):
+            self.side()
+        self.assertEqual(self.correction_ids(), [])
+        path.write_bytes(original)
+        self.side()
+        self.assertTrue(self.readiness().ready)
+
+    def test_a_corrected_recording_left_out_while_altered_is_never_dropped_silently_once_restored(self):
+        second = self.source('second.mp4', broadcast_text=True)
+        self.assertEqual(self.run_sources(self.first, second)['status'], 'completed')
+        self.side()
+        path = self.result_path(1)
+        original = path.read_bytes()
+        path.write_bytes(original[:-1] + b'-')
+        self.side(map_game_id=2, target_id=3)
+        dossier = self.dossier()
+        self.assertEqual({row['map_game_id'] for row in dossier['round_explorer']['rounds']}, {'2'})
+        self.assertIn('first.mp4', ' '.join(dossier['unknowns']))
+        path.write_bytes(original)
+        self.assertEqual(self.dossier()['round_explorer']['rounds'], [])
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.assertEqual([(row['map_game_id'], row['side']) for row in self.dossier()['round_explorer']['rounds']],
+                         [('1', 'defense'), ('2', 'defense'), ('1', 'attack'), ('2', 'attack')])
+
+    def test_readiness_reads_only_the_publications_of_the_requested_map_games(self):
+        second = self.source('second.mp4', broadcast_text=True)
+        self.assertEqual(self.run_sources(self.first, second)['status'], 'completed')
+        read, opened = Path.read_bytes, []
+        with mock.patch.object(Path, 'read_bytes', autospec=True,
+                               side_effect=lambda path: opened.append(path) or read(path)):
+            self.assertTrue(self.readiness(2).ready)
+        self.assertIn(self.result_path(2).resolve(), [path.resolve() for path in opened])
+        self.assertNotIn(self.result_path(1).resolve(), [path.resolve() for path in opened])
 
 
 DYING_WORKER = r"""

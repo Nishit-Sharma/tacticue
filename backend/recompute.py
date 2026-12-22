@@ -24,8 +24,8 @@ from wayfinder.domain import GroundTruthCorrection, MapGame, Round, StageRun, St
 from wayfinder.jobs import JobRunner
 from wayfinder.review import (
     ReviewService,
+    published_maps,
     report_scope_games,
-    source_is_published,
     tactical_baseline,
     tactical_baseline_runs,
 )
@@ -67,11 +67,12 @@ def _recompute_locked(
 ) -> None:
     game_id = correction.map_game_id
     with store.session() as session:
-        games = [
-            row for row in report_scope_games(session, target_team, meta_window_id)
-            # Unfinished analysis has nothing to report yet; its own batch rebuilds this report.
-            if row.id == game_id or source_is_published(session, row) or tactical_baseline_runs(session, row)
-        ]
+        scope = report_scope_games(session, target_team, meta_window_id)
+        # Unfinished analysis has nothing to report yet; its own batch rebuilds this report.
+        reportable = {*published_maps(session, scope), *baselines}
+        if game_id not in reportable:
+            raise ValueError("source publication is incomplete; its corrected report cannot be rebuilt")
+        games = [row for row in scope if row.id in reportable]
         identities = [(row.series.segment.source_id, row.series.external_id, row.ordinal) for row in games]
         if len(identities) != len(set(identities)):
             raise ValueError("multiple Map Game versions for one source require correction-aware reconciliation")
@@ -125,7 +126,7 @@ def _recompute_locked(
             baseline_run_id=None if corrections_by_game[game.id] else unpublished,
         )
         if not isinstance(stored_rounds, list):
-            if game.id == game_id or round_models[game.id]:
+            if round_models[game.id]:
                 raise ValueError("reviewed tactical baseline is missing or invalid")
             stored_rounds = []
         if not stored_rounds and round_models[game.id]:

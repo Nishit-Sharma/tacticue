@@ -4,8 +4,7 @@ import hashlib
 import json
 import subprocess
 import tempfile
-from dataclasses import dataclass
-from statistics import median
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -15,9 +14,10 @@ from .decode import probe_duration_ms
 
 
 CLIP_SPEC_VERSION = "1.0"
-# Containers round audio and video to different packet sizes, so a file can end up to one
-# audio packet (46 ms at 22.05 kHz) after its last video frame.
+# A recording's stated end can be up to one audio packet (46 ms at 22.05 kHz) after its last picture,
+# so a request may run that far past the video. The clip never claims this time.
 _EDGE_SLACK_MS = 50
+# A picture held longer than this is treated as missing footage.
 _MAX_FRAME_GAP_MS = 250
 
 
@@ -64,6 +64,14 @@ class ClipSpec:
         ).encode("utf-8")
 
 
+@dataclass(frozen=True)
+class EvidenceClip(ArtifactReference):
+    """A stored clip and the source time its pictures cover, which can be shorter than the request."""
+
+    start_ms: int = 0
+    end_ms: int = 0
+
+
 def evidence_clip(
     *,
     source_id: str,
@@ -101,8 +109,13 @@ def regenerate_clip(
     ffmpeg: str = "ffmpeg",
     runner: Runner = subprocess.run,
     verified_source_sha256: str | None = None,
-) -> ArtifactReference:
-    """Materialize and content-address a clip after verifying the source bytes."""
+) -> EvidenceClip:
+    """Materialize and content-address a clip after verifying the source bytes.
+
+    The clip holds the source frames that start inside [start_ms, end_ms) on the millisecond clock every
+    extractor uses. A picture already on screen at start_ms belongs to the footage before the request, which
+    may be a replay or another Round, so it is left out and the clip starts with the next frame.
+    """
 
     source = Path(source_path).resolve()
     if not source.is_file():
@@ -115,11 +128,11 @@ def regenerate_clip(
 
     # Cut on the source's own frame times. Relative output durations and frame-rate resampling
     # both round to whole frames, which can pull in a frame from outside the interval.
-    seconds = "round(t*1000000)/1000000"
+    frame_ms = "round(t*1000)"
     start, end = f"{spec.start_ms / 1_000:.3f}", f"{spec.end_ms / 1_000:.3f}"
     video_filter = (
-        f"select='gte({seconds},{start})*lt({seconds},{end})',"
-        f"settb=1/90000,setpts=PTS-{spec.start_ms * 90}"
+        f"select='gte({frame_ms},{spec.start_ms})*lt({frame_ms},{spec.end_ms})',"
+        f"settb=1/90000,setpts='max(PTS-{spec.start_ms * 90},0)'"
     )
     audio_filter = f"atrim=start={start}:end={end},asetpts=PTS-{start}/TB"
     with tempfile.TemporaryDirectory() as directory:
@@ -131,8 +144,9 @@ def regenerate_clip(
             "error",
             "-copyts",
             "-start_at_zero",
+            # A frame that rounds up to start_ms begins just before it.
             "-ss",
-            start,
+            f"{max(0, spec.start_ms - 1) / 1_000:.3f}",
             # Only bounds how much is read; the filters above decide what is kept.
             "-t",
             f"{(spec.end_ms - spec.start_ms) / 1_000 + 1:.3f}",
@@ -166,35 +180,37 @@ def regenerate_clip(
         runner(command, check=True)
         if not output.is_file():
             raise RuntimeError("ffmpeg completed without producing a clip")
-        _require_video_coverage(_decoded_frame_times_ms(output), spec.end_ms - spec.start_ms)
-        return store.put_file(output, "video/mp4")
+        start_ms, end_ms = _picture_span_ms(output, spec)
+        return EvidenceClip(**asdict(store.put_file(output, "video/mp4")), start_ms=start_ms, end_ms=end_ms)
 
 
-def _decoded_frame_times_ms(path: Path) -> list[float]:
+def _picture_span_ms(path: Path, spec: ClipSpec) -> tuple[int, int]:
+    """Source time the encoded pictures are on screen: the first frame until the last one stops being shown.
+
+    Refuses a clip whose pictures leave part of the request blank, such as audio outlasting video.
+    """
     probe = subprocess.run(
         ("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "frame=best_effort_timestamp_time", "-of", "json", str(path)),
+         "frame=best_effort_timestamp_time,duration_time", "-of", "json", str(path)),
         capture_output=True, text=True, check=False,
     )
     try:
-        times = sorted(
-            float(frame["best_effort_timestamp_time"]) * 1_000
+        frames = sorted(
+            # A frame without a stored duration is only known to be on screen at its own time.
+            (spec.start_ms + float(frame["best_effort_timestamp_time"]) * 1_000,
+             float(frame.get("duration_time", 0)) * 1_000)
             for frame in json.loads(probe.stdout)["frames"]
         )
     except (KeyError, TypeError, ValueError):
-        times = []
-    if probe.returncode or not times:
+        frames = []
+    if probe.returncode or not frames:
         raise ClipRefused("encoded evidence clip has no decodable video frames")
-    return times
-
-
-def _require_video_coverage(times_ms: Sequence[float], duration_ms: int) -> None:
-    """Refuse a span the source shows no picture for, such as audio outlasting video."""
-
-    gaps = [right - left for left, right in zip(times_ms, times_ms[1:])]
+    times = [time for time, _ in frames]
+    last, held = frames[-1]
+    start, end = round(times[0]), min(spec.end_ms, round(last + min(held, _MAX_FRAME_GAP_MS)))
     if (
-        not gaps
-        or max(gaps) > _MAX_FRAME_GAP_MS
-        or max(times_ms[0], duration_ms - times_ms[-1]) > median(gaps) + _EDGE_SLACK_MS
+        max(right - left for left, right in zip([spec.start_ms, *times], times)) > _MAX_FRAME_GAP_MS
+        or spec.end_ms - end > _EDGE_SLACK_MS
     ):
         raise ClipRefused("source video does not cover the requested clip interval")
+    return start, max(start + 1, end)

@@ -243,6 +243,39 @@ class ObservationExtractionTests(unittest.TestCase):
                         with self.assertRaisesRegex(ContractError, "video does not cover"):
                             regenerate_clip(spec, source, store)
 
+    def test_clip_spans_exactly_the_time_its_pictures_are_on_screen(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            stutter, tail = root / "stutter.mp4", root / "tail.mp4"
+            # Frames 121 and 122 are missing, so the picture at 4000 stays on screen until 4100.
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=96x64:r=30:d=8",
+                "-vf", "select='not(between(n,121,122))'", "-fps_mode", "passthrough",
+                "-c:v", "libx264", "-y", str(stutter),
+            ], check=True)
+            subprocess.run([
+                "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=blue:s=64x64:r=10:d=4",
+                "-f", "lavfi", "-i", "sine=frequency=440:duration=7", "-c:v", "libx264",
+                "-c:a", "aac", "-y", str(tail),
+            ], check=True)
+            store = ArtifactStore(root / "artifacts")
+            for source, start_ms, end_ms, span, frames in (
+                (stutter, 1000, 4099, (1000, 4099), 91),
+                (stutter, 1000, 4060, (1000, 4060), 91),
+                (stutter, 4000, 8000, (4000, 8000), 118),
+                # The picture at 4000 began before the interval, so it is neither shown nor claimed.
+                (stutter, 4010, 8000, (4100, 8000), 117),
+                # Frames start at 1066.667 and 1100; both round to a whole millisecond.
+                (stutter, 1067, 1101, (1067, 1101), 2),
+                (stutter, 1067, 1100, (1067, 1100), 1),
+                (tail, 1040, 4045, (1100, 4000), 29),
+            ):
+                with self.subTest(source=source.name, start_ms=start_ms, end_ms=end_ms):
+                    spec = ClipSpec("fixture", hashlib.sha256(source.read_bytes()).hexdigest(), start_ms, end_ms)
+                    clip = regenerate_clip(spec, source, store)
+                    self.assertEqual((clip.start_ms, clip.end_ms), span)
+                    self.assertEqual(len(self._clip_frames(store, clip)), frames)
+
     def test_clip_rejects_audio_only_tail(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -433,7 +466,7 @@ class ObservationExtractionTests(unittest.TestCase):
                 "wayfinder.extraction.clips.file_sha256",
                 side_effect=AssertionError("verified source should not be rehashed"),
             ), unittest.mock.patch("wayfinder.extraction.clips.probe_duration_ms", return_value=spec.end_ms), unittest.mock.patch("wayfinder.extraction.clips.subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout=json.dumps({"frames": [
-                {"best_effort_timestamp_time": str(value / 10)} for value in range((spec.end_ms - spec.start_ms) // 100)]}))):
+                {"best_effort_timestamp_time": str(value / 10), "duration_time": "0.1"} for value in range((spec.end_ms - spec.start_ms) // 100)]}))):
                 clip_reference = regenerate_clip(
                     spec,
                     source,

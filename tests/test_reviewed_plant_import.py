@@ -1,5 +1,6 @@
 """Synthetic coverage for team-neutral reviewed plant import and provenance."""
 import json
+import subprocess
 import tempfile
 import unittest
 from hashlib import sha256
@@ -7,11 +8,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from sqlalchemy import select
+from backend.workflow import LocalWorkflowService
 from tools.vision import _apply_reviewed_labels, _load_reviewed_labels, _possible_reviewed_baseline_plant
 from wayfinder.analysis.aggregate import AnalysisObservation, RoundContext
 from wayfinder.analysis.tactics import derive_round_tactics, derive_tactical_claims
 from wayfinder.artifacts import ArtifactStore
-from wayfinder.domain import Detection, GroundTruthCorrection, MapGame, Observation, RawSample, Round, Segment, Series, Source, StateInterval
+from wayfinder.domain import Detection, GroundTruthCorrection, MapGame, Observation, RawSample, Round, Segment, Series, Source, SourceEvidence, StateInterval
 from wayfinder.review import ReviewService
 from wayfinder.store import WayfinderStore
 
@@ -87,6 +89,41 @@ class ReviewedPlantImportTests(unittest.TestCase):
         without = derive_round_tactics(context, [], live_start_ms=1000, end_ms=110000)
         self.assertEqual([(r.stage, r.start_ms, r.end_ms) for r in with_plant.stages],
                          [(r.stage, r.start_ms, r.end_ms) for r in without.stages])
+
+    def import_kill_from_real_video(self, timestamp_ms):
+        """Import one reviewed kill from a 4 s video whose sound runs on for another 3 s."""
+        self.service._materialize_evidence_clip = LocalWorkflowService(
+            self.store, self.artifacts)._materialize_evidence_clip
+        subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i', 'color=blue:s=64x64:r=10:d=4', '-f', 'lavfi',
+                        '-i', 'sine=frequency=440:duration=7', '-c:v', 'libx264', '-c:a', 'aac', '-y',
+                        str(self.source_path)], check=True)
+        source_sha256, end_ms = sha256(self.source_path.read_bytes()).hexdigest(), 4045
+        self.store.register_artifact(self.artifacts.put_file(self.source_path, 'video/mp4'))
+        with self.store.session() as session:
+            round_ = session.get(Round, self.round_id)
+            round_.resolution_ms, round_.metadata_json = end_ms - 1, {'end_ms': end_ms}
+            segment = session.get(Segment, self.segment_id)
+            segment.end_ms, segment.source.content_sha256 = end_ms, source_sha256
+            session.scalar(select(StateInterval)).end_ms = end_ms
+        label = {**self.label, 'source_sha256': source_sha256, 'objective_events': [], 'killfeed_events': [{
+            **self.label['killfeed_events'][0], 'timestamp_ms': timestamp_ms,
+            'source_timestamp_ms': timestamp_ms + self.label['source_offset_ms']}]}
+        self.labels_path.write_text(json.dumps(label))
+        labels = _load_reviewed_labels(self.labels_path, source_sha256=source_sha256,
+                                       expected_sha256=sha256(self.labels_path.read_bytes()).hexdigest())
+        return _apply_reviewed_labels(self.service, [self.game_id], labels)
+
+    def test_kill_after_the_last_picture_is_refused_and_nothing_is_saved(self):
+        with self.assertRaisesRegex(ValueError, 'not bound to this source and live Round'):
+            self.import_kill_from_real_video(4040)
+        self.assertEqual(self.review.corrections(self.game_id), [])
+
+    def test_kill_in_the_last_picture_before_an_audio_tail_is_imported(self):
+        self.import_kill_from_real_video(3990)
+        self.review.validate_round_evidence([self.game_id])
+        with self.store.session() as session:
+            self.assertEqual([(row.start_ms, row.end_ms) for row in session.scalars(select(SourceEvidence))],
+                             [(1000, 4000)])
 
     def test_identical_retry_and_conflicting_history(self):
         first = _apply_reviewed_labels(self.service, [self.game_id], self.labels)

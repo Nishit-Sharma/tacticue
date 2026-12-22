@@ -24,3 +24,8 @@ export function roundIdFromHash(hash) {
   const id = String(hash).slice(1);
   return /^round-[0-9a-f-]+$/.test(id) ? id : null;
 }
+
+// Any other click asks the browser for a new tab, a new window or a download.
+export function isPlainClick(event) {
+  return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
+}

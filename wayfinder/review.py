@@ -173,26 +173,18 @@ class ReviewService:
             game = session.get(MapGame, map_game_id)
             if game is None:
                 raise ValueError(f"map game {map_game_id} does not exist")
-            pending = session.scalar(select(SourcePublication.id).where(
-                SourcePublication.source_id == game.series.segment.source_id,
-                SourcePublication.target_team == game.series.target_team.casefold(),
-                SourcePublication.meta_window_id == game.metadata_json.get("meta_window_id"),
-                SourcePublication.status != "complete"))
-            if pending is not None:
+            scope = report_scope_games(session, game.series.target_team, game.metadata_json.get("meta_window_id"))
+            published = published_maps(session, [game, *scope])
+            if game.id not in published:
                 raise ValueError("source publication is incomplete; correction is not yet available")
-            if game.metadata_json.get("signal_manifest_artifact_id") is not None and session.scalar(
-                    select(SourcePublication.id).where(SourcePublication.source_id == game.series.segment.source_id,
-                        SourcePublication.target_team == game.series.target_team.casefold(),
-                        SourcePublication.meta_window_id == game.metadata_json.get("meta_window_id"))) is None:
-                raise ValueError("legacy source publication is unverified; rerun analysis first")
             target = _load_target(session, target_type, target_id)
             _validate_scope(session, game, target_type, target)
             corrections = list(session.scalars(select(GroundTruthCorrection).where(
                 GroundTruthCorrection.map_game_id == map_game_id).order_by(GroundTruthCorrection.id)))
             # Recomputation reads every corrected Map Game in the report, so none may be ambiguous.
-            for scoped in report_scope_games(session, game.series.target_team, game.metadata_json.get("meta_window_id")):
-                if scoped.id == game.id or session.scalar(select(GroundTruthCorrection.id).where(
-                        GroundTruthCorrection.map_game_id == scoped.id).limit(1)) is not None:
+            for scoped in scope:
+                if scoped.id in published and (scoped.id == game.id or session.scalar(select(GroundTruthCorrection.id).where(
+                        GroundTruthCorrection.map_game_id == scoped.id).limit(1)) is not None):
                     tactical_baseline(session, scoped)
             if (correction_kind == "round_observations" and any(
                     isinstance(row, Mapping) and row.get("kind") == "spike_plant" and row.get("team_role") == "unknown"
@@ -272,15 +264,9 @@ class ReviewService:
             if not games:
                 return []
             blocking = defaultdict(list)
-            pending = set()
-            known = set()
-            for publication in session.scalars(select(SourcePublication)):
-                known.add((publication.source_id, publication.target_team, publication.meta_window_id))
-                if _published_result(session, publication) is None:
-                    pending.add((publication.source_id, publication.target_team, publication.meta_window_id))
+            published = published_maps(session, games)
             for game in games:
-                scope = (game.series.segment.source_id, game.series.target_team.casefold(), game.metadata_json.get("meta_window_id"))
-                if scope in pending or (game.metadata_json.get("signal_manifest_artifact_id") is not None and scope not in known):
+                if game.id not in published:
                     blocking[game.id].append("source_publication_pending")
                 try:
                     tactical_baseline(session, game, [run for run in runs if run.map_game_id == game.id])
@@ -362,8 +348,62 @@ def _artifact_is_intact(store: ArtifactStore | None, artifact: Artifact | None) 
         return False
 
 
-def _published_result(session: Any, publication: SourcePublication) -> bytes | None:
-    """Verified bytes of a complete publication's source result, or None when it cannot be trusted."""
+def published_maps(session: Any, games: Iterable[MapGame]) -> dict[int, dict[str, int]]:
+    """The given Map Games that are part of their source's verified published result.
+
+    Each value names the baseline stages the result was built from, and is empty when it recorded none. The answer
+    comes from the hash-verified result itself: source, team and Meta Window also match Map Games that only an
+    unfinished rerun has found.
+    """
+    games = list(games)
+    wanted = {_publication_scope(game) for game in games}
+    return _published_members(session, games, {
+        scope: _published_analysis(session, row)
+        for row in session.scalars(select(SourcePublication).where(
+            SourcePublication.source_id.in_({source_id for source_id, _, _ in wanted})))
+        if (scope := (row.source_id, row.target_team, row.meta_window_id)) in wanted})
+
+
+def report_publication(session: Any, target_team: str, meta_window_id: str) -> tuple[set[int], list[Source]]:
+    """The published Map Games of one report, and the sources it is still missing something from."""
+    games = report_scope_games(session, target_team, meta_window_id)
+    results = {(row.source_id, row.target_team, row.meta_window_id): _published_analysis(session, row)
+               for row in session.scalars(select(SourcePublication).where(
+                   SourcePublication.target_team == target_team.casefold(),
+                   SourcePublication.meta_window_id == meta_window_id))}
+    published = set(_published_members(session, games, results))
+    missing = {scope[0] for scope, analysis in results.items() if analysis is None}
+    missing.update(game.series.segment.source_id for game in games if game.id not in published)
+    return published, list(session.scalars(select(Source).where(Source.id.in_(missing)).order_by(Source.id)))
+
+
+def _published_members(session: Any, games: Iterable[MapGame],
+                       results: Mapping[tuple, Mapping[str, Any] | None]) -> dict[int, dict[str, int]]:
+    published = {}
+    for game in games:
+        manifest_id, scope = game.metadata_json.get("signal_manifest_artifact_id"), _publication_scope(game)
+        if manifest_id is None and scope not in results:
+            # Rows without a manifest identity were not made by the workflow and have no publication to wait for.
+            published[game.id] = {}
+            continue
+        analysis = results.get(scope) or {}
+        baselines = analysis.get("baselines")
+        if isinstance(baselines, Mapping):
+            stages = baselines.get(str(game.id))
+            if isinstance(stages, Mapping):
+                published[game.id] = dict(stages)
+        elif analysis and manifest_id == analysis.get("manifest_artifact_id") and _owns_game_state(
+                session, game, analysis.get("game_state_artifact_ids")):
+            published[game.id] = {}
+    return published
+
+
+def _publication_scope(game: MapGame) -> tuple[int, str, Any]:
+    return game.series.segment.source_id, game.series.target_team.casefold(), game.metadata_json.get("meta_window_id")
+
+
+def _published_analysis(session: Any, publication: SourcePublication) -> Mapping[str, Any] | None:
+    """The analysis in a complete publication's hash-verified result, or None when it cannot be trusted."""
     if publication.status != "complete" or not publication.artifact_root or not publication.result_artifact_id:
         return None
     artifact = session.get(Artifact, publication.result_artifact_id)
@@ -373,33 +413,27 @@ def _published_result(session: Any, publication: SourcePublication) -> bytes | N
         root = Path(publication.artifact_root).resolve()
         path = (root / artifact.relative_path).resolve()
         content = path.read_bytes() if root in path.parents else b""
-    except OSError:
+        if len(content) != artifact.size_bytes or hashlib.sha256(content).hexdigest() != artifact.sha256:
+            return None
+        result = json.loads(content)
+    except (OSError, ValueError):
         return None
-    verified = len(content) == artifact.size_bytes and hashlib.sha256(content).hexdigest() == artifact.sha256
-    return content if verified else None
+    if (not isinstance(result, Mapping) or result.get("source_id") != publication.source_id
+            or result.get("meta_window_id") != publication.meta_window_id):
+        return None
+    analysis = result.get("analysis")
+    # Every release that publishes results records the companion revision. A result without one is older, and was
+    # only marked complete because a rerun of it failed.
+    if not isinstance(analysis, Mapping) or type(analysis.get("companion_revision_artifact_id")) is not int:
+        return None
+    return analysis
 
 
-def published_baselines(session: Any, game: MapGame) -> dict[str, int]:
-    """Stage runs the published source result was built from; empty when it recorded none for this Map Game."""
-    publication = session.scalar(select(SourcePublication).where(
-        SourcePublication.source_id == game.series.segment.source_id,
-        SourcePublication.target_team == game.series.target_team.casefold(),
-        SourcePublication.meta_window_id == game.metadata_json.get("meta_window_id")))
-    content = _published_result(session, publication) if publication is not None else None
-    try:
-        recorded = json.loads(content)["analysis"]["baselines"][str(game.id)] if content else {}
-    except (KeyError, TypeError, ValueError):
-        return {}
-    return dict(recorded) if isinstance(recorded, Mapping) else {}
-
-
-def source_is_published(session: Any, game: MapGame) -> bool:
-    status = session.scalar(select(SourcePublication.status).where(
-        SourcePublication.source_id == game.series.segment.source_id,
-        SourcePublication.target_team == game.series.target_team.casefold(),
-        SourcePublication.meta_window_id == game.metadata_json.get("meta_window_id")))
-    # Rows without a manifest identity were not made by the workflow and have no publication to wait for.
-    return status == "complete" or (status is None and game.metadata_json.get("signal_manifest_artifact_id") is None)
+def _owns_game_state(session: Any, game: MapGame, artifact_ids: Any) -> bool:
+    """Membership in a result from before baselines were recorded, which lists only its maps' game states."""
+    return isinstance(artifact_ids, list) and session.scalar(select(StageRun.id).where(
+        StageRun.map_game_id == game.id, StageRun.stage_key == "canonical_game_state",
+        StageRun.output_artifact_id.in_([value for value in artifact_ids if type(value) is int])).limit(1)) is not None
 
 
 def tactical_baseline_runs(session: Any, game: MapGame, runs: Iterable[StageRun] | None = None) -> list[StageRun]:
@@ -413,7 +447,7 @@ def tactical_baseline(session: Any, game: MapGame, runs: Iterable[StageRun] | No
     """The one uncorrected tactical stage that corrections to this Map Game are recomputed from."""
     rows = tactical_baseline_runs(session, game, runs)
     if len({run.output_artifact_id for run in rows}) > 1:
-        published = published_baselines(session, game).get("tactical")
+        published = published_maps(session, [game]).get(game.id, {}).get("tactical")
         rows = [run for run in rows if run.id == published]
         if not rows:
             raise ValueError("ambiguous uncorrected baselines require review before recomputation")
