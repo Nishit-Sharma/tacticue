@@ -604,5 +604,7 @@ def _opportunity_count(value: Any) -> int:
 
 _ADAPTERS: Dict[str, Callable[[Mapping[str, Any], Mapping[str, Any]], Iterable[CompetitiveFact]]] = {
     "vlr": _normalize_vlr,
+    # The app saves an official match in the same form.
+    "grid": _normalize_vlr,
     "rib": _normalize_rib,
 }

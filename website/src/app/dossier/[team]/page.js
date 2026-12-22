@@ -389,10 +389,19 @@ function AppRoundCard({ round, playing, setPlaying }) {
         <span>{winnerText(round)}</span>
         <span className="app-round-score">{scoreText(round)}</span>
         <span className="muted">{killCountText(round.kills)}</span>
-        <span>{round.unknowns.length ? <span className="status-badge" data-status="unknown">Partly read</span> : null}</span>
+        <span className="status-line">
+          {round.official?.differences.length ? <span className="status-badge" data-status="failed">Differs</span> : null}
+          {round.unknowns.length ? <span className="status-badge" data-status="unknown">Partly read</span> : null}
+        </span>
       </summary>
       <div className="detail-body stack">
         <p className="muted">{round.side ? `${round.target_team} on ${round.side}. ` : "Side unknown. "}{roundTimesText(round)}</p>
+        {round.official?.differences.length ? (
+          <div className="alert" data-tone="warning">
+            <strong>This round differs from the official record. Nothing was changed.</strong>
+            <ul className="plain-list">{round.official.differences.map((text) => <li key={text}>{text}.</li>)}</ul>
+          </div>
+        ) : null}
         <Unknowns values={round.unknowns} />
         {round.kills.length ? (
           <ol className="kill-list" aria-label={`Kills the app read in round ${round.round_number}`}>
@@ -419,12 +428,19 @@ function AppRounds({ part }) {
         {roundsByMap(part.rounds).map((rounds) => {
           const [first] = rounds;
           const kills = rounds.reduce((total, round) => total + round.kills.length, 0);
+          const official = list(part.official_record).find((row) => row.map_game_id === first.map_game_id);
           return (
             <article key={first.map_game_id} className="stack">
               <div>
                 <h3>{first.official_map}: {first.target_team} vs {first.opponent}</h3>
                 <p className="muted">{rounds.length} {rounds.length === 1 ? "round" : "rounds"}, {killCountText(Array(kills).fill(null)).toLowerCase()}. Times are positions in {first.recording}.</p>
               </div>
+              {official ? (
+                <div className="alert" data-tone={official.complete ? undefined : "warning"}>
+                  <strong>{official.text}</strong>
+                  <div>{official.teams.join(" vs ")}, {official.event}, {official.date}</div>
+                </div>
+              ) : null}
               <div className="app-round-list">
                 {rounds.map((round) => <AppRoundCard key={round.round_number} round={round} playing={playing} setPlaying={setPlaying} />)}
               </div>

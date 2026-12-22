@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { OfficialCredit } from "@/components/official-credit";
 import "./globals.css";
 
 // Fonts come from the system stacks defined in globals.css (--font-app-sans /
@@ -25,6 +26,7 @@ export default function RootLayout({ children }) {
           </div>
         </header>
         {children}
+        <OfficialCredit />
       </body>
     </html>
   );

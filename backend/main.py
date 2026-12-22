@@ -6,19 +6,21 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import text
+from starlette.datastructures import Headers
 
 try:
-    from .database import artifact_store, engine, store
+    from .database import DATABASE_PATH, artifact_store, engine, store
     from .workflow import LocalWorkflowService
 except ImportError:  # Support running the backend directory as a script.
-    from database import artifact_store, engine, store
+    from database import DATABASE_PATH, artifact_store, engine, store
     from workflow import LocalWorkflowService
 
+from wayfinder.official_data import OfficialData
 from wayfinder.review import ReviewService
 
 _root = Path(__file__).resolve().parents[1]
@@ -33,6 +35,7 @@ workflow = LocalWorkflowService.production(
     cache_root=(
         Path(value) if (value := os.getenv("WAYFINDER_VISION_CACHE")) else None
     ),
+    official=OfficialData(DATABASE_PATH.parent / "official"),
 )
 logger = logging.getLogger(__name__)
 _startup_tasks: set[asyncio.Task[None]] = set()
@@ -49,6 +52,7 @@ def _observe_startup_task(task: asyncio.Task[None]) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    workflow.finish_match_changes()
     for batch_id in workflow.recoverable_batch_ids():
         workflow.prepare_batch_recovery(batch_id)
         task = asyncio.create_task(
@@ -60,7 +64,17 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="VOD-Net Backend", version="0.2.0", lifespan=lifespan)
+def only_json(request: Request) -> None:
+    """Refuse a body that is not marked as JSON.
+
+    A browser sends such a body for any web page without asking this app first. A JSON body needs its permission."""
+
+    if request.method not in {"GET", "HEAD", "OPTIONS"} and (
+            request.headers.get("content-type", "").partition(";")[0].strip().lower() != "application/json"):
+        raise HTTPException(status_code=415, detail="Send this request as application/json")
+
+
+app = FastAPI(title="VOD-Net Backend", version="0.2.0", lifespan=lifespan, dependencies=[Depends(only_json)])
 
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
 
@@ -72,11 +86,40 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+_LOCAL_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d+)?", re.IGNORECASE)
+
+
+class LocalHostOnly:
+    """Refuse a request for any other host name.
+
+    A foreign website can point its own name at this computer. Its page then counts as this app's own page."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] in {"http", "websocket"} and not _LOCAL_HOST.fullmatch(Headers(scope=scope).get("host", "")):
+            refusal = JSONResponse({"detail": "Open TactiCue at localhost or 127.0.0.1"}, status_code=403)
+            await refusal(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
+# Added last, so that it comes before everything else.
+app.add_middleware(LocalHostOnly)
+
 # Schemas
 class BatchSubmit(BaseModel):
     sources: list[str] = Field(min_length=1, max_length=100)
     target_team: str = Field(min_length=1, max_length=128)
-    meta_window_id: str = Field(min_length=1, max_length=256)
+    # Empty means: the event of the match that the app finds.
+    meta_window_id: str = Field(default="", max_length=256)
+
+
+class MatchChoice(BaseModel):
+    source: int = Field(ge=0)
+    series_id: str = Field(min_length=1, max_length=64)
+    ordinal: int = Field(ge=1, le=9)
 
 
 class CorrectionSubmit(BaseModel):
@@ -106,7 +149,7 @@ def list_review_items(map_game_id: Optional[int] = None, include_resolved: bool 
     try:
         return [
             item.to_dict()
-            for item in ReviewService(store).review_items(
+            for item in ReviewService(store).review_list(
                 map_game_id=map_game_id, include_resolved=include_resolved
             )
         ]
@@ -162,10 +205,47 @@ def get_batch(batch_id: str):
         raise HTTPException(status_code=404, detail=str(error)) from error
 
 
+@app.post("/workflow/batches/{batch_id}/official-match", status_code=202)
+def choose_official_match(batch_id: str, payload: MatchChoice, background_tasks: BackgroundTasks):
+    try:
+        batch = workflow.pick_match(batch_id, payload.source, payload.series_id, payload.ordinal)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    background_tasks.add_task(workflow.run_batch, batch["id"])
+    return batch
+
+
+@app.get("/workflow/official-data")
+def official_data_status():
+    return {"key_saved": workflow.official.has_key()}
+
+
+@app.get("/workflow/official-data/credit")
+def official_data_credit():
+    return {"needed": workflow.shows_official_data()}
+
+
+@app.post("/workflow/official-data/key")
+async def enter_official_data_key(request: Request):
+    # Read by hand, because the usual check of the request repeats what was sent in its error.
+    try:
+        payload = await request.json()
+    except ValueError:
+        payload = None
+    key = payload.get("key") if isinstance(payload, dict) else None
+    if not isinstance(key, str) or not key.strip():
+        raise HTTPException(status_code=400, detail="Enter your GRID key")
+    try:
+        await asyncio.to_thread(workflow.enter_key, key)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from None
+    return {"key_saved": True}
+
+
 @app.get("/workflow/review")
 def workflow_review(map_game_id: Optional[int] = None):
     try:
-        items = ReviewService(store).review_items(map_game_id=map_game_id)
+        items = ReviewService(store).review_list(map_game_id=map_game_id)
     except ValueError as error:
         raise HTTPException(status_code=404, detail=str(error)) from error
     return {
