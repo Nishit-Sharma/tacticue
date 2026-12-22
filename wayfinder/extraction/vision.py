@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -72,6 +72,7 @@ PROVENANCE_KEYS = frozenset(
         "temporal_rule_versions",
     }
 )
+KILLFEED_UNREADABLE = "killfeed ROI or OCR unreadable"
 _CHAMPIONS_SOURCE = "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc"
 
 
@@ -457,6 +458,7 @@ class VisionExtractionResult:
     observations: tuple[ExtractedObservation, ...]
     coverage: tuple[Mapping[str, Any], ...]
     provenance: Mapping[str, Any]
+    unknowns: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not all(isinstance(row, DetectedFact) for row in self.facts):
@@ -612,11 +614,18 @@ def extract_candidate(
         adapters.get("rail_bindings", default_bindings),
         window.patch_window_id,
     )
+    prove = getattr(accumulator.killfeed_reader, "prove_text_recognition", None)
+    if prove is not None:
+        prove()
     try:
         visit_selective(source_path, DecodePlan.requested(timestamps_ms=requested), accumulator.observe, source_id=source_sha256)
         return accumulator.finish()
     except (ContractError, OSError, RuntimeError, ValueError) as error:
-        return unavailable(source_sha256, provenance_value, requested[0], f"selective vision decode failed closed: {error}")
+        reason = f"selective vision decode failed closed: {error}"
+        return replace(
+            unavailable(source_sha256, provenance_value, requested[0], reason),
+            unknowns=(f"{official_map}: kills could not be read from this video ({reason})",),
+        )
 
 
 class VisionAccumulator:
@@ -688,7 +697,7 @@ class VisionAccumulator:
         )
         reason = ("roster OCR unavailable" if not self.killfeed_reader else
                   "one or more localized killfeed rows could not be resolved" if getattr(kill, "incomplete", False) else
-                  "killfeed ROI or OCR unreadable" if kill.coverage == CoverageState.UNREADABLE else
+                  KILLFEED_UNREADABLE if kill.coverage == CoverageState.UNREADABLE else
                   "source-bound candidate killfeed ROI sampled" if layout.layout_version.startswith("candidate-") else
                   "reviewed killfeed ROI sampled")
         self._cover(frame, "killfeed", CoverageState.UNREADABLE if getattr(kill, "incomplete", False) else kill.coverage, reason, layout)
@@ -725,7 +734,27 @@ class VisionAccumulator:
             extract_observations(facts, context=self.context, game_state=self.game_state),
             compress_coverage(self.coverage),
             self.provenance,
+            self._unread_killfeed(),
         )
+
+    def _unread_killfeed(self) -> tuple[str, ...]:
+        """Say which part of each Round had no text recognition, so it never reads as no kills."""
+
+        sampled: dict[int, list[Mapping[str, Any]]] = {}
+        for row in self.coverage:
+            owner = round_at(self.game_state, row["timestamp_ms"]) if row["lane"] == "killfeed" else None
+            if owner is not None:
+                sampled.setdefault(owner.number, []).append(row)
+        unknowns = []
+        for number, rows in sorted(sampled.items()):
+            failed = [row["timestamp_ms"] for row in rows if row["reason"] == KILLFEED_UNREADABLE]
+            if failed:
+                unknowns.append(
+                    f"{self.context.official_map} round {number}: text recognition failed on "
+                    f"{len(failed)} of {len(rows)} killfeed frames between {clock_text(min(failed))} and "
+                    f"{clock_text(max(failed))}, so kills there may be missing"
+                )
+        return tuple(unknowns)
 
     def _cover_all(self, frame: Frame, state: CoverageState, reason: str) -> None:
         for lane in ("side_rail", "killfeed", "objective"):
@@ -749,6 +778,11 @@ class VisionAccumulator:
                 "_scope": (owner.number if owner else None, interval, broadcast),
             }
         )
+
+
+def clock_text(timestamp_ms: int) -> str:
+    seconds = timestamp_ms // 1_000
+    return f"{seconds // 3_600}:{seconds // 60 % 60:02d}:{seconds % 60:02d}"
 
 
 def validate_provenance(value: Mapping[str, Any]) -> dict[str, Any]:

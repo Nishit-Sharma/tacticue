@@ -1431,10 +1431,11 @@ class LocalWorkflowService:
             else None,
         )
         vision_observations = []
+        vision_unknowns: list[str] = []
         baselines: dict[int, dict[str, int]] = {}
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
-            candidate_observations, baselines[game_id] = self._extract_candidate_vision(
+            candidate_observations, baselines[game_id], unread = self._extract_candidate_vision(
                 candidate=candidate,
                 game_state=state,
                 game_id=game_id,
@@ -1446,6 +1447,7 @@ class LocalWorkflowService:
                 meta_window_id=meta_window_id,
             )
             vision_observations.extend(candidate_observations)
+            vision_unknowns.extend(unread)
         game_state_artifact_ids = []
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
@@ -1520,7 +1522,7 @@ class LocalWorkflowService:
         return {
             "review_status": manifest["review_status"],
             "baselines": {str(game_id): stages for game_id, stages in baselines.items()},
-            "unknowns": list(dict.fromkeys([*manifest.get("unknowns", []), *(revision or {}).get("unknowns", [])])),
+            "unknowns": list(dict.fromkeys([*manifest.get("unknowns", []), *(revision or {}).get("unknowns", []), *vision_unknowns])),
             "manifest_artifact_id": manifest_result.artifact.id,
             "companion_revision_artifact_id": revision_artifact_id,
             "broadcast_index_artifact_id": index_result.artifact.id,
@@ -1554,7 +1556,7 @@ class LocalWorkflowService:
         readable_end_ms: int,
         target_team: str,
         meta_window_id: str,
-    ) -> tuple[tuple[AnalysisObservation, ...], dict[str, int]]:
+    ) -> tuple[tuple[AnalysisObservation, ...], dict[str, int], tuple[str, ...]]:
         result = extract_vision_candidate(
             source_path=source_path,
             source_sha256=source_sha256,
@@ -1596,7 +1598,7 @@ class LocalWorkflowService:
         persisted = self.persist_vision_result(game_id, result)
         return self._vision_analysis_observations(
             game_id, result.observations, contexts, clip_by_observation
-        ), persisted["baselines"]
+        ), persisted["baselines"], result.unknowns
 
     def _materialize_vision_crops(
         self, result: VisionExtractionResult, source_path: Path

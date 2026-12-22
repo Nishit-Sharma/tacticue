@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import re
+import time
 from dataclasses import dataclass, replace
 from difflib import SequenceMatcher
 from functools import lru_cache
@@ -25,10 +26,17 @@ TRADE_RULE_VERSION = "trade@1.0"
 _TOKEN = re.compile(r"[^a-z0-9]+")
 _NAME_OCR = "--psm 7 --oem 3"
 _ADAPTER_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
+TEXT_CHECK_WORD = "KILLFEED"
+TEXT_CHECK_TIMEOUT_S = 120.0
+TEXT_CHECK_RETRY_S = 5.0
 
 
 class _UnreadableOCR(RuntimeError):
     """OCR could not complete, rather than completing without text."""
+
+
+class TextRecognitionUnavailable(RuntimeError):
+    """Names on screen cannot be read on this computer right now, so no kill can be found."""
 
 
 @dataclass(frozen=True)
@@ -169,6 +177,12 @@ class KillfeedReader:
         self._known_context: tuple[object, ...] | None = None
         self._known_keys: set[tuple[object, ...]] = set()
         self._pending_structure_ms: int | None = None
+
+    def prove_text_recognition(self) -> None:
+        """Stop with a plain error unless the built-in text recognition reads a known word."""
+
+        if self._roi_ocr is _apple_vision_ocr:
+            prove_text_recognition()
 
     def read(
         self,
@@ -915,6 +929,49 @@ def _apple_vision_modules() -> tuple[object, ...] | None:
         VNRecognizeTextRequest,
         VNRequestTextRecognitionLevelAccurate,
     )
+
+
+def prove_text_recognition(
+    *,
+    timeout_s: float = TEXT_CHECK_TIMEOUT_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
+    """Read a generated image with a known word, waiting for macOS to load its text model.
+
+    The first request on a busy computer can take about a minute or fail outright. A failed
+    request looks like a frame without names, so nothing may be read before this passes.
+    """
+
+    import cv2
+    import numpy as np
+
+    image = np.zeros((90, 420, 3), dtype=np.uint8)
+    cv2.putText(
+        image, TEXT_CHECK_WORD, (24, 62), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 4, cv2.LINE_AA
+    )
+    deadline = clock() + timeout_s
+    while True:
+        try:
+            boxes = _apple_vision_ocr(image, ())
+            text = (
+                _tesseract_ocr(image, "check").text
+                if boxes is None
+                else " ".join(box.text for box in boxes)
+            )
+            if TEXT_CHECK_WORD.casefold() in _identity(text):
+                return
+            problem = f"it read {text!r} instead of {TEXT_CHECK_WORD!r}"
+        except _UnreadableOCR as error:
+            cause = error.__cause__ or error
+            problem = f"{type(cause).__name__}: {cause}"
+        if clock() + TEXT_CHECK_RETRY_S > deadline:
+            raise TextRecognitionUnavailable(
+                "Text recognition is not working on this computer, so kills cannot be read. "
+                f"A test image could not be read within {round(timeout_s)} seconds ({problem}). "
+                "Nothing was analyzed. Quit and reopen the app, then run this video again."
+            )
+        sleep(TEXT_CHECK_RETRY_S)
 
 
 def _apple_vision_ocr(
