@@ -88,8 +88,10 @@ def machine_read_report(
             rounds.extend(shown)
             unknowns.extend(gaps)
         unknowns.extend(reasons)
-    return {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns)), "official_record": official,
-            "official_credit": bool(credit)}, moved
+    part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns))}
+    if credit:
+        part.update(official_record=official, official_credit=True)
+    return part, moved
 
 
 def _agreement(record: Mapping[str, Any]) -> str:

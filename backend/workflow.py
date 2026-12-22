@@ -916,7 +916,7 @@ class LocalWorkflowService:
             "map_playbooks": [],
             "pattern_library": {"claims": [], "unknowns": ["No reviewed patterns available"]},
             "round_explorer": {"rounds": [], "unknowns": ["No reviewed rounds available"]},
-            "machine_read_rounds": {"rounds": [], "unknowns": [], "official_record": [], "official_credit": False},
+            "machine_read_rounds": {"rounds": [], "unknowns": []},
             "saved_elsewhere": elsewhere,
             "veto_forecast": None,
             "veto_trends": [],

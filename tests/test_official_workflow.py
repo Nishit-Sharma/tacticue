@@ -165,7 +165,7 @@ class OfficialWorkflowTests(unittest.TestCase):
                 built.window = LocalWorkflowService(built.store, built.artifacts).meta_windows()[0]["id"]
                 batch = built.run()
                 self.assertEqual(list(games(built)), ["vct-emea-2025-stage2-koi-fnatic"])
-                said, records = batch["sources"][0]["official_match"]["reason"], rounds(built, batch)["official_record"]
+                said, records = batch["sources"][0]["official_match"]["reason"], rounds(built, batch).get("official_record", [])
                 if reason:
                     self.assertIn(reason, said)
                     self.assertEqual(records, [])
