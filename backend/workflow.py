@@ -433,11 +433,18 @@ class LocalWorkflowService:
                     source_path=path, source_id=source.source_id, source_sha256=sha256, job_key=job_key,
                     readable_end_ms=probe_readable_end_ms(path, duration_ms=probe_duration_ms(path)))
             if scoreboard.seen:
+                if self.official.has_key():
+                    self._searched[batch_id, index] = None
+
+                def checked(done: int, total: int) -> None:
+                    # Without a key, the app only looks through answers that are already saved.
+                    if (batch_id, index) in self._searched:
+                        self._searched[batch_id, index] = done, total
+
                 try:
                     with self.store.process_lock("source", sha256):
                         reason, closest = self._save_match(
-                            path, sha256, scoreboard, team, str(inputs["meta_window_id"]),
-                            checked=lambda done, total: self._searched.update({(batch_id, index): (done, total)}))
+                            path, sha256, scoreboard, team, str(inputs["meta_window_id"]), checked=checked)
                 except OfficialDataUnavailable as error:
                     reason = str(error)
             else:
@@ -938,15 +945,19 @@ class LocalWorkflowService:
         return {**found, "match": match, "closest": record.get("closest") or found["closest"]}
 
     def _search_text(self, batch_id: str, index: int) -> str | None:
-        """How far a running search for the official match is."""
+        """How far the search for the official match is, or None while the app does not search.
 
+        Its stage also covers fetching the video and reading the scoreboard, and it runs without a key too."""
+
+        if (batch_id, index) not in self._searched:
+            return None
         parts = []
-        if (batch_id, index) in self._searched:
-            done, total = self._searched[batch_id, index]
+        if counted := self._searched[batch_id, index]:
+            done, total = counted
             parts.append(f"{done} of {total} {'match' if total == 1 else 'matches'} checked")
         if self.official is not None and self.official.waiting:
             parts.append(self.official.waiting)
-        return ". ".join(parts) + "." if parts else None
+        return ". ".join(parts) + "." if parts else ""
 
     def _publication_state(self, target_team: str, meta_window_id: str) -> tuple[set[int], tuple, list[str]]:
         """Published Map Games of one report, a version of that answer, and a note per recording it leaves out."""
@@ -3216,18 +3227,22 @@ class LocalWorkflowService:
                             Source.content_sha256 == artifact.sha256
                         )
                     )
+        searching = search is not None and search.status == "running"
+        detail = self._search_text(batch_id, index) if searching else None
         stages = [
             {
                 "key": key,
                 "status": (
-                    inner_runs[key].status
+                    "pending"
+                    if key == "official_match" and searching and detail is None
+                    else inner_runs[key].status
                     if key in inner_runs
                     else "completed"
                     if run.status == "completed" and result is not None
                     else "pending"
                 ),
                 "error": inner_runs[key].error if key in inner_runs else None,
-                **({"detail": self._search_text(batch_id, index)} if key == "official_match" and search.status == "running" else {}),
+                **({"detail": detail} if key == "official_match" and detail is not None else {}),
             }
             for key in planned
         ]

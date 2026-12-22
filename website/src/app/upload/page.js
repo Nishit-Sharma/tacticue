@@ -4,6 +4,7 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import React from "react";
 import { MatchChoice, OfficialDataPanel } from "@/components/official-data";
+import { searchStep } from "@/lib/official-search";
 import { isWorkflowBatch } from "@/lib/schema";
 
 const TERMINAL = new Set(["completed", "partial", "failed"]);
@@ -18,10 +19,6 @@ const STAGE_LABELS = {
 
 function StatusBadge({ status }) {
   return <span className="status-badge" data-status={status}>{status}</span>;
-}
-
-function searchStep(row) {
-  return row.stages.find((stage) => stage.key === "official_match" && stage.status === "running");
 }
 
 function SourceProgress({ row, batch, onChosen }) {

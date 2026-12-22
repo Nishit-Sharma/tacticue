@@ -442,6 +442,21 @@ class OfficialWorkflowTests(unittest.TestCase):
             stage = next(row for row in service.batch(batch_id)["sources"][0]["stages"] if row["key"] == "official_match")
             self.assertEqual(stage, {"key": "official_match", "status": "completed", "error": None})
 
+    def test_without_a_key_it_never_says_that_it_searches(self):
+        with setup(key=None) as built:
+            built.window = built.service().meta_windows()[0]["id"]
+            service, read, seen = built.service(), built.recognize, []
+
+            def recognize_and_look(*picture):
+                source, = service.batch(batch_id, include_results=False)["sources"]
+                seen.extend((row["status"], "detail" in row) for row in source["stages"] if row["key"] == "official_match")
+                return read(*picture)
+
+            built.recognize = recognize_and_look
+            batch_id = service.submit_batch(sources=[str(built.source)], target_team="Fnatic", meta_window_id=built.window)["id"]
+            service.run_batch(batch_id)
+            self.assertEqual((set(seen), built.grid.asked), ({("pending", False)}, 0))
+
     def test_the_credit_is_needed_as_soon_as_anything_from_grid_is_saved(self):
         with setup(key=None) as built:
             built.window = built.service().meta_windows()[0]["id"]

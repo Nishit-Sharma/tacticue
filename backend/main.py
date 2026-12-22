@@ -95,7 +95,6 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# Dependencies
 _LOCAL_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d+)?", re.IGNORECASE)
 
 
@@ -118,6 +117,7 @@ class LocalHostOnly:
 # Added last, so that it comes before everything else.
 app.add_middleware(LocalHostOnly)
 
+# Dependencies
 def get_db():
     db = SessionLocal()
     try:
