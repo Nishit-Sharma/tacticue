@@ -306,14 +306,18 @@ def _visit_opencv(
         times = _picture_times(source) if capture_factory is None else _even_times(plan, fps)
         indices = times.nearest(plan)
         seeks = reads = copies = 0
-        last = None
+        last = decoding_from = None
+        # Only a file says where its key pictures are.
+        may_read_on = capture_factory is None and fps > 0
         for frame_index in indices:
             pixels = None
-            # Only a file says where its key pictures are.
-            if last is not None and capture_factory is None and times.keys_before(frame_index - _OPENCV_LEAD)[-1] <= last:
-                pixels = _read_on(capture, frame_index - last, times.after_first_ms(frame_index))
+            key = times.opencv_key(frame_index, fps) if may_read_on else None
+            if may_read_on and key == decoding_from:
+                pixels = _read_on(capture, range(last + 1, frame_index + 1), times)
+                may_read_on = pixels is not None
             if pixels is None:
-                pixels = _read_picture(capture, frame_index, times, fps)
+                pixels, straight = _read_picture(capture, frame_index, times, fps)
+                decoding_from = key if straight else None
                 seeks += 1
             last = frame_index
             reads += 1
@@ -347,41 +351,46 @@ def _visit_opencv(
         capture.release()
 
 
-def _read_on(capture, ahead: int, due_ms: float) -> object | None:
-    """Read on to a later picture. A seek would decode these pictures again, and more before them.
+def _read_on(capture, places: Iterable[int], times: _PictureTimes) -> object | None:
+    """Read on to the last of these pictures, or give None when one on the way is missing: the file is damaged then.
 
-    In a damaged file this can miss, and then a seek decides.
+    What a decoder makes of a damaged file depends on the key picture it started from. So read on only from the one
+    that a seek would start from, and never after a miss.
     """
 
-    if not all(capture.grab() for _ in range(ahead)):
-        return None
+    for place in places:
+        if not (capture.grab() and _is_at(capture, times.after_first_ms(place))):
+            return None
     ok, pixels = capture.retrieve()
-    return pixels if ok and abs(capture.get(_POS_MSEC) - due_ms) <= _SAME_TIME_MS else None
+    return pixels if ok else None
 
 
-def _read_picture(capture, index: int, times: _PictureTimes, fps: float) -> object:
+def _is_at(capture, due_ms: float) -> bool:
+    return abs(capture.get(_POS_MSEC) - due_ms) <= _SAME_TIME_MS
+
+
+def _read_picture(capture, index: int, times: _PictureTimes, fps: float) -> tuple[object, bool]:
     """Read one picture with OpenCV, which seeks to a key picture and counts on from there at an even rate.
 
     Where pictures are missing it lands beside the wanted one. Start further back then, and read on.
+    Also say whether the first seek landed on it.
     """
 
-    def number(place: int) -> int:
-        return round(times.after_first_ms(place) * fps / 1000)
-
     due_ms, back = times.after_first_ms(index), 0
+    number = times.opencv_number(index, fps)
     while True:
-        start = max(0, number(index) - back)
+        start = max(0, number - back)
         if not capture.set(_POS_FRAMES, start):
             raise ContractError(f"decoder could not seek to frame {start}")
         ok, pixels = capture.read()
-        if back == 0 and not (ok and abs(capture.get(_POS_MSEC) - due_ms) <= _SAME_TIME_MS):
+        if back == 0 and not (ok and _is_at(capture, due_ms)):
             # Without a gap since the key pictures it can start from, OpenCV only misses in a damaged file.
-            if all(number(index) - number(key) == index - key for key in times.keys_before(index - _OPENCV_LEAD)):
+            if all(number - times.opencv_number(key, fps) == index - key for key in times.keys_before(index - _OPENCV_LEAD)):
                 raise ContractError(_UNREAD_PICTURES)
         while ok and capture.get(_POS_MSEC) < due_ms - _SAME_TIME_MS:
             ok, pixels = capture.read()
-        if ok and abs(capture.get(_POS_MSEC) - due_ms) <= _SAME_TIME_MS:
-            return pixels
+        if ok and _is_at(capture, due_ms):
+            return pixels, back == 0
         if start == 0:
             raise ContractError(_UNREAD_PICTURES)
         back = back * 2 or _OPENCV_LEAD
@@ -497,6 +506,18 @@ class _PictureTimes:
 
     def after_first_ms(self, index: int) -> float:
         return float((self.shown[index] - self.first) * self.tick * 1_000)
+
+    def opencv_number(self, index: int, fps: float) -> int:
+        """OpenCV's number for a picture: it counts as if the recording had no gaps."""
+
+        return round(self.after_first_ms(index) * fps / 1000)
+
+    def opencv_key(self, index: int, fps: float) -> int:
+        """The key picture that OpenCV starts from to read this one."""
+
+        start = self.first + round((self.opencv_number(index, fps) - _OPENCV_LEAD) / fps / float(self.tick))
+        until = bisect_right(self.keys, start)
+        return self.keys[until - 1] if until else self.first
 
     def keys_before(self, index: int) -> list[int]:
         """The last two key pictures up to this one, or the first picture of the recording."""
