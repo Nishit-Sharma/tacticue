@@ -1077,6 +1077,7 @@ class LocalWorkflowService:
                         .order_by(GroundTruthCorrection.id.desc()).limit(1)
                     ) if scope_ids else None
                 machine_read, moved = self._machine_read_part(target_team, meta_window_id, payload)
+                source_unknowns, unfinished = self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id)
                 _, final_version, final_unpublished = self._publication_state(target_team, meta_window_id)
                 unpublished = list(dict.fromkeys([*unpublished, *final_unpublished]))
                 pending_publication = bool(unpublished) or publication_version != final_version
@@ -1092,8 +1093,8 @@ class LocalWorkflowService:
                 payload["unknowns"] = list(dict.fromkeys([
                     *(text for text in (
                         *payload["unknowns"],
-                        *self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id),
-                    ) if text not in moved),
+                        *source_unknowns,
+                    ) if text not in moved and text not in unfinished),
                     *(["Source analysis is incomplete; not all Map Games are published"] if pending_publication else []),
                     *unpublished,
                     *(doubt if not payload["round_explorer"]["rounds"] else []),
@@ -1143,14 +1144,23 @@ class LocalWorkflowService:
             "partial": True,
         }
 
-    def _reconciled_source_unknowns(self, map_game_ids: set[int], target_team: str, meta_window_id: str) -> list[str]:
+    def _reconciled_source_unknowns(
+        self, map_game_ids: set[int], target_team: str, meta_window_id: str
+    ) -> tuple[list[str], set[str]]:
+        """The notices of the saved analyses, and those that only an analysis has which is not published yet."""
+
         with self.store.session() as session:
             games = list(session.scalars(select(MapGame).join(Series).join(Segment).where(MapGame.id.in_(map_game_ids))))
             owners = {(game.series.segment.source_id, game.metadata_json.get("signal_manifest_artifact_id")) for game in games}
             runs = list(session.scalars(select(StageRun).where(
                 StageRun.stage_key.like("source:%"), StageRun.status == "completed",
                 StageRun.output_artifact_id.is_not(None)).order_by(StageRun.id)))
+            published = dict(session.execute(select(SourcePublication.source_id, SourcePublication.result_artifact_id).where(
+                SourcePublication.target_team == target_team.casefold(), SourcePublication.meta_window_id == meta_window_id,
+                SourcePublication.status == "complete")).tuples().all())
+        latest = {run.output_artifact_id: run.id for run in runs}
         unknowns = []
+        unfinished: set[str] = set()
         unreviewed: dict[tuple[Any, Any], list[str]] = {}
         for run in runs:
             inputs = run.input_json or {}
@@ -1164,6 +1174,10 @@ class LocalWorkflowService:
             if (not isinstance(analysis, Mapping) or
                     (source.get("source_id"), analysis.get("manifest_artifact_id")) not in owners):
                 continue
+            # The earlier report is served until a new analysis is published, so nothing of the new one belongs in it.
+            if run.id > latest.get(published.get(source["source_id"]), run.id):
+                unfinished.update(row for row in analysis.get("unknowns") or () if isinstance(row, str))
+                continue
             revision_id = analysis.get("companion_revision_artifact_id")
             if revision_id is not None and (type(revision_id) is not int or
                     not isinstance(self._artifact_json(revision_id, verify=True), Mapping)):
@@ -1176,7 +1190,8 @@ class LocalWorkflowService:
                 else:
                     # A new analysis replaces the earlier one, so only its own gaps are still true.
                     unreviewed[source.get("source_id"), analysis["manifest_artifact_id"]] = values
-        return [*unknowns, *(row for values in unreviewed.values() for row in values)]
+        unknowns.extend(row for values in unreviewed.values() for row in values)
+        return unknowns, unfinished.difference(unknowns)
 
     def _dossier_evidence_resolves(self, payload: Mapping[str, Any]) -> bool:
         records = [

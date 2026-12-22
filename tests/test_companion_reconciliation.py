@@ -137,6 +137,20 @@ class CompanionReconciliationTests(unittest.TestCase):
         with self.store.session() as session:
             self.assertEqual(list(session.scalars(select(MapGame.id))), [self.game])
 
+    def test_a_new_note_waits_until_its_analysis_is_published(self):
+        before = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)
+        self.manifest['unknowns'] = ['Later analyst note']
+        self.write_manifest()
+        for owner, moment in ((LocalWorkflowService, '_build_dossier'), (WayfinderStore, 'set_source_publication')):
+            with self.subTest(moment=moment):
+                with mock.patch.object(owner, moment, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                    self.run_batch()
+                shown = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)
+                self.assertEqual(shown['unknowns'], before['unknowns'])
+        self.run_batch()
+        shown = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)
+        self.assertLessEqual({'Initial analyst note', 'Later analyst note'}, set(shown['unknowns']))
+
     def test_unreadable_saved_result_marks_notes_unknown(self):
         self.manifest['unknowns'] = ['Revision note']
         self.write_manifest()
