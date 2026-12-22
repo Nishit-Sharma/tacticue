@@ -73,7 +73,9 @@ class ReportTests(unittest.TestCase):
                 self.assertAlmostEqual(row["live_start_ms"], live, delta=250)
                 self.assertAlmostEqual(row["resolution_ms"], end, delta=250)
                 self.assertEqual(row["recording"], "map.mp4")
-                self.assertEqual(row["unknowns"], [])
+                # The scoreboard leaves about 4 s after the round, while kills still count.
+                reason, = row["unknowns"]
+                self.assertIn("not on screen right after this round", reason)
                 kill, = row["kills"]
                 self.assertAlmostEqual(kill["timestamp_ms"], kill_ms, delta=300)
                 self.assertEqual((kill["killer_team"], kill["victim_team"]), ("target_team", "opponent"))
@@ -147,7 +149,8 @@ class MissingFactsTests(unittest.TestCase):
             self.assertIsNone(first["resolution_ms"])
             self.assertTrue(any("the moment this round went live is unknown." in text for text in first["unknowns"]))
             self.assertTrue(any("the moment this round ended is unknown." in text for text in first["unknowns"]))
-            self.assertEqual(second["unknowns"], [])
+            reason, = second["unknowns"]
+            self.assertIn("not on screen right after this round", reason)
             self.assertFalse([text for text in report["unknowns"] if "Ascent round" in text])
 
     def test_a_killfeed_row_that_is_not_counted_is_named_with_its_round(self):
