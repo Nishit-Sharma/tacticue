@@ -21,6 +21,10 @@ _EDGE_SLACK_MS = 50
 _MAX_FRAME_GAP_MS = 250
 
 
+class ClipRefused(ContractError):
+    """The source has no complete picture for this interval, so it cannot serve as evidence."""
+
+
 @dataclass(frozen=True)
 class ClipSpec:
     """A reproducible request for one evidence clip, independent of its encoding."""
@@ -107,7 +111,7 @@ def regenerate_clip(
     if source_sha256 != spec.source_sha256:
         raise ContractError("clip source content does not match the recorded fingerprint")
     if spec.end_ms > probe_duration_ms(source):
-        raise ContractError("clip interval exceeds source duration")
+        raise ClipRefused("clip interval exceeds source duration")
 
     # Cut on the source's own frame times. Relative output durations and frame-rate resampling
     # both round to whole frames, which can pull in a frame from outside the interval.
@@ -180,7 +184,7 @@ def _decoded_frame_times_ms(path: Path) -> list[float]:
     except (KeyError, TypeError, ValueError):
         times = []
     if probe.returncode or not times:
-        raise ContractError("encoded evidence clip has no decodable video frames")
+        raise ClipRefused("encoded evidence clip has no decodable video frames")
     return times
 
 
@@ -193,4 +197,4 @@ def _require_video_coverage(times_ms: Sequence[float], duration_ms: int) -> None
         or max(gaps) > _MAX_FRAME_GAP_MS
         or max(times_ms[0], duration_ms - times_ms[-1]) > median(gaps) + _EDGE_SLACK_MS
     ):
-        raise ContractError("source video does not cover the requested clip interval")
+        raise ClipRefused("source video does not cover the requested clip interval")

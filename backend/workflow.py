@@ -47,7 +47,7 @@ from wayfinder.extraction.broadcast_signals import (
     BroadcastState,
     extract_broadcast_intervals,
 )
-from wayfinder.extraction.clips import ClipSpec, evidence_clip, regenerate_clip
+from wayfinder.extraction.clips import ClipRefused, ClipSpec, evidence_clip, regenerate_clip
 from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.decode import (
     DecodePlan,
@@ -60,6 +60,7 @@ from wayfinder.extraction.observations import ExtractedObservation, ObservationK
 from wayfinder.extraction.vision import (
     VisionExtractionResult,
     analysis_value,
+    clock_text,
     detected_fact_dict,
     evidence_payload,
     extract_candidate as extract_vision_candidate,
@@ -1573,11 +1574,32 @@ class LocalWorkflowService:
 
         clip_by_observation: dict[str, str] = {}
         clip_by_detection: dict[str, str] = {}
+        refused: dict[str, str] = {}
         for observation in result.observations:
-            clip = self._materialize_evidence_clip(observation.clip, source_path)
+            try:
+                clip = self._materialize_evidence_clip(observation.clip, source_path)
+            except ClipRefused as error:
+                refused[observation.id] = (
+                    f"{observation.official_map} round {observation.round_number}: a detected "
+                    f"{observation.kind.value.replace('_', ' ')} at {clock_text(observation.start_ms)} was left out "
+                    f"because its evidence clip could not be made ({error})"
+                )
+                continue
             clip_by_observation[observation.id] = clip.sha256
             for detection_id in observation.supporting_detection_ids:
                 clip_by_detection[detection_id] = clip.sha256
+        if refused:
+            unsupported = {
+                detection_id
+                for observation in result.observations
+                if observation.id in refused
+                for detection_id in observation.supporting_detection_ids
+            } - set(clip_by_detection)
+            result = replace(
+                result,
+                facts=tuple(row for row in result.facts if row.detection_id not in unsupported),
+                observations=tuple(row for row in result.observations if row.id not in refused),
+            )
         if clip_by_detection:
             result = replace(
                 result,
@@ -1598,7 +1620,7 @@ class LocalWorkflowService:
         persisted = self.persist_vision_result(game_id, result)
         return self._vision_analysis_observations(
             game_id, result.observations, contexts, clip_by_observation
-        ), persisted["baselines"], result.unknowns
+        ), persisted["baselines"], (*result.unknowns, *refused.values())
 
     def _materialize_vision_crops(
         self, result: VisionExtractionResult, source_path: Path
