@@ -367,6 +367,15 @@ class KillOnsetTests(unittest.TestCase):
         self.assertStarts(scene, Charlie=40_300)
         self.assertEqual(scene.unknowns, ())
 
+    def test_a_row_that_is_never_read_keeps_its_notice_when_a_similar_row_takes_its_place(self):
+        scene = Scene(("Alpha", "Charlie", 40_300, 45_200, 99_000), ("Alpha", "Delta", 45_200, 50_100, 45_800))
+        self.assertEqual(scene.starts(), [("Alpha", "Delta", 45_200)])
+        self.assertEqual(
+            scene.unknowns,
+            ("Ascent round 1: what looks like a killfeed row could not be read from 0:00:40 to 0:00:44, "
+             "so a kill there may be missing",),
+        )
+
     def test_two_rows_with_the_same_names_on_screen_together_need_no_notice(self):
         scene = Scene(("Alpha", "Charlie", 40_000, 44_900, 0), ("Alpha", "Charlie", 41_300, 46_200, 0))
         self.assertEqual(len(scene.starts()), 2)
