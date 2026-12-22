@@ -320,6 +320,22 @@ class KillOnsetTests(unittest.TestCase):
         self.assertGreaterEqual(min(scene.looked), LIVE_MS + 4_000 - 5_000)
         self.assertGreaterEqual(found["Charlie"], LIVE_MS + 4_000 - 5_000)
 
+    def test_a_row_whose_names_are_never_read_is_named_in_the_report(self):
+        never = 99_000
+        scene = Scene(("Alpha", "Charlie", 40_000, 45_000, 0), ("Bravo", "Delta", 41_000, 46_000, never))
+        self.assertEqual(scene.starts(), [("Alpha", "Charlie", 40_000)])
+        self.assertEqual(
+            scene.unknowns,
+            ("Ascent round 1: what looks like a killfeed row could not be read from 0:00:41 to 0:00:44, "
+             "so a kill there may be missing",),
+        )
+
+    def test_a_row_that_is_read_late_or_lost_for_a_moment_needs_no_notice(self):
+        row = ("Alpha", "Charlie", 40_000, 45_000, 40_700)
+        scene = Scene(row, missed={(row, ms) for ms in range(42_000, 45_000)})
+        self.assertStarts(scene, Charlie=40_000)
+        self.assertEqual(scene.unknowns, ())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -29,15 +29,17 @@ from .contract import CONTRACT_VERSION, ContractError, CoverageState, Frame
 from .champions_killfeed import ChampionsKillfeedReader
 from .decode import DecodePlan, visit_selective
 from .killfeed import (
+    KILLFEED_ROW_LIFE_MS,
     KILLFEED_RULE_VERSION,
     KillfeedReader,
     KillfeedSample,
     KillfeedTracker,
     RosterPlayer,
+    _localized_row_crops,
 )
 from .killfeed_onset import LOOK_BACK_MS, KillfeedLookBack
 from .killfeed_rounds import KILLFEED_WINDOW_RULE_VERSION, in_kill_window, settle_kills
-from .layouts import LayoutRegistry, identify_layout, load_layout_registry
+from .layouts import LayoutRegistry, crop_region, identify_layout, load_layout_registry
 from .objective import (
     OBJECTIVE_RULE_VERSION,
     ObjectiveIndicator,
@@ -633,6 +635,46 @@ def extract_candidate(
         )
 
 
+class UnnamedRows:
+    """Find killfeed rows that stay on screen without readable names, so no kill is dropped in silence."""
+
+    # Six rows fill the killfeed. A real row's color band takes most of its sixth; the game behind rarely matches that.
+    ROWS, BAND = 6, (0.8, 1.05)
+    MIN_MS = 1_000
+
+    def __init__(self) -> None:
+        self._named: dict[tuple[object, ...], int] = {}
+        self._spans: list[list[int]] = []
+        self._open: tuple[int, int] | None = None
+
+    def observe(self, sample: KillfeedSample, pixels: Any, round_number: int, live_from_ms: int) -> None:
+        now = sample.timestamp_ms
+        # A row that was named once explains a band for as long as it stays up, also where its names are lost again.
+        self._named = {key: ms for key, ms in self._named.items() if now - ms <= KILLFEED_ROW_LIFE_MS}
+        for row in sample.rows:
+            self._named.setdefault(row.key, now)
+        shortest, longest = (share * pixels.shape[0] / self.ROWS for share in self.BAND)
+        bands = sum(shortest <= end - start <= longest for start, end in _localized_row_crops(pixels, self.ROWS)[1])
+        if bands <= len(self._named):
+            self._open = None
+        elif self._open == (round_number, live_from_ms):
+            self._spans[-1][2] = now
+        else:
+            self._open = (round_number, live_from_ms)
+            self._spans.append([round_number, now, now])
+
+    def notices(self, official_map: str) -> tuple[str, ...]:
+        rounds: dict[int, list[str]] = {}
+        for number, start, end in self._spans:
+            if end - start >= self.MIN_MS:
+                rounds.setdefault(number, []).append(f"{clock_text(start)} to {clock_text(end)}")
+        return tuple(
+            f"{official_map} round {number}: what looks like a killfeed row could not be read "
+            f"from {', '.join(spans)}, so a kill there may be missing"
+            for number, spans in sorted(rounds.items())
+        )
+
+
 class VisionAccumulator:
     """One streaming join over reviewed HUD lanes."""
 
@@ -668,6 +710,7 @@ class VisionAccumulator:
         self.facts: list[DetectedFact] = []
         self.coverage: list[dict[str, Any]] = []
         self.killfeed = KillfeedTracker()
+        self.unnamed_rows = UnnamedRows()
         self.look_back: KillfeedLookBack | None = None
         self.look_back_error: str | None = None
         self.objective = ObjectiveTracker()
@@ -715,6 +758,10 @@ class VisionAccumulator:
                   "reviewed killfeed ROI sampled")
         self._cover(frame, "killfeed", CoverageState.UNREADABLE if getattr(kill, "incomplete", False) else kill.coverage, reason, layout)
         self.facts.extend(self.killfeed.observe(kill))
+        if self.killfeed_reader and kill.coverage == CoverageState.VISIBLE:
+            self.unnamed_rows.observe(
+                kill, crop_region(frame, layout, "killfeed").pixels, owner.number, self._live_from(frame.timestamp_ms)
+            )
 
         objective = (
             self.objective_reader.read(frame, layout, self.roster, round_id=round_id)
@@ -831,7 +878,7 @@ class VisionAccumulator:
             extract_observations(facts, context=self.context, game_state=self.game_state),
             compress_coverage(self.coverage),
             self.provenance,
-            (*self._unread_killfeed(), *left_out),
+            (*self._unread_killfeed(), *self.unnamed_rows.notices(self.context.official_map), *left_out),
         )
 
     def _unread_killfeed(self) -> tuple[str, ...]:
