@@ -309,6 +309,18 @@ class KillOnsetTests(unittest.TestCase):
                     Scene(("Alpha", "Charlie", 40_000, 58_000, 0), spoiled=spoiled), ("Alpha", "Charlie", 40_000)
                 )
 
+    def test_a_row_that_may_be_the_earlier_one_behind_weak_frames_is_left_out_and_named(self):
+        # The first row outlasts its time. Every older frame the second look compares matches only in part.
+        frozen, soft = ("Alpha", "Charlie", 40_000, 48_000, 0), ((40_600, 45_000),)
+        newer = ("Alpha", "Charlie", 45_600, 50_500, 0)
+        for name, rows in (("alone", (frozen,)), ("above a new row with the same names", (frozen, newer))):
+            with self.subTest(name=name):
+                scene = Scene(*rows, soft=soft)
+                self.assertKills(scene, *(row[:3] for row in rows))
+                self.assertEqual(len(scene.unknowns), 1, scene.unknowns)
+                self.assertIn("Alpha killing Charlie at 0:00:45.000 was left out", scene.unknowns[0])
+                self.assertIn("an earlier row with the same names may still have been on screen", scene.unknowns[0])
+
     def test_a_failed_second_look_keeps_every_kill_at_its_first_read(self):
         for frames_before_it_fails in (0, 1, 15):
             with self.subTest(frames=frames_before_it_fails):
