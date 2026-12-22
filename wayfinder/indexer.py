@@ -625,7 +625,10 @@ def _resolve_candidate(
             identity_evidence = binding.evidence
 
     matches: list[tuple[SeriesMetadata, int]] = []
-    if teams and official_map:
+    if binding is not None and not binding_conflict:
+        # Two teams can play one map in several series, and only the binding says which one this is.
+        matches.append((bound_series, binding.map_ordinal))
+    elif teams and official_map:
         for series in metadata.series:
             if set(series.teams) == set(teams):
                 for ordinal, map_name in enumerate(series.maps, start=1):
