@@ -352,6 +352,22 @@ class WrongScoreTests(unittest.TestCase):
                 self.assertEqual((self.truth[11][0] + moved * 1_000, None, *self.truth[11][2:]), facts[11])
                 self.assertIn(("round_end_not_shown", 11), [(gap.code, gap.round_number) for gap in found.gaps])
 
+    def test_a_long_misread_after_a_view_of_the_same_score_does_not_end_the_round_there(self):
+        # 7-4 is misread for 8 seconds in round 11, at 6-4. Right before the round, 7-4 was shown in a recap or another match.
+        start, end, before = self.truth[11][0] // 1_000, self.truth[11][1] // 1_000, self.truth[10][1] // 1_000
+        view = [shown(i, 12, (7, 4), 80 - i) for i in range(15)]
+        moved = (len(view) + 20) * 1_000
+        for planted_at in (start + 7, start + 12):
+            rows = [replace(row, timer_seconds=None) if planted_at <= row.timestamp_ms // 1_000 < end else row for row in self.rows]
+            rows = misread(rows, start + 10, 8, (7, 4))
+            for names in (OURS, THEIRS):
+                for hidden_s in (0, 9):
+                    with self.subTest(planted_at=planted_at - start, names=names, hidden_s=hidden_s):
+                        other = [replace(row, left_team_name=names[0], right_team_name=names[1]) for row in view]
+                        facts, found = read(paused(hide(rows, before + AFTER_S - hidden_s, before + AFTER_S), before + AFTER_S, other))
+                        self.assertEqual((self.truth[11][0] + moved, None, *self.truth[11][2:]), facts[11])
+                        self.assertIn(("round_end_not_shown", 11), [(gap.code, gap.round_number) for gap in found.gaps])
+
     def test_a_failed_reading_inside_a_misread_does_not_end_the_round_there(self):
         # 7-4 is read once, then nothing, then three times more. The Spike is planted, so no clock tells.
         rows, truth = play(5, [0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 0, 1])
@@ -407,7 +423,7 @@ class WrongScoreTests(unittest.TestCase):
                         known = wrong_s <= 5 < final_s
                         self.assertEqual("alpha" if known else None, facts[22][4])
                         self.assertEqual(known, "winner_not_shown" not in [gap.code for gap in found.gaps])
-                        self.assertEqual(known, "so the winner of the last round is unknown" not in " ".join(found.unknowns))
+                        self.assertEqual(known, "so the recording does not show who won the last round" not in " ".join(found.unknowns))
                         # One of the two scores is final, so nothing says that the map is not finished.
                         self.assertNotIn("not a final score", " ".join(found.unknowns))
 
@@ -422,7 +438,7 @@ class WrongScoreTests(unittest.TestCase):
                         final = [replace(rows[-1], timestamp_ms=(end + gone_s + i) * 1_000) for i in range(final_s)]
                         gone = [absent(end + i) for i in range(gone_s)]
                         facts, found = read([row for row in rows if row.timestamp_ms < end * 1_000] + gone + final)
-                        said = "so the winner of the last round is unknown" in " ".join(found.unknowns)
+                        said = "so the recording does not show who won the last round" in " ".join(found.unknowns)
                         self.assertIn((facts[22][4], said), ((None, True), ("alpha", False)))
 
     def test_two_last_scores_that_are_not_final_keep_the_map_unfinished(self):
@@ -438,6 +454,18 @@ class WrongScoreTests(unittest.TestCase):
         self.assertIsNone(facts[22][4])
         said, = found.unknowns
         self.assertIn("The last score was read as 13-9 and as 12-10.", said)
+
+    def test_another_match_at_the_other_possible_score_right_after_the_end_leaves_the_winner_known(self):
+        # The map ends 13-9, and another match is shown at 12-10.
+        end = self.truth[22][1]
+        unnamed = [replace(row, left_team_name=None) if row.timestamp_ms >= end else row for row in self.rows]
+        for rows in (self.rows, unnamed):
+            for wait in (0, 1, 5):
+                with self.subTest(named=rows is self.rows, wait=wait):
+                    other = [shown(end_of(rows) + wait + i, 23, (12, 10), 80 - i, names=THEIRS) for i in range(9)]
+                    facts, found = read(rows + other)
+                    self.assertEqual(((13, 9), "alpha"), facts[22][3:5])
+                    self.assertEqual((), found.unknowns)
 
     def test_a_brief_new_score_before_hidden_rounds_names_no_winner(self):
         # It is 6-5 after round 11. The scoreboard comes back in round 14 at 8-5, which fits 7-4 after round 11 too.

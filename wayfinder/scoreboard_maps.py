@@ -129,8 +129,8 @@ class ShownMaps:
 def find_maps(readings: Sequence[HUDSignal]) -> ShownMaps:
     standings = _standings(readings)
     maps = [
-        ShownMap(tuple(chain), _doubtful_rounds(readings, standings, chain))
-        for chain in _chains(readings, _without_doubtful(standings))
+        replace(shown, doubtful=_doubtful_rounds(readings, standings, shown))
+        for shown in map(ShownMap, map(tuple, _chains(readings, _without_doubtful(standings))))
     ]
     used = {row.first_ms for shown in maps for row in shown.standings}
     others = [row for row in standings if row.first_ms not in used]
@@ -351,9 +351,11 @@ def _without_doubtful(standings: Sequence[_Standing]) -> list[_Standing]:
         between = kept[place + 1 :]
         ahead = next((other for other in between if _is_next(kept[place], other)), None)
         seconds = sum(other.seconds for other in between)
-        # When the next score was there right before too, and now for longer than a misread, the old one is a recap shown twice.
+        # When the next score was there right before too, and a Round of its own is played at it now, the old one is a
+        # recap shown twice. A misread shows the clock of the old score running on, or after the plant none.
         if ahead is None or seconds >= MAP_SECONDS // 2 or (
             place and seconds > MAX_MISREAD_S and kept[place - 1].score == ahead.score
+            and ahead.clocks and not _runs_on(kept[place].clocks, ahead.clocks)
         ):
             kept.append(row)
             continue
@@ -398,15 +400,18 @@ def _went_on(before: _Standing, ahead: _Standing, back: _Standing) -> bool | Non
 
 
 def _doubtful_rounds(
-    readings: Sequence[HUDSignal], standings: Sequence[_Standing], chain: Sequence[_Standing]
+    readings: Sequence[HUDSignal], standings: Sequence[_Standing], shown_map: ShownMap
 ) -> dict[int, Score | None]:
     """Find the Rounds that the other team may have won, because no later score settles a misread one."""
 
     scored = [row for row in standings if row.score]
     neighbors = [
-        pair for pair in zip(scored, scored[1:]) if _break_ms(*pair) <= OLD_LABEL_MS or _never_left(readings, *pair)
+        pair for pair in zip(scored, scored[1:])
+        if not any(are_different_teams(shown_map.names, row.names) for row in pair)
+        and (_break_ms(*pair) <= OLD_LABEL_MS or _never_left(readings, *pair))
     ]
-    shown = [list(rows) for _score, rows in groupby((row for row in chain if row.score), key=lambda row: row.score)]
+    own = (row for row in shown_map.standings if row.score)
+    shown = [list(rows) for _score, rows in groupby(own, key=lambda row: row.score)]
     found: dict[int, Score | None] = {}
     for index, (before, rows) in enumerate(zip(shown, shown[1:]), 2):
         old, new = before[-1].score, rows[0].score
