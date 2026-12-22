@@ -192,6 +192,32 @@ class UnreadableScoreboardTests(unittest.TestCase):
                 "so rounds or kills there may be missing."
             ])
 
+    def test_a_readable_scoreboard_of_an_unknown_match(self):
+        with app() as built:
+            built.match_known = False
+            self.assert_unread(built, (
+                "The scoreboard was read, but the app does not know which match this recording shows, "
+                "so no rounds or kills were saved."
+            ))
+
+    def test_a_readable_scoreboard_of_a_match_between_other_teams(self):
+        with app() as built:
+            analysis = built.run(team="NRG")["sources"][0]["result"]["analysis"]
+            self.assertEqual(analysis["machine_read_rounds"], [])
+            said = [text for text in analysis["unknowns"] if text.startswith("The scoreboard was read from ")]
+            self.assertEqual(len(said), 1, analysis["unknowns"])
+            self.assertIn("NRG does not play in the match shown there, so no rounds or kills were saved", said[0])
+
+    def test_an_unknown_match_does_not_erase_the_rounds_of_an_earlier_run(self):
+        with app() as built:
+            built.analysis()
+            before = built.dossier()
+            built.match_known = False
+            source = built.run()["sources"][0]
+            self.assertEqual(source["status"], "failed")
+            self.assertIn("this map was not found this time.", source["error"])
+            self.assertEqual(built.dossier(), before)
+
     def test_unknown_players(self):
         with app() as built, mock.patch("wayfinder.extraction.vision.roster", return_value=((), None)), mock.patch(
             "backend.workflow.roster", return_value=((), None)

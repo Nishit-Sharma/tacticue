@@ -1498,6 +1498,10 @@ class LocalWorkflowService:
         machine_read_rounds: list[dict[str, Any]] = []
         vision_observations = []
         vision_unknowns: list[str] = list(scoreboard.unknowns)
+        if scoreboard.seen:
+            vision_unknowns.extend(_unmatched_scoreboard(
+                index_result.index.map_games, scoreboard.readings, target_team, catalog.resolve_team(target_team)
+            ))
         baselines: dict[int, dict[str, int]] = {}
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
@@ -2964,6 +2968,31 @@ def _delete_unused_segment(session: Any, segment: Segment) -> None:
     session.flush()
     if session.scalar(select(StateInterval.id).where(StateInterval.segment_id == segment.id).limit(1)) is None:
         session.delete(segment)
+
+
+def _unmatched_scoreboard(
+    candidates: Iterable[Any], readings: Iterable[HUDSignal], target_team: str, target_key: str | None
+) -> list[str]:
+    """Say why Rounds that the scoreboard shows were not saved."""
+
+    candidates = tuple(candidates)
+    if not any(row.series_key for row in candidates):
+        return ["The scoreboard was read, but the app does not know which match this recording shows, "
+                "so no rounds or kills were saved."]
+    reasons = []
+    for row in candidates:
+        if row.selected_for_deep_analysis or not any(
+            reading.overlay_present and row.start_ms <= reading.timestamp_ms < row.end_ms for reading in readings
+        ):
+            continue
+        why = (
+            f"{target_team} does not play in the match shown there"
+            if row.series_key is not None and target_key not in row.team_keys
+            else "the app does not know which match is shown there"
+        )
+        reasons.append(f"The scoreboard was read from {clock_text(row.start_ms)} to {clock_text(row.end_ms)}, but {why}, "
+                       "so no rounds or kills were saved from that part.")
+    return reasons
 
 
 def _refuse_changed_corrected_baseline(session: Any, baselines: Mapping[int, Mapping[str, int]]) -> None:
