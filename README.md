@@ -105,8 +105,8 @@ The Round explorer uses live stage intervals only. Replay and replay-transition 
 
 ### Recognizing the broadcast
 
-The app knows the two scoreboards of most official VCT broadcasts since 2023, but not
-the Chinese league's own. It looks at about 150 pictures spread over the
+The app knows the two scoreboards of most official VCT broadcasts since 2023, and the two
+of the Chinese league, from 2025 and 2026. It looks at about 150 pictures spread over the
 recording and uses a scoreboard only when it is certain. Otherwise it reads no rounds or
 kills, and the report says why: the scoreboard is not known, too little play was shown, or
 the picture has another size than 1920 by 1080 or 1280 by 720. Choose 1080p where you can.

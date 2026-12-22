@@ -25,7 +25,7 @@ from .layouts import LayoutProfile, crop_region, frame_pixel_array, load_layout_
 from .scoreboard import TEXT_FAILED, OCRFunction, ScoreboardReader
 
 
-LAYOUT_RULE_VERSION = "layout-recognition@1.1"
+LAYOUT_RULE_VERSION = "layout-recognition@1.2"
 SCOREBOARD_TYPES = Path(__file__).parents[2] / "data" / "vision" / "scoreboard-types.json"
 FULL_SIZE = (1920, 1080)
 SIZES = (FULL_SIZE, (1280, 720))
@@ -44,7 +44,7 @@ MIN_SHARE = 0.25
 MIN_LEAD = 5
 _CLOCK_TOLERANCE_S = 1.5
 
-# A score digit is this share of its cell high in both types, and clear of the cell's top and bottom.
+# A score digit is this share of its cell high in every type, and clear of the cell's top and bottom.
 # A picture that was shrunk or enlarged has digits of another height.
 _DIGIT_HEIGHT, _DIGIT_HEIGHT_TOLERANCE = 0.76, 0.04
 _DIGIT_MARGIN = 0.02
@@ -119,11 +119,16 @@ def recognize_layout(
     times = range(0, end_ms, step_ms)
 
     def look(frame: Frame) -> None:
+        labelled = False
         for name, reader in readers.items():
+            # The 2025 Chinese scoreboard is almost the size of the league's. An English label settles which one it is.
+            if labelled and reader.layout.label_language != "en-US":
+                continue
             if scoreboard_in_place(frame, reader.layout):
                 if ocr is None and not any(readings.values()):
                     prove_text_recognition()
                 readings[name].append(reader.read(frame))
+                labelled = labelled or bool(readings[name][-1].overlay_present)
 
     _visit(source, times, look, source_sha256)
     counts = {name: count_pictures(rows, step_ms) for name, rows in readings.items()}
