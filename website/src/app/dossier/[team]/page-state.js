@@ -64,6 +64,14 @@ export function killCountText(kills) {
   return kills.length ? `${kills.length} ${kills.length === 1 ? "kill" : "kills"}` : "No kills read";
 }
 
+// Why a map has no kills at all. The reason names its map in words, so two maps with one name keep it in the list.
+export function noKillsReason(part, rounds) {
+  const name = rounds[0].official_map;
+  const same = roundsByMap(part.rounds).filter(([round]) => round.official_map === name);
+  if (same.length > 1 || rounds.some((round) => round.kills.length)) return null;
+  return rows(part.unknowns).find((text) => text.startsWith(`${name}: no kills were read`)) ?? null;
+}
+
 // end_ms is the last moment the round was seen, which is not its end.
 export function roundTimesText(round) {
   const { live_start_ms: live, resolution_ms: end } = round;

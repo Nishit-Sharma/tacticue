@@ -6,8 +6,8 @@ import React from "react";
 import { flushSync } from "react-dom";
 import { evidenceArtifactHref, isDossier } from "@/lib/schema";
 import {
-  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPlainClick, killCountText, patternState, roundIdFromHash,
-  roundsByMap, roundTimesText, scoreText, winnerText,
+  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPlainClick, killCountText, noKillsReason, patternState,
+  roundIdFromHash, roundsByMap, roundTimesText, scoreText, winnerText,
 } from "./page-state";
 
 const STAGE_ORDER = ["setup", "opening", "mid_round", "commitment", "resolution"];
@@ -417,6 +417,7 @@ function AppRoundCard({ round, playing, setPlaying }) {
 
 function AppRounds({ part }) {
   const [playing, setPlaying] = React.useState(null);
+  const maps = roundsByMap(part.rounds).map((rounds) => ({ rounds, noKills: noKillsReason(part, rounds) }));
   return (
     <section id="app-rounds" className="panel dossier-section" aria-labelledby="app-rounds-heading">
       <div className="panel-header"><div className="section-label">Not reviewed</div><h2 id="app-rounds-heading">Rounds read by the app</h2></div>
@@ -424,8 +425,8 @@ function AppRounds({ part }) {
         {part.rounds.length ? (
           <div className="alert" data-tone="warning">The app read this from the recording and nobody has checked it. Watch the clip before you rely on a kill. These rounds and kills are not counted anywhere else in this report. Only the map itself is, under Map playbooks.</div>
         ) : null}
-        <Unknowns values={part.unknowns} />
-        {roundsByMap(part.rounds).map((rounds) => {
+        <Unknowns values={list(part.unknowns).filter((text) => !maps.some((map) => map.noKills === text))} />
+        {maps.map(({ rounds, noKills }) => {
           const [first] = rounds;
           const kills = rounds.reduce((total, round) => total + round.kills.length, 0);
           const official = list(part.official_record).find((row) => row.map_game_id === first.map_game_id);
@@ -434,6 +435,7 @@ function AppRounds({ part }) {
               <div>
                 <h3>{first.official_map}: {first.target_team} vs {first.opponent}</h3>
                 <p className="muted">{rounds.length} {rounds.length === 1 ? "round" : "rounds"}, {killCountText(Array(kills).fill(null)).toLowerCase()}. Times are positions in {first.recording}.</p>
+                {noKills ? <div className="alert" data-tone="warning">{noKills}</div> : null}
               </div>
               {official ? (
                 <div className="alert" data-tone={official.complete ? undefined : "warning"}>

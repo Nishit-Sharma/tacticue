@@ -1966,14 +1966,17 @@ class LocalWorkflowService:
                 layout_path=scoreboard.layout_path,
             )
             if state.machine_read_rounds:
-                rows, gaps = self._machine_read_result(candidate, state, machine_contexts, candidate_observations, target_team)
+                rows, gaps = self._machine_read_result(candidate, state, machine_contexts, candidate_observations)
                 rows, record = self._check_rounds(source_sha256, candidate, rows, target_team)
                 machine_read_rounds.extend(rows)
                 official_record.extend(record)
                 vision_unknowns.extend(gaps)
             else:
                 vision_observations.extend(candidate_observations)
-            vision_unknowns.extend(unread)
+            told = (*scoreboard.unknowns, *map_unknowns.get(candidate.deep_queue_key, ()))
+            # A map without any round may have this reason already.
+            if state.rounds or not any("no rounds or kills were" in text for text in told):
+                vision_unknowns.extend(unread)
             vision_unknowns.extend(
                 f"{candidate.official_map}: {text}" for text in map_unknowns.get(candidate.deep_queue_key, ())
             )
@@ -2235,7 +2238,6 @@ class LocalWorkflowService:
         state: MapGameState,
         contexts: Mapping[tuple[str, int, int], RoundContext],
         observations: tuple[AnalysisObservation, ...],
-        target_team: str,
     ) -> tuple[list[dict[str, Any]], list[str]]:
         """List one map's unreviewed Rounds with their kills, and say what is unknown about them."""
 
@@ -2249,12 +2251,6 @@ class LocalWorkflowService:
                 "observations": [row.to_dict() for row in observations if row.context == context],
             })
             unknowns.extend(f"{official_map} round {round_.number}: {gap.message}" for gap in round_.ambiguities)
-        players, _bindings = roster(
-            self.recorded_context.map_game_context(candidate.series_key, candidate.ordinal),
-            self.recorded_context.metadata.resolve_team(target_team),
-        )
-        if len(players) != 10:
-            unknowns.append(f"{official_map}: the ten players of this map are not known, so its kills were not read.")
         return rows, unknowns
 
     def _check_rounds(self, source_sha256: str, candidate: Any, rows: list[dict[str, Any]],

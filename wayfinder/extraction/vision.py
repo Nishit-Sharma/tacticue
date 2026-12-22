@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
 from ..artifacts import file_sha256, is_sha256, resolve_hashed_cache_file
+from ..maps import UnknownMapRevision
 from ..rounds import MapGameState
 from ..vision_release import (
     load_promoted_ability_release,
@@ -80,6 +81,13 @@ KILLFEED_UNREADABLE = "killfeed ROI or OCR unreadable"
 NO_ABILITY_READER = "reviewed ability assets unavailable"
 NO_OBJECTIVE_REGION = "reviewed objective region unavailable"
 NO_OBJECTIVE_READER = "reviewed objective assets unavailable"
+# How the one reason for a map without any kills begins. The report and its page find the reason by these words.
+NO_KILLS = "no kills were read"
+NOT_LOOKED_AT = f"{NO_KILLS}, because"
+_NO_ROUND_SHOWN = ("the app found no round of this map being played in the recording. Use a recording of the full map, in "
+                   "the original full picture, then run it again.")
+_VIDEO_UNREADABLE = ("the video could not be read to the end. Check that it plays to the end, or get it again, then run it "
+                     "again.")
 # Every frame of a lane says this when the app has nothing to read the lane with.
 NO_READER_REASONS = frozenset({NO_ABILITY_READER, NO_OBJECTIVE_REGION, NO_OBJECTIVE_READER})
 _CHAMPIONS_SOURCE = "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc"
@@ -562,7 +570,12 @@ def extract_candidate(
         revision = recorded_context.maps.resolve(official_map, source_date=window.start.date(), patch_window_id=window.patch_window_id)
         registry = load_layout_registry(layout_path)
     except (OSError, ValueError) as error:
-        return unavailable(source_sha256, provenance_value, candidate.start_ms, f"reviewed layout or map revision is unavailable: {error}")
+        cause = ("the app does not know this map in the chosen Meta Window. Check the Meta Window. If it is right, save a GRID "
+                 "key so that the app can look up the official match, then run it again."
+                 if isinstance(error, UnknownMapRevision) else
+                 "the app's own list of scoreboard layouts is missing or damaged. Install the app again, then run it again.")
+        return unavailable(source_sha256, provenance_value, candidate.start_ms,
+                           f"reviewed layout or map revision is unavailable: {error}", official_map, cause)
     requested = tuple(
         timestamp
         for timestamp in timestamps(game_state)
@@ -575,7 +588,8 @@ def extract_candidate(
             if timestamp <= readable_end_ms
         )
         if not requested:
-            return unavailable(source_sha256, provenance_value, candidate.start_ms, "canonical reviewed live Round ownership is unavailable")
+            return unavailable(source_sha256, provenance_value, candidate.start_ms,
+                               "canonical reviewed live Round ownership is unavailable", official_map, _NO_ROUND_SHOWN)
         coverage: list[dict[str, Any]] = []
         try:
             visit_selective(
@@ -585,7 +599,8 @@ def extract_candidate(
                 source_id=source_sha256,
             )
             return VisionExtractionResult(
-                (), (), compress_coverage(coverage), provenance_value
+                (), (), compress_coverage(coverage), provenance_value,
+                (f"{official_map}: {NOT_LOOKED_AT} {_NO_ROUND_SHOWN}",),
             )
         except (ContractError, OSError, RuntimeError, ValueError) as error:
             return unavailable(
@@ -593,6 +608,8 @@ def extract_candidate(
                 provenance_value,
                 requested[0],
                 f"Round ownership review decode failed closed: {error}",
+                official_map,
+                _VIDEO_UNREADABLE,
             )
 
     def adapter(name: str) -> Any:
@@ -638,11 +655,8 @@ def extract_candidate(
         accumulator.trace_kill_onsets(visit)
         return accumulator.finish()
     except (ContractError, OSError, RuntimeError, ValueError) as error:
-        reason = f"selective vision decode failed closed: {error}"
-        return replace(
-            unavailable(source_sha256, provenance_value, requested[0], reason),
-            unknowns=(f"{official_map}: kills could not be read from this video ({reason})",),
-        )
+        return unavailable(source_sha256, provenance_value, requested[0],
+                           f"selective vision decode failed closed: {error}", official_map, _VIDEO_UNREADABLE)
 
 
 class UnnamedRows:
@@ -911,18 +925,45 @@ class VisionAccumulator:
             ability = reduce_ability_timeline(tuple(self.ability_samples), self.ability_rules, patch_window_id=self.patch_window_id)
             self.facts.extend((*ability.states, *ability.uses))
         facts = tuple(sorted(self.facts, key=lambda row: (row.timestamp_ms, row.detection_id)))
+        observations = extract_observations(facts, context=self.context, game_state=self.game_state)
+        unread = self._unread_killfeed()
+        if not any(isinstance(row.value, CombatEvent) for row in observations):
+            reason = self._no_kills(any(" was left out because " in text for text in left_out))
+            # When nothing was looked at, the reason for the map says it for all its rounds.
+            unread = (reason, *(() if NOT_LOOKED_AT in reason else unread))
         return VisionExtractionResult(
             facts,
-            extract_observations(facts, context=self.context, game_state=self.game_state),
+            observations,
             compress_coverage(self.coverage),
             self.provenance,
             (
-                *self._unread_killfeed(),
+                *unread,
                 *self.unnamed_rows.notices(self.context.official_map, self._named_rows()),
                 *late,
                 *left_out,
             ),
         )
+
+    def _no_kills(self, left_out: bool) -> str:
+        """Say why this map has no kills at all."""
+
+        live = [row for row in self.coverage if row["lane"] == "killfeed" and row["_scope"][0] is not None]
+        if not self.killfeed_reader:
+            cause = ("the ten players of this map are not known. If no GRID key is saved, save one so that the app can look up "
+                     "the official match, then run it again." if len(self.roster) != 10 else
+                     "the part of the app that reads the killfeed is missing. Install the app again, then run it again.")
+        elif not live:
+            cause = _NO_ROUND_SHOWN
+        elif all(row["layout_id"] is None for row in live):
+            cause = ("the picture of this recording does not fit the scoreboard the app knows for it. Use the original full "
+                     "picture at 1920 by 1080 or 1280 by 720, then run it again.")
+        elif all(row["reason"] == KILLFEED_UNREADABLE for row in live if row["layout_id"]):
+            cause = "text recognition failed on every picture of the killfeed. Run it again."
+        else:
+            return f"{self.context.official_map}: {NO_KILLS} " + (
+                "that can be counted. The rounds say which kills were left out, and why." if left_out else
+                "in the killfeed, although the app looked at it. There may have been some.")
+        return f"{self.context.official_map}: {NOT_LOOKED_AT} {cause}"
 
     def _unread_killfeed(self) -> tuple[str, ...]:
         """Say which part of each Round had no text recognition, so it never reads as no kills."""
@@ -1127,9 +1168,12 @@ def review_coverage(frame: Frame, registry: LayoutRegistry) -> dict[str, Any]:
     }
 
 
-def unavailable(source_sha256: str, provenance_value: Mapping[str, Any], timestamp_ms: int, reason: str) -> VisionExtractionResult:
+def unavailable(source_sha256: str, provenance_value: Mapping[str, Any], timestamp_ms: int, reason: str,
+                official_map: str, cause: str) -> VisionExtractionResult:
+    """Give a map without any reading: `reason` is for its coverage, `cause` tells a coach why it has no kills."""
+
     timestamp_ms = max(0, timestamp_ms)
-    return VisionExtractionResult((), (), tuple({"timestamp_ms": timestamp_ms, "end_ms": timestamp_ms + 1, "lane": lane, "coverage": CoverageState.UNREADABLE.value, "reason": reason, "layout_id": None, "layout_version": None} for lane in ("side_rail", "killfeed", "objective")), provenance_value)
+    return VisionExtractionResult((), (), tuple({"timestamp_ms": timestamp_ms, "end_ms": timestamp_ms + 1, "lane": lane, "coverage": CoverageState.UNREADABLE.value, "reason": reason, "layout_id": None, "layout_version": None} for lane in ("side_rail", "killfeed", "objective")), provenance_value, (f"{official_map}: {NOT_LOOKED_AT} {cause}",))
 
 
 def analysis_value(observation: ExtractedObservation) -> tuple[str, str, str, str | None, str | None] | None:

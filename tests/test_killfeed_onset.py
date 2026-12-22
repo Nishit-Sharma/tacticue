@@ -242,8 +242,9 @@ class KillOnsetTests(unittest.TestCase):
         # This row may still be the knockdown with an unclear icon.
         named = scene(44_550)
         self.assertKills(named)
-        self.assertEqual(len(named.unknowns), 1, named.unknowns)
-        self.assertIn("Alpha killing Echo at 0:00:44.", named.unknowns[0])
+        self.assertEqual(len(named.unknowns), 2, named.unknowns)
+        self.assertIn("no kills were read that can be counted", named.unknowns[0])
+        self.assertIn("Alpha killing Echo at 0:00:44.", named.unknowns[1])
 
     def test_a_row_that_takes_the_place_of_one_with_the_same_victim_is_told_apart(self):
         # The top row leaves, the middle one moves up, and the new row enters where the middle one was.
@@ -425,13 +426,14 @@ class ScoreboardReturnTests(unittest.TestCase):
         named = self.scene(("Alpha", "Charlie", 20_500, 25_400, readable), blurred=blurred)
         self.assertEqual(named.starts(), [])
         self.assertNamed(named, "Alpha", "Charlie")
-        self.assertEqual(len(named.unknowns), 1, named.unknowns)
+        self.assertEqual(len(named.unknowns), 2, named.unknowns)
+        self.assertIn("no kills were read that can be counted", named.unknowns[0])
         # A row below it that is never read still gets its notice.
         both = self.scene(("Alpha", "Charlie", 21_500, 26_400, readable), ("Bravo", "Delta", 21_500, 26_400, 99_000), blurred=blurred)
         self.assertEqual(both.starts(), [])
         self.assertNamed(both, "Alpha", "Charlie")
-        self.assertEqual(len(both.unknowns), 2, both.unknowns)
-        self.assertIn("could not be read from 0:00:24 to 0:00:26", both.unknowns[0])
+        self.assertEqual(len(both.unknowns), 3, both.unknowns)
+        self.assertIn("could not be read from 0:00:24 to 0:00:26", both.unknowns[1])
 
     def test_a_row_that_appears_right_after_the_return_keeps_its_time(self):
         for soft in ((), ((22_400, 22_600),)):

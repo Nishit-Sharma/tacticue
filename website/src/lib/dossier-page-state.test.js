@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPlainClick, killCountText, patternState, roundIdFromHash,
+  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPlainClick, killCountText, noKillsReason, patternState, roundIdFromHash,
   roundsByMap, roundTimesText, scoreText, winnerText,
 } from "../app/dossier/[team]/page-state.js";
 
@@ -47,6 +47,20 @@ test("a round the app read names both teams, and says unknown for what was not r
   assert.equal(killCountText([]), "No kills read");
   assert.equal(killCountText([{}]), "1 kill");
   assert.equal(killCountText([{}, {}]), "2 kills");
+});
+
+test("a map without any kills shows its own reason, and only when the reason can be placed", () => {
+  const reason = "Ascent: no kills were read, because the ten players of this map are not known.";
+  const part = (rounds, unknowns = ["Ascent: The last score read is 1-1.", reason]) => ({ rounds, unknowns });
+  const ascent = [appRound(), appRound({ round_number: 5 })];
+  assert.equal(noKillsReason(part(ascent), ascent), reason);
+  assert.equal(noKillsReason(part(ascent, []), ascent), null);
+  const read = [appRound(), appRound({ round_number: 5, kills: [{}] })];
+  assert.equal(noKillsReason(part(read), read), null);
+  const bind = [appRound({ map_game_id: "2", official_map: "Bind" })];
+  assert.equal(noKillsReason(part([...ascent, ...bind]), bind), null);
+  const second = [appRound({ map_game_id: "2" })];
+  assert.equal(noKillsReason(part([...ascent, ...second]), ascent), null);
 });
 
 test("the times of a round never pass the last moment seen off as its end", () => {

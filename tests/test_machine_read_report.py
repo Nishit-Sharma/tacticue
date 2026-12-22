@@ -179,7 +179,10 @@ class MissingFactsTests(unittest.TestCase):
             built.analysis()
             part = built.dossier()["machine_read_rounds"]
             self.assertEqual([row["kills"] for row in part["rounds"]], [[], []])
-            self.assertIn("Ascent: the ten players of this map are not known, so its kills were not read.", part["unknowns"])
+            self.assertIn(
+                "Ascent: no kills were read, because the ten players of this map are not known. If no GRID key is saved, save "
+                "one so that the app can look up the official match, then run it again.", part["unknowns"]
+            )
 
     def test_a_recording_without_rounds_gives_only_its_reason(self):
         with app() as built:

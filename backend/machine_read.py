@@ -12,9 +12,11 @@ from sqlalchemy import select
 
 from wayfinder.corrections import effective_replacement
 from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, SourceEvidence, SourcePublication
+from wayfinder.extraction.vision import NOT_LOOKED_AT
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
+from wayfinder.scoreboard_rounds import KILLS_MISSING
 
 _ROLES = ("target_team", "opponent")
 Score = Mapping[str, int] | None
@@ -205,6 +207,8 @@ def _map_rounds(
         bounds[sha].append((start_ms, end_ms))
     read_map, shown_map = rows[0]["context"]["official_map"], teams["official_map"]
     shown, unknowns = [], []
+    # When the killfeed of the whole map was not looked at, a round that says "may be missing" sounds as if the rest was.
+    unread = any(text.startswith(f"{read_map}: {NOT_LOOKED_AT}") for text in reasons)
     for row, found, (before, after) in zip(rows, kills, name_scores(rows, teams["key"])):
         number = row["number"]
         prefix = f"{read_map} round {number}: "
@@ -215,6 +219,8 @@ def _map_rounds(
         if filled:
             answered = {gap["message"] for gap in row["critical_ambiguities"] if gap["code"] == "winner_not_shown"}
             messages = [text for text in messages if text not in answered]
+        if unread:
+            messages = [text.replace(f" {KILLS_MISSING}", "") for text in messages]
         reasons = [text for text in reasons if not text.startswith(prefix)]
         for kill in found:
             covering = [span for sha in kill["evidence_ids"] if sha in unchanged for span in bounds[sha]

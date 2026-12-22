@@ -299,7 +299,8 @@ class UnreadableScoreboardTests(unittest.TestCase):
             analysis = built.analysis()
             self.assertEqual([row["observations"] for row in analysis["machine_read_rounds"]], [[], []])
             self.assertIn(
-                "Ascent: the ten players of this map are not known, so its kills were not read.", analysis["unknowns"]
+                "Ascent: no kills were read, because the ten players of this map are not known. If no GRID key is saved, save "
+                "one so that the app can look up the official match, then run it again.", analysis["unknowns"]
             )
 
     def test_an_earlier_result_keeps_serving_when_the_scoreboard_cannot_be_read_again(self):
