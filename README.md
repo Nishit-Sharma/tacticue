@@ -203,6 +203,13 @@ at that moment. A push or an edit to the pull request starts a new run; a later 
 the base does not. Run some of the checks with `--only`, for example
 `python tools/verify.py --only python_tests --jobs 8`.
 
+The backend tests are shared out over five Macs by the times in `tools/test_seconds.json`.
+A test that is not in that file still runs; it counts as one second. The file is only worth
+renewing when one Mac takes much longer than the others: each report lists the seconds.
+Python, FFmpeg and Tesseract come from a cache that the run on main saves
+(`.github/mac-tools.sh`). A pull request that changes only Markdown files does not run
+the backend tests. So that no test can depend on one, the other runs delete them first.
+
 The verification tool runs Python/API/end-to-end tests, Ground Truth validation, the
 website tests, ESLint, the production build, and `npm audit`. Core ML and ONNX
 hardware tests skip explicitly when their optional runtime dependencies are

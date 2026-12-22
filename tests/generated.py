@@ -1,7 +1,36 @@
 """Seeded generated checks: a few fixed seeds in the suite, any number of fresh ones from the command line."""
 import argparse
+import fcntl
+import functools
 import random
+import tempfile
 import time
+from pathlib import Path
+
+
+def made_once(write):
+    """Draw a recording once in each test process. Every test still gets a file of its own."""
+    made = {}
+
+    @functools.wraps(write)
+    def copy(path, *args, **kwargs):
+        key = repr((args, sorted(kwargs.items())))
+        if " at 0x" in key:  # An address does not say what the object draws.
+            write(path, *args, **kwargs)
+        elif key not in made:
+            write(path, *args, **kwargs)
+            made[key] = path.read_bytes()
+        else:
+            path.write_bytes(made[key])
+
+    return copy
+
+
+def hold_hardware_decoder(test):
+    """Let one test at a time use the hardware decoder of this machine. On the virtual Macs of GitHub it fails when several do."""
+    lock = open(Path(tempfile.gettempdir()) / "tacticue-hardware-decoder.lock", "w")
+    test.addCleanup(lock.close)
+    fcntl.flock(lock, fcntl.LOCK_EX)
 
 
 class GeneratedFailure(AssertionError):

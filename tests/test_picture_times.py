@@ -14,7 +14,7 @@ from unittest import mock
 
 import numpy as np
 
-from tests.generated import check_seeds, main
+from tests.generated import check_seeds, hold_hardware_decoder, main
 from tools.vision import _killfeed_sampling_problem
 from wayfinder.extraction import decode
 from wayfinder.extraction.contract import ContractError
@@ -165,10 +165,45 @@ def any_kind(rng, log):
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs FFmpeg")
 class PictureTimeTests(unittest.TestCase):
-    def test_every_picture_is_labeled_with_the_time_it_is_shown(self):
-        for kind in KINDS:
-            with self.subTest(kind=kind):
-                check_seeds(lambda rng, log: check_recording(rng, log, kind), range(2))
+    # Every picture is labeled with the time it is shown. Each kind of recording is a test that any process can run.
+    def check_kind(self, kind):
+        hold_hardware_decoder(self)
+        check_seeds(lambda rng, log: check_recording(rng, log, kind), range(2))
+
+    def test_steady_recordings(self):
+        self.check_kind("steady")
+
+    def test_recordings_with_dropped_pictures(self):
+        self.check_kind("dropped")
+
+    def test_stuttering_recordings(self):
+        self.check_kind("stuttering")
+
+    def test_recordings_that_start_late(self):
+        self.check_kind("late")
+
+    def test_opencv_refuses_a_recording_when_it_refuses_one_of_its_pictures(self):
+        # A decoder that comes from the key picture before the damaged one finds every later picture. A seek does not.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "damaged.mp4"
+            subprocess.run(
+                ("ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "gray", "-s", f"{4 * SQUARE}x{4 * SQUARE}",
+                 "-r", "50", "-i", "pipe:0", "-vf", "select='mod(n+1,7)'", "-fps_mode", "passthrough", "-c:v", "libx264",
+                 "-preset", "veryfast", "-x264-params", "keyint=600:open-gop=1:bframes=2:b-adapt=0",
+                 "-pix_fmt", "yuv420p", str(path)),
+                input=drawn(range(0, 8_000, 20)), check=True,
+            )
+            packets = subprocess.run(
+                ("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=size,pos,flags", "-of",
+                 "csv=p=0", str(path)), capture_output=True, text=True, check=True,
+            ).stdout.splitlines()
+            _first, (size, place) = [tuple(map(int, row.split(",")[:2])) for row in packets if "K" in row]
+            data = bytearray(path.read_bytes())
+            data[place + 4 : place + size] = bytes(size - 4)
+            path.write_bytes(data)
+            for plan in ([4_400], range(0, 8_000, 200)):
+                with self.subTest(plan=plan), self.assertRaisesRegex(ContractError, "could not be read"):
+                    read(path, plan, "opencv")
 
     def test_a_recording_whose_pictures_cannot_be_timed_is_refused_in_plain_words(self):
         with tempfile.TemporaryDirectory() as directory:
