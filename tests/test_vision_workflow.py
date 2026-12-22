@@ -589,7 +589,7 @@ class VisionWorkflowTests(unittest.TestCase):
                      for number, reason in enumerate((["x"], {"x": 1}, 7, None), 1))
         with _map_with_coverage(rows) as (store, game_id):
             items = ReviewService(store).review_items(map_game_id=game_id)
-            self.assertEqual([item.message for item in items], ["Vision coverage is unreadable"] * len(rows))
+            self.assertEqual([item.message for item in items], ["The app could not read the killfeed here, so kills may be missing."] * len(rows))
 
     def test_review_crops_materialize_before_and_after_ability_evidence(self):
         with tempfile.TemporaryDirectory() as directory:
