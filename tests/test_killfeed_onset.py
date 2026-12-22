@@ -42,8 +42,10 @@ class Scene:
     A row that ends in "knockdown" carries the ring of a player who can still be revived.
     """
 
-    def __init__(self, *rows, bands=True, spoiled=(), glare_from=None):
-        self.rows, self.bands, self.spoiled, self.glare_from = rows, bands, spoiled, glare_from
+    def __init__(self, *rows, bands=True, spoiled=(), glare_from=None, until_ms=NEXT_SETUP_MS):
+        self.rows, self.bands, self.spoiled, self.glare_from, self.until_ms = (
+            rows, bands, spoiled, glare_from, until_ms
+        )
 
     def visible(self, timestamp_ms):
         return [row for row in self.rows if row[2] <= timestamp_ms < row[3]]
@@ -109,7 +111,7 @@ class Scene:
              "model_hashes": {}, "temporal_rule_versions": {}},
             reader, None, None, None, None, None,
         )
-        for timestamp_ms in range(LIVE_MS, NEXT_SETUP_MS, STEP_MS):
+        for timestamp_ms in range(LIVE_MS, self.until_ms, STEP_MS):
             now[0] = timestamp_ms
             accumulator.observe(self.frame(timestamp_ms))
         self.looked = []
@@ -120,8 +122,10 @@ class Scene:
                 visitor(self.frame(timestamp_ms))
 
         accumulator.trace_kill_onsets(visit)
-        return [(row.value.killer, row.value.victim, row.start_ms) for row in accumulator.finish().observations
-                if row.kind == ObservationKind.KILL]
+        result = accumulator.finish()
+        self.unknowns = result.unknowns
+        self.kill_rows = [row for row in result.observations if row.kind == ObservationKind.KILL]
+        return [(row.value.killer, row.value.victim, row.start_ms) for row in self.kill_rows]
 
 
 class KillOnsetTests(unittest.TestCase):
@@ -159,6 +163,7 @@ class KillOnsetTests(unittest.TestCase):
 
     def assertKills(self, scene, *expected):
         found = scene.starts()
+        self.last_kills = scene.kill_rows
         self.assertEqual([row[:2] for row in found], [row[:2] for row in expected])
         for (_killer, _victim, start_ms), row in zip(found, expected):
             self.assertLessEqual(abs(start_ms - row[2]), NEAR_MS, (found, expected))
@@ -189,6 +194,47 @@ class KillOnsetTests(unittest.TestCase):
                               (older, victim, 40_000, 45_000, 0, *kind),
                               ("Bravo", victim, 43_200, 48_200, 0)).starts()
                 self.assertLessEqual(abs(found[-1][2] - 43_200), NEAR_MS, found)
+
+    def test_the_edges_of_a_round_are_judged_by_the_first_frame_of_a_row(self):
+        # The outcome is at 60.0 seconds, kills count until 67.0, and samples are 0.8 seconds apart.
+        first = ("Alpha", "Charlie", 45_000, 49_900, 0)
+        for name, last, readable_ms in (
+            ("repeat before the outcome, read after it", 59_700, 0),
+            ("repeat before the outcome, readable late", 59_700, 63_500),
+            ("repeat right after the outcome", 60_200, 0),
+            ("repeat just before a replay can show", 62_900, 66_000),
+        ):
+            with self.subTest(name=name):
+                self.assertKills(
+                    Scene(first, ("Alpha", "Charlie", last, last + 4_900, readable_ms)),
+                    ("Alpha", "Charlie", 45_000), ("Alpha", "Charlie", last),
+                )
+        for readable_ms in (0, 68_000):
+            with self.subTest(name="last moment before the buy phase", readable_ms=readable_ms):
+                self.assertKills(Scene(("Alpha", "Charlie", 66_850, 71_700, readable_ms)), ("Alpha", "Charlie", 66_850))
+
+    def test_a_last_kill_first_read_in_the_next_round_belongs_to_its_own_round(self):
+        self.assertKills(
+            Scene(("Alpha", "Delta", 63_000, 67_900, 0), ("Alpha", "Charlie", 66_800, 71_700, 70_100),
+                  until_ms=NEXT_SETUP_MS + 6_000),
+            ("Alpha", "Delta", 63_000), ("Alpha", "Charlie", 66_800),
+        )
+        self.assertEqual({row.round_number for row in self.last_kills}, {1})
+
+    def test_the_same_pair_counts_twice_while_the_first_row_still_shows(self):
+        for second_ms in (42_000, 44_000, 45_200):
+            with self.subTest(second_ms=second_ms):
+                self.assertKills(
+                    Scene(("Alpha", "Charlie", 40_000, 44_900, 0), ("Alpha", "Charlie", second_ms, second_ms + 4_900, 0)),
+                    ("Alpha", "Charlie", 40_000), ("Alpha", "Charlie", second_ms),
+                )
+
+    def test_a_row_that_freezes_on_screen_counts_once(self):
+        for spoiled in ((), ((43_000, 43_400),)):
+            with self.subTest(spoiled=spoiled):
+                self.assertKills(
+                    Scene(("Alpha", "Charlie", 40_000, 58_000, 0), spoiled=spoiled), ("Alpha", "Charlie", 40_000)
+                )
 
     def test_a_flash_shorter_than_a_quarter_second_does_not_cut_the_row_short(self):
         self.assertStarts(

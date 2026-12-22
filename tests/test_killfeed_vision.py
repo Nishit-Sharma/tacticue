@@ -8,7 +8,6 @@ import numpy as np
 
 from wayfinder.extraction.contract import CoverageState, Frame
 from wayfinder.extraction.killfeed import (
-    KILLFEED_POST_OUTCOME_GRACE_MS,
     KillfeedIconRead,
     KillfeedReader,
     KillfeedTracker,
@@ -22,6 +21,7 @@ from wayfinder.extraction.killfeed import (
     _tesseract_ocr,
     add_trade_candidates,
 )
+from wayfinder.extraction.killfeed_rounds import KILLFEED_POST_OUTCOME_GRACE_MS
 from wayfinder.extraction.layouts import (
     LayoutProfile,
     LayoutRegion,
@@ -584,35 +584,6 @@ class KillfeedVisionTests(unittest.TestCase):
         facts = emitted + tracker.flush()
 
         self.assertEqual([row.timestamp_ms for row in facts], [1_000, 6_001])
-
-    def test_tracker_extends_active_rows_but_blocks_new_rows_after_outcome(self):
-        reader = KillfeedReader(
-            ocr=lambda _pixels, field: OCRRead(
-                "Alpha" if field == "killer" else "Charlie", 0.99
-            ),
-            row_presence=lambda _pixels: 1.0,
-            row_count=1,
-        )
-        later_reader = KillfeedReader(
-            ocr=lambda _pixels, field: OCRRead(
-                "Bravo" if field == "killer" else "Delta", 0.99
-            ),
-            row_presence=lambda _pixels: 1.0,
-            row_count=1,
-        )
-        tracker = KillfeedTracker()
-        first = reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1")
-        later = later_reader.read(
-            _frame(1_100), _layout(), ROSTER, round_id="round-1"
-        )
-
-        tracker.observe(first)
-        tracker.observe(
-            replace(later, rows=(*first.rows, *later.rows)), allow_new_rows=False
-        )
-        facts = tracker.flush()
-
-        self.assertEqual([(row.value.killer, row.value.victim) for row in facts], [("Alpha", "Charlie")])
 
     def test_round_scoped_trade_keeps_versioned_rule(self):
         tracker = KillfeedTracker(max_gap_ms=0)

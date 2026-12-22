@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from wayfinder.extraction import BroadcastInterval, BroadcastState, ObservationContext, ObservationKind, TeamRole
 from wayfinder.extraction.contract import CoverageState, Frame
 from wayfinder.extraction.killfeed import KillfeedRow, KillfeedSample, RosterPlayer
+from wayfinder.extraction.killfeed_rounds import REPLAY_MARGIN_MS
 from wayfinder.extraction.layouts import load_layout_registry
 from wayfinder.extraction.observations import CombatEvent
 from wayfinder.extraction.vision import extract_visual_facts
@@ -45,8 +46,12 @@ def game_state():
     )
 
 
-def kills(*shown, failed=(), missed=(), step_ms=STEP_MS):
-    """Show (pair, start, end) rows and return (killer, round, start) for every kill in the report.
+def kills(*shown, **options):
+    return report(*shown, **options)[0]
+
+
+def report(*shown, failed=(), missed=(), step_ms=STEP_MS, roster=(ALPHA, BRAVO, CHARLIE, DELTA)):
+    """Show (pair, start, end) rows and return (killer, round, start) for every kill in the report, and the unknowns.
 
     Text recognition fails in the `failed` spans and finds no names in the `missed` ones.
     """
@@ -69,7 +74,7 @@ def kills(*shown, failed=(), missed=(), step_ms=STEP_MS):
     result = extract_visual_facts(
         [Frame(SOURCE, value, value // 100, 1920, 1080, None) for value in range(2_000, 122_000, step_ms)],
         context=ObservationContext(SOURCE, SOURCE, "1", "Ascent", "ascent-2025-01", "Target", "Opponent"),
-        game_state=game_state(), roster=(ALPHA, BRAVO, CHARLIE, DELTA), layout_registry=load_layout_registry(),
+        game_state=game_state(), roster=roster, layout_registry=load_layout_registry(),
         provenance={
             "source_sha256": SOURCE, "contract_version": "1.0", "contract_hash": "c" * 64,
             "layout_registry_hash": "d" * 64, "detector_hashes": {}, "template_hashes": {},
@@ -78,7 +83,7 @@ def kills(*shown, failed=(), missed=(), step_ms=STEP_MS):
         killfeed_reader=SimpleNamespace(read=read),
     )
     return [(row.value.killer, row.round_number, row.start_ms) for row in result.observations
-            if row.kind == ObservationKind.KILL and isinstance(row.value, CombatEvent)]
+            if row.kind == ObservationKind.KILL and isinstance(row.value, CombatEvent)], result.unknowns
 
 
 class RoundWindowTests(unittest.TestCase):
@@ -90,13 +95,13 @@ class RoundWindowTests(unittest.TestCase):
 
     def test_a_replayed_kill_after_the_outcome_is_not_counted_twice(self):
         self.assertEqual(
-            kills((FIRST, 40_400, 45_200), (FIRST, 61_200, 69_900)), [("Alpha", 1, 40_400)]
+            kills((FIRST, 40_400, 45_200), (FIRST, 65_200, 69_900)), [("Alpha", 1, 40_400)]
         )
 
     def test_a_new_kill_beside_a_replayed_one_still_counts(self):
         self.assertEqual(
-            kills((FIRST, 40_400, 45_200), (FIRST, 62_000, 66_000), (SECOND, 63_600, 68_400)),
-            [("Alpha", 1, 40_400), ("Bravo", 1, 63_600)],
+            kills((FIRST, 40_400, 45_200), (FIRST, 64_400, 68_000), (SECOND, 65_200, 69_900)),
+            [("Alpha", 1, 40_400), ("Bravo", 1, 65_200)],
         )
 
     def test_a_replay_row_in_the_buy_phase_is_not_a_kill_of_the_next_round(self):
@@ -113,6 +118,52 @@ class RoundWindowTests(unittest.TestCase):
             kills((FIRST, 34_000, 38_800), (FIRST, 50_000, 54_800)),
             [("Alpha", 1, 34_000), ("Alpha", 1, 50_000)],
         )
+
+    def test_the_same_pair_counts_again_until_a_replay_can_be_on_screen(self):
+        # The first replayed row on the reviewed full map appears 5.0 seconds after the outcome.
+        self.assertEqual(REPLAY_MARGIN_MS, 3_000)
+        for start_ms in (59_600, 60_400, 62_800):
+            with self.subTest(start_ms=start_ms):
+                self.assertEqual(
+                    kills((FIRST, 45_200, 50_000), (FIRST, start_ms, start_ms + 4_900)),
+                    [("Alpha", 1, 45_200), ("Alpha", 1, start_ms)],
+                )
+
+    def test_a_left_out_repeat_is_named_when_the_victim_could_have_returned(self):
+        def team(*agents):
+            others = [RosterPlayer(f"Player{index}", TeamRole.OPPONENT, agent) for index, agent in enumerate(agents)]
+            return (ALPHA, BRAVO, CHARLIE, *others)
+
+        shown = ((FIRST, 45_200, 50_000), (FIRST, 64_400, 69_300))
+        plain = team("Raze", "Viper", "Jett", "Fade")
+        clove = RosterPlayer("Charlie", TeamRole.OPPONENT, "Clove")
+        for name, roster, named in (
+            ("nobody can revive", plain, False),
+            ("a teammate can revive", team("Sage", "Viper", "Jett", "Fade"), True),
+            ("the victim can return", tuple(clove if row == CHARLIE else row for row in plain), True),
+            ("an agent is unknown", team(None, "Viper", "Jett", "Fade"), True),
+        ):
+            with self.subTest(name=name):
+                found, unknowns = report(*shown, roster=roster)
+                self.assertEqual(found, [("Alpha", 1, 45_200)])
+                self.assertEqual(len(unknowns), int(named), unknowns)
+                if named:
+                    for part in ("Ascent round 1", "Alpha killing Charlie", "0:01:04.400", "left out"):
+                        self.assertIn(part, unknowns[0])
+
+    def test_a_row_outside_the_round_is_named_unless_it_repeats_a_counted_kill(self):
+        for name, shown, expected in (
+            ("too late", ((FIRST, 68_400, 69_900),), "0:01:08.400"),
+            ("before the round is live", ((FIRST, 90_000, 94_900),), "0:01:30.000"),
+            ("replay of this round", ((FIRST, 45_200, 50_000), (FIRST, 68_400, 69_900)), None),
+            ("replay of the round before", ((FIRST, 45_200, 50_000), (FIRST, 90_000, 94_900)), None),
+        ):
+            with self.subTest(name=name):
+                found, unknowns = report(*shown)
+                self.assertEqual(len(found), int(expected is None))
+                self.assertEqual(len(unknowns), int(expected is not None), unknowns)
+                if expected:
+                    self.assertIn(f"Alpha killing Charlie at {expected} was left out", unknowns[0])
 
     def test_one_kill_counts_once_when_reads_fail_and_are_then_missed(self):
         for step_ms in (100, STEP_MS):

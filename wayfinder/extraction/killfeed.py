@@ -20,11 +20,7 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.11"
-# The game keeps counting kills for the seven seconds between the outcome and the next buy phase.
-KILLFEED_POST_OUTCOME_GRACE_MS = 7_000
-# Nobody can be killed before the barriers drop; the allowance covers an imprecise live start.
-KILLFEED_PRE_LIVE_GRACE_MS = 2_000
+KILLFEED_RULE_VERSION = "killfeed-row@1.12"
 # A row stays on screen for 4.8 to 5.0 seconds on both reviewed broadcasts.
 KILLFEED_ROW_LIFE_MS = 5_400
 TRADE_RULE_VERSION = "trade@1.0"
@@ -539,8 +535,11 @@ class RowSighting:
 
     row: KillfeedRow
     round_id: str
+    first_ms: int
     read_ms: int
     last_ms: int
+    # An earlier row with the same names that should have left the screen by now.
+    follows: RowSighting | None = None
 
 
 @dataclass
@@ -562,27 +561,16 @@ class KillfeedTracker:
         self.max_gap_ms = max_gap_ms
         self._context: tuple[str, str, str | None, str | None] | None = None
         self._active: dict[tuple[object, ...], _ActiveRow] = {}
-        # Rows that must not count, by the time they were first seen.
-        self._blocked: dict[tuple[object, ...], int] = {}
+        # Rows that must not count (again).
+        self._blocked: dict[tuple[object, ...], RowSighting] = {}
         self._prime = False
         self._last_ms: int | None = None
-        self._counted: set[tuple[object, ...]] = set()
         self.sightings: dict[str, RowSighting] = {}
         # Every row with a picture, also the ones that are not kills.
         self.rows_seen: list[RowSighting] = []
 
-    def observe(
-        self,
-        sample: KillfeedSample,
-        *,
-        allow_new_rows: bool = True,
-        allow_repeats: bool = True,
-    ) -> tuple[DetectedFact, ...]:
-        """Track one sample.
-
-        Without `allow_repeats`, a pair already counted in this round cannot count again:
-        once the round is decided, such a row belongs to a replay.
-        """
+    def observe(self, sample: KillfeedSample) -> tuple[DetectedFact, ...]:
+        """Track one sample. Whether a row falls inside its round is decided later, by its first frame."""
 
         if self._last_ms is not None and sample.timestamp_ms < self._last_ms:
             raise ContractError("killfeed samples must be ordered")
@@ -599,38 +587,51 @@ class KillfeedTracker:
             self._context = context
         if coverage != CoverageState.VISIBLE:
             emitted.extend(self._suspend())
+            self._prime = True
             return tuple(emitted)
-        if self._context != context:
+        moved = self._context != context
+        if moved:
             emitted.extend(self._suspend())
-            if self._context[:2] != context[:2]:
-                self._counted = set()
             self._context = context
         if sample.layout_id is None or sample.layout_version is None:
             raise ContractError("visible killfeed samples require a reviewed layout")
         keys = {row.key for row in sample.rows}
-        if self._prime:
-            for key in keys:
-                self._blocked.setdefault(key, sample.timestamp_ms)
+        if self._prime or moved:
+            for row in sample.rows:
+                # A new round's first rows may be the last kills of the round before. Only a picture
+                # can show when they appeared.
+                if row.key not in self._blocked and (self._prime or row.image is None):
+                    self._blocked[row.key] = self._see(row, sample, sample.timestamp_ms)
             self._prime = False
         # One missed read does not make a new row: it stays blocked until it must have left the screen.
         self._blocked = {
-            key: since_ms
-            for key, since_ms in self._blocked.items()
-            if key in keys or sample.timestamp_ms - since_ms <= KILLFEED_ROW_LIFE_MS
+            key: seen
+            for key, seen in self._blocked.items()
+            if key in keys or sample.timestamp_ms - seen.first_ms <= KILLFEED_ROW_LIFE_MS
         }
         for key, active in tuple(self._active.items()):
             if sample.timestamp_ms - active.last_ms > self.max_gap_ms:
                 emitted.extend(self._finalize(key))
 
         for row in sample.rows:
-            if row.key in self._blocked:
+            blocked, active = self._blocked.get(row.key), self._active.get(row.key)
+            earlier = active.sighting if active else blocked
+            follows = None
+            if (
+                earlier is not None
+                and row.image is not None
+                and sample.timestamp_ms - earlier.first_ms > KILLFEED_ROW_LIFE_MS
+            ):
+                # No row lasts this long, so this should be another one with the same names.
+                follows = earlier
+                self._blocked.pop(row.key, None)
+                if active is not None:
+                    emitted.extend(self._finalize(row.key))
+                blocked = active = None
+            if blocked is not None:
+                blocked.last_ms = sample.timestamp_ms
                 continue
-            active = self._active.get(row.key)
             if active is None:
-                if not allow_new_rows or (not allow_repeats and row.key in self._counted):
-                    # A row that arrives while it cannot be a kill stays out for as long as it shows.
-                    self._blocked[row.key] = sample.timestamp_ms
-                    continue
                 if self._misread_knockdown(row, keys, sample.timestamp_ms):
                     continue
                 if row.first_seen_ms is not None and row.first_seen_ms > sample.timestamp_ms:
@@ -641,14 +642,13 @@ class KillfeedTracker:
                     and sample.timestamp_ms - row.first_seen_ms <= self.max_gap_ms
                     else sample.timestamp_ms
                 )
-                self._counted.add(row.key)
                 self._active[row.key] = _ActiveRow(
                     row,
                     first_ms,
                     sample.timestamp_ms,
                     _bounded_evidence(row.evidence),
                     row.confidence,
-                    self._see(row, sample),
+                    self._see(row, sample, first_ms, follows),
                 )
             else:
                 active.last_ms = active.sighting.last_ms = sample.timestamp_ms
@@ -656,8 +656,15 @@ class KillfeedTracker:
                 active.evidence = _bounded_evidence(active.evidence, row.evidence)
         return tuple(emitted)
 
-    def _see(self, row: KillfeedRow, sample: KillfeedSample) -> RowSighting:
-        sighting = RowSighting(row, sample.round_id, sample.timestamp_ms, sample.timestamp_ms)
+    def _see(
+        self,
+        row: KillfeedRow,
+        sample: KillfeedSample,
+        first_ms: int,
+        follows: RowSighting | None = None,
+    ) -> RowSighting:
+        read_ms = sample.timestamp_ms
+        sighting = RowSighting(row, sample.round_id, first_ms, read_ms, read_ms, follows)
         if row.image is not None:
             self.rows_seen.append(sighting)
         return sighting
@@ -681,7 +688,6 @@ class KillfeedTracker:
         if row.knockdown:
             if timestamp_ms - twin.sighting.read_ms <= KNOCKDOWN_MISREAD_MS:
                 del self._active[twin_key]
-                self._counted.discard(twin_key)
             return False
         return timestamp_ms - twin.last_ms <= KNOCKDOWN_MISREAD_MS
 
@@ -689,8 +695,7 @@ class KillfeedTracker:
         """End every row where reading breaks off, and keep them from counting again after it."""
 
         for key, active in self._active.items():
-            self._blocked[key] = active.first_ms
-        self._prime = True
+            self._blocked[key] = active.sighting
         return self._finalize_all()
 
     def _finalize_all(self) -> list[DetectedFact]:

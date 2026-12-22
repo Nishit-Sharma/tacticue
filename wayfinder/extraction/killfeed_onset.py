@@ -24,6 +24,8 @@ LOOK_STEP_MS = 100
 LOOK_BACK_MS = 5_000
 # Most rows are found within one sampling step; only unfinished looks go further back.
 LOOK_STAGE_MS = 1_200
+# A row that vanishes sooner than this after it appeared was only hidden.
+MIN_ROW_MS = 4_700
 # Compression, a flash or a scene cut can spoil the match for a frame or two.
 MAX_DIP_MS = 250
 # On one reviewed full map a fully shown row scores 0.79 or more. Other rows score 0.61 or less there
@@ -73,6 +75,8 @@ class _Look:
     searched_ms: int
     # Pictures of other rows with this victim that were on screen around the same time.
     others: tuple[_Template, ...] = ()
+    # An older row with the same names showed above this one.
+    second: bool = False
     done: bool = False
 
 
@@ -83,10 +87,11 @@ class KillfeedLookBack:
         self,
         sightings: Mapping[str, RowSighting],
         *,
-        same_round: Callable[[int, int], bool],
+        live: Callable[[int], bool],
         rows_seen: Iterable[RowSighting] = (),
     ) -> None:
-        self._same_round = same_round
+        self._live = live
+        self._moved: dict[str, str] = {}
         rows_seen = tuple(rows_seen)
         self._looks = {
             detection_id: _Look(
@@ -148,7 +153,7 @@ class KillfeedLookBack:
             floor = max(0, read_ms - LOOK_BACK_MS, look.searched_ms - LOOK_STAGE_MS)
             times = []
             for value in range(look.searched_ms - LOOK_STEP_MS, floor - 1, -LOOK_STEP_MS):
-                if not self._same_round(value, read_ms):
+                if not self._live(value):
                     break
                 times.append(value)
             if times:
@@ -167,9 +172,16 @@ class KillfeedLookBack:
             found = [row for row in places[timestamp] if row.same_row and row.top >= highest]
             shown = [row for row in found if row.score >= MIN_MATCH]
             if shown:
-                # A later row for the same victim would be below this one.
-                place = min(shown, key=lambda row: row.top)
+                # The other row with the same names is above this one if it is older, and below if newer.
+                pick = max if look.sighting.follows else min
+                place = pick(shown, key=lambda row: row.top)
                 look.top = place.top
+                look.second |= any(
+                    row.same_row
+                    and row.score >= MIN_MATCH
+                    and row.top < look.top - look.template.height / 2
+                    for row in places[timestamp]
+                )
             else:
                 place = max(found, key=lambda row: row.score, default=None)
             scores[timestamp] = place.score if place else 0.0
@@ -179,11 +191,35 @@ class KillfeedLookBack:
     def _advance(look: _Look, times: tuple[int, ...], scores: Mapping[int, float]) -> None:
         for timestamp in sorted(scores, reverse=True):
             if look.matched_ms - timestamp > MAX_DIP_MS and scores[timestamp] < MIN_MATCH:
-                look.done = True
+                look.searched_ms, look.done = timestamp, True
                 return
             if scores[timestamp] >= MIN_MATCH:
                 look.matched_ms = timestamp
         look.searched_ms = times[0]
+
+    def unproven(self) -> frozenset[str]:
+        """Return the kills that may be an earlier row with the same names, still on screen.
+
+        A row can freeze there, as after the last round. Another row shows below the first one,
+        or appears once the first one has had its time and is gone.
+        """
+
+        onsets = {id(look.sighting): look.matched_ms for look in self._looks.values()}
+
+        def proven(look: _Look) -> bool:
+            follows = look.sighting.follows
+            return (
+                follows is None
+                or look.second
+                or look.matched_ms > look.searched_ms
+                and look.matched_ms >= onsets.get(id(follows), follows.first_ms) + MIN_ROW_MS
+            )
+
+        return frozenset(
+            self._moved.get(detection_id, detection_id)
+            for detection_id, look in self._looks.items()
+            if not proven(look)
+        )
 
     def apply(self, facts: Iterable[DetectedFact]) -> tuple[DetectedFact, ...]:
         """Move each traced kill to the first frame that shows its row."""
@@ -194,11 +230,11 @@ class KillfeedLookBack:
             if look is not None:
                 onset = look.matched_ms
                 value = replace(fact.value, first_seen_ms=onset)
+                moved = kill_detection_id(fact.source_id, look.sighting.round_id, onset, value)
+                self._moved[fact.detection_id] = moved
                 fact = replace(
                     fact,
-                    detection_id=kill_detection_id(
-                        fact.source_id, look.sighting.round_id, onset, value
-                    ),
+                    detection_id=moved,
                     timestamp_ms=onset,
                     value=value,
                     evidence=(*fact.evidence, f"look-back-onset:{onset}"),
