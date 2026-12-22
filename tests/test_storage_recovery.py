@@ -251,7 +251,7 @@ class LegacyUpgradeTests(RecoveryCase):
         readiness = self.readiness()
         self.assertFalse(readiness.ready)
         self.assertEqual(readiness.blocking_review_item_keys, ('tactical_baseline_ambiguous',))
-        with self.assertRaisesRegex(ValueError, 'ambiguous uncorrected baselines'):
+        with self.assertRaisesRegex(ValueError, 'analyzed again without being published; rerun it'):
             self.side()
         self.assertEqual(self.correction_ids(), [])
         self.assertEqual(self.readiness().stale_stage_keys, ())
@@ -576,8 +576,9 @@ class CorrectionEvidenceTests(RecoveryCase):
         clip = self.clip()
         with self.store.session() as session:
             interval = session.scalar(select(StateInterval).where(StateInterval.round_id == 1))
+            extraction = session.scalar(select(StageRun).where(StageRun.stage_key == 'vision_detections'))
             detection = Detection(raw_sample=RawSample(state_interval=interval, timestamp_ms=2500,
-                                  payload_json={'clip_sha256': clip.sha256}), detector_key='fixture@1',
+                                  payload_json={'clip_sha256': clip.sha256, 'provenance': extraction.input_json}), detector_key='fixture@1',
                                   label='utility', output_json={}, detector_confidence=0.9)
             session.add(detection)
             session.flush()

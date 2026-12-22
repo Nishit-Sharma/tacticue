@@ -179,7 +179,7 @@ def read_timeline(
                 until = live_play_ms if live_play_ms is not None else next_seen or end_ms
                 reason = f"{_hidden(readings, since, until)}, so the moment this round went live is unknown."
             if live_play_ms is not None:
-                reason += f" Kills before {_clock(live_play_ms)} were not read."
+                reason += f" Kills before {_clock(live_play_ms)} were not counted."
             gaps.append(_gap("live_start_not_shown", number, first_ms, live_play_ms or last_ms, reason))
             if live_play_ms is None:
                 gaps.append(_gap("live_play_not_shown", number, first_ms, last_ms,

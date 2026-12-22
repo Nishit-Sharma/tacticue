@@ -415,6 +415,10 @@ class VisionWorkflowTests(unittest.TestCase):
             second = service.persist_vision_result(game_id, result)
 
             self.assertEqual(first, second)
+            self.assertEqual(
+                [row.kind for row in ReviewService(store).review_items(map_game_id=game_id)],
+                ["vision_coverage", "vision_coverage", "vision_detection", "vision_observation"],
+            )
             next_provenance = {
                 **provenance,
                 "model_hashes": {"killfeed": "f" * 64},
@@ -466,15 +470,9 @@ class VisionWorkflowTests(unittest.TestCase):
                 self.assertIn("model_hashes", run.input_json)
                 self.assertIn("temporal_rule_versions", run.input_json)
             active = ReviewService(store).review_items(map_game_id=game_id)
-            self.assertEqual(
-                [row.kind for row in active],
-                [
-                    "vision_coverage",
-                    "vision_coverage",
-                    "vision_detection",
-                    "vision_observation",
-                ],
-            )
+            # Nothing says which of the two extractions the report uses, so neither is offered for review.
+            self.assertEqual([(row.kind, row.critical) for row in active], [("vision_extraction", True)])
+            self.assertIn("rerun it", active[0].message)
             store.close()
 
     def test_review_crops_materialize_before_and_after_ability_evidence(self):

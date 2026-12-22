@@ -127,20 +127,30 @@ class SavedVisionRowTests(unittest.TestCase):
 
                 with mock.patch.object(service, "persist_vision_result", side_effect=changed):
                     refused = self.rerun(service, batch)
-                self.assertIn("changed vision extraction", refused["sources"][0]["error"])
+                self.assertIn("its report keeps the analysis they were made on", refused["sources"][0]["error"])
                 self.assertEqual(saved_rows(service), saved)
 
-    def test_a_new_extraction_replaces_the_review_items_of_the_last_one(self):
+    def test_the_review_items_change_only_when_a_new_extraction_is_published(self):
         for older in (False, True):
             with self.saved(older) as (service, batch, _dossier, game_id, before):
-                result = self.last_result(service, batch)
-                service.persist_vision_result(game_id, replace(
-                    result, provenance={**result.provenance, "model_hashes": {"killfeed": "f" * 64}}))
+                def shown():
+                    return {row.target_id for row in vision_items(service, game_id) if row.kind == "vision_detection"}
+
+                first, persist, saved = shown(), service.persist_vision_result, []
+
+                def changed(map_game_id, result):
+                    saved.append(persist(map_game_id, replace(
+                        result, provenance={**result.provenance, "model_hashes": {"killfeed": "f" * 64}})))
+                    self.assertEqual(shown(), first)
+                    return saved[-1]
+
+                with mock.patch.object(service, "persist_vision_result", side_effect=changed):
+                    self.assertEqual(self.rerun(service, batch)["status"], "completed")
                 with service.store.session() as session:
-                    newest = set(session.scalars(select(Detection.id).order_by(Detection.id.desc()).limit(len(result.facts))))
-                shown = {row.target_id for row in vision_items(service, game_id) if row.kind == "vision_detection"}
-                self.assertEqual(shown, newest)
-                self.assertTrue(shown.isdisjoint(row.target_id for row in before if row.kind == "vision_detection"))
+                    newest = set(session.scalars(
+                        select(Detection.id).order_by(Detection.id.desc()).limit(saved[-1]["fact_count"])))
+                self.assertEqual(shown(), newest)
+                self.assertTrue(newest.isdisjoint(first))
                 self.assertEqual(len(vision_items(service, game_id)), len(before))
 
 

@@ -8,7 +8,6 @@ import numpy as np
 
 from wayfinder.extraction.contract import CoverageState, Frame
 from wayfinder.extraction.killfeed import (
-    KILLFEED_POST_OUTCOME_GRACE_MS,
     KillfeedIconRead,
     KillfeedReader,
     KillfeedTracker,
@@ -16,11 +15,13 @@ from wayfinder.extraction.killfeed import (
     OCRRead,
     RosterPlayer,
     TRADE_RULE_VERSION,
+    _apple_vision_modules,
     _apple_vision_ocr,
     _structural_presence,
     _tesseract_ocr,
     add_trade_candidates,
 )
+from wayfinder.extraction.killfeed_rounds import KILLFEED_POST_OUTCOME_GRACE_MS
 from wayfinder.extraction.layouts import (
     LayoutProfile,
     LayoutRegion,
@@ -227,7 +228,7 @@ class KillfeedVisionTests(unittest.TestCase):
                     perform.side_effect = failure
                 else:
                     perform.return_value = failure
-                modules = (mock.Mock(), mock.Mock(), handler_type, request_type, 1)
+                modules = (mock.Mock(), mock.Mock(), handler_type, request_type, 1, list)
                 reader = KillfeedReader(
                     ocr=lambda *_args: self.fail("native framework failure must remain explicit"),
                     roi_ocr=_apple_vision_ocr,
@@ -240,6 +241,29 @@ class KillfeedVisionTests(unittest.TestCase):
                     sample = reader.read(frame, _layout(), ROSTER, round_id="round-1")
                 self.assertEqual(sample.coverage, CoverageState.UNREADABLE)
                 self.assertEqual(sample.rows, ())
+
+    def test_text_recognition_is_given_macos_text_that_outlives_python(self):
+        modules = _apple_vision_modules()
+        if modules is None:
+            self.skipTest("macOS text recognition is unavailable")
+        import objc
+
+        handler_type, request_type = mock.Mock(), mock.Mock()
+        request = request_type.alloc.return_value.init.return_value
+        request.results.return_value = ()
+        perform = handler_type.alloc.return_value.initWithCIImage_options_.return_value.performRequests_error_
+        perform.return_value = (True, None)
+        fakes = (mock.Mock(), mock.Mock(), handler_type, request_type, *modules[4:])
+        with mock.patch("wayfinder.extraction.killfeed._apple_vision_modules", return_value=fakes):
+            _apple_vision_ocr(np.zeros((60, 120, 3), dtype=np.uint8), ROSTER)
+
+        lists = [call.call_args.args[0] for call in (request.setCustomWords_, request.setRecognitionLanguages_, perform)]
+        for value in lists:
+            self.assertIsInstance(value, objc.lookUpClass("NSArray"))
+            self.assertNotIsInstance(value, list)
+        words = [word for value in lists[:2] for word in value]
+        self.assertEqual(words, [*(player.player for player in ROSTER), "en-US"])
+        self.assertEqual({type(word) for word in words}, {objc.pyobjc_unicode})
 
     def test_reader_reuses_successful_rows_until_the_ocr_refresh(self):
         pixels = np.zeros((60, 120, 3), dtype=np.uint8)
@@ -560,35 +584,6 @@ class KillfeedVisionTests(unittest.TestCase):
         facts = emitted + tracker.flush()
 
         self.assertEqual([row.timestamp_ms for row in facts], [1_000, 6_001])
-
-    def test_tracker_extends_active_rows_but_blocks_new_rows_after_outcome(self):
-        reader = KillfeedReader(
-            ocr=lambda _pixels, field: OCRRead(
-                "Alpha" if field == "killer" else "Charlie", 0.99
-            ),
-            row_presence=lambda _pixels: 1.0,
-            row_count=1,
-        )
-        later_reader = KillfeedReader(
-            ocr=lambda _pixels, field: OCRRead(
-                "Bravo" if field == "killer" else "Delta", 0.99
-            ),
-            row_presence=lambda _pixels: 1.0,
-            row_count=1,
-        )
-        tracker = KillfeedTracker()
-        first = reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1")
-        later = later_reader.read(
-            _frame(1_100), _layout(), ROSTER, round_id="round-1"
-        )
-
-        tracker.observe(first)
-        tracker.observe(
-            replace(later, rows=(*first.rows, *later.rows)), allow_new_rows=False
-        )
-        facts = tracker.flush()
-
-        self.assertEqual([(row.value.killer, row.value.victim) for row in facts], [("Alpha", "Charlie")])
 
     def test_round_scoped_trade_keeps_versioned_rule(self):
         tracker = KillfeedTracker(max_gap_ms=0)

@@ -10,7 +10,7 @@ from unittest import mock
 from sqlalchemy import select
 
 from backend import workflow
-from tests.killfeed_video import analyzed
+from tests.killfeed_video import analyzed, players, text_reader
 from wayfinder import artifacts
 from wayfinder.domain import SourceEvidence
 
@@ -40,13 +40,19 @@ class ClipStageTests(unittest.TestCase):
             sha256 = artifacts.file_sha256(source)
             specs = [workflow.ClipSpec("1", sha256, start, start + 1_000) for start in range(3_000, 9_000, 1_000)]
             with counted_hashes(source) as reads:
-                clips = list(service._evidence_clips(specs, source))
+                clips = list(service._evidence_clips(specs, artifacts.VerifiedFile(source)))
             self.assertEqual([(clip.start_ms, clip.end_ms) for clip in clips], [(s.start_ms, s.end_ms) for s in specs])
             self.assertEqual(len(reads), 1)
 
-    def test_a_kill_adds_no_read_of_the_source_to_a_run(self):
+    def test_kills_and_a_trade_add_no_read_of_the_source_to_a_run(self):
+        target, opponent = players()
+        trade = text_reader(((target[0], opponent[0]), (opponent[1], target[0])))
         counts = {}
-        for rows in (THREE_KILLS[:1], THREE_KILLS):
+        for name, rows, options in (
+            ("one kill", THREE_KILLS[:1], {}),
+            ("three kills", THREE_KILLS, {}),
+            ("a kill and its trade", ((8, 11.9), (11, 11.9)), {"recognize": trade}),
+        ):
             watched = []
 
             def watch(_root, source):
@@ -54,11 +60,13 @@ class ClipStageTests(unittest.TestCase):
                 watched.append(watching.__enter__())
                 self.addCleanup(watching.__exit__, None, None, None)
 
-            with analyzed(rows=rows, patches=(watch,)) as (_service, batch, _dossier):
+            with analyzed(rows=rows, patches=(watch,), **options) as (_service, batch, _dossier):
                 self.assertEqual(batch["status"], "completed", batch)
-                counts[len(rows)] = len(watched[0])
-        self.assertGreater(counts[1], 0)
-        self.assertEqual(counts[1], counts[3])
+                counts[name] = len(watched[0])
+                found = batch["sources"][0]["result"]["analysis"]["observations"]
+        self.assertIn("trade", [row["attributes"].get("vision_kind") for row in found])
+        self.assertGreater(counts["one kill"], 0)
+        self.assertEqual(len(set(counts.values())), 1, counts)
 
     def test_clips_are_cut_side_by_side_once_each_and_returned_in_order(self):
         with analyzed(rows=THREE_KILLS[:1]) as (service, batch, _dossier):
@@ -74,7 +82,7 @@ class ClipStageTests(unittest.TestCase):
                 return real(spec, *args, **options)
 
             with mock.patch.object(workflow, "regenerate_clip", regenerate):
-                clips = list(service._evidence_clips([first, second, first], source))
+                clips = list(service._evidence_clips([first, second, first], artifacts.VerifiedFile(source)))
         self.assertEqual([clip.start_ms for clip in clips], [3_000, 4_000, 3_000])
         self.assertEqual(clips[0], alone)
         self.assertEqual(len(cut), 2)
@@ -84,7 +92,7 @@ class ClipStageTests(unittest.TestCase):
             source = Path(batch["sources"][0]["source"])
             sha256, content, stat = artifacts.file_sha256(source), source.read_bytes(), source.stat()
             specs = [workflow.ClipSpec("1", sha256, start, start + 1_000) for start in (3_000, 4_000)]
-            clips = service._evidence_clips(specs, source)
+            clips = service._evidence_clips(specs, artifacts.VerifiedFile(source))
             first = next(clips)
             source.write_bytes(content[:-1] + bytes([content[-1] ^ 1]))
             os.utime(source, ns=(stat.st_atime_ns, stat.st_mtime_ns))

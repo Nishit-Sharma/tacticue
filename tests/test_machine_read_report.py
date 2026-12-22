@@ -10,7 +10,8 @@ from unittest import mock
 
 from sqlalchemy import select
 
-from tests.scoreboard_video import KILL_ROWS, app, layout_file, recognize
+from tests.killfeed_video import players
+from tests.scoreboard_video import KILL_ROWS, app, layout_file, recognize, write_video
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.domain import MapGame, Round
 from wayfinder.review import ReviewService
@@ -148,6 +149,23 @@ class MissingFactsTests(unittest.TestCase):
             self.assertTrue(any("the moment this round ended is unknown." in text for text in first["unknowns"]))
             self.assertEqual(second["unknowns"], [])
             self.assertFalse([text for text in report["unknowns"] if "Ascent round" in text])
+
+    def test_a_killfeed_row_that_is_not_counted_is_named_with_its_round(self):
+        rows = ((2.4, 3.8), (10, 13))
+        target, opponent = players()
+        with app() as built:
+            write_video(built.source, rows)
+            built.digest = hashlib.sha256(built.source.read_bytes()).hexdigest()
+            layout_file(built.layouts, built.digest)
+            built.recognize = recognize(rows, hidden=((4, 7.5),))
+            built.analysis()
+            report = built.dossier()
+            first, second = report["machine_read_rounds"]["rounds"]
+            self.assertEqual([(row["killer"], row["victim"]) for row in first["kills"]], [(target[1], opponent[1])])
+            named = [text for text in first["unknowns"] if "left out" in text]
+            self.assertEqual(len(named), 1, first["unknowns"])
+            self.assertIn(f"{target[0]} killing {opponent[0]} at 0:00:02", named[0])
+            self.assertFalse([text for text in (*second["unknowns"], *report["unknowns"]) if "left out" in text])
 
     def test_a_round_without_kills_says_why(self):
         with app() as built, mock.patch("wayfinder.extraction.vision.roster", return_value=((), None)), mock.patch(

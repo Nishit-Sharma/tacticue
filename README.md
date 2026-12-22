@@ -107,7 +107,9 @@ Player names in the killfeed are read with the text recognition built into macOS
 or with Tesseract where that is missing. Before a video is read, the app checks
 that text recognition works by reading a test image, and waits up to two minutes
 for macOS to load it. If the check keeps failing, that video stops with an error
-that says so, and no result is saved for it. Other videos in the batch continue.
+that says so, and no result is saved for it. If no text reader is installed at all,
+the video stops at once and the error says what to install. Other videos in the
+batch continue.
 
 If text recognition works but fails on some frames, the rest of the video is still
 read. The report lists each affected Round under its unknowns, with the time span
@@ -115,18 +117,45 @@ and the number of frames, because kills there may be missing. A row that stays o
 screen across such a gap is counted once. One Tesseract read may take at most two
 seconds; a slower one counts as a failed frame.
 
-- **Which kills count:** kills count from the start of the live round until seven
-  seconds after its outcome, when the next buy phase begins. Rows that appear in the
-  buy phase, or that repeat a counted kill after the outcome, are replays and are
-  left out.
+- **Which kills count:** a kill counts when its row first appears between the start
+  of the live round and seven seconds after the outcome, when the next buy phase
+  begins. Rows from up to two seconds before the live start also count, in case the
+  start was marked a little late.
+- **Rounds the app read itself:** the same rules apply. When the broadcast does not
+  show the start of such a round, kills count from the first moment the scoreboard
+  proves live play. When it does not show the end, no row is left out for being late.
+- **Replays:** broadcasts replay kills after a round, and the same rows show again.
+  A row that repeats a kill already counted in that round is left out if it appears
+  three seconds or more after the outcome. Before that it counts, because a revived
+  player can be killed again by the same opponent. On the reviewed full map, the
+  earliest replayed row came 5.0 seconds after the outcome.
+- **Rows left out:** the report names a left-out row under its unknowns, with the
+  players, the time and the reason, unless it is clearly a replay:
+  - A repeat after the outcome is not named when the victim could not have come back:
+    all five agents on their team are known, none is Sage, and the victim is not
+    playing Clove or Phoenix.
+  - A row from outside the round is not named when the same kill was already counted
+    in that round or the one before.
+  - When the same opponent kills a revived player again while the first row is still
+    on screen or has just left it, the two rows can look like one. The second kill is
+    then left out. It is usually named, with a time that can be a few seconds early.
+    It is not named if the names were often unreadable at that moment.
 - **KAY/O:** a KAY/O who is knocked down can be revived, so that row is not a kill.
-  His real death afterwards is.
-- **Kill times:** after the first pass, the app looks at the five seconds before each
-  row was read, ten frames per second, and times the kill at the first frame that
-  shows the row.
+  His real death afterwards is. If the picture cuts away within about 1.5 seconds of
+  his knockdown row, a death shown there can be hard to tell from that row. It is then
+  left out and named.
+- **Kill times:** after the first pass, the app takes a second look at the five
+  seconds before each row was read, ten frames per second, and times the kill at the
+  first frame from which the row stays on screen. If the killfeed is hidden for a
+  moment just after a row appears, the kill can be timed up to about four seconds late.
+  If the second look fails, the kills stay and the report says that their times are
+  less exact. Without macOS text recognition there is
+  no second look: each kill is timed at the first checked frame where its names could
+  be read, which can be later than the kill.
 - **Evidence clips:** a detected event is left out when no complete clip can be cut
-  for it, and the report names the event and the reason. A reviewed event without a
-  clip, or a file that no longer matches its recorded hash, stops the video instead.
+  for it. The report names the event, the players, the time and the reason. A trade is
+  left out together with a kill it rests on. A reviewed event without a clip, or a file
+  that no longer matches its recorded hash, stops the video instead.
 
 ## Local API
 

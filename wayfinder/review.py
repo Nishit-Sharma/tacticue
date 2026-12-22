@@ -135,41 +135,7 @@ class ReviewService:
             raise ValueError("correction reason and author are required")
         replacement_json = dict(replacement)
         _validate_replacement(correction_kind, replacement_json)
-        with self.store.session() as session:
-            game = session.get(MapGame, map_game_id)
-            if game is None:
-                raise ValueError(f"map game {map_game_id} does not exist")
-            target = _load_target(session, target_type, target_id)
-            _validate_scope(session, game, target_type, target)
-            corrections = list(
-                session.scalars(
-                    select(GroundTruthCorrection)
-                    .where(GroundTruthCorrection.map_game_id == map_game_id)
-                    .order_by(GroundTruthCorrection.id)
-                )
-            )
-            reviewed_replacement = replacement_for_revision(
-                corrections,
-                supersedes_id=supersedes_id,
-                replacement=replacement_json,
-            )
-        if review_item_key is not None:
-            review_item = next(
-                (
-                    item
-                    for item in self.review_items(
-                        map_game_id=map_game_id, include_resolved=True
-                    )
-                    if item.key == review_item_key
-                ),
-                None,
-            )
-            if review_item is None:
-                raise ValueError("review item does not belong to the affected Map Game")
-            if not _matches_review_fact(
-                review_item, correction_kind, target_id, reviewed_replacement
-            ):
-                raise ValueError("correction does not match a supported fact for the review item")
+
         def validate_locked(session: Any) -> None:
             game = session.get(MapGame, map_game_id)
             if game is None:
@@ -186,11 +152,28 @@ class ReviewService:
             _validate_scope(session, game, target_type, target)
             corrections = list(session.scalars(select(GroundTruthCorrection).where(
                 GroundTruthCorrection.map_game_id == map_game_id).order_by(GroundTruthCorrection.id)))
+            # The first correction settles which extraction every rerun must repeat.
+            if not corrections or correction_kind in {"detection", "observation"}:
+                extraction = published_extraction(published[game.id], session.scalars(
+                    select(StageRun).where(StageRun.map_game_id == game.id).order_by(StageRun.id)))
+                if correction_kind in {"detection", "observation"} and not _extracted_by(
+                        extraction, [target if correction_kind == "detection" else target.detection]):
+                    raise ValueError("this detection is not part of the published analysis; "
+                                     "reload the review page and review the detection shown there")
             # Recomputation reads every corrected Map Game in the report, so none may be ambiguous.
             for scoped in scope:
                 if scoped.id in published and (scoped.id == game.id or session.scalar(select(GroundTruthCorrection.id).where(
                         GroundTruthCorrection.map_game_id == scoped.id).limit(1)) is not None):
                     tactical_baseline(session, scoped)
+            reviewed_replacement = replacement_for_revision(
+                corrections, supersedes_id=supersedes_id, replacement=replacement_json)
+            if review_item_key is not None:
+                review_item = next((item for item in _review_items(session, *_review_scope(session, [map_game_id]))
+                                    if item.key == review_item_key), None)
+                if review_item is None:
+                    raise ValueError("this review item is no longer open for this Map Game; reload the review page")
+                if not _matches_review_fact(review_item, correction_kind, target_id, reviewed_replacement):
+                    raise ValueError("correction does not match a supported fact for the review item")
             if (correction_kind == "round_observations" and any(
                     isinstance(row, Mapping) and row.get("kind") == "spike_plant" and row.get("team_role") == "unknown"
                     for row in replacement_json.get("observations", []))
@@ -283,12 +266,14 @@ class ReviewService:
                     _validate_accepted_vision_clips(session, owned, self.artifacts)
                 except ValueError:
                     blocking[game.id].append("correction_evidence_unverified")
-            for item in _review_items(session, games, runs, corrections):
+            for item in _review_items(session, games, runs, corrections, published):
                 if item.critical and not item.resolved:
                     blocking[item.map_game_id].append(item.key)
-            latest = defaultdict(dict)
+            # A later attempt that did not finish leaves the last completed stage in force.
+            completed = defaultdict(dict)
             for run in runs:
-                latest[run.map_game_id][run.stage_key] = run
+                if run.status == "completed" and not run.stale:
+                    completed[run.map_game_id][run.stage_key] = run
             required = defaultdict(dict)
             for correction in corrections:
                 for key in correction.stale_stage_keys:
@@ -297,10 +282,10 @@ class ReviewService:
                     )
             result = []
             for game in games:
-                stages = latest[game.id]
+                stages = completed[game.id]
                 stale = tuple(sorted(
                     key for key, revision in required[game.id].items()
-                    if key not in stages or stages[key].stale or stages[key].status != "completed"
+                    if key not in stages
                     or type((stages[key].input_json or {}).get("correction_id")) is not int
                     or stages[key].input_json["correction_id"] < revision
                 ))
@@ -461,6 +446,29 @@ def tactical_baseline(session: Any, game: MapGame, runs: Iterable[StageRun] | No
     return rows[-1] if rows else None
 
 
+def published_extraction(stages: Mapping[str, int], runs: Iterable[StageRun]) -> StageRun | None:
+    """The detector run that the review queue, corrections and reruns of one published Map Game all refer to.
+
+    stages is the Map Game's entry in published_maps, and runs are its own stages. A result that names no detector
+    run must leave only one choice, and a run in progress is a second one. None means the Map Game has no detector run.
+    """
+    named = stages.get("vision_detections")
+    rows = [run for run in runs if run.stage_key == "vision_detections" and (
+        run.id == named if named is not None else run.status in {"completed", "running"} and not run.stale)]
+    if len(rows) > 1 or (named is not None and not rows):
+        raise ValueError("this recording was analyzed again without being published; rerun it before correcting it")
+    return rows[0] if rows else None
+
+
+def _extracted_by(extraction: StageRun | None, detections: Iterable[Detection]) -> list[Detection]:
+    """The detections that this detector run saved. Without a run nothing tells them apart, so all of them count."""
+    rows = list(detections)
+    if extraction is None or not rows:
+        return rows
+    stage_input = StageInput(extraction.input_json)
+    return [row for row in rows if stage_input.saved((row.raw_sample.payload_json or {}).get("provenance"))]
+
+
 def report_scope_games(session: Any, target_team: str, meta_window_id: Any) -> list[MapGame]:
     return [game for game in session.scalars(select(MapGame).order_by(MapGame.id))
             if game.series.target_team.casefold() == target_team.casefold()
@@ -495,20 +503,20 @@ def _review_items(
     games: list[MapGame],
     runs: list[StageRun],
     corrections: list[GroundTruthCorrection],
+    published: Mapping[int, Mapping[str, int]] | None = None,
 ) -> list[ReviewItem]:
     if not games:
         return []
+    if published is None:
+        published = published_maps(session, games)
     resolved = {
         correction.review_item_key: correction.id
         for correction in effective_correction_leaves(corrections)
         if correction.review_item_key is not None
     }
-    active_vision = {
-        run.map_game_id: run
-        for run in runs
-        if run.stage_key == "vision_detections" and run.status == "completed" and not run.stale
-    }
-    detections = defaultdict(list)
+    runs_by_game, detections = defaultdict(list), defaultdict(list)
+    for run in runs:
+        runs_by_game[run.map_game_id].append(run)
     rows = session.execute(
         select(Detection, Round.map_game_id)
         .join(RawSample, Detection.raw_sample_id == RawSample.id)
@@ -530,8 +538,17 @@ def _review_items(
         items.extend(_metadata_items(game.id, None, game.metadata_json, resolved))
         for round_obj in sorted(game.rounds, key=lambda row: row.number):
             items.extend(_metadata_items(game.id, round_obj.id, round_obj.metadata_json, resolved))
+        if game.id not in published:
+            continue
+        try:
+            extraction = published_extraction(published[game.id], runs_by_game[game.id])
+        except ValueError as error:
+            if detections[game.id]:
+                items.append(ReviewItem(_item_key(game.id, "vision_extraction"), game.id, None, "vision_extraction",
+                                        "analysis_unsettled", str(error), None, None, True))
+            continue
         items.extend(_vision_items(
-            game.id, resolved, active_vision.get(game.id), detections[game.id], artifact_sha256
+            game.id, resolved, extraction, _extracted_by(extraction, detections[game.id]), artifact_sha256
         ))
     return items
 
@@ -616,16 +633,10 @@ def _mapping_rows(value: Any) -> tuple[dict[str, Any], ...]:
 def _vision_items(
     map_game_id: int,
     resolved: Mapping[str | None, int],
-    latest_run: StageRun | None,
+    extraction: StageRun | None,
     detections: list[Detection],
     artifact_sha256: set[str],
 ) -> list[ReviewItem]:
-    coverage: Any = ()
-    if latest_run is not None:
-        coverage = latest_run.input_json.get("coverage", ())
-        if detections:
-            stage_input = StageInput(latest_run.input_json)
-            detections = [row for row in detections if stage_input.saved(row.raw_sample.payload_json.get("provenance"))]
     items = [
         ReviewItem(
             _item_key(
@@ -665,7 +676,9 @@ def _vision_items(
             ),
             effect="Coverage remains explicit and does not create a gameplay fact.",
         )
-        for index, row in enumerate(coverage)
+        for index, row in enumerate(
+            extraction.input_json.get("coverage", ()) if extraction else ()
+        )
         if isinstance(row, Mapping)
     ]
     for detection in detections:

@@ -136,7 +136,7 @@ def regenerate_clip(
     )
     audio_filter = f"atrim=start={start}:end={end},asetpts=PTS-{start}/TB"
     with tempfile.TemporaryDirectory() as directory:
-        output = Path(directory) / "evidence.mp4"
+        output, following = Path(directory) / "evidence.mp4", Path(directory) / "following.txt"
         command: Sequence[str] = (
             ffmpeg,
             "-hide_banner",
@@ -152,6 +152,18 @@ def regenerate_clip(
             f"{(spec.end_ms - spec.start_ms) / 1_000 + 1:.3f}",
             "-i",
             str(source),
+            # The same pass lists the first source picture after the request, if there is one.
+            "-map",
+            "0:v:0",
+            "-vf",
+            f"select='gte({frame_ms},{spec.end_ms})'",
+            "-fps_mode",
+            "passthrough",
+            "-frames:v",
+            "1",
+            "-f",
+            "framecrc",
+            str(following),
             "-map",
             "0:v:0",
             "-map",
@@ -180,37 +192,52 @@ def regenerate_clip(
         runner(command, check=True)
         if not output.is_file():
             raise RuntimeError("ffmpeg completed without producing a clip")
-        start_ms, end_ms = _picture_span_ms(output, spec)
+        replaced = following.is_file() and any(not row.startswith("#") for row in following.read_text().splitlines())
+        start_ms, end_ms = _picture_span_ms(output, spec, source, ffmpeg, replaced)
         return EvidenceClip(**asdict(store.put_file(output, "video/mp4")), start_ms=start_ms, end_ms=end_ms)
 
 
-def _picture_span_ms(path: Path, spec: ClipSpec) -> tuple[int, int]:
+def _shown_until_ms(source: Path, picture_ms: float, ffmpeg: str) -> float:
+    """When the source replaces the picture it shows from picture_ms, or stops showing it if that is its last one."""
+    result = subprocess.run(
+        (ffmpeg, "-v", "error", "-copyts", "-start_at_zero", "-ss", f"{max(0, picture_ms - 2) / 1_000:.3f}",
+         "-i", str(source), "-map", "0:v:0", "-vf", f"select='gte(t*1000,{picture_ms - 1:.3f})',settb=1/90000",
+         "-fps_mode", "passthrough", "-enc_time_base:v", "1/90000", "-frames:v", "2", "-f", "framecrc", "-"),
+        capture_output=True, text=True, check=False,
+    )
+    # Each row holds stream, decode time, presentation time and duration.
+    rows = [[int(value) for value in line.split(",")[2:4]] for line in result.stdout.splitlines() if not line.startswith("#")]
+    if result.returncode or not rows:
+        raise ContractError("source video could not be read at the end of its evidence clip")
+    return (rows[1][0] if len(rows) > 1 else sum(rows[0])) / 90
+
+
+def _picture_span_ms(path: Path, spec: ClipSpec, source: Path, ffmpeg: str, replaced: bool) -> tuple[int, int]:
     """Source time the encoded pictures are on screen: the first frame until the last one stops being shown.
 
+    replaced means the source shows a later picture, so the last one stays on screen for the whole request.
     Refuses a clip whose pictures leave part of the request blank, such as audio outlasting video.
     """
     probe = subprocess.run(
         ("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-         "frame=best_effort_timestamp_time,duration_time", "-of", "json", str(path)),
+         "frame=best_effort_timestamp_time", "-of", "json", str(path)),
         capture_output=True, text=True, check=False,
     )
     try:
-        frames = sorted(
-            # A frame without a stored duration is only known to be on screen at its own time.
-            (spec.start_ms + float(frame["best_effort_timestamp_time"]) * 1_000,
-             float(frame.get("duration_time", 0)) * 1_000)
-            for frame in json.loads(probe.stdout)["frames"]
-        )
+        times = sorted(spec.start_ms + float(frame["best_effort_timestamp_time"]) * 1_000
+                       for frame in json.loads(probe.stdout)["frames"])
     except (KeyError, TypeError, ValueError):
-        frames = []
-    if probe.returncode or not frames:
+        times = []
+    if probe.returncode or not times:
         raise ClipRefused("encoded evidence clip has no decodable video frames")
-    times = [time for time, _ in frames]
-    last, held = frames[-1]
-    start, end = round(times[0]), min(spec.end_ms, round(last + min(held, _MAX_FRAME_GAP_MS)))
+    end = spec.end_ms
+    # The clip cannot say how long its last picture is held: an encoder may repeat an earlier duration.
+    shown_until = end if replaced else _shown_until_ms(source, times[-1], ffmpeg)
+    end = min(end, round(min(shown_until, times[-1] + _MAX_FRAME_GAP_MS)))
     if (
         max(right - left for left, right in zip([spec.start_ms, *times], times)) > _MAX_FRAME_GAP_MS
         or spec.end_ms - end > _EDGE_SLACK_MS
     ):
         raise ClipRefused("source video does not cover the requested clip interval")
+    start = round(times[0])
     return start, max(start + 1, end)

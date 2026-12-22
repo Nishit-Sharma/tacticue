@@ -158,7 +158,7 @@ class CoverageRevisionTests(unittest.TestCase):
                             service.run_batch(changed['id'])
                         changed = service.batch(changed['id'])
                         self.assertEqual(changed['status'], 'partial')
-                        self.assertIn('changed vision extraction', changed['sources'][0]['error'])
+                        self.assertIn('this recording has saved corrections', changed['sources'][0]['error'])
                         failed = service.submit_batch(sources=[str(source)], target_team='Fnatic', meta_window_id=batch['meta_window_id'])
                         def fail_after_new_correction(**kwargs):
                             ReviewService(store).apply_correction(correction_kind='side', map_game_id=game_id,
@@ -200,11 +200,12 @@ class CoverageRevisionTests(unittest.TestCase):
                                     StageRun.map_game_id == game_id, StageRun.stage_key == 'vision_observations')):
                                 if (stage.input_json or {}).get('correction_id'):
                                     stage.stale = True
-                        blocked = service.submit_batch(sources=[str(source)], target_team='Fnatic', meta_window_id=batch['meta_window_id'])
-                        service.run_batch(blocked['id'])
-                        blocked = service.batch(blocked['id'])
-                        self.assertEqual(blocked['status'], 'partial')
-                        self.assertIn('corrected vision observations are not ready', blocked['sources'][0]['error'])
+                        self.assertIn('vision_observations', ReviewService(store).readiness(game_id).stale_stage_keys)
+                        repaired = service.submit_batch(sources=[str(source)], target_team='Fnatic', meta_window_id=batch['meta_window_id'])
+                        service.run_batch(repaired['id'])
+                        self.assertEqual(service.batch(repaired['id'])['status'], 'completed')
+                        self.assertEqual(ReviewService(store).readiness(game_id).stale_stage_keys, ())
+                        self.assertIn('revised', json.dumps(service.dossier(target_team='Fnatic', meta_window_id=batch['meta_window_id'])))
                 finally:
                     store.close()
 

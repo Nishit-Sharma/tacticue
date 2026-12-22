@@ -282,7 +282,8 @@ def _recompute_locked(
         )
         for key, value in payloads.items()
     }
-    required_stages = {key for row in corrections_by_game[game_id] for key in row.stale_stage_keys}
+    # The combined report below is this Map Game's dossier stage, so it is not ready before that is written.
+    required_stages = {key for row in corrections_by_game[game_id] for key in row.stale_stage_keys} - {"dossier"}
     for stage_key in sorted(required_stages):
         reference = references[stage_key]
         runner.run_stage(

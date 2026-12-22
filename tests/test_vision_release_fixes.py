@@ -3,6 +3,7 @@ import tempfile
 import unittest
 from base64 import b64decode
 from types import SimpleNamespace
+from unittest import mock
 from hashlib import sha256
 from pathlib import Path
 
@@ -23,8 +24,6 @@ from wayfinder.extraction.vision import load_production_vision_adapters
 from wayfinder.extraction.vision import VisionExtractionResult
 from wayfinder.extraction.layouts import Crop, load_layout_registry
 from wayfinder.extraction.contract import CoverageState, Frame
-from wayfinder.domain import MapGame
-from sqlalchemy import select
 from wayfinder.store import WayfinderStore
 from wayfinder.recorded_context import default_recorded_context
 
@@ -392,56 +391,54 @@ class RealVODReviewDecisionTests(unittest.TestCase):
                 if row["competition_phase_id"] == "vct-emea-2025-stage2-groups"
             )
 
-            def reviewed_scenario(service, game_ids):
-                with service.store.session() as session:
-                    game = session.scalar(select(MapGame).where(MapGame.id == game_ids[0]))
-                    source_sha = game.series.segment.source.content_sha256
-                fact = DetectedFact(
-                    "reviewed-scenario-fact",
-                    source_sha,
-                    2_300,
-                    ObservationKind.ABILITY_STATE,
-                    AbilityState(
-                        TeamRole.TARGET,
-                        "Boaster",
-                        "Omen",
-                        "Dark Cover",
-                        available=True,
-                    ),
-                    DetectorVersion("reviewed-scenario", "1.0"),
-                    0.99,
-                    "side_rail",
-                    layout_id="reviewed-scenario-layout",
-                    layout_version="1.0",
-                )
-                service.persist_vision_result(
-                    game_ids[0],
-                    VisionExtractionResult(
-                        (fact,),
-                        (),
-                        (
-                            {
-                                "timestamp_ms": 2_300,
-                                "end_ms": 2_301,
-                                "lane": "side_rail",
-                                "coverage": "visible",
-                                "reason": "human-reviewed scenario",
-                                "layout_id": "reviewed-scenario-layout",
-                                "layout_version": "1.0",
-                            },
+            # The ability reader needs a real broadcast, so its result is given.
+            scenario = VisionExtractionResult(
+                (
+                    DetectedFact(
+                        "reviewed-scenario-fact",
+                        source_digest,
+                        2_300,
+                        ObservationKind.ABILITY_STATE,
+                        AbilityState(
+                            TeamRole.TARGET,
+                            "Boaster",
+                            "Omen",
+                            "Dark Cover",
+                            available=True,
                         ),
-                        {
-                            "source_sha256": source_sha,
-                            "contract_version": "1.0",
-                            "contract_hash": "a" * 64,
-                            "layout_registry_hash": "b" * 64,
-                            "detector_hashes": {"scenario": "c" * 64},
-                            "template_hashes": {},
-                            "model_hashes": {},
-                            "temporal_rule_versions": {"scenario": "1.0"},
-                        },
+                        DetectorVersion("reviewed-scenario", "1.0"),
+                        0.99,
+                        "side_rail",
+                        layout_id="reviewed-scenario-layout",
+                        layout_version="1.0",
                     ),
-                )
+                ),
+                (),
+                (
+                    {
+                        "timestamp_ms": 2_300,
+                        "end_ms": 2_301,
+                        "lane": "side_rail",
+                        "coverage": "visible",
+                        "reason": "human-reviewed scenario",
+                        "layout_id": "reviewed-scenario-layout",
+                        "layout_version": "1.0",
+                    },
+                ),
+                {
+                    "source_sha256": source_digest,
+                    "contract_version": "1.0",
+                    "contract_hash": "a" * 64,
+                    "layout_registry_hash": "b" * 64,
+                    "detector_hashes": {"scenario": "c" * 64},
+                    "template_hashes": {},
+                    "model_hashes": {},
+                    "temporal_rule_versions": {"scenario": "1.0"},
+                },
+            )
+            reading = mock.patch("backend.workflow.extract_vision_candidate", return_value=scenario)
+            reading.start()
+            self.addCleanup(reading.stop)
 
             report = run_real_vod(
                 source,
@@ -450,7 +447,6 @@ class RealVODReviewDecisionTests(unittest.TestCase):
                 reviewed_companion=companion,
                 review_decision=decision,
                 review_decision_sha256=sha256(decision.read_bytes()).hexdigest(),
-                _reviewed_scenario=reviewed_scenario,
             )
 
             self.assertEqual(report["steps"]["review"]["status"], "passed")
@@ -472,7 +468,6 @@ class RealVODReviewDecisionTests(unittest.TestCase):
                     reviewed_companion=companion,
                     review_decision=decision,
                     review_decision_sha256=sha256(decision.read_bytes()).hexdigest(),
-                    _reviewed_scenario=reviewed_scenario,
                 )
 if __name__ == "__main__":
     unittest.main()

@@ -90,7 +90,11 @@ STEP_MS = 500
 
 
 def kills(rows, *shown):
-    """Show (pair, start, end) killfeed rows over the given scoreboard and return the kills found."""
+    return report(rows, *shown)[:2]
+
+
+def report(rows, *shown):
+    """Show (pair, start, end) killfeed rows over the given scoreboard and return the kills found, and the unknowns."""
 
     game_state = state(rows)
 
@@ -116,7 +120,7 @@ def kills(rows, *shown):
     found = [row for row in result.observations if isinstance(row.value, CombatEvent)]
     # Every fact must have an owner, or saving the whole video fails.
     assert len(found) == len([row for row in result.facts if isinstance(row.value, CombatEvent)])
-    return [(row.value.killer, row.round_number, row.start_ms) for row in found], found
+    return [(row.value.killer, row.round_number, row.start_ms) for row in found], found, result.unknowns
 
 
 class MachineReadKillTests(unittest.TestCase):
@@ -128,14 +132,34 @@ class MachineReadKillTests(unittest.TestCase):
         self.assertEqual([], kills(rows, (FIRST, 2_000, 5_000))[0])
         self.assertEqual([("Bravo", 1, 18_000)], kills(rows, (FIRST, 2_000, 5_000), (SECOND, 18_000, 23_000))[0])
 
+    def test_a_row_before_proven_live_play_is_named_with_its_reason(self):
+        rows = hide(play(0, [0]), 6, 15)
+        found, _observations, unknowns = report(rows, (FIRST, 2_000, 5_000))
+        self.assertEqual([], found)
+        self.assertEqual(1, len(unknowns), unknowns)
+        self.assertIn("Ascent round 1: a killfeed row that shows Alpha killing Charlie at 0:00:02.000 was left out", unknowns[0])
+        self.assertIn("did not show live play yet", unknowns[0])
+
+    def test_a_replay_of_a_counted_kill_before_proven_live_play_is_not_named(self):
+        rows = hide(play(0, [0, 1]), 45, 50)
+        self.assertEqual(35_000, state(rows).rounds[1].start_ms)
+        found, _observations, unknowns = report(rows, (FIRST, 15_000, 20_000), (FIRST, 38_000, 43_000))
+        self.assertEqual([("Alpha", 1, 15_000)], found)
+        self.assertEqual((), unknowns)
+
+    def test_a_kill_counts_from_the_moment_live_play_is_proven(self):
+        rows = hide(play(0, [0]), 6, 15)
+        self.assertEqual(15_000, state(rows).rounds[0].live_play_ms)
+        self.assertEqual([("Alpha", 1, 15_000)], kills(rows, (FIRST, 15_000, 20_000))[0])
+
     def test_a_round_seen_only_in_setup_gives_no_kills_and_says_so(self):
         rows = hide(play(0, [0, 1]), 45, 70)
         self.assertEqual([], kills(rows, (FIRST, 38_000, 43_000))[0])
         self.assertIn("its kills were not read", " ".join(row.message for row in state(rows).rounds[1].ambiguities))
 
-    def test_a_hidden_start_says_which_kills_were_not_read(self):
+    def test_a_hidden_start_says_which_kills_were_not_counted(self):
         round_ = state(hide(play(0, [0]), 6, 15)).rounds[0]
-        self.assertIn("Kills before 0:00:15 were not read", round_.ambiguities[0].message)
+        self.assertIn("Kills before 0:00:15 were not counted", round_.ambiguities[0].message)
 
     def test_a_kill_row_that_outlasts_a_cut_counts_once_and_stays_in_view(self):
         rows = hide(play(0, [0]), 16, 19)
