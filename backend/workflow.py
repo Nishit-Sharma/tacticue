@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from copy import deepcopy
@@ -120,7 +121,7 @@ from wayfinder.review import (
     tactical_baseline_runs,
 )
 from wayfinder.official_data import OfficialData, OfficialDataUnavailable, save_key, tidy_key
-from wayfinder.official_match import NoMatch, check_rounds, find_match, killfeed_texts, match_file, picked, shown_map
+from wayfinder.official_match import TRY_LATER, NoMatch, check_rounds, find_match, killfeed_texts, match_file, picked, shown_map
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.machine_read import machine_read_report, opponent_name
 from backend.recompute import list_map_games, recompute_correction
@@ -199,8 +200,9 @@ class LocalWorkflowService:
         """Without official, the app looks for no match itself and asks no service."""
 
         self.official = official
-        # How many matches the running searches have looked at, by batch and recording.
-        self._searched: dict[tuple[str, int], tuple[int, int]] = {}
+        # The searches that run now, by batch and recording, with how many matches they have looked at.
+        self._searched: dict[tuple[str, int], tuple[int, int] | None] = {}
+        self._context_lock = threading.Lock()
         self.store = store
         self.artifacts = artifacts
         self.runner = JobRunner(store)
@@ -530,13 +532,28 @@ class LocalWorkflowService:
             if saved is not None:
                 session.flush()
                 self.official.save(self.official.matches / f"{sha256}.json", saved)
-        self.recorded_context = context
+        if saved is not None:
+            with self._context_lock:
+                # Another recording can have got its match since context was made, so all of them are read again.
+                self.recorded_context = context.reloaded()
         for (_key, event), team in reports.items():
             try:
                 self._rebuild_report(team, event)
             except Exception as error:
                 # The match is right already. The next run of any recording in that report makes it again.
                 logger.warning("a report without the earlier match was not made: %s", error)
+
+    def finish_match_changes(self) -> None:
+        """Take earlier matches out of the reports where the app stopped between saving a match and doing so."""
+
+        for path in sorted(self.official.matches.glob("*.json")) if self.official is not None else ():
+            try:
+                # Another running app that holds the recording finishes its own change.
+                with self.store.process_lock("source", path.stem, blocking=False):
+                    if self.recorded_context.is_official(path.stem):
+                        self._keep_one_match(path.stem, self.recorded_context)
+            except Exception as error:
+                logger.warning("an earlier match of a recording was not taken out of its reports: %s", error)
 
     def _reported_maps(self, run: StageRun) -> list[int]:
         payload = self._artifact_json(run.output_artifact_id)
@@ -636,14 +653,17 @@ class LocalWorkflowService:
 
         def run_all() -> ArtifactReference:
             if not batch["meta_window_id"]:
+                searches = [row["official_match"] for row in batch["sources"] if row["official_match"]]
+                reasons = [row["reason"].rstrip(".") for row in searches if row["reason"]]
+                if any(row["closest"] for row in searches):
+                    advice = ["Choose the match under its recording, or choose the event yourself and start again."]
+                elif reasons and not problems and all(reason.endswith(TRY_LATER) for reason in reasons):
+                    advice = []
+                else:
+                    advice = ["Choose the event yourself and start again."]
                 raise ContractError(" ".join(dict.fromkeys(
                     ["The app could not find out which match and event this is.",
-                     *(f"{row['official_match']['reason'].rstrip('.')}." for row in batch["sources"]
-                       if row["official_match"] and row["official_match"]["reason"]),
-                     *problems,
-                     "Choose the match under its recording, or choose the event yourself and start again."
-                     if any(row["official_match"] and row["official_match"]["closest"] for row in batch["sources"])
-                     else "Choose the event yourself and start again."])))
+                     *(f"{reason}." for reason in reasons), *problems, *advice])))
             outcomes = []
             analyzed_sources = []
             publications = []
@@ -666,12 +686,13 @@ class LocalWorkflowService:
                         target_team_hint=batch["target_team"],
                         job_key=source_job_key,
                     )
-                    window = self.recorded_context.source_window(result.content_sha256)
-                    if (self.recorded_context.is_official(result.content_sha256) and window is not None
-                            and window.id != batch["meta_window_id"]):
-                        raise ContractError("This recording is from another event than the one of this report. "
-                                            "Analyze it in its own batch.")
                     with self.store.process_lock("source", result.content_sha256):
+                        # A person can choose another match until this recording is locked.
+                        window = self.recorded_context.source_window(result.content_sha256)
+                        if (self.recorded_context.is_official(result.content_sha256) and window is not None
+                                and window.id != batch["meta_window_id"]):
+                            raise ContractError("This recording is from another event than the one of this report. "
+                                                "Analyze it in its own batch.")
                         if names := self._other_spellings(batch["target_team"], batch["meta_window_id"], result.source_id):
                             raise ContractError(
                                 "A person has already corrected this recording's map. That work is saved under another "

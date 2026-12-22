@@ -61,6 +61,7 @@ def _observe_startup_task(task: asyncio.Task[None]) -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    workflow.finish_match_changes()
     for batch_id in workflow.recoverable_batch_ids():
         workflow.prepare_batch_recovery(batch_id)
         task = asyncio.create_task(

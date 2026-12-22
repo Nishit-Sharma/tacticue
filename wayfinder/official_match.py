@@ -50,6 +50,7 @@ _NUMBERED = re.compile(r"\s*\(\d+\)$")
 _TOKEN = re.compile(r"[\W_]+")
 _SIDES = {"attacker": "attack", "defender": "defense"}
 _AGENTS = {"kay/o": "Kayo"}
+TRY_LATER = "Try again in an hour or later, when the app asks GRID again"
 # With one of these gaps, the app did not see all the play of a Round. A kill it lacks there was not read.
 _HIDDEN_PLAY = {"live_start_not_shown", "live_play_not_shown", "round_end_not_shown", "view_interrupted"}
 # These events are one competition phase. A league stage has a regular season and playoffs, which are two.
@@ -327,7 +328,8 @@ def _snapshot(match: Match, shown: ShownMap, keys: Sequence[str], series_key: st
     # A map is known by its place in the match, so the list ends before the first one that cannot be read.
     games = [readable[number] for number in takewhile(readable.__contains__, count(1))]
     if len(games) < official.ordinal:
-        raise OfficialDataUnavailable("GRID does not list every map of this match")
+        raise OfficialDataUnavailable(
+            f"GRID's data of an earlier map in this match cannot be read, so the app cannot tell which map this is. {TRY_LATER}")
     maps = []
     for game in games:
         teams = {key_of[str(team["id"])]: team for team in game["teams"]}

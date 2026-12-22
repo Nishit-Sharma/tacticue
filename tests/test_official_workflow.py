@@ -6,9 +6,13 @@ many scores are enough. tests/test_official_match.py covers the real number.
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
+import os
 import random
 import shutil
+import tempfile
+import time
 import unittest
 from contextlib import contextmanager
 from unittest import mock
@@ -57,6 +61,17 @@ def add_match(built, *, name="bind", **event):
              {"id": "2", "name": "Fnatic", "tag": "FNC", "players": target}]
     rng = random.Random(8)
     built.series.append(built.grid.add(teams, [game(rng, teams, 1, name=name, won=winners(rng, (1, 0)))], **event))
+
+
+def second_recording(built):
+    """Another file with the same pictures."""
+
+    second = built.root / "second.mp4"
+    second.write_bytes(built.source.read_bytes() + b"\0\0\0\x10free" + bytes(8))
+    layouts, digest = json.loads(built.layouts.read_text()), hashlib.sha256(second.read_bytes()).hexdigest()
+    layouts["layouts"][0]["source_sha256"].append(digest)
+    built.layouts.write_text(json.dumps(layouts))
+    return second, digest
 
 
 def pick(built, batch, series_id):
@@ -254,12 +269,7 @@ class OfficialWorkflowTests(unittest.TestCase):
     def test_another_choice_leaves_the_other_recordings_and_reaches_both_teams_reports(self):
         with setup() as built:
             add_match(built, **ELSEWHERE)
-            # A second file with the same pictures.
-            second = built.root / "second.mp4"
-            second.write_bytes(built.source.read_bytes() + b"\0\0\0\x10free" + bytes(8))
-            layouts = json.loads(built.layouts.read_text())
-            layouts["layouts"][0]["source_sha256"].append(hashlib.sha256(second.read_bytes()).hexdigest())
-            built.layouts.write_text(json.dumps(layouts))
+            second, _digest = second_recording(built)
             self.assertEqual(pick(built, built.run(second), built.series[0])["status"], "completed")
             batch = pick(built, built.run(), built.series[0])
             window = batch["meta_window_id"]
@@ -295,6 +305,106 @@ class OfficialWorkflowTests(unittest.TestCase):
             service.submit_batch(sources=[str(built.source)], target_team="Fnatic", meta_window_id="")
             with self.assertRaisesRegex(ValueError, "Wait until the other batch"):
                 service.pick_match(batch["id"], 0, built.series[1], 1)
+
+    def test_a_match_chosen_just_before_an_analysis_stays_out_of_the_other_events_report(self):
+        with setup() as built:
+            add_match(built, **ELSEWHERE)
+            batch = pick(built, built.run(), built.series[0])
+            link = built.root / "link.mp4"
+            link.symlink_to(built.source)
+            service, chosen = built.service(), []
+            find, lock = service._find_matches, service.store.process_lock
+
+            def then_wait(batch_id):
+                problems = find(batch_id)
+                chosen.append(None)
+                return problems
+
+            def after_the_choice(kind, key, **options):
+                if kind == "source" and chosen == [None]:
+                    chosen[0] = "now"
+                    chosen[0] = service.pick_match(batch["id"], 0, built.series[1], 1)
+                return lock(kind, key, **options)
+
+            other = service.submit_batch(sources=[str(link)], target_team="Fnatic", meta_window_id="")
+            with mock.patch.object(service, "_find_matches", then_wait), \
+                    mock.patch.object(service.store, "process_lock", after_the_choice):
+                service.run_batch(other["id"])
+            service.run_batch(chosen[0]["id"])
+            self.assertEqual(shown(built, service.batch(chosen[0]["id"])["meta_window_id"])["playbooks"], {"Bind"})
+            now = shown(built, batch["meta_window_id"])
+            self.assertEqual((now["rounds"], now["playbooks"]), (set(), set()))
+            self.assertIn("from another event", service.batch(other["id"])["sources"][0]["error"])
+
+    def test_two_matches_saved_at_the_same_moment_are_both_known(self):
+        with setup(others=1) as built:
+            second, digest = second_recording(built)
+            batches = [built.run(), built.run(second)]
+            service, inside = built.service(), []
+            keep = service._keep_one_match
+
+            def keep_after_the_other(*arguments):
+                if not inside:
+                    inside.append(True)
+                    service.pick_match(batches[1]["id"], 0, built.series[0], 1)
+                return keep(*arguments)
+
+            with mock.patch.object(service, "_keep_one_match", keep_after_the_other):
+                service.pick_match(batches[0]["id"], 0, built.series[1], 1)
+            self.assertEqual([service.recorded_context.official_record(sha)["series_id"] for sha in (built.digest, digest)],
+                             [built.series[1], built.series[0]])
+
+    def test_a_crash_while_a_match_is_changed_is_repaired_at_the_next_start(self):
+        from fastapi.testclient import TestClient
+
+        class Crash(BaseException):
+            pass
+
+        with tempfile.TemporaryDirectory() as root, mock.patch.dict(os.environ, {
+                "WAYFINDER_DB_PATH": f"{root}/db.sqlite3", "WAYFINDER_ARTIFACTS_PATH": f"{root}/artifacts"}):
+            main = importlib.import_module("backend.main")
+        for event in ({}, ELSEWHERE):
+            with self.subTest(other_event=bool(event)), setup() as built:
+                add_match(built, **event)
+                batch = pick(built, built.run(), built.series[0])
+                window, service = batch["meta_window_id"], built.service()
+                save = service.official.save
+
+                def save_and_crash(path, value):
+                    save(path, value)
+                    if path.parent == service.official.matches:
+                        raise Crash
+
+                with mock.patch.object(service.official, "save", save_and_crash), self.assertRaises(Crash):
+                    service.pick_match(batch["id"], 0, built.series[1], 1)
+                (service.official.matches / "damaged.json").write_text("{")
+                self.assertEqual(shown(built, window)["playbooks"], {"Ascent"}, "the crash left the earlier match in its report")
+                with mock.patch.object(main, "workflow", built.service()), TestClient(main.app, base_url="http://localhost"):
+                    pass
+                now = shown(built, window)
+                self.assertEqual((now["rounds"], now["playbooks"], now["records"], games(built)), (set(), set(), 0, {}))
+                again = built.run()
+                self.assertEqual((again["status"], again["sources"][0]["official_match"]["match"]["series_id"]),
+                                 ("completed", built.series[1]))
+
+    def test_an_unreadable_earlier_map_says_when_to_try_again(self):
+        with setup() as built:
+            found = built.grid.states[built.series[0]]["games"]
+            found[0]["sequenceNumber"] = 2
+            teams = [{"id": row["id"], "name": row["name"], "players": [player["name"] for player in row["players"]]}
+                     for row in found[0]["teams"]]
+            found.insert(0, game(random.Random(5), teams, 1, name="split", won=winners(random.Random(5), (0, 1))))
+            segments, found[0]["segments"] = found[0]["segments"], None
+            batch = built.run()
+            self.assertEqual(batch["status"], "failed")
+            self.assertTrue(batch["error"].endswith("Try again in an hour or later, when the app asks GRID again."), batch["error"])
+            self.assertNotIn("Choose the event", batch["error"])
+            # GRID completes the map, and the app asks again when its saved answer is an hour old.
+            found[0]["segments"] = segments
+            self.assertEqual(built.run()["status"], "failed")
+            for path in (built.root / "official" / "answers").iterdir():
+                os.utime(path, (time.time() - 3_700,) * 2)
+            self.assertEqual(built.run()["status"], "completed")
 
     def test_a_match_from_outside_the_chosen_event_is_not_used(self):
         with setup() as built:
