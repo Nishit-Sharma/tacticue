@@ -1,4 +1,4 @@
-import { backendUrl, forwardJson } from "../../../_utils";
+import { backendUrl, forwardJson } from "../../../_utils.js";
 
 export async function GET(request, { params }) {
   try {
