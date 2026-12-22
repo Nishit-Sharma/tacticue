@@ -324,9 +324,8 @@ def check(cache: Path, network: Path, scenes: int) -> dict:
         view, rows = make_scene(rng, kit, [kit.portraits[kit.agents.index(name)] for name in names], (10, 40))
         true = {}
         for face, team, x, y, share in rows:
-            if face // 5 == team:
-                true[SIDES[team], names[face]] = (x, y, share)
-        # A face can land on the wrong side in a scene: only right sides are on the list, the rest are strangers
+            true[SIDES[team], names[face]] = (x, y, share)
+        # A face can land on either side in a scene. All go on the list: two icons off it would make all unknown
         players = [Player(f"{side} {agent}", agent, side) for side, agent in true]
         for place in match_icons(*matcher(view), kit.agents, players, ground).places:
             x, y, share = true[place.player.side, place.player.agent]
