@@ -417,7 +417,7 @@ class VisionWorkflowTests(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertEqual(
                 [row.kind for row in ReviewService(store).review_items(map_game_id=game_id)],
-                ["vision_coverage", "vision_coverage", "vision_detection", "vision_observation"],
+                ["vision_detection", "vision_observation"],
             )
             next_provenance = {
                 **provenance,
@@ -473,6 +473,54 @@ class VisionWorkflowTests(unittest.TestCase):
             # Nothing says which of the two extractions the report uses, so neither is offered for review.
             self.assertEqual([(row.kind, row.critical) for row in active], [("vision_extraction", True)])
             self.assertIn("rerun it", active[0].message)
+            store.close()
+
+    def test_the_review_list_leaves_out_frames_that_only_say_nothing_was_found(self):
+        def row(timestamp_ms, lane, coverage, reason, **extra):
+            return {"timestamp_ms": timestamp_ms, "end_ms": timestamp_ms + 1, "lane": lane,
+                    "coverage": coverage, "reason": reason, **extra}
+
+        left_out = (
+            row(1_000, "killfeed", "visible", "reviewed killfeed ROI sampled"),
+            row(1_000, "objective", "unreadable", "reviewed objective region unavailable"),
+            row(2_000, "objective", "unreadable", "reviewed objective assets unavailable"),
+            row(1_000, "side_rail", "unreadable", "reviewed ability assets unavailable"),
+        )
+        listed = (
+            row(3_000, "killfeed", "unreadable", "killfeed ROI or OCR unreadable"),
+            row(4_000, "killfeed", "unreadable", "one or more localized killfeed rows could not be resolved"),
+            row(5_000, "killfeed", "unreadable", "roster OCR unavailable"),
+            row(6_000, "side_rail", "unknown_layout", "no unique reviewed layout match"),
+            row(7_000, "objective", "unreadable", "reviewed objective ROI sampled"),
+            row(8_000, "round_ownership", "visible", "review only", review_candidate=True),
+            {"timestamp_ms": 9_000, "end_ms": 9_001, "lane": "killfeed"},
+        )
+        provenance = {
+            "source_sha256": "a" * 64, "contract_version": "1.0", "contract_hash": "c" * 64,
+            "layout_registry_hash": "d" * 64, "detector_hashes": {}, "template_hashes": {},
+            "model_hashes": {}, "temporal_rule_versions": {},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
+            with store.session() as session:
+                segment = Segment(source=Source(kind="local_file", locator="source.mp4", content_sha256="a" * 64),
+                                  start_ms=0, end_ms=10_000)
+                game = MapGame(series=Series(segment=segment, target_team="Fnatic", opponent="MKOI"),
+                               ordinal=1, official_map="Ascent")
+                session.add(game)
+                session.flush()
+                game_id = game.id
+            service.persist_vision_result(game_id, VisionExtractionResult((), (), (*left_out, *listed), provenance))
+
+            items = ReviewService(store).review_items(map_game_id=game_id)
+            self.assertEqual([(item.start_ms, item.code) for item in items],
+                             [(item["timestamp_ms"], item["lane"]) for item in listed])
+            with store.session() as session:
+                saved = next(row.input_json["coverage"] for row in session.scalars(select(StageRun))
+                             if "coverage" in row.input_json)
+            self.assertEqual(len(saved), len(left_out) + len(listed))
             store.close()
 
     def test_review_crops_materialize_before_and_after_ability_evidence(self):

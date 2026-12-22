@@ -27,6 +27,8 @@ from .domain import (
     StageRun,
     StateInterval,
 )
+from .extraction.contract import CoverageState
+from .extraction.vision import NO_READER_REASONS
 from .pipeline import downstream_stages_for_correction, recompute_keys
 from .stage_input import StageInput
 from .store import WayfinderStore
@@ -634,6 +636,16 @@ def _mapping_rows(value: Any) -> tuple[dict[str, Any], ...]:
     return tuple(dict(row) for row in value if isinstance(row, Mapping))
 
 
+def _needs_attention(row: Mapping[str, Any]) -> bool:
+    """Whether a coverage row asks for a look, or names a stretch that could not be read.
+
+    A readable frame says only that nothing was found in it, and a lane without a reader says so in every frame.
+    """
+    if row.get("review_candidate") is True:
+        return True
+    return row.get("coverage") != CoverageState.VISIBLE.value and row.get("reason") not in NO_READER_REASONS
+
+
 def _vision_items(
     map_game_id: int,
     resolved: Mapping[str | None, int],
@@ -683,7 +695,7 @@ def _vision_items(
         for index, row in enumerate(
             extraction.input_json.get("coverage", ()) if extraction else ()
         )
-        if isinstance(row, Mapping)
+        if isinstance(row, Mapping) and _needs_attention(row)
     ]
     for detection in detections:
         items.append(
