@@ -2,7 +2,7 @@
 
 Companion to the [general reference](valorant-general-play-reference.md), expanded on 2026-10-15. This document turns aim and practice advice into questions a human reviewer can check. It also explains what aggregate metrics can contribute to a VOD review. No routine, sensitivity or detector has been installed or changed.
 
-Coaching sources are useful explanations and hypotheses. Their personal improvement stories, trainer ranks and advertised scientific claims do not establish controlled game-performance effects. The [source ledger](valorant-bookmark-source-ledger.md) separates full text/caption review from sampled visuals and unseen lessons.
+Coaching sources are useful explanations and hypotheses. Their personal improvement stories, trainer ranks and advertised scientific claims do not establish controlled game-performance effects.
 
 ## Separate the errors hidden inside “bad aim”
 
@@ -102,7 +102,7 @@ The recovered [37-slide Team Liquid Bind playbook](https://docs.google.com/prese
 
 Check live versus replay footage, round identity, score transitions, source clock and POV changes. A broadcast replay can show the same kill again or use a clock from another moment. [The timestamping post](https://x.com/ajeebtech/status/2087874897251037642) documents one replay-detection failure mode and a local image threshold. Its accuracy claim and ten-second sampling are not evidence of exact event boundaries in another broadcast.
 
-Low resolution, editing, frame sampling and automatic captions can change attribution. Some archive captions contain only game barks; others misrender agent, player or map names. In one signed guide, the post, title and visuals identify Corrode while captions repeatedly name Pearl. The ledger retains that inconsistency rather than silently treating the transcript as ground truth. A source date alone also does not identify the event patch.
+Low resolution, editing, frame sampling and automatic captions can change attribution. Some archive captions contain only game barks; others misrender agent, player or map names. In one signed guide, the post, title and visuals identify Corrode while captions repeatedly name Pearl. A source date alone also does not identify the event patch.
 
 ## Worked annotations
 
@@ -120,4 +120,4 @@ The historical [LAN preparation article](https://x.com/sapphiReGG/status/1829533
 
 ## Remaining gaps
 
-Continuous video/audio, unavailable full guides, small or cropped diagrams and live custom-game verification remain incomplete. No physiological explanation, optimal routine, current lineup or causal player ranking was established from the bookmark collection. Use the source ledger to choose the specific next review rather than treating every partial record as equally missing.
+Continuous video/audio, unavailable full guides, small or cropped diagrams and live custom-game verification remain incomplete. No physiological explanation, optimal routine, current lineup or causal player ranking was established from the bookmark collection.
