@@ -908,42 +908,22 @@ class LocalWorkflowService:
             )
 
         observation_key = f"vision-observations:{source_sha256}:{map_game_id}:{stable_digest(observation_input)}"
-        runs = [row for row in self.store.stage_runs_for_job(job_key)
-                if (row.input_json or {}).get("correction_id") or row.stage_key != "vision_observations"
-                or not corrections or row.id == published.get("vision_observations", row.id)]
-        baseline = next((row for row in runs if row.idempotency_key == observation_key), None)
-        if corrections and baseline is None:
-            raise RuntimeError(_CORRECTED_ANALYSIS_KEPT)
-        relevant = [row.id for row in corrections if "vision_observations" in row.stale_stage_keys]
-        if corrections and not relevant and baseline is not None and not baseline.stale and baseline.status == "completed":
-            observation_artifact = self.store.artifact(baseline.output_artifact_id)
-            if observation_artifact is None:
-                raise RuntimeError("vision baseline artifact is unavailable")
-        elif corrections:
-            if not baseline.stale:
-                raise RuntimeError("vision baseline revision is ambiguous; correction-aware reanalysis is required")
-            if any(row.stage_key == "vision_observations" and row.id != baseline.id
-                   and not (row.input_json or {}).get("correction_id") for row in runs):
-                raise RuntimeError("ambiguous vision baselines require correction-aware reanalysis")
-            corrected = next((row for row in reversed(runs)
-                              if row.stage_key == "vision_observations" and row.status == "completed"
-                              and not row.stale and relevant and (row.input_json or {}).get("correction_id") in
-                              {item.id for item in corrections if item.id >= max(relevant)}), None)
-            observation_artifact = self.store.artifact(corrected.output_artifact_id) if corrected else None
-            if observation_artifact is None:
-                raise RuntimeError("corrected vision observations are not ready for this revision")
+        if corrections:
+            # Rebuilding the corrected report starts from this uncorrected stage, also when an earlier rebuild was cut off.
+            named = published.get("vision_observations")
+            baseline = next((row for row in self.store.stage_runs_for_job(job_key)
+                             if row.stage_key == "vision_observations" and row.status == "completed"
+                             and row.idempotency_key == observation_key and named in {None, row.id}), None)
+            if baseline is None:
+                raise RuntimeError(_CORRECTED_ANALYSIS_KEPT)
         else:
-            observation_stage = self.runner.run_stage(
+            baseline = self.runner.run_stage(
                 job_key=job_key, stage_key="vision_observations", idempotency_key=observation_key,
                 map_game_id=map_game_id, input_json=observation_input, operation=persist_observations,
-            )
-            observation_artifact = observation_stage.artifact
-            baseline = observation_stage.run
+            ).run
         if self._correction_watermark(map_game_id) != (corrections[-1].id if corrections else 0):
             raise RuntimeError("a correction was saved while this recording was being analyzed; run the analysis again")
         return {
-            "vision_detections_artifact_id": detection_stage.artifact.id,
-            "vision_observations_artifact_id": observation_artifact.id,
             "baselines": {"vision_detections": detection_stage.run.id, "vision_observations": baseline.id},
             "fact_count": len(result.facts),
             "observation_count": len(result.observations),
