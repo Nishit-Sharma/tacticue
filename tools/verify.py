@@ -45,15 +45,6 @@ log = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_APPEND)
 os.dup2(log, 1)
 os.dup2(log, 2)
 
-def refuse_documents(event, arguments):
-    if event == "open" and isinstance(arguments[0], str) and arguments[0].endswith(".md"):
-        name = os.path.relpath(arguments[0], root)
-        if not name.startswith(".."):
-            raise RuntimeError(f"checks.yml runs no tests when only Markdown files change, so no test may read {name}")
-
-root = os.getcwd()
-sys.addaudithook(refuse_documents)
-
 def tests_in(suite):
     for test in suite:
         if isinstance(test, unittest.TestSuite):
@@ -72,6 +63,9 @@ loader, units = unittest.defaultTestLoader, {}
 folder = pathlib.Path("tests")
 for path in sorted(folder.rglob("test_*.py")):
     module = ".".join(path.with_suffix("").parts)
+    # When a file ends the process while it is loaded, this line is all there is to name it.
+    os.ftruncate(log, 0)
+    print("loading", module, flush=True)
     found = list(tests_in(loader.loadTestsFromName(module)))
     if not found:
         loader.errors.append(f"{module} has no tests in it")

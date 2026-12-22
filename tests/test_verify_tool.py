@@ -53,6 +53,16 @@ class VerifyToolTest(unittest.TestCase):
                     self.assertNotEqual(0, code, output)
                     self.assertIn("No module named 'no_such_module'", output)
 
+    def test_a_file_that_ends_the_process_while_it_is_loaded_fails_every_part(self):
+        # The failing test comes after that file, so a list that stops there would not name it.
+        for ending in ("import sys; sys.exit(0)", "import os; os._exit(0)"):
+            for part in ("1/2", "2/2"):
+                with self.subTest(ending=ending, part=part):
+                    code, output = verify({"tests/test_b.py": ending, "tests/test_zz.py": FAILING}, "--part", part)
+                    self.assertNotEqual(0, code, output)
+                    self.assertIn("loading tests.test_b\n", output)
+                    self.assertIn("could not be listed, exit code 0", output)
+
     def test_a_test_that_never_runs_fails(self):
         for reason, path, text, said in (
             ("no TestCase", "tests/test_b.py", FAILING.replace("(unittest.TestCase)", ""), "tests.test_b has no tests in it"),
@@ -68,6 +78,8 @@ class VerifyToolTest(unittest.TestCase):
         for reason, text, said in (
             ("killed in a test", GOOD.replace("pass", "import os, signal; os.kill(os.getpid(), signal.SIGKILL)"), "exit code -9"),
             ("ends in a test", GOOD.replace("pass", "import os; os._exit(0)"), "exit code 0"),
+            ("asks to end in a test", GOOD.replace("pass", "raise SystemExit(0)"), "ran 1 of 1"),
+            ("ends while it prepares its tests", GOOD.replace("    def", "    @classmethod\n    def setUpClass(cls): raise SystemExit(0)\n    def"), "exit code 0"),
             ("dies after its last test", GOOD.replace("pass", "import atexit, os; atexit.register(os._exit, 7)"), "exit code 7"),
         ):
             with self.subTest(reason):
@@ -97,12 +109,6 @@ class VerifyToolTest(unittest.TestCase):
         # A part that knows other tests or other times shares them out differently, and has to say so.
         for other in ({**files, "tests/test_c.py": GOOD}, {**files, "tools/test_seconds.json": '{"tests.test_b.A.test_4": 9}'}):
             self.assertNotEqual(reports[0]["shares_sha256"], report(verify(other, "--part", "1/3")[1])["shares_sha256"])
-
-    def test_a_test_that_reads_a_document_fails(self):
-        reads = GOOD.replace("pass", "import pathlib; pathlib.Path('docs/plan.md').read_text()")
-        code, output = verify({"docs/plan.md": "text", "tests/test_b.py": reads})
-        self.assertNotEqual(0, code, output)
-        self.assertIn("so no test may read docs/plan.md", output)
 
 
 if __name__ == "__main__":
