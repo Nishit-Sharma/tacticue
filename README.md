@@ -106,8 +106,8 @@ The Round explorer uses live stage intervals only. Replay and replay-transition 
 
 ### Recognizing the broadcast
 
-The app knows the two scoreboards of most official VCT broadcasts since 2023, but not
-the Chinese league's own. It looks at about 150 pictures spread over the
+The app knows the two scoreboards of most official VCT broadcasts since 2023, and the two
+of the Chinese league, from 2025 and 2026. It looks at about 150 pictures spread over the
 recording and uses a scoreboard only when it is certain. Otherwise it reads no rounds or
 kills, and the report says why: the scoreboard is not known, too little play was shown, or
 the picture has another size than 1920 by 1080 or 1280 by 720. Choose 1080p where you can.
@@ -140,6 +140,12 @@ works. When something that looks like a killfeed row stays on screen for a secon
 more and its names are never read, the report lists that Round and time under its
 unknowns. Sometimes that is only a wall behind the killfeed.
 
+- **Who killed whom:** the name on the left of a row is the killer and the name on the right
+  is the victim. A row that does not clearly show two different players gives no kill. Neither
+  does a row with two teammates: it is usually one bringing the other back to life. A real kill
+  of a teammate is not counted either.
+- **Misread names:** a name with one or two letters taken for look-alikes, such as I for l, is
+  still accepted. When the text could just as well be another player of either team, it stays unread.
 - **Which kills count:** a kill counts when its row first appears between the start
   of the live round and seven seconds after the outcome, when the next buy phase
   begins. Rows from up to two seconds before the live start also count, in case the

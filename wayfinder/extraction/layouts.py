@@ -55,6 +55,9 @@ class NormalizedROI:
         return x1, y1, x2 - x1, y2 - y1
 
 
+LABEL_LANGUAGES = ("en-US", "zh-Hans")
+
+
 @dataclass(frozen=True)
 class LayoutRegion:
     name: str
@@ -78,10 +81,14 @@ class LayoutProfile:
     side_colors: Tuple[Tuple[str, str], ...] = ()
     # How much the killfeed is enlarged before its names are read.
     killfeed_scale: float = 1.0
+    # The language of the Round label.
+    label_language: str = "en-US"
 
     def __post_init__(self) -> None:
         if not math.isfinite(self.killfeed_scale) or not 1 <= self.killfeed_scale <= 4:
             raise ContractError("layout killfeed_scale must be between 1 and 4")
+        if self.label_language not in LABEL_LANGUAGES:
+            raise ContractError(f"layout label_language must be one of {', '.join(LABEL_LANGUAGES)}")
         if self.side_colors and (
             {side for side, _color in self.side_colors} != {"attack", "defense"}
             or {color for _side, color in self.side_colors} != {"red", "green"}
@@ -314,6 +321,7 @@ def _load_profile(value: object) -> LayoutProfile:
         value.get("source_only", False),
         tuple(sorted(dict(value.get("side_colors", {})).items())),
         float(value.get("killfeed_scale", 1.0)),
+        value.get("label_language", "en-US"),
     )
 
 

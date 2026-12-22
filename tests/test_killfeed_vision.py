@@ -15,11 +15,13 @@ from wayfinder.extraction.killfeed import (
     OCRRead,
     RosterPlayer,
     TRADE_RULE_VERSION,
+    TextRecognitionUnavailable,
     _apple_vision_modules,
     _apple_vision_ocr,
     _structural_presence,
     _tesseract_ocr,
     add_trade_candidates,
+    resolve_roster_player,
 )
 from wayfinder.extraction.killfeed_rounds import KILLFEED_POST_OUTCOME_GRACE_MS
 from wayfinder.extraction.layouts import (
@@ -194,6 +196,131 @@ class KillfeedVisionTests(unittest.TestCase):
         self.assertEqual([row.key for row in sample.rows], [("alpha", "charlie")])
         self.assertEqual(len(calls), 1)
 
+    def _names_on_one_row(self, *boxes):
+        """Read one row whose texts stand at the given places from left (0) to right (1)."""
+        pixels = np.zeros((60, 120, 3), dtype=np.uint8)
+        pixels[8:26, 60:90] = (80, 80, 210)
+        pixels[8:26, 90:] = (160, 180, 100)
+        reader = KillfeedReader(
+            ocr=lambda *_args: self.fail("per-crop OCR should not run"),
+            roi_ocr=lambda *_args: tuple(
+                OCRBox(text, 0.99, middle - 0.05, 0.13, 0.10, 0.20) for text, middle in boxes
+            ),
+            row_count=3,
+        )
+        frame = Frame("source", 1_000, 10, 120, 60, pixels)
+        sample = reader.read(frame, _layout(), ROSTER, round_id="round-1")
+        return [(row.killer.player, row.victim.player) for row in sample.rows]
+
+    def test_the_left_name_is_the_killer_even_when_it_reaches_past_the_middle(self):
+        for left, right in ((0.30, 0.80), (0.56, 0.80), (0.20, 0.60)):
+            with self.subTest(left=left, right=right):
+                self.assertEqual(
+                    self._names_on_one_row(("Alpha", left), ("Charlie", right)), [("Alpha", "Charlie")]
+                )
+                self.assertEqual(
+                    self._names_on_one_row(("Alpha", right), ("Charlie", left)), [("Charlie", "Alpha")]
+                )
+
+    def test_a_row_without_two_clear_names_is_no_kill(self):
+        for boxes in (
+            (("Alpha", 0.30),),
+            (("Alpha", 0.30), ("Alpha", 0.80)),
+            (("Alpha", 0.30), ("Bravo", 0.50), ("Charlie", 0.80)),
+            (("Alpha", 0.30), ("Charlie", 0.60), ("Alpha", 0.80)),
+            # Two teammates: one brings the other back.
+            (("Alpha", 0.56), ("Bravo", 0.80)),
+            (("Alpha", 0.30), ("Bravo", 0.80)),
+        ):
+            with self.subTest(boxes=boxes):
+                self.assertEqual(self._names_on_one_row(*boxes), [])
+
+    def test_a_half_read_row_does_not_take_a_name_from_elsewhere(self):
+        """A stray name left of the row, or two rows that run together in one band of color."""
+        first, second = 0.09, 0.23
+        for case, *boxes in (
+            ("a stray name and the killer", ("Charlie", 0.08, first), ("Alpha", 0.45, first)),
+            ("the victims of two rows", ("Charlie", 0.78, first), ("Alpha", 0.80, second)),
+            ("the killers of two rows", ("Charlie", 0.45, first), ("Alpha", 0.48, second)),
+            ("the killer of one row and the victim of the next", ("Charlie", 0.45, first), ("Alpha", 0.78, second)),
+        ):
+            with self.subTest(case):
+                self.assertEqual(self._names_in_one_band(*boxes), [])
+        self.assertEqual(
+            self._names_in_one_band(("Charlie", 0.45, first), ("Alpha", 0.78, first + 0.03)),
+            [("Charlie", "Alpha")],
+        )
+
+    def _names_in_one_band(self, *boxes):
+        """Read one band of color, one and a half rows high, with names at the given (x, y) middles."""
+        pixels = np.zeros((240, 480, 3), dtype=np.uint8)
+        pixels[4:62, 240:360] = (80, 80, 210)
+        pixels[4:62, 360:] = (160, 180, 100)
+        reader = KillfeedReader(
+            ocr=lambda *_args: OCRRead("", 0.0),
+            roi_ocr=lambda *_args: tuple(
+                OCRBox(text, 0.99, x - 0.05, y - 0.03, 0.10, 0.06) for text, x, y in boxes
+            ),
+        )
+        layout = replace(_layout(), width=480, height=240)
+        sample = reader.read(Frame("source", 1_000, 10, 480, 240, pixels), layout, ROSTER, round_id="round-1")
+        return [(row.killer.player, row.victim.player) for row in sample.rows]
+
+    def test_two_teammates_on_a_row_are_no_kill_without_text_positions(self):
+        for victim, rows in (("Bravo", []), ("Charlie", [("Alpha", "Charlie")])):
+            with self.subTest(victim=victim):
+                reader = KillfeedReader(
+                    ocr=lambda _pixels, field: OCRRead("Alpha" if field == "killer" else victim, 0.99),
+                    roi_ocr=lambda *_args: None,
+                    row_presence=lambda _pixels: 1.0,
+                    row_count=1,
+                )
+                sample = reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1")
+                self.assertEqual([(row.killer.player, row.victim.player) for row in sample.rows], rows)
+
+    def test_a_name_with_one_or_two_look_alike_letters_wrong_is_read(self):
+        roster = tuple(
+            RosterPlayer(name, TeamRole.TARGET) for name in ("flomi", "Quenche", "Marnod", "Tessik", "Bo1t")
+        )
+        for text, name in (
+            ("Ilomi", "flomi"),
+            ("homi", "flomi"),
+            ("Quencne", "Quenche"),
+            ("Ouenohe", None),
+            ("Mamod", "Marnod"),
+            ("Te55ik", "Tessik"),
+            ("TEAM Ilomi", "flomi"),
+            # One letter of any kind wrong in a long name.
+            ("Quenchx", "Quenche"),
+            # Two letters that look like one count as two wrong letters.
+            ("Mam0d", None),
+            ("fxomi", None),
+            ("IIoml", None),
+            ("Bolt", "Bo1t"),
+            ("8olt", None),
+        ):
+            with self.subTest(text=text):
+                player = resolve_roster_player(text, roster) or resolve_roster_player(text.split()[-1], roster)
+                self.assertEqual(player.player if player else None, name)
+
+    def test_a_misread_name_close_to_two_players_stays_unread(self):
+        for names, text in (
+            (("flomi", "fioma"), "fiomi"),
+            (("Kelso", "Kelsa"), "Ke1so"),
+            (("Darrek", "Darek"), "Darrck"),
+            (("ivo", "invo"), "inv0"),
+        ):
+            for sides in ((TeamRole.TARGET, TeamRole.TARGET), (TeamRole.TARGET, TeamRole.OPPONENT)):
+                with self.subTest(names=names, text=text, sides=sides):
+                    roster = tuple(RosterPlayer(name, side) for name, side in zip(names, sides))
+                    self.assertIsNone(resolve_roster_player(text, roster))
+                    for player in roster:
+                        self.assertEqual(resolve_roster_player(player.player, roster), player)
+
+    def test_another_player_two_unlike_letters_away_does_not_hide_a_name(self):
+        roster = (RosterPlayer("flomi", TeamRole.TARGET), RosterPlayer("fiona", TeamRole.OPPONENT))
+        self.assertEqual(resolve_roster_player("fiomi", roster), roster[0])
+
     def test_successful_empty_roi_read_does_not_spawn_crop_ocr_without_color_bands(self):
         reader = KillfeedReader(
             ocr=lambda *_args: self.fail("a successful empty ROI read needs no crop OCR"),
@@ -241,6 +368,24 @@ class KillfeedVisionTests(unittest.TestCase):
                     sample = reader.read(frame, _layout(), ROSTER, round_id="round-1")
                 self.assertEqual(sample.coverage, CoverageState.UNREADABLE)
                 self.assertEqual(sample.rows, ())
+
+    def test_a_mac_that_cannot_read_a_language_says_so_instead_of_reading_english(self):
+        request_type = mock.Mock()
+        request = request_type.alloc.return_value.init.return_value
+        request.supportedRecognitionLanguagesAndReturnError_.return_value = (("en-US", "fr-FR"), None)
+        request.results.return_value = ()
+        handler_type = mock.Mock()
+        perform = handler_type.alloc.return_value.initWithCIImage_options_.return_value.performRequests_error_
+        perform.return_value = (True, None)
+        modules = (mock.Mock(), mock.Mock(), handler_type, request_type, 1, list)
+        pixels = np.zeros((60, 120, 3), dtype=np.uint8)
+        with mock.patch("wayfinder.extraction.killfeed._apple_vision_modules", return_value=modules):
+            with self.assertRaisesRegex(TextRecognitionUnavailable, "cannot read Chinese"):
+                _apple_vision_ocr(pixels, (), "zh-Hans")
+            perform.assert_not_called()
+            self.assertEqual(_apple_vision_ocr(pixels, ()), ())
+            request.supportedRecognitionLanguagesAndReturnError_.return_value = (("en-US", "zh-Hans"), None)
+            self.assertEqual(_apple_vision_ocr(pixels, (), "zh-Hans"), ())
 
     def test_text_recognition_is_given_macos_text_that_outlives_python(self):
         modules = _apple_vision_modules()
