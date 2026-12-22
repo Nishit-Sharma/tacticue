@@ -128,7 +128,7 @@ from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.machine_read import machine_read_report, opponent_name
 from backend.recompute import list_map_games, recompute_correction
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
-from wayfinder.scoreboard_rounds import EDGE_STEP_MS, SAMPLE_MS, read_timeline
+from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
 from wayfinder.stage_input import StageInput
 from wayfinder.store import WayfinderStore
 
@@ -1973,8 +1973,9 @@ class LocalWorkflowService:
                 vision_unknowns.extend(gaps)
             else:
                 vision_observations.extend(candidate_observations)
-            # Without any round, the scoreboard's own reason says that no kills were read either.
-            told = map_unknowns.get(candidate.deep_queue_key) if scoreboard.seen else scoreboard.unknowns
+            # Without a scoreboard, its own reason covers the kills too. With one, only a map that was refused has such a reason.
+            told = (any(NOTHING_READ in text for text in map_unknowns.get(candidate.deep_queue_key, ()))
+                    if scoreboard.seen else scoreboard.unknowns)
             if state.rounds or not told:
                 vision_unknowns.extend(unread)
             vision_unknowns.extend(

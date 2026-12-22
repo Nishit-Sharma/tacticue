@@ -220,7 +220,8 @@ class UnreadableScoreboardTests(unittest.TestCase):
         self.assertIn(reason, analysis["unknowns"])
         self.assertEqual(analysis["machine_read_rounds"], [])
         self.assertEqual((analysis["rounds"], analysis["observations"]), ([], []))
-        return analysis
+        # The reason covers the kills too, so the map gets no second one.
+        self.assertFalse([text for text in analysis["unknowns"] if "no kills were read" in text])
 
     def test_unknown_layout(self):
         with app() as built:
@@ -244,19 +245,16 @@ class UnreadableScoreboardTests(unittest.TestCase):
         with app() as built, mock.patch(
             "wayfinder.extraction.scoreboard._apple_vision_ocr", return_value=None
         ):
-            analysis = self.assert_unread(built, (
+            self.assert_unread(built, (
                 "No rounds or kills were read: this computer has no text recognition that can read a scoreboard."
             ))
-            self.assertFalse([text for text in analysis["unknowns"] if "no kills were read" in text])
 
     def test_text_recognition_that_does_not_start(self):
         with app() as built, mock.patch(
             "wayfinder.extraction.scoreboard.prove_text_recognition",
             side_effect=TextRecognitionUnavailable("Text recognition is not working on this computer."),
         ):
-            analysis = self.assert_unread(
-                built, "No rounds or kills were read: Text recognition is not working on this computer.")
-            self.assertFalse([text for text in analysis["unknowns"] if "no kills were read" in text])
+            self.assert_unread(built, "No rounds or kills were read: Text recognition is not working on this computer.")
 
     def test_some_frames_that_text_recognition_failed_on(self):
         with app() as built:
@@ -268,6 +266,19 @@ class UnreadableScoreboardTests(unittest.TestCase):
                 "Text recognition failed in 3 frames of the scoreboard from 0:00:09 to 0:00:11, "
                 "so rounds or kills there may be missing. Run the analysis again to read them."
             ])
+
+    def test_two_maps_that_cannot_be_told_apart(self):
+        def two_maps(second):
+            return (12, (5, 6), 80 - int(second)) if second < 17 else (3, (1, 1), 97 - int(second)) if second >= 18 else None
+
+        # The generated recording is too short for two maps of the usual length.
+        with app() as built, mock.patch("wayfinder.scoreboard_maps.MAP_SECONDS", 5):
+            built.recognize = recognize(KILL_ROWS, board=two_maps)
+            self.assert_unread(built, (
+                "Ascent: This recording shows 2 maps: 0:00:00 to 0:00:16, 0:00:18 to 0:00:35. The app cannot tell which of "
+                "them is the one to read, so no rounds or kills were read. Cut the recording so that it holds only that map, "
+                "and analyze it again."
+            ))
 
     def test_a_readable_scoreboard_of_an_unknown_match(self):
         with app() as built:

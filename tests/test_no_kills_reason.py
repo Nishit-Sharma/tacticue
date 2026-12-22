@@ -125,6 +125,15 @@ class NoKillsReasonTests(unittest.TestCase):
             self.assertFalse([text for text in whole if "no kills were read" in text])
             self.assertTrue(any(text.endswith(MAY_BE_MISSING) for text in by_round), by_round)
 
+    def test_a_scoreboard_that_shows_no_round_number_still_leaves_a_reason(self):
+        with app() as built:
+            # Six seconds right after an overtime round: a score, but neither a round number nor a clock.
+            built.recognize = recognize(KILL_ROWS, board=lambda second: (26, (13, 12), None) if 4 <= second < 10 else None)
+            analysis = built.analysis()
+            self.assertEqual(analysis["machine_read_rounds"], [])
+            self.assertTrue(any("The last score read is 13-12" in text for text in analysis["unknowns"]), analysis["unknowns"])
+            self.assertIn("found no round of this map being played", self.only_reason(analysis["unknowns"]))
+
     def test_a_recording_with_a_companion_file_says_so_too(self):
         def unknown_players(_root, _source):
             gives("roster", ((), None)).start()

@@ -43,6 +43,8 @@ NO_CLOCK_LIVE_MS = 3_000
 _CONFIDENCE = 0.85
 # Kills are sampled up to a second apart and seen twice, so one just before a cut can be missed too.
 KILLS_MISSING = "Kills there or in the two seconds before may be missing."
+# The reason for a map that was not read at all. It covers the kills too, so the app gives no second one.
+NOTHING_READ = "no rounds or kills were read"
 
 _Value = TypeVar("_Value", bound=Hashable)
 Score = tuple[int, int]
@@ -282,7 +284,7 @@ def _choose_map(
             return None, ()
         return None, (
             f"This recording shows {len(shown.maps)} maps: {spans}. The app cannot tell which of them is the one to "
-            "read, so no rounds or kills were read. Cut the recording so that it holds only that map, and analyze it again.",
+            f"read, so {NOTHING_READ}. Cut the recording so that it holds only that map, and analyze it again.",
         )
     chosen, unknowns = possible[0], []
     if len(shown.maps) > 1:
