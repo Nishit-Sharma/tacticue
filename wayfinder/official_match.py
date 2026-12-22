@@ -589,6 +589,12 @@ def event_name(event: str) -> str:
     return f"{name} ({stage.rstrip(')').partition(':')[0].strip()})" if stage and not _ONE_PHASE.search(name) else name
 
 
+def of_event(official: OfficialMap, window: MetaWindow) -> bool:
+    """Whether this map belongs to the event of a window that was made from official matches."""
+
+    return _slug(event_name(official.event)) == window.competition_phase_id
+
+
 def event_facts(data: OfficialData, officials: Sequence[OfficialMap], window: MetaWindow | None) -> dict[str, Any]:
     """The patch and phase of these maps of one event. A known window keeps its own."""
 

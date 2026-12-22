@@ -486,6 +486,22 @@ class OfficialWorkflowTests(unittest.TestCase):
             self.assertIn("from another event than the one of this report", batch["sources"][0]["error"])
             self.assertEqual(rounds(built, batch)["rounds"], [])
 
+    def test_a_match_of_another_event_on_the_same_dates_is_not_used(self):
+        with setup(listed=False) as built:
+            second, _digest = second_recording(built)
+            add_match(built)
+            built.window = built.run()["meta_window_id"]
+            self.assertIn("nowhere", built.window)
+            built.grid.series.pop(built.series[0])
+            for answers in (built.root / "official" / "answers").iterdir():
+                answers.unlink()
+            add_match(built, event="Invented Cup 2031 (Playoffs: Final)")
+            batch = built.run(second)
+            source = batch["sources"][-1]
+            self.assertIsNone(source["official_match"]["match"])
+            self.assertIn("belongs to another event than the one you chose", source["official_match"]["reason"])
+            self.assertEqual(source["official_match"]["closest"][0]["series_id"], built.series[1])
+
     def test_the_page_can_tell_how_far_the_search_is(self):
         with setup(others=1) as built:
             seen, service, answer = [], built.service(), built.grid.post

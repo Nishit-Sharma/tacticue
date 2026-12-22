@@ -66,6 +66,8 @@ class RecordedContext:
         self._official: dict[str, Mapping[str, Any]] = {}
         # The recordings with several maps whose saved matches cannot be used.
         self.refused_matches: set[str] = set()
+        # The events that only official matches name.
+        self.official_windows: set[str] = set()
         saved = {path.name: path.read_text for path in official.glob("*.json")} if official is not None else {}
         if changed is not None:
             saved[f"{changed['source_sha256']}.json"] = lambda **_options: json.dumps(changed)
@@ -110,6 +112,7 @@ class RecordedContext:
                            lambda series_key: _window_of(context, windows, series_key))
         if source_sha256 not in self._source_bindings:
             self._source_bindings.update(bindings)
+        self.official_windows.update(row.id for row in windows[len(self.windows):])
         self.context, self.metadata, self.windows = context, metadata, windows
         self._official[source_sha256] = saved
 

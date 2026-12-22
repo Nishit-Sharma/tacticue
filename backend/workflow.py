@@ -139,6 +139,7 @@ from wayfinder.official_match import (
     map_part,
     match_file,
     matches_file,
+    of_event,
     one_event,
     picked,
     recorded_series,
@@ -171,6 +172,7 @@ _CLIP_WORKERS = 4
 _HASH_WORKERS = 8
 # The type of a saved search result that names something from GRID.
 _FROM_GRID = "application/vnd.wayfinder.official-match+json"
+_OTHER_EVENT = "The official match that fits belongs to another event than the one you chose"
 _KEPT = "{}: the result of the earlier run was kept, because"
 _CORRECTED_ANALYSIS_KEPT = ("this recording has saved corrections, so its report keeps the analysis they were made on; "
                             "the new analysis read it differently and was not used")
@@ -550,7 +552,7 @@ class LocalWorkflowService:
         if binding is not None and not context.is_official(sha256):
             if not self._is_recorded_as(found, binding):
                 return _nothing_found("The official match that fits the scores is not the match recorded for this recording")
-        elif window is not None and (outside := _outside(found, window)):
+        elif window is not None and (outside := self._outside(found, window)):
             return _nothing_found(outside, (found.official,))
         saved = match_file(sha256, found, shown, data=self.official, context=context, window=window,
                            closest=before.get("closest") or [row.to_dict() for row in found.closest])
@@ -668,8 +670,8 @@ class LocalWorkflowService:
             for row in found:
                 if isinstance(row, Match):
                     key = recorded_series(row.official, context)
-                    reason = _outside(row, window) if key is None or context.series_window(key) == window else (
-                        "The official match that fits belongs to another event than the one you chose")
+                    reason = (self._outside(row, window) if key is None or context.series_window(key) == window
+                              else _OTHER_EVENT)
                     row = left_out(row, reason) if reason else row
                 result.append(row)
             return result
@@ -679,6 +681,16 @@ class LocalWorkflowService:
         if place is not None and events[place] is not None and events[place] not in chosen:
             chosen = {events[place]}
         return one_event(found, chosen, events)
+
+    def _outside(self, found: Match, window: Any) -> str | None:
+        """Why this match does not belong to the event a person chose, or None when it does."""
+
+        date = found.official.date[:10]
+        if not window.start.isoformat()[:10] <= date <= window.end.isoformat()[:10]:
+            return f"The official match that fits was played on {date}, outside the event you chose"
+        # Two events can have the same dates. The names of reviewed events are not those of GRID, so they cannot be compared.
+        by_name = window.id in self.recorded_context.official_windows
+        return _OTHER_EVENT if by_name and not of_event(found.official, window) else None
 
     def _is_recorded_as(self, found: Match, binding: Any) -> bool:
         """Whether a reviewed file names this official map, for its recording or a part of it."""
@@ -3811,15 +3823,6 @@ def _one_reason(parts: Iterable[Mapping[str, Any]]) -> str:
     reasons = {part["reason"].rstrip(".") for part in parts}
     return reasons.pop() if len(reasons) == 1 else ". ".join(
         f"The map {_part_text(part)}: {part['reason'].rstrip('.')}" for part in parts)
-
-
-def _outside(found: Match, window: Any) -> str | None:
-    """Why this match does not belong to the event a person chose, or None when it does."""
-
-    date = found.official.date[:10]
-    if window.start.isoformat()[:10] <= date <= window.end.isoformat()[:10]:
-        return None
-    return f"The official match that fits was played on {date}, outside the event you chose"
 
 
 def _unmatched_scoreboard(

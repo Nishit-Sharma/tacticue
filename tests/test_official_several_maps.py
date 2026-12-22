@@ -175,6 +175,16 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
                 built.service().pick_match(batch["id"], 0, series, 1)
             self.assertEqual(matched(choose(built, batch, 1, twin, 1)), [(series, 2), (twin, 1)])
 
+    def test_a_map_of_another_event_on_the_same_dates_is_left_out(self):
+        with recording(*STARTS, listed=((STARTS[0], (0, 0), STARTS[2]),)) as built:
+            add(built, STARTS[1], event="Invented Cup 2031 (Playoffs: Final)")
+            batch, series = built.run(), built.series[0]
+            self.assertIn("This map is from Invented Cup 2031", maps_of(batch)[1]["reason"])
+            built.window = batch["meta_window_id"]
+            batch = built.run()
+            self.assertEqual(matched(batch), [(series, 1), None, (series, 3)])
+            self.assertIn("belongs to another event than the one you chose", maps_of(batch)[1]["reason"])
+
     def test_a_report_covers_one_event_and_a_tie_is_left_to_a_person(self):
         with recording(*STARTS, listed=(STARTS[:1],)) as built:
             here = built.series[0]
