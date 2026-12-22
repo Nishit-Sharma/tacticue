@@ -267,7 +267,10 @@ Interactive API documentation is available at [http://127.0.0.1:8000/docs](http:
 
 ## Verification
 
+The tests need the packages in `requirements-dev.txt` too:
+
 ```bash
+pip install -r requirements-dev.txt
 python tools/verify.py --output data/verification-report.json
 ```
 
