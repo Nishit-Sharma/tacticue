@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import unittest
 
 from wayfinder.extraction.hud import HUDSignal
@@ -66,6 +67,23 @@ def hide(rows, start, end):
     return replace(rows, start, end, lambda row: absent(row.timestamp_ms / 1_000))
 
 
+def seconds(clock):
+    hours, minutes, rest = clock.split(":")
+    return int(hours) * 3_600 + int(minutes) * 60 + float(rest)
+
+
+def says_kills_are_missing(gap):
+    """The spans in seconds, written in the notice, in which it says that kills may be missing."""
+
+    if "were not read" in gap.message:
+        return [(gap.start_ms / 1_000, gap.end_ms / 1_000)]
+    if before := re.search(r"ills before ([\d:.]+) were not counted", gap.message):
+        return [(0, seconds(before[1]))]
+    if "may be missing" in gap.message:
+        return [(seconds(since), seconds(until)) for since, until in re.findall(r"([\d:]+) to ([\d:]+)", gap.message)]
+    return []
+
+
 class ScoreboardRoundsTest(unittest.TestCase):
     def test_reads_number_edges_score_winner_and_side(self):
         rounds, gaps = read(play(0, [0, 1]))
@@ -119,7 +137,7 @@ class ScoreboardRoundsTest(unittest.TestCase):
                 _rounds, gaps = read(rows)
                 self.assertEqual(reported, "after_end_not_shown" in gaps.get(1, {}))
 
-    def test_every_hidden_moment_in_which_kills_count_is_reported(self):
+    def test_every_hidden_moment_in_which_kills_count_is_reported_exactly_once(self):
         """Every cut, and every two short cuts near the end, of a round that is live from 10 s and won at 30 s."""
 
         whole = play(0, [0]) + [board(35 + i, 1, (1, 0), None) for i in range(5)] + play(40, [1], first=2, score=(1, 0))
@@ -134,11 +152,12 @@ class ScoreboardRoundsTest(unittest.TestCase):
                     rows = hide(rows, *span)
                 timeline = read_timeline(rows, start_ms=0, end_ms=76_000, side_colors=COLORS,
                                          resolve_team={"AAA": "alpha", "BBB": "beta"}.get, target="alpha")
-                said = [(gap.start_ms, gap.end_ms) for gap in timeline.gaps if gap.round_number == 1 and any(
-                    text in gap.message for text in ("may be missing", "were not counted", "were not read"))]
+                said = [(gap, says_kills_are_missing(gap)) for gap in timeline.gaps if gap.round_number == 1]
                 for second in (second for span in spans for second in range(*span) if second < 37):
-                    if not any(start <= second * 1_000 < end for start, end in said):
-                        self.fail(f"score unread for {unread_s} s, hidden {spans}: nothing said about {second} s")
+                    codes = [gap.code for gap, named in said if gap.start_ms <= second * 1_000 < gap.end_ms
+                             and any(start <= second < end for start, end in named)]
+                    if len(codes) != 1:
+                        self.fail(f"score unread for {unread_s} s, hidden {spans}: {second} s is named by {codes or 'nothing'}")
 
     def test_a_round_seen_only_in_setup_states_no_live_play(self):
         rounds, gaps = read(hide(play(0, [0, 1]), 45, 70))

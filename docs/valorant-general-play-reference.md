@@ -26,11 +26,7 @@ For a first reading, follow the chapters in order. For a VOD question, start wit
 14. [Sources and review status](#14-source-index-and-review-status)
 15. [Gaps and update priorities](#15-gaps-and-update-priorities)
 
-The expanded context has three companions: [team strategy and review](valorant-team-strategy-and-review.md), [utility and map context](valorant-utility-and-map-context.md), and [mechanics, practice and evidence](valorant-mechanics-and-practice.md). The [complete bookmark source ledger](valorant-bookmark-source-ledger.md) accounts for all 782 candidates discovered across the 2,054-post archive. It distinguishes full review, partial review, duplicates, irrelevant material and inaccessible lessons. No video is represented as continuously watched merely because it was downloaded or its captions were read.
-
-A second pass revisited all **633 previously Partial records** by source layer. It recovered missing full caption tracks, author replies, guide bodies, embedded instructions and the public 26-page Haven playbook. Material corrections appear in the companions. The ledger separates complete text reading, sampled visuals, access gates and unavailable speech transcription. Sufficiency for a qualified teaching example does not close the broader full-source reading objective; remaining requirements are explicit per record.
-
-The **11 first-pass Inaccessible records** received a separate recheck. Five previously failed video sources yielded complete caption tracks, a 37-slide Team Liquid Bind deck became readable, and the previously failing DDK media asset was recovered. Those recoveries do not imply full audiovisual review. The ledger records each actual outcome and preserves remaining speech, visual, directory and access limits.
+The expanded context has three companions: [team strategy and review](valorant-team-strategy-and-review.md), [utility and map context](valorant-utility-and-map-context.md), and [mechanics, practice and evidence](valorant-mechanics-and-practice.md). The full list of reviewed sources is kept privately, outside this repository. No video is represented as continuously watched merely because it was downloaded or its captions were read.
 
 The tactical explanations below are a synthesis. A source link identifies an explanation or example that informed the section; it does not mean that its author endorsed every annotation recommendation. Coaching opinions are useful lenses, not game rules or validated detector targets. All invented scenarios are labeled as illustrative.
 
@@ -427,9 +423,7 @@ The latest public live patch does not identify the patch used by a professional 
 
 ## 14. Source index and review status
 
-Archive work covered the complete synchronized local snapshot of **2,054 saved posts**, rather than only the newest 200. The expanded discovery pass assigned **636 candidates**, then subject-screened all **1,418 initially excluded records** and recovered **146 additional candidates**. Every one of the final **782 candidate records** received a source-specific disposition; **1,272 other records** were excluded by their actual subject. Candidate means potentially relevant or ambiguous, not necessarily an instructional guide. Exact status totals, links, reasons and modality limits are in the [complete source ledger](valorant-bookmark-source-ledger.md).
-
-The foundation index below retains the original sources. Expansion sources are linked in the three companions and the full ledger. Researchers read substantive archived articles, complete recovered threads and linked guide bodies; recovered caption text was read in full. Most moving media received timestamped visual sampling. Caption-only linked videos, absent or unretrieved tracks, incomplete diagrams and missing replies remain explicit. No source received uninterrupted audiovisual review, and no current-game recipe or detector was validated. Archive reads after the supported foreground sync were read-only; one image enrichment failed.
+The foundation index below retains the original sources. Expansion sources are linked in the three companions. Researchers read substantive archived articles, complete recovered threads and linked guide bodies; recovered caption text was read in full. Most moving media received timestamped visual sampling. Caption-only linked videos, absent or unretrieved tracks, incomplete diagrams and missing replies remain explicit. No source received uninterrupted audiovisual review, and no current-game recipe or detector was validated. Archive reads after the supported foreground sync were read-only; one image enrichment failed.
 
 | ID | Source | Reviewed extent and use |
 | --- | --- | --- |
@@ -460,8 +454,6 @@ The foundation index below retains the original sources. Expansion sources are l
 
 ### Selected expansion sources
 
-This compact teaching index is a navigation aid. The complete ledger, including less prominent and older sources, is the authority for coverage.
-
 | Source | Substantive extent reviewed | Where it adds context |
 |---|---|---|
 | [Aplox: building strats](https://threadreaderapp.com/thread/1638916582536777734.html) | Complete 26-post mirror and seven images | Player strengths, contestable areas and conditional protocols |
@@ -477,13 +469,13 @@ This compact teaching index is a navigation aid. The complete ledger, including 
 | [Coach Potatoes: Haven playbook](https://www.patreon.com/CoachPotatoes/posts/premier-playbook-95542611) | All 26 pages and diagrams read; patch 7.12; linked POV recordings unreviewed | Flood versus set-retake, information branches and preserving a postplant resource; one ambiguous trigger and one explicitly untested default retained |
 | [NRG Ethan: IGL lesson](https://www.youtube.com/watch?v=1R2iYhtjNOY) | Complete recovered 26-minute caption track; teaser visuals and instructions sampled | Explicit shared responsibilities, buys and retake action cues |
 | [Lorys/minigod: moving targets](https://www.youtube.com/watch?v=DP954gl592E), [Viscose/Laura: movement reading](https://www.youtube.com/watch?v=OJcE6lRTipM) | Both complete available caption exports read; linked demonstrations remain partial | Prepared timing versus active reading, target acceleration and conditional correction |
-| [EliGE: peeking](https://www.youtube.com/watch?v=9WF1LeGhPyQ), [DDK: donk breakdown](https://www.youtube.com/watch?v=a1bjb0sN-QU) | Complete recovered caption tracks; source-specific visual limits in ledger | Preparing a fight, time/teammate constraints, analyst exercises versus a player's actual routine |
+| [EliGE: peeking](https://www.youtube.com/watch?v=9WF1LeGhPyQ), [DDK: donk breakdown](https://www.youtube.com/watch?v=a1bjb0sN-QU) | Complete recovered caption tracks; visual limits noted in the private source list | Preparing a fight, time/teammate constraints, analyst exercises versus a player's actual routine |
 | [ValCoach: map control](https://x.com/ValCoach_co/status/1651341499601412098), [Mungus: VOD review](https://x.com/MungusDGiant/status/1648006542392696848) | Complete identified authored threads and all explanatory stills | Entry options, information/reclear obligations and composition-led review; schematic circles and clock bands remain teaching heuristics |
 | [Billions: dry runs](https://x.com/BillionsVal/status/1860994088184484162), [miked: team building](https://x.com/mikedvalorant/status/2029260948054196661) | Complete identified guides through their conclusions | Responsibilities, simulated responses and shared expectations; no guaranteed winning formula |
 | [minigodcs: Bucher case study](https://www.youtube.com/watch?v=VN4b2c_CdIo), [FNATIC/Derke: Jett tutorial](https://www.youtube.com/watch?v=0Ho-_WwNDvU) | Both complete recovered caption tracks; bounded demonstration stills | Individual error diagnosis and supported entry; historical kit, price and timing details require patch checks |
 | [Team Liquid Bind playbook](https://docs.google.com/presentation/d/1lfTXpWYyIVWvwNZPobkyDS5-xXogAORJOGoBEtlPv5g/edit?usp=sharing) | All 37 slide bodies and diagrams; seven linked round excerpts with caption windows and 20 stills | Historical setups, support and postplant choices; distinct statistical denominators; full broadcasts and current lineup reproduction unreviewed |
 
-Several older openers remain incomplete, while others now have full continuations. Use the individual ledger record rather than the former opener-only reading queue. Repeated clips and duplicated links do not count as independent tactical corroboration.
+Several older openers remain incomplete, while others now have full continuations. Repeated clips and duplicated links do not count as independent tactical corroboration.
 
 ## 15. Gaps and update priorities
 
@@ -491,7 +483,7 @@ The theory chapters cover round phases, economy, control, information, roles, an
 
 Remaining limits matter when using it for analysis.
 
-- Full older X threads remain incomplete where bounded public recovery could not obtain the continuations. Several substantial threads were recovered in full; the ledger distinguishes them from opener-only records.
+- Full older X threads remain incomplete where bounded public recovery could not obtain the continuations. Several substantial threads were recovered in full.
 - Auto-captions and sampled visuals provide substantive video review, but not uninterrupted audio review or verification of every demonstration. Freeze frames and coach scrubbing cannot supply gameplay timing measurements.
 - The quoted professional rounds were not reviewed as complete Map Games. Team comms, rehearsal plans and intent remain unavailable. Article authors' causal claims stay attributed interpretations.
 - Exact plant, defuse, fuse, round-timer and full credit-table values are not provided as a verified current specification. Use the source recording's HUD and a separately checked mode/patch ruleset for calculations. This guide should not become a numerical detector configuration.

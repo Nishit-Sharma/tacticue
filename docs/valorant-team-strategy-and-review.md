@@ -2,7 +2,7 @@
 
 Companion to [How VALORANT is generally played](valorant-general-play-reference.md), expanded from the full bookmark archive on 2026-10-15. Read the core reference first for the objective, economy, movement and basic terminology. This document develops decisions that require several players or several rounds of context.
 
-The examples are teaching cases from their recorded versions. They are not current lineup prescriptions. Full available text or captions were read where stated in the [source ledger](valorant-bookmark-source-ledger.md); most video visuals were sampled. A coach's explanation of a team’s thinking is an interpretation unless the relevant communication is actually available.
+The examples are teaching cases from their recorded versions. They are not current lineup prescriptions. Full available text or captions were read where they could be recovered; most video visuals were sampled. A coach's explanation of a team’s thinking is an interpretation unless the relevant communication is actually available.
 
 ## Begin with a resource plan
 
@@ -109,4 +109,4 @@ These are invented teaching examples, not measurements from a private VOD. Confi
 
 ## Source and coverage notes
 
-The links above identify the specific explanations behind the teaching, rather than claiming that every author endorses this synthesis. Complete article/thread text, recovered captions and sampled visuals are distinguished in the [full bookmark ledger](valorant-bookmark-source-ledger.md). Long videos without recovered captions, unseen diagrams, missing replies and uncertain source patches remain review gaps. No custom-game strategy test, private comms review or current lineup validation was performed.
+The links above identify the specific explanations behind the teaching, rather than claiming that every author endorses this synthesis. Long videos without recovered captions, unseen diagrams, missing replies and uncertain source patches remain review gaps. No custom-game strategy test, private comms review or current lineup validation was performed.

@@ -2,7 +2,7 @@
 
 Companion to the [general reference](valorant-general-play-reference.md), reviewed on 2026-10-15. The full-archive review adds many demonstrations of reveals, flashes, smoke shapes, sentinel devices and damage utility. Their reusable value is the relationship between a placement and a team action. Their pixel references and current validity are separate questions.
 
-Most video examples were reviewed through timestamped samples, with full available caption tracks where recovered. This is not continuous audiovisual review or a current-game test. The [source ledger](valorant-bookmark-source-ledger.md) preserves each record's actual coverage. The paused Ascent trainer and analyzer code were not changed; historical Ascent examples can still teach a general concept.
+Most video examples were reviewed through timestamped samples, with full available caption tracks where recovered. This is not continuous audiovisual review or a current-game test. The paused Ascent trainer and analyzer code were not changed; historical Ascent examples can still teach a general concept.
 
 ## Describe the whole action, not just the cast
 
@@ -107,4 +107,4 @@ These invented examples demonstrate evidence wording, not a validated detector.
 | Delayed objective | Planter stops after a damage zone appears; a defender reaches a contest position | The utility may have bought a rotation window without a kill | Objective interaction, teammate timeline, alternate cause; medium |
 | Flash conversion | Opponent's POV shows impairment; an attacking teammate fires during that window | Supported fight is plausible; do not label unseen opponents blind | Affected opponent orientation, attacker's weapon readiness and continuous timing; high for shown impairment, medium for conversion |
 
-No current custom-game tests were run. Exact coordinates, charge/bounce settings, event timing, damage and penetration claims remain source-date leads. The complete ledger links the demonstrations and names unreviewed audio, missing guides and incomplete visual sequences.
+No current custom-game tests were run. Exact coordinates, charge/bounce settings, event timing, damage and penetration claims remain source-date leads.
