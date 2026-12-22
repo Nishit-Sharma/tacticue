@@ -8,7 +8,6 @@
   --text: #f5f7fa;
   --v-red: #ff4655;
   --v-red-dark: #c92f3c;
-  --v-accent: #101722;
   --v-line: #2a313e;
   --focus: #72ddff;
   --success: #61d095;
@@ -78,16 +77,6 @@ summary {
 
 .skip-link:focus {
   transform: translateY(0);
-}
-
-.card {
-  background: var(--panel);
-  border: 1px solid var(--v-line);
-}
-
-.btn {
-  background: var(--v-red);
-  color: white;
 }
 
 .nav {
@@ -181,6 +170,40 @@ summary {
   line-height: 1.55;
 }
 
+.step-list {
+  max-width: 60rem;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.step-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem 2rem;
+  padding-block: 1.25rem;
+  border-top: 1px solid var(--v-line);
+}
+
+.step-list li > div {
+  flex: 1 1 20rem;
+}
+
+.step-list h2 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 650;
+}
+
+.step-list p {
+  max-width: 40rem;
+  margin: 0.35rem 0 0;
+  color: var(--muted);
+  line-height: 1.55;
+}
+
 .panel {
   background: var(--panel);
   border: 1px solid var(--v-line);
@@ -269,7 +292,6 @@ button:disabled {
 }
 
 .form-actions,
-.inline-list,
 .status-line {
   display: flex;
   flex-wrap: wrap;

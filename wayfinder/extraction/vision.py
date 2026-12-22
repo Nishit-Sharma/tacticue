@@ -74,6 +74,11 @@ PROVENANCE_KEYS = frozenset(
     }
 )
 KILLFEED_UNREADABLE = "killfeed ROI or OCR unreadable"
+NO_ABILITY_READER = "reviewed ability assets unavailable"
+NO_OBJECTIVE_REGION = "reviewed objective region unavailable"
+NO_OBJECTIVE_READER = "reviewed objective assets unavailable"
+# Every frame of a lane says this when the app has nothing to read the lane with.
+NO_READER_REASONS = frozenset({NO_ABILITY_READER, NO_OBJECTIVE_REGION, NO_OBJECTIVE_READER})
 _CHAMPIONS_SOURCE = "2de6bf1c56ccae908c55d2fb388ca378e5f2d5344faef7a40197f9ebae8706fc"
 
 
@@ -516,8 +521,12 @@ def extract_candidate(
     meta_window_id: str,
     recorded_context: Any,
     adapters: Mapping[str, Any],
+    layout_path: Path | None = None,
 ) -> VisionExtractionResult:
+    """Read one map. `layout_path` names the layout file when the picture gave the layout, not the file's hash."""
+
     root = Path(__file__).resolve().parents[2]
+    layout_path = layout_path or _layout_path(root, source_sha256)
     if source_sha256 == _CHAMPIONS_SOURCE:
         reader = adapters.get("killfeed_reader")
         if reader is not None and reader is adapters.get("_builtin_killfeed_reader"):
@@ -528,7 +537,7 @@ def extract_candidate(
             "template_hashes": {**adapters.get("template_hashes", {}),
                 "killfeed_reader": file_sha256(root / "wayfinder/extraction/champions_killfeed.py"),
                 "killfeed_base": file_sha256(root / "wayfinder/extraction/killfeed.py")}}
-    provenance_value = provenance(root, source_sha256, adapters)
+    provenance_value = provenance(root, source_sha256, adapters, layout_path)
     window = recorded_context.resolve_window(meta_window_id)
     source_binding = recorded_context.source_binding(
         source_sha256, candidate.series_key, candidate.ordinal
@@ -548,7 +557,7 @@ def extract_candidate(
     opponent = next((team for team in candidate.team_keys if team.casefold() != target_team.casefold()), "Unknown")
     try:
         revision = recorded_context.maps.resolve(official_map, source_date=window.start.date(), patch_window_id=window.patch_window_id)
-        registry = load_layout_registry(_layout_path(root, source_sha256))
+        registry = load_layout_registry(layout_path)
     except (OSError, ValueError) as error:
         return unavailable(source_sha256, provenance_value, candidate.start_ms, f"reviewed layout or map revision is unavailable: {error}")
     requested = tuple(
@@ -701,7 +710,7 @@ class VisionAccumulator:
             self.ability_samples.append(AbilityTimelineSample(round_id, read))
             self._cover(frame, "side_rail", read.coverage, "reviewed side-rail ROI sampled", layout)
         else:
-            self._cover(frame, "side_rail", CoverageState.UNREADABLE, "reviewed ability assets unavailable", layout)
+            self._cover(frame, "side_rail", CoverageState.UNREADABLE, NO_ABILITY_READER, layout)
 
         kill = (
             self.killfeed_reader.read(frame, layout, self.roster, round_id=round_id)
@@ -722,8 +731,8 @@ class VisionAccumulator:
             else ObjectiveSample(frame.source_id, frame.timestamp_ms, round_id, CoverageState.UNREADABLE, layout.layout_id, layout.layout_version, None, 0.0)
         )
         objective_reason = ("reviewed objective ROI sampled" if self.objective_reader and "objective" in regions else
-                            "reviewed objective region unavailable" if "objective" not in regions else
-                            "reviewed objective assets unavailable")
+                            NO_OBJECTIVE_REGION if "objective" not in regions else
+                            NO_OBJECTIVE_READER)
         self._cover(frame, "objective", objective.coverage, objective_reason, layout)
         self.facts.extend(self.objective.observe(objective))
 
@@ -920,7 +929,7 @@ def validate_provenance(value: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any]) -> dict[str, Any]:
+def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any], layout_path: Path) -> dict[str, Any]:
     ability_rules = adapters.get("ability_rules")
     rules = {"killfeed": KILLFEED_RULE_VERSION, "killfeed_window": KILLFEED_WINDOW_RULE_VERSION, "objective": OBJECTIVE_RULE_VERSION}
     if isinstance(ability_rules, AbilityRuleSet):
@@ -931,7 +940,7 @@ def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any]) -> d
             "source_sha256": source_sha256,
             "contract_version": CONTRACT_VERSION,
             "contract_hash": file_sha256(root / "wayfinder/extraction/contract.py"),
-            "layout_registry_hash": file_sha256(_layout_path(root, source_sha256)),
+            "layout_registry_hash": file_sha256(layout_path),
             "detector_hashes": {name: file_sha256(root / f"wayfinder/extraction/{name}.py") for name in ("abilities", "killfeed", "killfeed_onset", "killfeed_rounds", "objective", "observations")},
             "template_hashes": hashes("template_hashes"),
             "model_hashes": hashes("model_hashes"),

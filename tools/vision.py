@@ -783,13 +783,6 @@ def run_real_vod(
                         )
                     )
                 ) if game_ids else []
-                round_numbers = dict(
-                    session.execute(
-                        select(Round.id, Round.number).where(
-                            Round.map_game_id.in_(game_ids)
-                        )
-                    ).all()
-                ) if game_ids else {}
                 selected_maps = list(session.execute(
                     select(Series.external_id, MapGame.ordinal)
                     .join(MapGame, MapGame.series_id == Series.id)

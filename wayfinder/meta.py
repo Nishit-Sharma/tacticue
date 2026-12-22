@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, Tuple
 
 
 @dataclass(frozen=True)
@@ -96,14 +96,6 @@ def build_meta_windows(
             ),
         )
     )
-
-
-def intersect_windows(left: TimeWindow, right: TimeWindow) -> Optional[TimeWindow]:
-    start = max(left.start, right.start)
-    end = min(left.end, right.end)
-    if start >= end:
-        return None
-    return TimeWindow(f"{left.id}&{right.id}", start, end)
 
 
 def _parse_iso(value: str) -> datetime:

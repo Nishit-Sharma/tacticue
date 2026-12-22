@@ -7,7 +7,7 @@ import unittest
 from types import SimpleNamespace
 
 from tests.test_killfeed_round_window import ALPHA, BRAVO, CHARLIE, DELTA, FIRST, SECOND, SOURCE
-from tests.test_scoreboard_rounds import COLORS, SETUP_S, absent, board, hide, play
+from tests.test_scoreboard_rounds import COLORS, SETUP_S, absent, hide, play
 from wayfinder.extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from wayfinder.extraction.contract import ContractError, CoverageState, Frame
 from wayfinder.extraction.killfeed import KillfeedRow, KillfeedSample
@@ -23,7 +23,7 @@ def state(rows):
     rows = sorted(rows, key=lambda row: row.timestamp_ms)
     timeline = read_timeline(
         rows, start_ms=0, end_ms=rows[-1].timestamp_ms + 1_000, side_colors=COLORS,
-        resolve_team={"AAA": "alpha", "BBB": "beta"}.get, target="alpha",
+        resolve_team={"AAA": "alpha", "BBB": "beta"}.get, match_teams=("alpha", "beta"), target="alpha",
     )
     return reconstruct_game_state(timeline.intervals, timeline.signals, gaps=timeline.gaps)
 

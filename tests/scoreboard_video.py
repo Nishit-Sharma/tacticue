@@ -16,6 +16,7 @@ import cv2
 import numpy as np
 
 from backend.workflow import LocalWorkflowService
+from tests.generated import made_once
 from tests.killfeed_video import _FEED_HEIGHT, _FEED_WIDTH, _FEED_X, _ROW_HEIGHT, ROOT, players, text_reader
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.extraction import killfeed
@@ -83,7 +84,7 @@ def recognize(rows, *, failed=(), hidden=(), board=board_at):
         number, score, clock = shown
         boxes = [
             OCRBox("MKOI", 0.9, 0.06, 0.13, 0.1, 0.1), OCRBox("FNC", 0.9, 0.57, 0.13, 0.1, 0.1),
-            OCRBox(f"ROUND {number}", 0.9, 0.07, 0.46, 0.2, 0.1),
+            OCRBox(f"ROUND {number}" if number <= 24 else "OVERTIME", 0.9, 0.07, 0.46, 0.2, 0.1),
             OCRBox(f"SCORE {score[0]} TO {score[1]}", 0.9, 0.02, 0.81, 0.8, 0.1),
         ]
         if clock is not None:
@@ -93,6 +94,7 @@ def recognize(rows, *, failed=(), hidden=(), board=board_at):
     return read
 
 
+@made_once
 def write_video(path: Path, rows=KILL_ROWS) -> None:
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (1280, 720))
     try:

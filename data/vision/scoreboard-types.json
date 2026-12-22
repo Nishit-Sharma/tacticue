@@ -1,0 +1,41 @@
+{
+  "schema_version": "1.0",
+  "layouts": [
+    {
+      "layout_id": "vct-scoreboard-2025-league",
+      "layout_version": "1.0",
+      "package_id": "vct-scoreboard-2025-league",
+      "width": 1920,
+      "height": 1080,
+      "source_sha256": [],
+      "side_colors": {"attack": "red", "defense": "green"},
+      "regions": {
+        "scoreboard_left_team": [0.37292, 0.01667, 0.03646, 0.02963],
+        "scoreboard_left_score": [0.41823, 0.02037, 0.02292, 0.03889],
+        "scoreboard_round": [0.47396, 0.0037, 0.05208, 0.02037],
+        "scoreboard_clock": [0.47917, 0.02222, 0.04167, 0.04259],
+        "scoreboard_right_score": [0.55729, 0.02037, 0.02292, 0.03889],
+        "scoreboard_right_team": [0.59375, 0.01667, 0.03125, 0.02963],
+        "killfeed": [0.7, 0.09, 0.295, 0.212]
+      }
+    },
+    {
+      "layout_id": "vct-scoreboard-2025-champions",
+      "layout_version": "1.0",
+      "package_id": "vct-scoreboard-2025-champions",
+      "width": 1920,
+      "height": 1080,
+      "source_sha256": [],
+      "side_colors": {"attack": "red", "defense": "green"},
+      "regions": {
+        "scoreboard_left_team": [0.37292, 0.0056, 0.03646, 0.027],
+        "scoreboard_left_score": [0.41823, 0.01, 0.02292, 0.03889],
+        "scoreboard_round": [0.47396, 0.008, 0.05208, 0.0185],
+        "scoreboard_clock": [0.47917, 0.02222, 0.04167, 0.04259],
+        "scoreboard_right_score": [0.55729, 0.01, 0.02292, 0.03889],
+        "scoreboard_right_team": [0.59375, 0.0056, 0.03125, 0.027],
+        "killfeed": [0.7, 0.09, 0.295, 0.212]
+      }
+    }
+  ]
+}

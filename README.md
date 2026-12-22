@@ -6,8 +6,7 @@ TactiCue is a local-first Valorant VOD analyzer for fast professional opponent p
 
 - `wayfinder/` contains local ingestion, durable SQLite jobs, source/round truth, review corrections, tactical analysis, dossiers, veto forecasts, and portable acceleration contracts.
 - `backend/` exposes the local FastAPI workflow. It uses SQLite WAL and content-addressed artifacts; Redis, Celery, Postgres, cloud services, and authentication are not required.
-- `website/` is the Next.js analyst interface for Ingest, Review, Dossier, legacy analysis timelines, and visualizations.
-- `cv_processing/` contains the legacy detector adapters retained by the reviewed Wayfinder extraction path.
+- `website/` is the Next.js analyst interface for Ingest, Review, and Dossier.
 
 ## Prerequisites
 
@@ -32,9 +31,8 @@ cd ..
 Use a Python 3.11 or 3.12 interpreter to create the environment; `python3.12` above is
 an example. Install from the pinned backend requirements for the default local
 runtime. The root and optional ONNX/NVIDIA requirement files inherit that same
-baseline. Only the standard OpenCV distribution is installed, so Ultralytics and
-the runtime share one pinned `cv2` provider. Do not install a headless OpenCV
-wheel alongside it in the same environment.
+baseline. The standard OpenCV distribution provides `cv2`. Do not install a headless
+OpenCV wheel alongside it in the same environment.
 
 ## Run locally
 
@@ -106,6 +104,20 @@ store to generate new clips; existing artifacts are not automatically replaced.
 
 The Round explorer uses live stage intervals only. Replay and replay-transition wall time is excluded, and Setup through Resolution remains visible alongside Reaction and Pivot evidence.
 
+### Recognizing the broadcast
+
+The app knows the two scoreboards of most official VCT broadcasts since 2023, but not
+the Chinese league's own. It looks at about 150 pictures spread over the
+recording and uses a scoreboard only when it is certain. Otherwise it reads no rounds or
+kills, and the report says why: the scoreboard is not known, too little play was shown, or
+the picture has another size than 1920 by 1080 or 1280 by 720. Choose 1080p where you can.
+The decision is saved with the recording and used again until the rule changes.
+
+Use the original full picture. One that was clearly moved, cropped or resized is refused, but
+a small change can pass. In tests on four recordings, some copies moved by up to 20 pixels
+or resized to between 94 and 106 percent were accepted. On the one recording whose kills were
+read from such copies, no kill or score was wrong, but in one copy one of six kills was missed.
+
 ### Reading kills from the video
 
 Player names in the killfeed are read with the text recognition built into macOS,
@@ -130,10 +142,19 @@ seconds; a slower one counts as a failed frame.
 - **Rounds the app read itself:** the same rules apply. When the broadcast does not
   show the start of such a round, kills count from the first moment the scoreboard
   proves live play. When it does not show the end, no row is left out for being late.
-  A row that was already on screen when the scoreboard came into view is left out, and
-  the report names it with the span its kill must be from. When the scoreboard leaves
-  while kills still count, the report says that kills there may be missing. After a
-  restart, only play after the last start counts.
+  A row that was already on screen when the scoreboard came into view, or that no picture
+  since then clearly lacks, is left out, and the report names it with the span its kill
+  must be from. When the scoreboard leaves while kills still count, the report says that
+  kills there may be missing. After a restart, only play after the last start counts.
+- **One map at a time:** a scoreboard of another match, or of an old round, does not
+  change the map being read, and neither does a score that is misread for some seconds:
+  a score that falls back was not this map's. When nothing shows whether the round went on
+  or had ended, the report says that the moment it ended is unknown. A last score that was
+  read only briefly is named, because nothing after it confirms it. When a recording shows
+  more than one map, the report names each with its times. The app reads the one between
+  the two registered teams if there is only one; otherwise it reads none and says why. When
+  the last score read is not a final score, the report says the map is not finished in the
+  recording. Overtime rounds are read like the others.
 - **Replays:** broadcasts replay kills after a round, and the same rows show again.
   A row that repeats a kill already counted in that round is left out if it appears
   three seconds or more after the outcome. Before that it counts, because a revived
@@ -208,12 +229,10 @@ The API and the website answer only when they are opened as `localhost`, `127.0.
 | `GET` | `/workflow/official-data/credit` | Say whether anything from GRID is saved, so that a page must show its credit. |
 | `POST` | `/workflow/official-data/key` | Try a GRID key and save it when it works. |
 | `GET` | `/workflow/batches/{batch_id}` | Read per-source/stage progress and progressively available Map Games. |
-| `GET` | `/workflow/review` | List unresolved ambiguity records and correction evidence. |
+| `GET` | `/workflow/review` | List unresolved ambiguities, facts the app read with their evidence, and stretches it could not read. Frames where nothing was found are left out. |
 | `POST` | `/workflow/review/corrections` | Record an audited correction and invalidate affected stages. |
 | `GET` | `/workflow/dossiers/{target_team}?meta_window_id=...` | Read the latest matching completed dossier or an explicit partial/unknown contract. |
 | `GET` | `/workflow/evidence/{sha256}` | Read a persisted evidence frame or clip by content hash. Original source media, unsafe MIME types, and paths outside the artifact root are rejected. |
-| `GET` | `/analyses` | List legacy analysis/event records. |
-| `GET` | `/analyses/{id_or_ext_id}` | Read a legacy analysis payload. |
 
 Interactive API documentation is available at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
 
@@ -223,8 +242,22 @@ Interactive API documentation is available at [http://127.0.0.1:8000/docs](http:
 python tools/verify.py --output data/verification-report.json
 ```
 
+GitHub runs the same checks on every pull request and on every push to main, with the
+backend tests on macOS (`.github/workflows/checks.yml`). The job named `checks` passes
+only when all the others did. A run tests the pull request merged with its base as it was
+at that moment. A push or an edit to the pull request starts a new run; a later change to
+the base does not. Run some of the checks with `--only`, for example
+`python tools/verify.py --only python_tests --jobs 8`.
+
+The backend tests are shared out over five Macs by the times in `tools/test_seconds.json`.
+A test that is not in that file still runs; it counts as one second. The file is only worth
+renewing when one Mac takes much longer than the others: each report lists the seconds.
+Python, FFmpeg and Tesseract come from a cache that the run on main saves
+(`.github/mac-tools.sh`). A pull request that changes only Markdown files does not run
+the backend tests. So that no test can depend on one, the other runs delete them first.
+
 The verification tool runs Python/API/end-to-end tests, Ground Truth validation, the
-website tests, focused ESLint, the production build, and `npm audit`. Core ML and ONNX
+website tests, ESLint, the production build, and `npm audit`. Core ML and ONNX
 hardware tests skip explicitly when their optional runtime dependencies are
 unavailable. The website remains on Next 15.5 and pins its vulnerable transitive
 PostCSS and Sharp packages to patched releases; `npm audit --audit-level=high` is a
@@ -255,7 +288,6 @@ hardware gate.
 - `tools/benchmark.py` measures representative end-to-end and cache budgets without treating synthetic samples as hardware evidence.
 - `tools/benchmark_m5.py` records truthful Apple Silicon timing, copy, and memory evidence.
 - `tools/export_coreml.py` and `tools/export_onnx.py` export reviewed portable model artifacts.
-- `tools/site_mask_builder.py` and `tools/convert_mask_coords.py` manage versioned map geometry inputs.
 
 Focused vision release evidence is generated separately:
 

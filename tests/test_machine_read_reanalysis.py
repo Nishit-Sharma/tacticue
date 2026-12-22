@@ -14,7 +14,6 @@ from backend import workflow
 from tests.scoreboard_video import KILL_ROWS, app, board_at, layout_file, recognize
 from tests.test_end_to_end import _reviewed_manifest
 from wayfinder import domain
-from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import (
     Detection,
     GroundTruthCorrection,
@@ -327,10 +326,12 @@ class ReanalysisTests(ReanalysisCase):
 
     def test_a_reader_that_finds_no_rounds_does_not_erase_the_saved_ones(self):
         self.recording.analyze()
-        with mock.patch.object(workflow, "read_timeline", return_value=mock.Mock(intervals=(), signals=(), gaps=())):
+        with mock.patch.object(workflow, "read_timeline", return_value=mock.Mock(
+            intervals=(), signals=(), gaps=(), unknowns=("The reader's reason.",),
+        )):
             source = self.recording.analyze("late")
         self.assertEqual(source["status"], "failed")
-        self.assertIn("no rounds could be read this time.", source["error"])
+        self.assertIn("no rounds could be read this time. The reader's reason.", source["error"])
         self.assertTrue(self.matches("plain"))
 
     def test_failed_text_reads_are_used_once_and_read_again_by_the_next_run(self):

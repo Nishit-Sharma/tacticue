@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 import time
 from dataclasses import dataclass
@@ -10,8 +11,6 @@ from typing import Callable, Iterator
 import cv2
 import numpy as np
 import pytesseract
-
-from cv_processing.scoreboard_detector import ReplayDetector, ScoreboardDetector, ScoreboardInfo
 
 from ..indexer import IndexSample, MetadataCatalog
 from .broadcast_signals import BroadcastSample
@@ -23,6 +22,16 @@ from .hud import HUDSignal, TimerMode
 _TOKEN = re.compile(r"[^a-z0-9]+")
 _SCOREBOARD_OCR = "--psm 7 --oem 3 -c tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789:"
 _CONTEXT_OCR = "--psm 6 --oem 3"
+_ROUND_RE = re.compile(r"(?:ROUND|R0UND|RD)\s*(\d+)", re.IGNORECASE)
+_TIME_RE = re.compile(r"(\d{1,2})[:](\d{2})")
+
+# Optional pictures of a broadcast's replay banner. The repository ships none.
+_TEMPLATES = Path(__file__).resolve().parents[2] / "templates"
+_REPLAY_TEMPLATES = ("game_states/replay.png", "ui_elements/replay.png", "ui_elements/replay_br.png")
+_REPLAY_TEMPLATE_MIN = 0.92
+
+if _tesseract_cmd := os.environ.get("TESSERACT_CMD"):
+    pytesseract.pytesseract.tesseract_cmd = _tesseract_cmd
 
 # ponytail: generated fail-closed thresholds; tune only against a reviewed broadcast corpus.
 _TEXT_EDGE_DENSITY = (0.002, 0.16)
@@ -145,7 +154,7 @@ class BroadcastCandidateDetector:
 
     def __init__(self, metadata: MetadataCatalog, *, ocr: OCRFunction | None = None):
         self.metadata = metadata
-        self.replay = ReplayDetector()
+        self.replay_templates = _load_replay_templates()
         self.maps = tuple(
             dict.fromkeys(name for series in metadata.series for name in series.maps)
         )
@@ -159,20 +168,18 @@ class BroadcastCandidateDetector:
         scoreboard_text = ""
         if layout.hud_candidate:
             scoreboard_text = self._read(_scoreboard_crop(pixels), _SCOREBOARD_OCR)
-        scoreboard = _scoreboard_from_text(scoreboard_text)
-        template_replay = self.replay.matches_template(pixels)
+        round_number, timer_seconds = _scoreboard_from_text(scoreboard_text)
+        template_replay = _matches_template(gray, self.replay_templates)
         context_text = ""
         if layout.slate_candidate or (layout.replay_candidate and not template_replay):
-            context_text = self._read(ScoreboardDetector._preprocess(self, pixels), _CONTEXT_OCR)
+            context_text = self._read(_ocr_ready(pixels), _CONTEXT_OCR)
         token = _identity(f"{scoreboard_text} {context_text}")
         replay = template_replay or "replay" in token or "highlight" in token
         official_map = next(
             (name for name in self.maps if _identity(name) in token), None
         )
         teams = _matched_teams(token, self.metadata)
-        scoreboard_overlay = (
-            scoreboard.round_number is not None or scoreboard.time_seconds is not None
-        )
+        scoreboard_overlay = round_number is not None or timer_seconds is not None
         structural_overlay = layout.hud_candidate and not replay
         overlay = scoreboard_overlay or structural_overlay
         terminal_marker = (
@@ -213,8 +220,8 @@ class BroadcastCandidateDetector:
         hud = HUDSignal(
             timestamp_ms=frame.timestamp_ms,
             overlay_present=overlay,
-            timer_seconds=scoreboard.time_seconds,
-            timer_mode=(TimerMode.LIVE if scoreboard.time_seconds is not None else None),
+            timer_seconds=timer_seconds,
+            timer_mode=(TimerMode.LIVE if timer_seconds is not None else None),
             left_team_name=(teams[0] if len(teams) == 2 else None),
             right_team_name=(teams[1] if len(teams) == 2 else None),
             confidence=confidence,
@@ -245,18 +252,44 @@ class BroadcastCandidateDetector:
             return ""
 
 
-def _scoreboard_from_text(text: str) -> ScoreboardInfo:
+def _load_replay_templates() -> tuple[np.ndarray, ...]:
+    paths = (_TEMPLATES / name for name in _REPLAY_TEMPLATES)
+    images = (cv2.imread(str(path), cv2.IMREAD_GRAYSCALE) for path in paths if path.exists())
+    return tuple(image for image in images if image is not None)
+
+
+def _matches_template(gray: np.ndarray, templates: tuple[np.ndarray, ...]) -> bool:
+    return any(
+        cv2.minMaxLoc(cv2.matchTemplate(gray, template, cv2.TM_CCOEFF_NORMED))[1] >= _REPLAY_TEMPLATE_MIN
+        for template in templates
+        if gray.shape[0] >= template.shape[0] and gray.shape[1] >= template.shape[1]
+    )
+
+
+def _ocr_ready(pixels: np.ndarray) -> np.ndarray:
+    """Black and white, with the strokes of each digit joined."""
+
+    gray = cv2.cvtColor(pixels, cv2.COLOR_BGR2GRAY)
+    _threshold, binary = cv2.threshold(
+        cv2.GaussianBlur(gray, (3, 3), 0), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU
+    )
+    return cv2.morphologyEx(binary, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8), iterations=1)
+
+
+def _scoreboard_from_text(text: str) -> tuple[int | None, int | None]:
+    """The round number and the seconds on the round timer."""
+
     round_number = None
     time_seconds = None
-    match = ScoreboardDetector._ROUND_RE.search(text)
+    match = _ROUND_RE.search(text)
     if match:
         round_number = int(match.group(1))
-    match = ScoreboardDetector._TIME_RE.search(text)
+    match = _TIME_RE.search(text)
     if match:
         minutes, seconds = (int(value) for value in match.groups())
         if seconds < 60:
             time_seconds = minutes * 60 + seconds
-    return ScoreboardInfo(round_number, time_seconds, False)
+    return round_number, time_seconds
 
 
 def _tesseract(pixels: np.ndarray, config: str) -> str:
@@ -264,9 +297,12 @@ def _tesseract(pixels: np.ndarray, config: str) -> str:
 
 
 def _scoreboard_crop(pixels: np.ndarray) -> np.ndarray:
-    detector = ScoreboardDetector(pixels.shape)
-    x, y, width, height = detector.roi
-    return detector._preprocess(pixels[y : y + height, x : x + width])
+    """The top centre of the picture: half its width and a tenth of its height."""
+
+    height, width = pixels.shape[:2]
+    crop_width = int(width * 0.5)
+    left = int((width - crop_width) / 2)
+    return _ocr_ready(pixels[: int(height * 0.10), left : left + crop_width])
 
 
 def _layout_evidence(gray: np.ndarray) -> LayoutEvidence:
