@@ -189,7 +189,7 @@ def state_of(row: Row) -> str:
 
 
 def with_side(state: str, side: str) -> str:
-    """The state of a round that shows a side which is not in its own row: from its half."""
+    """The state of a round that shows a side which is not in its own row: from its half or the record."""
 
     return f"{state}{_WITH_SIDE}{side}"
 

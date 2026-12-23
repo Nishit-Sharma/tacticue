@@ -53,6 +53,7 @@ class NoticeKind(Enum):
     # From the comparison with the official record.
     PLAY_HIDDEN = "play_hidden", "Part of the play is hidden, kills are missing"
     OFFICIAL_WINNER = "winner_from_official_record", "The winner is from the official record"
+    OFFICIAL_SIDE = "side_from_official_record", "The side is from the official record"
     OFFICIAL_SCORE = "score_from_official_record", "The score, or a part of it, is from the official record"
 
     # From the other rounds of the map.
