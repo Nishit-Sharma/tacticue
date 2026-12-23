@@ -192,6 +192,8 @@ unknowns. Sometimes that is only a wall behind the killfeed.
   row. It is then left out and named. For any other agent, or when the agent is not known, the kill
   counts and the report asks a person to check it. The same goes for KAY/O and Phoenix when the ring
   only becomes clear more than about 1.5 seconds after the row was first read.
+  If the ring is lost while the row still shows, the row is not counted. The report names it,
+  because it can also be a second kill.
 - **Kill times:** after the first pass, the app takes a second look at the five
   seconds before each row was read, ten frames per second, and times the kill at the
   first frame from which the row stays on screen. If the killfeed is hidden for a
