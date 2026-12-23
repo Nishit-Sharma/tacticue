@@ -13,7 +13,7 @@ from backend import workflow
 from tests.parts import OPPONENT, TARGET, PartCase, first_kill, round_, save_rounds
 from tests.scoreboard_video import app
 from tests.test_reader_version_maps import OTHER_READER, TwoMaps
-from tests.test_reading_moments import Recording
+from tests.test_reading_moments import Recording, kill, row
 from tests.test_review_list import _main
 from wayfinder.domain import GroundTruthCorrection, StageRun
 from wayfinder.extraction.clips import ClipRefused
@@ -29,10 +29,10 @@ US = {"killer_role": "target_team", "victim_role": "opponent"}
 def saved_form(rows):
     """Rows of the invented recording, with the rest of what the app saves."""
 
-    for row in rows:
-        row.update(winner="fnatic", side="attack", critical_ambiguities=[], context={"map_game_id": "1"})
-        for kill in row["observations"]:
-            kill.update(evidence_ids=["clip"], round_number=row["number"])
+    for each in rows:
+        each.update(winner="fnatic", side="attack", critical_ambiguities=[], context={"map_game_id": "1"})
+        for one in each["observations"]:
+            one.update(evidence_ids=["clip"], round_number=each["number"])
     return rows
 
 
@@ -77,6 +77,23 @@ class LaidOverReadingsTests(unittest.TestCase):
             self.assertLessEqual(corrected_now + gone, len(changes), seed)
         self.assertGreater(min(became[name] for name in ("used", "kept", "named")), 50, became)
         self.assertGreater(became["used"], became["named"], became)
+
+    def test_two_corrections_that_come_to_mean_one_kill_or_round_are_both_named(self):
+        """Each was made on another reading, in which it was the only one."""
+
+        def rows(start, at):
+            return saved_form([row(start, 60_000, [kill(at, "player 1")])])
+
+        now, changes = rows(0, 9_400), {}
+        for number, before in enumerate((rows(0, 9_000), rows(2_000, 9_900))):
+            for one, change in ((None, {"winner": "opponent"}), (before[0]["observations"][0], {"killer": f"killer {number}"})):
+                key = kill_key(one) if one else round_key(before[0])
+                changes[key] = {**change, "id": len(changes) + 1, "around": surroundings(key, before, before[0], one),
+                                "read": {}, "evidence_ids": ["clip"]}
+        laid = corrected(now, changes, target_key="fnatic", opponent_key="koi")
+        self.assertEqual(set(laid.lost), set(changes))
+        self.assertIsNone(laid.rows[0]["winner"])
+        self.assertEqual([each["attributes"]["vision_value"]["killer"] for each in kills_of(laid.rows[0])], ["ace"])
 
     def changes(self, rng, rows):
         changes = {}
