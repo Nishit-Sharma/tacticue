@@ -562,6 +562,18 @@ class DownloadTest(unittest.TestCase):
         with mock.patch.object(tool, "_curl", curl), self.assertRaisesRegex(PositionsUnavailable, "is not the catalog"):
             tool.fetch(cache, "2.00", rows("Maps/1.png"))
 
+    def test_named_areas_in_an_answer_nobody_understands_are_one_plain_sentence(self) -> None:
+        maps, spot = [{"id": "halls"}], {"x": 1, "y": 2, "z": 3}
+        good = {"displayName": "Halls", "uuid": "1", "xMultiplier": 1, "yMultiplier": 1, "xScalarToAdd": 0, "yScalarToAdd": 0,
+                "callouts": [{"superRegionName": "A", "regionName": "Site", "location": spot}]}
+        for english, chinese in (
+            (b"<html>please sign in</html>",) * 2, (b"{}",) * 2, (b'{"data": null}',) * 2,
+            (json.dumps({"data": [good]}).encode(), b'{"data": []}'),
+        ):
+            answers = iter((english, chinese))
+            with mock.patch.object(tool, "_curl", lambda _: next(answers)), self.assertRaisesRegex(PositionsUnavailable, "valorant-api.com"):
+                tool.fetch_callouts(Path(self.folder.name), "1.00", maps, None)
+
 
 class IconFeaturesTest(unittest.TestCase):
     def test_picks_the_same_features_as_plain_indexing(self) -> None:
