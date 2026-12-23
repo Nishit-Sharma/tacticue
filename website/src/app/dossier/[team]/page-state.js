@@ -12,6 +12,11 @@ export function patternState(dossier) {
   return unknowns.length ? "not_checked" : "evaluated";
 }
 
+// Strengths and weaknesses come from the results of reviewed rounds, which need no further review.
+export function resultState(dossier) {
+  return rows(dossier?.round_explorer?.rounds).length ? "evaluated" : "not_checked";
+}
+
 export function emptyPatternText(state, subject, nothingFound) {
   if (state === "evaluated") return nothingFound;
   if (state === "awaiting_review") {
@@ -32,6 +37,24 @@ export function teamFromAddress(segment) {
 export function roundIdFromHash(hash) {
   const id = String(hash).slice(1);
   return /^round-[0-9a-f-]+$/.test(id) ? id : null;
+}
+
+// Opens the round that a link names. The page left behind remembers the link, so that Back can return the focus to it.
+export function followRoundLink(view, linkId, roundId, openRound) {
+  view.history.replaceState({ ...view.history.state, roundLink: linkId }, "");
+  // Before the jump, so that Back returns to this link.
+  view.history.pushState(null, "", `#${roundId}`);
+  openRound(roundId);
+}
+
+// Where the focus goes when the address changes: after Back to the link that led to the round just left, or else to the
+// round in the address.
+export function placeAfterMove(view, oldAddress, openRound) {
+  const link = view.document.getElementById(view.history.state?.roundLink ?? "");
+  // The browser puts the page back where it was.
+  if (link && link.hash === new URL(oldAddress).hash) return link.focus({ preventScroll: true });
+  const id = roundIdFromHash(view.location.hash);
+  if (id) openRound(id);
 }
 
 // Any other click asks the browser for a new tab, a new window or a download.
@@ -73,12 +96,30 @@ export function killCountText(kills) {
   return kills.length ? `${kills.length} ${kills.length === 1 ? "kill" : "kills"}` : "No kills read";
 }
 
-// Why a map has no kills at all. Where several maps have one name, the reason names its recording and stays in the list.
+// Why a map has no kills at all. No other map in the report has the same label.
 export function noKillsReason(part, rounds) {
-  const name = rounds[0].official_map;
-  const same = roundsByMap(part.rounds).filter(([round]) => round.official_map === name);
-  if (same.length > 1 || rounds.some((round) => round.kills.length)) return null;
-  return rows(part.unknowns).find((text) => text.startsWith(`${name}: no kills were read`)) ?? null;
+  if (rounds.some((round) => round.kills.length)) return null;
+  return rows(part.unknowns).find((text) => text.startsWith(`${rounds[0].map_label}: no kills were read`)) ?? null;
+}
+
+// Reports of older analyses do not know what kind their notices are.
+export function isPartlyRead(round) {
+  return round.partly_read ?? round.unknowns.length > 0;
+}
+
+// The notices of one map's rounds with one line per kind, or two where only some of them are about kills. A notice
+// without a line of its own kind stands there in full.
+export function missingLines(rounds) {
+  const lines = new Map();
+  for (const round of rounds) {
+    for (const { kind, line, text } of rows(round.notices)) {
+      const key = line ? `kind:${kind}:${line}` : `text:${text}`;
+      if (!lines.has(key)) lines.set(key, { key, text: (line ?? text).replace(/\.$/, ""), rounds: [] });
+      const found = lines.get(key).rounds;
+      if (!found.includes(round)) found.push(round);
+    }
+  }
+  return [...lines.values()];
 }
 
 // end_ms is the last moment the round was seen, which is not its end.
