@@ -1,0 +1,239 @@
+"""Player cards, tested on drawn cards with made-up icons: no Riot picture or video is needed."""
+from __future__ import annotations
+
+import unittest
+from unittest import mock
+
+import cv2
+import numpy as np
+
+from wayfinder.extraction import player_cards
+from wayfinder.extraction.contract import Frame
+from wayfinder.extraction.killfeed import OCRBox, RosterPlayer, _UnreadableOCR
+from wayfinder.extraction.player_cards import (
+    LEFT, NO_PLACES, NOT_LISTED, NOT_READ, NOT_SEEN, NOT_SHOWN, OTHER_AGENT, RIGHT, SLOTS, STYLES, TEXT_FAILED,
+    TWO_AGENTS, ULTIMATE, CardReader, CardTrack, Icons, decide_players, read_cards,
+)
+
+AGENTS = ("ash", "birch", "cedar", "elm", "fir", "gum", "chamber", "astra")
+TEAL, PINK = (170, 240, 20), (90, 60, 250)
+GROUND = 60
+
+
+def _shape(seed: int) -> np.ndarray:
+    noise = np.random.default_rng(seed).normal(size=(9, 9)).astype(np.float32)
+    cloud = cv2.GaussianBlur(cv2.resize(noise, (128, 128), interpolation=cv2.INTER_CUBIC), (0, 0), 5)
+    return np.uint8(cloud > np.median(cloud)) * 255
+
+
+SHAPES = {agent: {slot: _shape(10 * number + place) for place, slot in enumerate((ULTIMATE, *SLOTS))}
+          for number, agent in enumerate(AGENTS)}
+ICONS = Icons(SHAPES)
+
+
+def _paste(picture: np.ndarray, shape: np.ndarray, x: float, y: float, size: int) -> None:
+    left, top = round(x - size / 2), round(y - size / 2)
+    share = cv2.resize(shape, (size, size), interpolation=cv2.INTER_AREA)[..., None] / 255
+    cell = picture[top : top + size, left : left + size]
+    cell[:] = np.uint8(cell * (1 - share) + 235 * share)
+
+
+def draw(layout: str, cards, *, look: int = 0, height: int = 1080) -> np.ndarray:
+    """A picture with these cards: (side, place, agent, alive, charges, ready, health)."""
+
+    style = STYLES[layout][look]
+    picture = np.full((1080, 1920, 3), GROUND, np.uint8)
+    for side, place, agent, alive, charges, ready, health in cards:
+        down = place * style.pitch
+
+        def across(x: float) -> float:
+            return x if side == LEFT else 1920 - x
+
+        x, y = across(style.ultimate[0]), style.ultimate[1] + down
+        center = round(x - 0.5), round(y - 0.5)
+        cv2.circle(picture, center, style.ring, (25, 25, 25), -1)
+        _paste(picture, SHAPES[agent][ULTIMATE], x, y, 20)
+        for part in range(1 if ready else 6):
+            turn = (0, 360) if ready else (part * 60 + 10, part * 60 + 50)
+            color = (250, 250, 250) if ready or part < 4 else (70, 70, 70)
+            cv2.ellipse(picture, center, (style.ring, style.ring), 0, *turn, color, 3)
+        if not alive:
+            continue
+        start, end, line = style.bar
+        until = start + round((end - start) * health / 100)
+        left, right = sorted((round(across(start)), round(across(until))))
+        picture[line + down - 2 : line + down + 2, left:right] = TEAL if side == LEFT else PINK
+        spots = sorted(across(x) for x in style.abilities)
+        for number, (slot, spot) in enumerate(zip(SLOTS, spots)):
+            _paste(picture, SHAPES[agent][slot], spot, style.icons_y + down, 17)
+            count = charges[number]
+            small = (agent, number) == ("chamber", 1) and count > 2
+            (wide, tall), apart = (style.small, style.small_apart) if small else (style.mark, style.apart)
+            rows = [min(count, 4), count - 4] if count > 4 else [count]
+            for row, marks in enumerate(rows):
+                for mark in range(marks):
+                    mx = spot + (mark - (marks - 1) / 2) * apart
+                    my = style.marks_y + down + (row - (len(rows) - 1) / 2) * (tall + 2)
+                    corner = round(mx - wide / 2), round(my - tall / 2)
+                    if style.round_marks:
+                        cv2.circle(picture, (corner[0] + wide // 2, corner[1] + tall // 2), wide // 2, (250,) * 3, -1)
+                    else:
+                        cv2.rectangle(picture, corner, (corner[0] + wide - 1, corner[1] + tall - 1), (250,) * 3, -1)
+    return picture if height == 1080 else cv2.resize(picture, (height * 16 // 9, height), interpolation=cv2.INTER_AREA)
+
+
+TEAMS = [
+    (LEFT, 0, "ash", True, (0, 1, 2), False, 100),
+    (LEFT, 1, "birch", True, (1, 0, 1), True, 40),
+    (LEFT, 2, "cedar", False, None, False, 0),
+    (LEFT, 3, "chamber", True, (1, 8, 0), False, 100),
+    (LEFT, 4, "elm", False, None, True, 0),
+    (RIGHT, 0, "chamber", True, (0, 5, 1), True, 100),
+    (RIGHT, 1, "gum", True, (2, 2, 0), False, 75),
+    (RIGHT, 2, "fir", False, None, True, 0),
+    (RIGHT, 3, "ash", True, (3, 0, 1), False, 10),
+    (RIGHT, 4, "birch", True, (0, 0, 0), False, 100),
+]
+
+
+def names_of(texts):
+    """Text recognition that finds these texts, by side and place, on the sheet of names."""
+
+    def ocr(_pixels):
+        return tuple(OCRBox(text, 1.0, 0.05 if side == LEFT else 0.55, place / 5 + 0.05, 0.3, 0.1)
+                     for (side, place), text in texts.items())
+
+    return ocr
+
+
+class Cards(unittest.TestCase):
+    def test_every_card_in_every_layout_and_size(self) -> None:
+        for layout, look in ((layout, look) for layout, styles in STYLES.items() for look in range(len(styles))):
+            for height in (1080, 720):
+                cards = CardReader(layout, ICONS).read(draw(layout, TEAMS, look=look, height=height))
+                for card, (side, place, agent, alive, charges, ready, health) in zip(cards, TEAMS, strict=True):
+                    with self.subTest(layout=layout, look=look, height=height, side=side, place=place):
+                        self.assertEqual((card.side, card.place, card.agent, card.alive, card.ultimate_ready),
+                                         (side, place, agent, alive, ready))
+                        self.assertEqual(card.charges, charges or (None, None, None))
+                        self.assertEqual(card.health is not None, alive)
+                        self.assertLessEqual(abs((card.health or 0) - health), 2)
+
+    def test_a_bright_picture_behind_the_marks_makes_charges_unknown_and_never_none(self) -> None:
+        layout = "vct-scoreboard-2025-champions"
+        picture = draw(layout, TEAMS)
+        style, = STYLES[layout]
+        picture[round(style.marks_y) - 10 : round(style.marks_y) + 11, 70:200] = 235
+        self.assertEqual(CardReader(layout, ICONS).read(picture)[0].charges, (None, None, None))
+
+    def test_a_card_that_fades_says_nothing_about_life(self) -> None:
+        layout = "vct-scoreboard-2025-champions"
+        picture = draw(layout, TEAMS)
+        style, = STYLES[layout]
+        picture[style.bar[2] - 3 : style.bar[2] + 3, 60:340] = GROUND
+        card = CardReader(layout, ICONS).read(picture)[0]
+        self.assertEqual((card.agent, card.alive, card.charges), ("ash", None, (None, None, None)))
+
+    def test_marks_of_astra_are_no_charges(self) -> None:
+        layout = "vct-scoreboard-2025-league"
+        cards = CardReader(layout, ICONS).read(draw(layout, [(LEFT, 0, "astra", True, (1, 1, 1), False, 100)]))
+        self.assertEqual((cards[0].agent, cards[0].charges), ("astra", (None, None, None)))
+        self.assertFalse(any(card.shown for card in cards[1:]))
+
+    def test_names_come_with_the_card_they_stand_on(self) -> None:
+        layout = "vct-scoreboard-2026-china"
+        texts = {(LEFT, 1): "KRÜ Klaus", (RIGHT, 4): "something"}
+        cards = CardReader(layout, ICONS, ocr=names_of(texts)).read(draw(layout, TEAMS), names=True)
+        self.assertEqual({(card.side, card.place): card.name for card in cards if card.name}, texts)
+
+
+class Track(unittest.TestCase):
+    layout = "vct-scoreboard-2025-champions"
+
+    def test_what_is_not_read_says_why(self) -> None:
+        def broken(_pixels):
+            raise _UnreadableOCR("no text")
+
+        track = CardTrack(self.layout, ICONS, ocr=broken)
+        blank = draw(self.layout, ())
+        track.read(blank, 1_000)
+        track.read(blank, 2_000)
+        track.read(draw(self.layout, TEAMS), 3_000)
+        track.read(blank, 4_000)
+        saved = track.saved()
+        self.assertEqual([(row["since_ms"], row["until_ms"], row["why"]) for row in saved["not_read"]],
+                         [(1_000, 2_000, NOT_SHOWN), (3_000, 3_000, TEXT_FAILED), (4_000, 4_000, NOT_SHOWN)])
+        # The cards count without their names.
+        self.assertEqual([(row["at_ms"], len(row["cards"])) for row in saved["readings"]], [(3_000, 10)])
+
+    def test_names_are_asked_for_again_only_after_some_seconds(self) -> None:
+        asked = []
+        track = CardTrack(self.layout, ICONS, ocr=lambda pixels: asked.append(pixels) or ())
+        for second in range(12):
+            track.read(draw(self.layout, TEAMS[:1]), second * 1_000)
+        self.assertEqual(len(asked), 2)
+
+    def test_the_colors_of_both_decoders(self) -> None:
+        picture = draw(self.layout, TEAMS)
+        for name, pixels in (("bgr24", picture), ("rgb24", picture[..., ::-1])):
+            frame = Frame("0" * 64, 0, 0, 1920, 1080, memoryview(pixels.tobytes()), pixel_format=name)
+            with self.subTest(name), mock.patch.object(
+                player_cards, "visit_selective", lambda _source, _plan, visit, source_id, frame=frame: visit(frame)):
+                saved = read_cards("video", [(0, 1_000)], source_sha256="0" * 64, layout_id=self.layout, icons=ICONS,
+                                   ocr=lambda _pixels: ())
+                self.assertEqual([card["alive"] for card in saved["readings"][0]["cards"]], [row[3] for row in TEAMS])
+
+    def test_an_unknown_scoreboard_is_one_plain_answer(self) -> None:
+        saved = read_cards("no-such-video", [(0, 5_000)], source_sha256="0" * 64, layout_id="other", icons=ICONS)
+        self.assertEqual((saved["readings"], saved["doubts"]), ([], [{"what": NO_PLACES}]))
+        self.assertEqual(saved["not_read"], [{"since_ms": 0, "until_ms": 5_000, "why": NOT_READ, "who": None}])
+
+
+def _seen(*rows):
+    """Readings from (side, name, agent, pictures)."""
+
+    return [{"cards": [{"side": side, "name": name, "agent": agent}]}
+            for side, name, agent, many in rows for _ in range(many)]
+
+
+class Players(unittest.TestCase):
+    def test_two_teammates_listed_with_each_others_agent(self) -> None:
+        listed = [RosterPlayer("nataNk", "target_team", "Ash"), RosterPlayer("flyuh", "target_team", "KAY/O")]
+        players, doubts = decide_players(_seen((LEFT, "nataNk", "kayo", 9), (LEFT, "Ilyuh", "ash", 9)), listed)
+        self.assertEqual([(row.name, row.agent, row.side, row.sure) for row in players],
+                         [("nataNk", "kayo", LEFT, True), ("flyuh", "ash", LEFT, True)])
+        self.assertEqual([(row["what"], row["player"], row["listed"], row["seen"]) for row in doubts],
+                         [(OTHER_AGENT, "nataNk", "Ash", "kayo"), (OTHER_AGENT, "flyuh", "KAY/O", "ash")])
+
+    def test_a_list_that_is_right_has_no_doubt(self) -> None:
+        listed = [RosterPlayer("nataNk", "target_team", "Ash"), RosterPlayer("flyuh", "target_team", "KAY/O")]
+        players, doubts = decide_players(_seen((LEFT, "nataNk", "ash", 9), (LEFT, "flyuh", "kayo", 9)), listed)
+        self.assertTrue(all(row.sure for row in players))
+        self.assertEqual(doubts, ())
+
+    def test_readings_that_disagree_leave_the_agent_unknown(self) -> None:
+        players, doubts = decide_players(_seen((LEFT, "Boaster", "ash", 6), (LEFT, "Boaster", "elm", 3)))
+        self.assertEqual((players[0].agent, players[0].sure, doubts[0]["what"]), (None, False, TWO_AGENTS))
+
+    def test_two_teammates_never_share_an_agent(self) -> None:
+        listed = [RosterPlayer("Boaster", "target_team"), RosterPlayer("kaajak", "target_team")]
+        players, doubts = decide_players(_seen((LEFT, "Boaster", "ash", 9), (LEFT, "kaajak", "ash", 9)), listed)
+        self.assertEqual([(row.agent, row.sure) for row in players], [(None, False), (None, False)])
+        self.assertEqual(doubts, ({"what": TWO_AGENTS, "players": ["Boaster", "kaajak"], "seen": "ash"},))
+
+    def test_without_a_list_misread_letters_make_no_new_player(self) -> None:
+        players, doubts = decide_players(_seen(
+            (LEFT, "jkuro", "ash", 20), (LEFT, "jkura", "ash", 6), (RIGHT, "Erv", "ash", 9), (RIGHT, "xx", "elm", 1)))
+        self.assertEqual([(row.name, row.side, row.agent, row.pictures) for row in players],
+                         [("jkuro", LEFT, "ash", 26), ("Erv", RIGHT, "ash", 9)])
+        self.assertEqual(doubts, ())
+
+    def test_a_listed_player_who_is_not_there_and_one_who_is_not_listed(self) -> None:
+        listed = [RosterPlayer("Boaster", "target_team", "Elm")]
+        players, doubts = decide_players(_seen((LEFT, "SpiritZ1", "ash", 9)), listed)
+        self.assertEqual((players[0].agent, players[0].sure), (None, False))
+        self.assertEqual([row["what"] for row in doubts], [NOT_SEEN, NOT_LISTED])
+
+
+if __name__ == "__main__":
+    unittest.main()
