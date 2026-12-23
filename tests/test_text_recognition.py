@@ -1,7 +1,11 @@
 """A computer that cannot read text must never look like a round without kills."""
+import ctypes
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
 
+import cv2
+import numpy as np
 import pytesseract
 
 from tests.killfeed_video import analyzed, players, text_reader
@@ -96,6 +100,58 @@ class TextRecognitionCheckTests(unittest.TestCase):
                 ):
                     prove_text_recognition(timeout_s=60.0, clock=clock, sleep=clock.sleep)
                 self.assertLessEqual(clock.now, 60.0)
+
+
+def image_buffers():
+    """How many image buffers of macOS this process holds: its memory regions with the tag of IOSurface."""
+
+    system = ctypes.CDLL(None)
+    system.mach_task_self.restype = ctypes.c_uint
+    # The numbers of vm_region_submap_info_64. The sixth is the tag, the thirteenth says that more regions are inside.
+    address, size, depth, region = ctypes.c_uint64(), ctypes.c_uint64(), ctypes.c_uint(), (ctypes.c_uint * 19)()
+    found = 0
+    while not system.mach_vm_region_recurse(
+        system.mach_task_self(), ctypes.byref(address), ctypes.byref(size), ctypes.byref(depth), region,
+        ctypes.byref(ctypes.c_uint(len(region)))
+    ):
+        if region[12]:
+            depth.value += 1
+        else:
+            found += region[5] == 88
+            address.value += size.value
+    return found
+
+
+class HeldBufferTests(unittest.TestCase):
+    """macOS gives a process 16384 image buffers. When they are used up, every later request fails."""
+
+    def setUp(self):
+        if killfeed._apple_vision_modules() is None:
+            self.skipTest("macOS text recognition is unavailable")
+
+    def test_the_count_sees_buffers(self):
+        import Quartz
+
+        before = image_buffers()
+        held = [Quartz.CVPixelBufferCreate(None, 64, 64, Quartz.kCVPixelFormatType_32BGRA,
+                                           {Quartz.kCVPixelBufferIOSurfacePropertiesKey: {}}, None)[1] for _ in range(200)]
+        # macOS can let go of a few older ones meanwhile.
+        self.assertGreater(image_buffers() - before, len(held) // 2)
+
+    def test_hundreds_of_requests_on_a_worker_thread_hold_no_more_buffers(self):
+        picture = np.zeros((90, 420, 3), dtype=np.uint8)
+        cv2.putText(picture, TEXT_CHECK_WORD, (24, 62), cv2.FONT_HERSHEY_SIMPLEX, 1.6, (255, 255, 255), 4, cv2.LINE_AA)
+
+        def held_after(requests):
+            for _ in range(requests):
+                self.assertTrue(killfeed._apple_vision_ocr(picture, ()))
+            return image_buffers()
+
+        with ThreadPoolExecutor(1) as worker:
+            worker.submit(prove_text_recognition).result()
+            held = [worker.submit(held_after, requests).result() for requests in (20, 80, 80, 80)]
+        # macOS keeps a few for itself. Without emptying the pool, each request adds one.
+        self.assertLess(held[-1] - held[0], 30, f"buffers held after 20, 100, 180 and 260 requests: {held}")
 
 
 class TextRecognitionWorkflowTests(unittest.TestCase):

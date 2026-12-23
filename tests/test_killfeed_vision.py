@@ -1,5 +1,6 @@
 import unittest
 import sys
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest import mock
@@ -357,7 +358,7 @@ class KillfeedVisionTests(unittest.TestCase):
                     perform.side_effect = failure
                 else:
                     perform.return_value = failure
-                modules = (mock.Mock(), mock.Mock(), handler_type, request_type, 1, list)
+                modules = (mock.Mock(), mock.Mock(), handler_type, request_type, 1, list, nullcontext)
                 reader = KillfeedReader(
                     ocr=lambda *_args: self.fail("native framework failure must remain explicit"),
                     roi_ocr=_apple_vision_ocr,
@@ -379,7 +380,7 @@ class KillfeedVisionTests(unittest.TestCase):
         handler_type = mock.Mock()
         perform = handler_type.alloc.return_value.initWithCIImage_options_.return_value.performRequests_error_
         perform.return_value = (True, None)
-        modules = (mock.Mock(), mock.Mock(), handler_type, request_type, 1, list)
+        modules = (mock.Mock(), mock.Mock(), handler_type, request_type, 1, list, nullcontext)
         pixels = np.zeros((60, 120, 3), dtype=np.uint8)
         with mock.patch("wayfinder.extraction.killfeed._apple_vision_modules", return_value=modules):
             with self.assertRaisesRegex(TextRecognitionUnavailable, "cannot read Chinese"):
