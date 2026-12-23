@@ -14,15 +14,16 @@ from typing import Any, Iterable, Mapping, NamedTuple, Sequence
 from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.killfeed import TextRecognitionUnavailable
 from wayfinder.notices import NoticeKind
-from wayfinder.reviewed_manifest import NO_COMPANION
 
 KEPT = "The result of the earlier run was kept, because it has more of this recording."
 # How the text of a stopped analysis ends.
-_ADVICE = re.compile(r" ?(?:Free some disk space and run|Run) the recording again(?:; .*)?\.$")
+_ADVICE = re.compile(r" ?(?:Free some disk space and run|Run) the recording again\b.*$")
 # A map with its place, as such a text names it.
 _PART = re.compile(r"(?:^The kills of |^|, | and )(.+?) \([^)]*\)")
 VIDEO = "the video could not be read"
 DISK = "the disk is full"
+FAILED = "the app failed while reading"
+_FAILS_AGAIN = "If it fails at the same map again, the window where the app was started shows the error."
 
 
 # How an analysis says that a map which the recording shows is not in its result. First the reasons of a map that belongs to
@@ -61,7 +62,7 @@ def reason_of(error: BaseException) -> str:
         return "text recognition stopped"
     if clip_failed:
         return "a clip could not be made"
-    return VIDEO if isinstance(error, ContractError) else "the app failed while reading"
+    return VIDEO if isinstance(error, ContractError) else FAILED
 
 
 def stops_every_map(error: BaseException) -> bool:
@@ -84,6 +85,8 @@ def stopped(read: Sequence[MapPart], missing: Sequence[MapPart]) -> dict[str, An
     texts += [f"{_listed(maps)} {'was' if len(maps) == 1 else 'were'} not read, because {reason}." for reason, maps in unread.items()]
     again = "Free some disk space and run the recording again" if DISK in unread else "Run the recording again"
     texts.append(f"{again}; {done} {'is' if len(read) == 1 else 'are'} not read a second time." if read else f"{again}.")
+    if FAILED in unread:
+        texts.append(_FAILS_AGAIN)
     return {"read": [row.game_id for row in read], "text": " ".join(texts),
             "missing": [{"map_game_id": row.game_id, "official_map": row.official_map, "place": row.place,
                          "rounds_shown": row.rounds_shown} for row in missing]}
@@ -126,16 +129,17 @@ def kept(error: str, published: Mapping[str, Any], without_kills: Iterable[int] 
         return text
     rounds = [row["context"] for row in published.get("machine_read_rounds") or ()]
     kills = {int(game_id) for game_id in without_kills}
+    fails_again = f" {_FAILS_AGAIN}" if FAILED in error else ""
     lacking = [f"{'the kills of ' if row['rounds_shown'] else ''}{row['official_map']} ({row['place']})"
                for row in (published.get("stopped") or {}).get("missing", ())]
     lacking += dict.fromkeys(f"the kills of {row['official_map']}" for row in rounds if int(row["map_game_id"]) in kills)
     if lacking:
         again = "Free some disk space and run" if DISK in error else "Run"
         them = "them" if len(lacking) > 1 or lacking[0].startswith("the kills of ") else "it"
-        return f"{text} The report still lacks {_listed(lacking)}. {again} the recording again to read {them}."
+        return f"{text} The report still lacks {_listed(lacking)}. {again} the recording again to read {them}.{fails_again}"
     names = list(dict.fromkeys(stopped_at))
     if not names or not {row["official_map"] for row in rounds}.issuperset(names):
-        return f"{text} Run the recording again."
+        return f"{text} Run the recording again.{fails_again}"
     again = " Run the recording again only to have this newer version of the app read it." if older else ""
     return f"{text} Nothing is left to do, because the report has {_listed(names)}.{again}"
 
@@ -181,8 +185,10 @@ def why_no_rounds(analysis: Mapping[str, Any]) -> str | None:
 
     if analysis.get("rounds") or analysis.get("machine_read_rounds"):
         return None
-    texts = [text for text in analysis.get("unknowns") or () if isinstance(text, str) and text != NO_COMPANION]
-    return next((text for text in texts if "no rounds" in text.casefold()), next(iter(texts), "The app saved no reason for this."))
+    texts = [text for text in analysis.get("unknowns") or () if isinstance(text, str) and "no rounds" in text.casefold()]
+    # An older version can have saved no reason. Any other notice is about something else.
+    return next(iter([*texts, *(text for rows in not_in_report(analysis) for text in rows)]),
+                "The app saved no reason for this. Run the recording again to get one.")
 
 
 def _amounts(analysis: Mapping[str, Any]) -> dict[int, int]:

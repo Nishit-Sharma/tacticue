@@ -63,6 +63,29 @@ class KeptResultTests(unittest.TestCase):
                 self.assertEqual(unfinished.kept(*args, **more), start + said)
 
 
+class ReasonTests(unittest.TestCase):
+    def test_a_map_at_which_the_app_failed_says_where_the_error_is(self):
+        place = "from 0:01:02 to 0:01:34"
+        read, failed = unfinished.MapPart(1, "Ascent", place), unfinished.MapPart(2, "Bind", place, reason=unfinished.reason_of(KeyError("x")))
+        saved = unfinished.stopped([read], [failed])
+        self.assertEqual(saved["text"], f"Ascent was read to its end. Bind ({place}) was not read, because the app failed while reading. "
+                         "Run the recording again; Ascent is not read a second time. If it fails at the same map again, the window "
+                         "where the app was started shows the error.")
+        now = unfinished.now(saved, {"baselines": {"1": {}, "2": {}}}, later=True)["text"]
+        self.assertTrue(now.endswith("because the app failed while reading. A later run of this recording read the rest, and the "
+                                     "report has it."), now)
+
+    def test_an_analysis_without_rounds_never_gives_an_unrelated_notice_as_the_reason(self):
+        lost = ("The match that a person chose for the map from 0:01:48 to 0:02:35, Lotus of Paper Rex against KRÜ on 2031-07-25, "
+                "could not be kept, because that part does not show it.")
+        asked = AbsentMapTests.UNREAD[1]
+        layout = "This recording's scoreboard layout is not known yet, so no rounds or kills were read."
+        for unknowns, said in (([lost], "The app saved no reason for this. Run the recording again to get one."),
+                               ([lost, asked], asked), ([lost, asked, layout], layout)):
+            self.assertEqual(unfinished.why_no_rounds({"unknowns": unknowns}), said)
+        self.assertIsNone(unfinished.why_no_rounds({"unknowns": [lost], "rounds": [{}]}))
+
+
 class AbsentMapTests(PartCase):
     """A map that the recording shows and the report lacks, in the counts over all maps and in the list of batches."""
 
