@@ -33,6 +33,7 @@ PLAYERS = [*zip(TARGET, US), *zip(OPPONENT, THEM)]
 NAMES = [("FNATIC", "Harbor Foxes"), ("Fnatic", "Harbor Foxes"), ("Movistar KOI", "River City"), *PLAYERS, ("KOI", "River City")]
 NO_WINNER = (("winner_not_shown", "its winner is unknown."),)
 NO_SIDE = (("side_not_shown", "the side is unknown."),)
+LATE = (("kill_time_late", "the times of its kills can be up to 5 seconds late."),)
 UNREAD = (("killfeed_row_unread", "a kill line could not be read, so a kill may be missing."),)
 
 
@@ -102,6 +103,10 @@ class Scenes:
             "sides": lambda: [("Ascent", [round_(
                 number, "us" if number % 2 else "them", None if number in (2, 5) else "attack", ((3, TARGET[number % 5], OPPONENT[0]),),
                 (("side_not_shown", 0, 9),) if number in (2, 5) else ()) for number in range(1, 7)])],
+            "late": lambda: [("Ascent", [
+                round_(1, "us", kills=((3, TARGET[0], OPPONENT[0]), (4, OPPONENT[1], TARGET[1])), notices=LATE),
+                round_(2, "us", kills=((3, TARGET[0], OPPONENT[0]), (4, TARGET[2], OPPONENT[1]), (5, OPPONENT[2], TARGET[1])), notices=LATE),
+                round_(3, "them", kills=((3, TARGET[1], OPPONENT[0]),))])],
             "one moment": lambda: [("Ascent", [round_(1, kills=((3, TARGET[0], OPPONENT[0]), (3, OPPONENT[1], TARGET[1])))])],
         }[name]()
         self.twins = name == "two recordings"

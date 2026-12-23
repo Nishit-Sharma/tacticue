@@ -161,6 +161,11 @@ unknowns. Sometimes that is only a wall behind the killfeed.
   since then clearly lacks, is left out, and the report names it with the span its kill
   must be from. When the scoreboard leaves while kills still count, the report says that
   kills there may be missing. After a restart, only play after the last start counts.
+- **Which kill came first:** where a kill's time can be late and nothing else about the kills is
+  open, the report asks a person which kill of the round came first. The answer settles only that,
+  not the times. When a later reading shows other kills there, it is asked again.
+- **The time of a missed kill:** pause a clip of the round when the kill line appears and press
+  "Use this moment", or type the time.
 - **A side that could not be read:** in rounds 1 to 12 a team is on one side, and in rounds 13
   to 24 on the other. When the known rounds of the half agree and the other half does not contradict
   them, the round gets their side, and it says so. That needs two other rounds that were read when

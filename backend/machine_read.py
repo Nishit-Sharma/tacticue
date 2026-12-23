@@ -23,7 +23,7 @@ from wayfinder.official_match import check_rounds
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
-from wayfinder.round_corrections import READING_CORRECTION, changes_for, corrected, state_of, with_side
+from wayfinder.round_corrections import READING_CORRECTION, changes_for, corrected, first_in_doubt, state_of, with_side
 from wayfinder.round_facts import HALF, RECORD, RoundFact, kill_key, one_per_round, round_facts, round_key, with_sides_of_halves
 from wayfinder.scoreboard_rounds import KILLS_MISSING
 from wayfinder.unknown_match import NOT_KNOWN, NOT_READ_YET, READ_NEXT, is_unknown, scouted_name
@@ -121,7 +121,7 @@ def machine_read_report(
             for key, text in {**laid.lost, **laid.doubtful}.items():
                 unknowns.append(f"{label}: {text}")
                 to_check.append({"map_game_id": str(game_id), "map_label": label, "key": key, "text": text,
-                                 "state": str(changes[key]["id"])})
+                                 "state": str(changes[key]["id"]), **({"about": "first"} if text == first_in_doubt(key) else {})})
             if changes and older_reader(session, source.analysis, game_id) is not None and not has_other_corrections(
                     session, game_id) and has_recording(game.series.segment.source):
                 read_again.append({"map_game_id": str(game_id), "map_label": label})
@@ -160,6 +160,11 @@ def machine_read_report(
                 kinds_known="notices" in source.analysis,
                 record=played, unplaced=source.unplaced(read[0]["context"]["official_map"]))
             rounds.extend(shown)
+            for fact in known:
+                if fact.first_in_doubt:
+                    unknowns.append(f"{label}: {first_in_doubt(fact.key)}")
+                    to_check.append({"map_game_id": str(game_id), "map_label": label, "key": fact.key, "text": first_in_doubt(fact.key),
+                                     "state": str(changes[fact.key]["id"]), "about": "first"})
             no_side.update({(str(game_id), row["number"]): {
                 _renamed(gap["message"], teams) for gap in row["critical_ambiguities"] if gap["code"] == NoticeKind.SIDE_UNKNOWN.value}
                 for row in rows})
@@ -607,6 +612,12 @@ def _map_rounds(
         map_key=_map_key(game), official_map=label if teams["unknown"] else teams["official_map"])
     # A round that is not shown is not counted either, for want of a clip that proves it.
     facts = [replace(fact, clip=None) if fact.number in withheld else fact for fact in facts]
+    about_first = {fact.key: fact for fact in facts}
+    for row in shown:
+        fact = about_first[row["key"]]
+        # The kill that a person called the first one, and those to choose from while nobody knows which one was.
+        row["first_said"] = next((kill.key for kill in fact.kills if kill.id == fact.first_said), None)
+        row["can_be_first"] = list(fact.can_be_first)
     # What is left is about the whole map, whose name a person may have corrected since.
     numbers = {row["number"] for row in rows}
     return shown, [*unknowns, *(row.about(label, teams) for row in said if row.round_number not in numbers)], facts

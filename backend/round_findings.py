@@ -63,7 +63,7 @@ def _habit_round(fact: RoundFact, context: RoundContext, unusable: str | None) -
             kill.id, kill.time_ms, kill.killer, kill.victim, kill.killer_role, kill.victim_role, kill.certain, kill.cause,
             kill.evidence_ids, kill.exact) for kill in fact.kills),
         0 if nothing_known else fact.kills_known_until_ms, fact.live_start_ms, fact.end_ms, fact.reviewed,
-        _against_the_record(fact), first)
+        _against_the_record(fact), first, None if first else fact.first_said)
 
 
 def _only_after_the_end(fact: RoundFact) -> bool:
@@ -132,7 +132,7 @@ def _in_words(reason: str, fact: RoundFact, unusable: str | None) -> str:
     if reason == NOT_COMPLETE and _only_after_the_end(fact):
         return AFTER_THE_END
     until = fact.kills_known_until_ms
-    if reason == NOT_COMPLETE and (fact.reviewed or fact.agrees):
+    if reason == NOT_COMPLETE and (fact.reviewed or fact.agrees or fact.first_said):
         # Every kill is there, only not when each one happened.
         return LATE_CONFIRMED if fact.reviewed else ORDER_NOT_CERTAIN
     # Only when nothing is known up to the first kill is its reason also that of the later ones.

@@ -68,6 +68,7 @@
   "tests.test_first_ingestion_concurrency.FirstIngestionTests.test_two_processes_conflicting_first_companions_do_not_publish_two_baselines": 7,
   "tests.test_first_ingestion_concurrency.FirstIngestionTests.test_two_processes_same_first_companion_create_one_canonical_set": 11,
   "tests.test_first_ingestion_concurrency.FirstIngestionTests.test_unmarked_legacy_early_correction_is_blocked_and_preserved": 5,
+  "tests.test_first_kill_said.SavedAnswerTests": 15,
   "tests.test_habits.LuckTests.test_a_planted_habit_is_found": 1,
   "tests.test_habits.LuckTests.test_a_player_who_opens_as_often_as_the_opponents_opener_is_no_highlight": 1,
   "tests.test_habits.LuckTests.test_teams_without_habits_get_a_highlight_in_at_most_one_of_twenty_reports": 4,

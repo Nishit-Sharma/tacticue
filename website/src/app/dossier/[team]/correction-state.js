@@ -61,13 +61,16 @@ export function leftOutRounds(part) {
 
 // What is empty is asked for. When nothing is empty, two sources disagree, and only what they disagree about is asked.
 function whatToAsk(round, kinds, part) {
+  // Only the order of the kills is open, and no other answer about them can settle that.
+  const order = kinds.has("first_kills") && rows(round.can_be_first).length > 0;
   const empty = ["winner", "side"].filter((name) => round[name] === null && (name === "side" || kinds.has("rounds_won")));
-  if (empty.length) return [...empty, ...(kinds.has("first_kills") && round.side !== null && !round.reviewed ? ["kills"] : [])];
+  if (empty.length) return [...empty, ...(kinds.has("first_kills") && round.side !== null && !round.reviewed && !order ? ["kills"] : [])];
   const differs = whatDiffers(round, part);
   // What a person has said already did not settle it, so asking for it again would not either.
   const disputed = !kinds.has("rounds_won") ? [] : (differs.length ? differs : ["winner", "side"])
     .filter((name) => name !== "kills" && !round.reviewed && !(name in (round.read ?? {})));
   const kills = kinds.has("first_kills") && !round.reviewed && (!kinds.has("rounds_won") || !differs.length || differs.includes("kills"));
+  if (order) return disputed.length ? disputed : ["first"];
   return [...disputed, ...(kills ? ["kills"] : [])];
 }
 
@@ -98,12 +101,25 @@ function leftOutAsOne(round, other, part) {
   return counted.size > 0 && counted.has(roundId(round)) !== counted.has(roundId(other));
 }
 
+/** The question which kill of a round came first. With other kills to choose from, it is another question. */
+export function orderId(round) {
+  return `${roundId(round)}/${rows(round.can_be_first).join("|")}`;
+}
+
+/** The kills of a round that can have been its first one, in the order of their times. */
+export function firstKillChoices(round) {
+  const keys = new Set(rows(round.can_be_first));
+  return round.kills.filter((kill) => keys.has(kill.key));
+}
+
 /** The rounds to ask a person about: those with a clip to look at and a key that a correction can name. The answers that
- * complete the most counts are asked for first, and those on maps without an official match last. */
-export function questions(part) {
+ * complete the most counts are asked for first, and those on maps without an official match last. cannotTell has the
+ * questions about the first kill that this person cannot answer. */
+export function questions(part, cannotTell = new Set()) {
   const unmatched = new Set(part?.unknown_match?.map_game_ids);
   const place = new Map(rows(part?.rounds).map((round, index) => [roundId(round), index]));
-  return leftOutRounds(part).filter((row) => row.clip && row.round?.key && row.ask.length)
+  return leftOutRounds(part).filter((row) => row.clip && row.round?.key && row.ask.length &&
+    !(row.ask.includes("first") && cannotTell.has(orderId(row.round))))
     .sort((a, b) => Number(unmatched.has(a.map_game_id)) - Number(unmatched.has(b.map_game_id)) || b.counts / b.ask.length - a.counts / a.ask.length || place.get(a.id) - place.get(b.id));
 }
 
@@ -279,7 +295,7 @@ export function confirmation(round) {
 
 /** The change that keeps a correction to check as it is, or null when only a new correction or none can take its place. */
 export function changeToKeep(item, place) {
-  if (place.lost) return null;
+  if (place.lost || item.about === "first") return null;
   if (place.kill) {
     return Object.fromEntries(Object.entries(killValues(place.kill)).filter(([, value]) => value !== null));
   }
@@ -328,7 +344,8 @@ export function killChange(before, fields) {
 /** Everything that a person had said about this round or kill, to say it again after an undo. */
 function whatWasSaid(round, key) {
   if (key === round.key) {
-    return { ...Object.fromEntries(Object.keys(round.read ?? {}).map((name) => [name, round[name]])), ...(round.reviewed ? { complete: true } : {}) };
+    return { ...Object.fromEntries(Object.keys(round.read ?? {}).map((name) => [name, round[name]])),
+      ...(round.reviewed ? { complete: true } : {}), ...(round.first_said ? { first: round.first_said } : {}) };
   }
   if (rows(round.rejected_kills).some((row) => row.key === key)) return { rejected: true };
   const kill = round.kills.find((row) => row.key === key);
@@ -343,7 +360,9 @@ function whatWasSaid(round, key) {
 export function changeBack(round, key, change) {
   if (change === null) return whatWasSaid(round, key);
   if (key === round.key) {
-    return Object.fromEntries(Object.keys(change).map((name) => [name, name === "complete" ? (round.reviewed || null) : name in (round.read ?? {}) ? round[name] : null]));
+    const before = (name) => (name === "complete" ? round.reviewed || null : name === "first" ? round.first_said ?? null
+      : name in (round.read ?? {}) ? round[name] : null);
+    return Object.fromEntries(Object.keys(change).map((name) => [name, before(name)]));
   }
   const kill = round.kills.find((row) => row.key === key);
   if (!kill?.corrected) return null;
@@ -360,8 +379,11 @@ export function onlyThisChange(before, after, key, change) {
   if (others(before) !== others(after)) return false;
   // A change can end a confirmation, but only a person can give one.
   if (after.reviewed && !before.reviewed && !(key === after.key && change?.complete)) return false;
+  if (after.first_said && after.first_said !== before.first_said && !(key === after.key && change?.first)) return false;
   if (key === after.key) {
     if (change?.complete && !after.reviewed) return false;
+    if (change?.first && after.first_said !== change.first) return false;
+    if (after.first_said && (!change || change.first === null)) return false;
     return change ? ["winner", "side"].every((name) => !change[name] || after[name] === change[name]) : !Object.keys(after.read).length && !after.reviewed;
   }
   const kill = after.kills.find((row) => row.key === key);

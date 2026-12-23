@@ -135,10 +135,18 @@ class RoundFact:
     side_from: str | None = None
     # The side that was read, where the round is not believed because it differs from a record that is gone.
     side_not_believed: str | None = None
+    # The id of the kill that a person called the first one. Its time can still be later than that of another kill.
+    first_said: str | None = None
+    # A person called a kill the first one that cannot have been it, by the times that are read now. It is not used.
+    first_in_doubt: bool = False
+    # The keys of the kills that can have been first, when only a person can say which one was.
+    can_be_first: tuple[str, ...] = ()
 
     @property
     def first_kill(self) -> Kill | None:
-        return None if "first_kill" in self.unknown else self.kills[0]
+        if "first_kill" in self.unknown:
+            return None
+        return next((kill for kill in self.kills if kill.id == self.first_said), self.kills[0])
 
 
 def round_key(row: Mapping[str, Any]) -> str:
@@ -161,7 +169,7 @@ def round_facts(rows: Iterable[Mapping[str, Any]], *, said: Iterable[Said], reco
     A row that a person corrected has the new values, and in person what the app had read: {"winner": ..., "side": ...}
     for what was changed, and "complete" when the person said that the round is right. Then confirmed has the winner and the
     side that they were shown. A kill that a person changed or
-    added has a true person in its observation. A key in the row or the observation stays what it is.
+    added has a true person in its observation, and first is the id of the kill that they called the first one. A key in the row or the observation stays what it is.
     """
 
     about = defaultdict(list)
@@ -227,21 +235,31 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
     fewer = (only_hidden and len(kills) < _official(played, "deaths").total() if compared else
              bool(compared_before.get("unread")) and all(kill.killer and kill.victim for kill in kills))
     exact = same and not _uneven(kills, played)
-    until: int | None = None
-    why = ""
+    # From when on a kill can be missing, and from when on the order is not certain. Each with the reason.
+    missing: list[tuple[int, str]] = []
     if same or complete:
         # Whoever says that no kill is missing also says that each of these is one.
         kills = tuple(replace(kill, certain=True) for kill in kills)
     if not complete:
         if refused or compared and not same or record is None and compared_before.get("unread"):
-            until, why = 0, refused or (KILL_MISSING if fewer else KILLS_DIFFER)
+            missing, late = [(0, refused or (KILL_MISSING if fewer else KILLS_DIFFER))], []
         else:
-            late = _late(kills)
-            until, why = min([*([] if same else _missing(row, said)), *late], key=lambda item: item[0], default=(None, ""))
+            missing, late = [] if same else _missing(row, said), _late(kills)
     else:  # A person says that every kill is there, not when each one happened: nobody can correct a time.
-        until, why = min(_out_of_order(kills, row["resolution_ms"]), key=lambda item: item[0], default=(None, ""))
-    if reason := not complete and refused or _first_kill_unknown(kills, until, why, row["resolution_ms"]):
+        late = _out_of_order(kills, row["resolution_ms"])
+    possible = _can_be_first(kills)
+    called_first = next((kill for kill in kills if kill.id == row.get("first")), None)
+    first_said = called_first if called_first in possible else None
+    earliest = lambda found: min(found, key=lambda item: item[0], default=(None, ""))
+    until, why = earliest([*missing, *late])
+    # Whoever says which kill came first settles the order of that one. A kill that is missing before it stays missing.
+    why_not = lambda first: not complete and refused or _first_kill_unknown(
+        kills, *(earliest(missing) if first else (until, why)), row["resolution_ms"], first)
+    can_be_first: tuple[str, ...] = ()
+    if reason := why_not(first_said):
         unknown["first_kill"] = reason
+        if first_said is None and reason in (LATE_TIME, LATE_CONFIRMED) and not all(map(why_not, possible)):
+            can_be_first = tuple(kill.key for kill in possible)
     if compared and not exact and (complete or same):
         notes["first_kill"] = (f"A person {'confirmed' if complete else 'corrected'} the kills of round {number}. They differ "
                                "from the official record, and the person's are counted.")
@@ -254,8 +272,10 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         live_start_ms=row["live_start_ms"], end_ms=row["resolution_ms"], kills=kills, kills_known_until_ms=until,
         unknown=unknown, clip=row.get("clip") or next((sha for kill in reversed(kills) for sha in kill.evidence_ids), None),
         notes=notes, reviewed=complete, agrees=False if differs else True if exact else None,
-        by_person=frozenset(said_by_person) | ({"kills"} if corrected or complete else set()), side_from=side_from,
         side_not_believed=row["side"] if refused == DIFFERS and side is None and row["side"] in SIDES else None,
+        by_person=frozenset(said_by_person) | ({"kills"} if corrected or complete else set()) | ({"first_kill"} if first_said else set()),
+        side_from=side_from, first_said=first_said and first_said.id, first_in_doubt=called_first is not first_said,
+        can_be_first=can_be_first,
     )
 
 
@@ -397,13 +417,28 @@ def _out_of_order(kills: Sequence[Kill], end_ms: int | None) -> list[tuple[int, 
     return found
 
 
-def _first_kill_unknown(kills: Sequence[Kill], until: int | None, why: str, end_ms: int | None) -> str | None:
+def _can_be_first(kills: Sequence[Kill]) -> list[Kill]:
+    """The kills that no other one surely came before, given how late each time can be."""
+
+    found = []
+    for place, kill in enumerate(kills):
+        earliest = kill.time_ms if kill.exact else kill.time_ms - LOOK_BACK_MS
+        if all(earliest <= other.time_ms for at, other in enumerate(kills) if at != place):
+            found.append(kill)
+    return found
+
+
+def _first_kill_unknown(kills: Sequence[Kill], until: int | None, why: str, end_ms: int | None,
+                        said: Kill | None = None) -> str | None:
+    """Why the first kill is not known, or None. said is the one that a person called the first, whatever its time is."""
+
     if not kills:
         return NO_KILL
-    first = kills[0]
-    if until is not None and first.time_ms >= until:
+    # The one that a person means came no later than this one.
+    if until is not None and kills[0].time_ms >= until:
         return why
-    if any(kill.time_ms == first.time_ms and _name(kill.killer) != _name(first.killer) for kill in kills):
+    first = said or kills[0]
+    if said is None and any(kill.time_ms == first.time_ms and _name(kill.killer) != _name(first.killer) for kill in kills):
         return SAME_MOMENT
     if not first.certain:
         return NOT_CERTAIN
@@ -413,7 +448,9 @@ def _first_kill_unknown(kills: Sequence[Kill], until: int | None, why: str, end_
         return NO_NAME
     if first.killer_role is None:
         return NO_TEAM
-    return AFTER_THE_END if end_ms is not None and first.time_ms > end_ms else None
+    # A late kill that a person calls the first one can have happened before the end.
+    earliest = first.time_ms - LOOK_BACK_MS if said and not said.exact else first.time_ms
+    return AFTER_THE_END if end_ms is not None and earliest > end_ms else None
 
 
 def _recorded(record: Mapping[str, Any] | None, number: int, target: str) -> dict[str, Any] | None:
@@ -517,13 +554,13 @@ def _known_until(base: RoundFact, rows: Sequence[RoundFact]) -> int | None:
 def _merged(rows: Sequence[RoundFact]) -> RoundFact:
     # The kills belong to one recording, as their times do.
     # Those that a person confirmed come first, since the merged round says that it is reviewed.
-    base = min(rows, key=lambda row: (row.clip is None, not row.reviewed, "first_kill" in row.unknown, "kills" not in row.by_person, row.agrees is not True))
+    base = min(rows, key=lambda row: (row.clip is None, not row.reviewed, "first_kill" in row.unknown, not {"kills", "first_kill"} & row.by_person, row.agrees is not True))
     unknown, notes, values = {}, {}, {}
     for name, by_person, value_of in (
             ("winner", "winner", lambda row: row.won), ("side", "side", lambda row: row.side),
             ("first_kill", "kills", lambda row: (_name(row.first_kill.killer), row.first_kill.killer_role))):
         known = [row for row in rows if name not in row.unknown]
-        known = [row for row in known if row.reviewed or by_person in row.by_person] or known
+        known = [row for row in known if row.reviewed or {by_person, name} & row.by_person] or known
         if name == "first_kill" and known and base not in known:
             known.append(base)
         found = {value_of(row) for row in known if name not in row.unknown}

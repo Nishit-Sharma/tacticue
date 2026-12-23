@@ -438,7 +438,7 @@ export function killWithTeams(kill, round) {
 }
 
 /** One button that saves one change right away. It can be undone in the same place. */
-export function ChangeButton({ round, name, change, children, label, saw, onSaved, tone, primary, refuse }) {
+export function ChangeButton({ round, name, change, children, label, saw, onSaved, tone, primary, refuse, inRow = false }) {
   const state = useSave();
   function press() {
     const message = refuse?.();
@@ -447,7 +447,7 @@ export function ChangeButton({ round, name, change, children, label, saw, onSave
   }
   return (
     <>
-      <button type="button" className={primary ? "primary-button" : "secondary-button"} data-tone={tone} aria-disabled={state.saving} onClick={press}>
+      <button type="button" className={`${primary ? "primary-button" : "secondary-button"}${inRow ? " kill-edit" : ""}`} data-tone={tone} aria-disabled={state.saving} onClick={press}>
         {state.saving ? "Saving…" : children}{label ? <span className="sr-only"> {label}</span> : null}
       </button>
       {state.problem || state.slow ? <div className="full-row"><SaveState state={state} now={roundNow(round)} typed={false} /></div> : null}
@@ -485,14 +485,15 @@ export function KillCorrection({ kill, round, onSaved }) {
   );
 }
 
-/** The same for the winner and the side of a round, and for a person's word that it is right. */
+/** The same for the winner and the side of a round, for its first kill, and for a person's word that it is right. */
 export function RoundCorrection({ round, onSaved }) {
   const said = [
     ["winner", "winner", (role) => (role ? `${round[role]} won` : "no winner")],
     ["side", "side", (side) => (side ? `${round.target_team} on ${side}` : "no side")],
   ].filter(([name]) => name in (round.read ?? {}));
-  if (!said.length && !round.reviewed) return null;
-  const several = said.length + Number(round.reviewed) > 1;
+  const first = round.first_said ? round.kills.find((kill) => kill.key === round.first_said) : null;
+  if (!said.length && !round.reviewed && !first) return null;
+  const several = said.length + Number(round.reviewed) + Number(Boolean(first)) > 1;
   const undo = (change, label, text) => <ChangeButton round={round} name={round.key} change={change} label={label} onSaved={onSaved}>{text}</ChangeButton>;
   return (
     <div className="corrected-note">
@@ -509,7 +510,13 @@ export function RoundCorrection({ round, onSaved }) {
           {undo(several ? { complete: null } : null, `the confirmation of round ${round.round_number}`, several ? "Undo this" : "Undo")}
         </span>
       ) : null}
-      {several ? undo(null, `everything about the winner, the side and the confirmation of round ${round.round_number}`, "Undo all") : null}
+      {first ? (
+        <span className="status-line">
+          <span><strong>A person says that this kill came first:</strong> {killWithTeams(first, round)}.</span>
+          {undo(several ? { first: null } : null, `the first kill of round ${round.round_number}`, several ? "Undo this" : "Undo")}
+        </span>
+      ) : null}
+      {several ? undo(null, `everything that a person said about round ${round.round_number}`, "Undo all") : null}
     </div>
   );
 }
