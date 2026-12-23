@@ -24,7 +24,7 @@ from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
 from wayfinder.round_corrections import READING_CORRECTION, changes_for, corrected, state_of
-from wayfinder.round_facts import RoundFact, kill_key, one_per_round, round_facts, round_key
+from wayfinder.round_facts import HALF, RoundFact, kill_key, one_per_round, round_facts, round_key, with_sides_of_halves
 from wayfinder.scoreboard_rounds import KILLS_MISSING
 from wayfinder.unknown_match import NOT_KNOWN, NOT_READ_YET, READ_NEXT, is_unknown, scouted_name
 
@@ -105,6 +105,8 @@ def machine_read_report(
     # Maps without an official match are a group of their own. Nothing counts them together with official ones.
     unmatched: list[RoundFact] = []
     recorded_twice: dict[frozenset[str], set[str]] = defaultdict(set)
+    # What the rounds of a map say about a side that could not be read.
+    no_side: dict[tuple[str, int], set[str]] = {}
     for source in recordings:
         recording = source.name
         records = {str(row["map_game_id"]): row for row in source.analysis.get("official_record", ())}
@@ -158,6 +160,9 @@ def machine_read_report(
                 kinds_known="notices" in source.analysis,
                 record=played, unplaced=source.unplaced(read[0]["context"]["official_map"]))
             rounds.extend(shown)
+            no_side.update({(str(game_id), row["number"]): {
+                _renamed(gap["message"], teams) for gap in row["critical_ambiguities"] if gap["code"] == NoticeKind.SIDE_UNKNOWN.value}
+                for row in rows})
             if game.metadata_json.get(NOT_READ_YET):
                 unknowns.append(f"{label}: {READ_NEXT}")
             (unmatched if teams["unknown"] else facts).extend(known)
@@ -171,6 +176,11 @@ def machine_read_report(
             unknowns.append(source.named(row, names, several))
     not_read = [source.named(row, names, several) for source in recordings for row in source.said
                 if row.text == (source.analysis.get("stopped") or {}).get("text")]
+    facts, unmatched = with_sides_of_halves(facts), with_sides_of_halves(unmatched)
+    from_half = {(fact.map_game_id, fact.number): fact.side for fact in (*facts, *unmatched) if fact.side_from == HALF}
+    for row in rounds:
+        if side := from_half.get((row["map_game_id"], row["round_number"])):
+            _show_side_of_half(row, side, no_side[row["map_game_id"], row["round_number"]])
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns)), "read_again": read_again}
     if rounds:
         once = one_per_round(facts)
@@ -594,6 +604,17 @@ def _map_rounds(
     # What is left is about the whole map, whose name a person may have corrected since.
     numbers = {row["number"] for row in rows}
     return shown, [*unknowns, *(row.about(label, teams) for row in said if row.round_number not in numbers)], facts
+
+
+def _show_side_of_half(round_: dict[str, Any], side: str, no_side: set[str]) -> None:
+    """Give a shown round the side of its half, and say so instead of what it says about its unknown side."""
+
+    text, kind = "The side is from the other rounds of this half.", NoticeKind.SIDE_OF_HALF.value
+    round_["side"] = side
+    round_["unknowns"] = [*(one for one in round_["unknowns"] if one not in no_side), text]
+    if "notices" in round_:
+        round_["notices"] = [*(one for one in round_["notices"] if one["text"] not in no_side),
+                             {"kind": kind, "line": line_of(kind), "text": text}]
 
 
 def _role(winner: str | None, target_key: str) -> str | None:

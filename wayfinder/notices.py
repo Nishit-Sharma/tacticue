@@ -55,6 +55,9 @@ class NoticeKind(Enum):
     OFFICIAL_WINNER = "winner_from_official_record", "The winner is from the official record"
     OFFICIAL_SCORE = "score_from_official_record", "The score, or a part of it, is from the official record"
 
+    # From the other rounds of the map.
+    SIDE_OF_HALF = "side_from_its_half", "The side is from the other rounds of its half"
+
 
 def line_of(code: str | None, text: str = "", *, killfeed_read: bool = True) -> str | None:
     """The words for all notices like this one, or None when only the notice itself can say what it is about."""
