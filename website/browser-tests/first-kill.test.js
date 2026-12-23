@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-import { focused, open, openRound, pageTest, report, robin, saved, scene, withServers } from "./page.js";
+import { open, openRound, pageTest, report, robin, saved, scene, withServers } from "./page.js";
 
 withServers();
 
@@ -63,7 +63,7 @@ pageTest("who cannot tell is not asked again in this visit, also after another p
   await questionOf(page).getByRole("button", { name: /^Skip/ }).click();
   await cannotTell(page).click();
   await questionOf(page).getByRole("button", { name: "Look at them again" }).click();
-  assert.match(await focused(page), /^Round 1 on Ascent/);
+  await page.waitForFunction(() => document.activeElement.id === "questions-heading" && document.activeElement.textContent === "Round 1 on Ascent");
   assert.deepEqual(page.errors, []);
 });
 
