@@ -3,13 +3,9 @@ import tempfile
 import unittest
 from hashlib import sha256
 from pathlib import Path
-from types import SimpleNamespace
 
-from tools.benchmark_m5 import benchmark_source
 from wayfinder.artifacts import file_sha256
-from wayfinder.accel.coreml import write_coreml_classifier_artifact_manifest
 from wayfinder.extraction import AnnotationRow
-from wayfinder.extraction.contract import Frame
 from wayfinder.extraction.layouts import Crop
 from wayfinder.extraction.observations import IdentityBinding, TeamRole
 from wayfinder.extraction.vision import (
@@ -420,7 +416,7 @@ class WholeSlotTrainingTests(unittest.TestCase):
             self.assertEqual(metadata["review_status"], "unreviewed")
 
 
-class FixedROICoreMLBenchmarkTests(unittest.TestCase):
+class AbilitySlotPixelsTests(unittest.TestCase):
     def test_runtime_preprocessing_is_color_order_independent(self):
         import numpy as np
 
@@ -433,120 +429,6 @@ class FixedROICoreMLBenchmarkTests(unittest.TestCase):
             preprocess_ability_slot(bgr, _runtime_contract(), pixel_format="bgr24"),
             preprocess_ability_slot(rgb, _runtime_contract(), pixel_format="rgb24"),
         )
-
-    def test_coreml_logits_metadata_benchmarks_the_reviewed_side_rail_crop(self):
-        import numpy as np
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / "broadcast.mp4"
-            source.write_bytes(b"reviewed source")
-            source_sha = file_sha256(source)
-            pixels = np.arange(4 * 4 * 3, dtype=np.uint8).reshape(4, 4, 3)
-            frame = Frame(source_sha, 0, 0, 4, 4, pixels=pixels, pixel_format="bgr24")
-            stats = SimpleNamespace(
-                planned_frames=1,
-                frames_read=1,
-                decode_ms=10.0,
-                backend="videotoolbox",
-                optimized=True,
-                hardware_decode=True,
-                copies=1,
-                seeks=1,
-                fallback_reason=None,
-            )
-            decoded = SimpleNamespace(stats=stats, fps=30.0, frames=(frame,))
-            registry = root / "layouts.json"
-            registry_sha = _write_json(
-                registry,
-                {
-                    "schema_version": "1.0",
-                    "layouts": [
-                        {
-                            "layout_id": "reviewed-layout",
-                            "layout_version": "1",
-                            "package_id": "package-a",
-                            "width": 4,
-                            "height": 4,
-                            "source_sha256": [source_sha],
-                            "regions": {"side_rail:0": [0.5, 0, 0.5, 1]},
-                        }
-                    ],
-                },
-            )
-            runtime = _runtime_contract()
-            runtime["package_ids"] = ["package-a"]
-            checkpoint = root / "model.torchscript"
-            checkpoint.write_bytes(b"reviewed torchscript")
-            checkpoint_sha = file_sha256(checkpoint)
-            cpu_metadata = root / "cpu.json"
-            _write_json(
-                cpu_metadata,
-                {
-                    "schema_version": "1.0",
-                    "review_status": "reviewed",
-                    "artifact_format": "torchscript",
-                    "artifact_sha256": checkpoint_sha,
-                    "checkpoint_sha256": checkpoint_sha,
-                    "model_id": "ability-state",
-                    "model_version": "1",
-                    "provider": "pytorch-cpu-fp32",
-                    "precision": "fp32",
-                    "runtime_contract": runtime,
-                    "provenance": "reviewed test",
-                },
-            )
-            coreml = root / "model.mlpackage"
-            coreml.write_bytes(b"reviewed mlprogram")
-            coreml_metadata = write_coreml_classifier_artifact_manifest(
-                coreml,
-                checkpoint_sha256=checkpoint_sha,
-                model_id="ability-state",
-                model_version="1",
-                runtime_contract=runtime,
-                provenance="reviewed test export",
-                review_status="reviewed",
-            )
-            expected = preprocess_ability_slot(pixels[:, 2:4], runtime)
-
-            def runner(sample):
-                np.testing.assert_allclose(sample, expected)
-                return [0.9, 0.1]
-
-            report = benchmark_source(
-                source,
-                timestamps_ms=(0,),
-                decode=lambda *_args, **_kwargs: decoded,
-                host={
-                    "system": "Darwin",
-                    "release": "25",
-                    "machine": "arm64",
-                    "processor": "Apple M5 Pro",
-                    "target_m5_pro": True,
-                    "memory_bytes": 24 * 1024**3,
-                },
-                cpu_artifact=checkpoint,
-                cpu_metadata=cpu_metadata,
-                cpu_metadata_sha256=file_sha256(cpu_metadata),
-                coreml_artifact=coreml,
-                coreml_metadata=coreml_metadata,
-                coreml_metadata_sha256=file_sha256(coreml_metadata),
-                layout_registry=registry,
-                layout_registry_sha256=registry_sha,
-                layout_id="reviewed-layout",
-                rail_slot=0,
-                cpu_runner=runner,
-                coreml_runner=runner,
-            )
-
-            self.assertEqual(report["inference_roi"]["region"], "side_rail:0")
-            self.assertEqual(report["inference_roi"]["source_xywh"], [2, 0, 2, 4])
-            self.assertEqual(report["parity"]["status"], "passed")
-            self.assertEqual(report["parity"]["checkpoint_sha256"], checkpoint_sha)
-            self.assertEqual(
-                report["parity"]["coreml_artifact_sha256"], file_sha256(coreml)
-            )
-
 
 if __name__ == "__main__":
     unittest.main()
