@@ -61,10 +61,10 @@ class Crash(BaseException):
 
 
 class Recording:
-    """One generated recording whose slow parts, decoding and cutting, run once per reader."""
+    """One generated recording that is read once per reader."""
 
-    def __init__(self, built):
-        self.built, self.stores, self.memo, self.reader = built, 0, {}, "plain"
+    def __init__(self, built, memo):
+        self.built, self.stores, self.memo, self.reader = built, 0, memo, "plain"
 
     def start(self):
         built, self.stores = self.built, self.stores + 1
@@ -180,18 +180,16 @@ class Recording:
 
 
 class ReanalysisCase(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        built = cls.enterClassContext(app())
-        cls.recording = recording = Recording(built)
+    # What the readers saw, for all tests of a process: the recording is the same in each.
+    seen = {}
+
+    def setUp(self):
+        self.recording = recording = Recording(self.enterContext(app()), self.seen)
         for name, key in (
             ("read_scoreboard", lambda *_args, **_kwargs: (recording.reader,)),
             ("extract_vision_candidate", lambda *_args, **kwargs: (recording.reader, kwargs["game_id"], kwargs["candidate"])),
-            ("regenerate_clip", lambda spec, *_args, **_kwargs: (spec.sha256,)),
         ):
-            cls.enterClassContext(mock.patch.object(workflow, name, recording.remember(name, getattr(workflow, name), key)))
-
-    def setUp(self):
+            self.enterContext(mock.patch.object(workflow, name, recording.remember(name, getattr(workflow, name), key)))
         self.recording.start()
 
     def matches(self, reader):
@@ -385,8 +383,15 @@ class GeneratedReanalysisTests(ReanalysisCase):
     SEEDS = range(*map(int, os.environ.get("REANALYSIS_SEEDS", "0-4").split("-")))
     STEPS = 9
 
+    # Two tests, so that they can run at the same time.
     def test_every_order_leaves_one_map_with_the_last_analysis_and_every_correction(self):
-        for seed in self.SEEDS:
+        self.play_all(self.SEEDS[::2])
+
+    def test_every_other_order_leaves_one_map_with_the_last_analysis_and_every_correction(self):
+        self.play_all(self.SEEDS[1::2])
+
+    def play_all(self, seeds):
+        for seed in seeds:
             self.recording.start()
             self.play(seed)
 

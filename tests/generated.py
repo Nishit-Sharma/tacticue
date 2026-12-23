@@ -137,6 +137,11 @@ def _cut_once(spec, source_path, store, **options):
     return clip
 
 
+def _measured_once(measure):
+    return lambda source, **options: kept(
+        (measure.__name__, _content(source), repr(sorted(options.items()))), lambda: measure(source, **options))
+
+
 @contextmanager
 def decoded_once():
     """Let the app decode and cut each recording once, however often and in however many tests it analyzes it.
@@ -149,6 +154,8 @@ def decoded_once():
         for module in (official_match, automatic_broadcast, layout_recognition, scoreboard, vision, workflow):
             stack.enter_context(mock.patch.object(module, "visit_selective", _visit_once))
         stack.enter_context(mock.patch.object(workflow, "regenerate_clip", _cut_once))
+        for name in ("probe_duration_ms", "probe_readable_end_ms"):
+            stack.enter_context(mock.patch.object(workflow, name, _measured_once(getattr(decode, name))))
         yield
 
 
