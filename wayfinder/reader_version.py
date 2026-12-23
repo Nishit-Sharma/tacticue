@@ -1,0 +1,68 @@
+"""Which version of the readers a saved result comes from.
+
+A person raises READER_VERSION in the change that makes the app read a recording differently. A comment, a new name or
+another wording leaves it alone, and then every saved result stays in use. tests/test_reader_version.py notices a change
+in the readings that forgot to raise it.
+"""
+from __future__ import annotations
+
+from typing import Any, Iterable, Literal, Mapping
+
+READER_VERSION = 1
+
+# Results from before this number name the source files that read them, by hash. These are the files of the last such
+# release, which read what version 1 reads. A result of any other files counts as older.
+LAST_RELEASE: dict[str, str] = {
+    "layout_recognition": "c06431ab75c72dc303bb9bbdb5a9a9034a4180fb56c87099fca2a4fa8bd66a5a",
+    "scoreboard": "03ebc801c4cbbccf158a3b954e0e5822d6a81db4da1d903120c01aa572755172",
+}
+# Where a saved result names one source file, and which one.
+_HASH_FIELDS = {"reader_sha256": "scoreboard", "rule_sha256": "layout_recognition", "contract_hash": "contract"}
+# Fields that hold words for a person. They can change while the readings stay the same.
+_WORDS = frozenset({"message", "reason"})
+
+
+def version_of(saved: Mapping[str, Any]) -> int:
+    """The reader version of a saved result, or 0 for one that is older than every version."""
+
+    number = saved.get("reader_version")
+    if type(number) is int:
+        return number
+    files = [(name, saved[field]) for field, name in _HASH_FIELDS.items() if field in saved]
+    files += dict(saved.get("detector_hashes") or {}).items()
+    # The killfeed reader of one event has a file of its own, and is saved beside the shared one.
+    templates = saved.get("template_hashes") or {}
+    files += [("champions_killfeed" if "killfeed_base" in templates else "killfeed", digest)
+              for name, digest in templates.items() if name == "killfeed_reader"]
+    return int(bool(files) and all(LAST_RELEASE.get(name) == digest for name, digest in files))
+
+
+def read_by(saved: Mapping[str, Any]) -> Literal["older", "current", "newer"]:
+    """Whether this version of the readers saved a result, an older one or a newer one."""
+
+    version = version_of(saved)
+    return "current" if version == READER_VERSION else "older" if version < READER_VERSION else "newer"
+
+
+def as_last_release(inputs: Mapping[str, Any], fields: Iterable[str]) -> dict[str, Any] | None:
+    """The same inputs as the last release before versions wrote them, or None when it read something else.
+
+    fields are the ones that held the hash of a source file then.
+    """
+
+    hashes = {field: LAST_RELEASE.get(_HASH_FIELDS[field]) for field in fields}
+    if READER_VERSION != 1 or None in hashes.values():
+        return None
+    return {**{key: value for key, value in inputs.items() if key != "reader_version"}, **hashes}
+
+
+def same_readings(one: Any, other: Any) -> bool:
+    """Whether two saved results say the same, apart from the words that explain it."""
+
+    return _without_words(one) == _without_words(other)
+
+
+def _without_words(value: Any) -> Any:
+    if isinstance(value, Mapping):
+        return {key: _without_words(item) for key, item in value.items() if key not in _WORDS}
+    return [_without_words(item) for item in value] if isinstance(value, (list, tuple)) else value
