@@ -15,7 +15,7 @@ from tests.scoreboard_video import app
 from tests.test_reader_version_maps import OTHER_READER, TwoMaps
 from tests.test_reading_moments import Recording
 from tests.test_review_list import _main
-from wayfinder.domain import GroundTruthCorrection
+from wayfinder.domain import GroundTruthCorrection, StageRun
 from wayfinder.extraction.clips import ClipRefused
 from wayfinder.reading_moments import Unclear, find, kills_of, surroundings
 from wayfinder.round_corrections import corrected
@@ -45,7 +45,7 @@ class LaidOverReadingsTests(unittest.TestCase):
             before, after = (saved_form(recording.read(badly=rng.random() < .5)) for _ in range(2))
             changes = self.changes(rng, before)
             untouched = [[dict(kill) for kill in kills_of(row)] for row in after]
-            rows, lost = corrected(after, changes, target_key="fnatic", opponent_key="koi")
+            rows, lost, doubtful = corrected(after, changes, target_key="fnatic", opponent_key="koi")
             self.assertEqual([[dict(kill) for kill in kills_of(row)] for row in after], untouched, seed)
             self.assertEqual([row["number"] for row in rows], [row["number"] for row in after])
             shown = {row["correction_id"]: row for row in rows if "correction_id" in row}
@@ -67,6 +67,7 @@ class LaidOverReadingsTests(unittest.TestCase):
                         self.assertIn(change["id"], rejected)
                     else:
                         became["used" if "truth" in kills[change["id"]] else "kept"] += 1
+                        self.assertTrue("truth" in kills[change["id"]] or key in doubtful)
                         self.assertEqual(kills[change["id"]]["attributes"]["vision_value"]["killer"], change["killer"])
                         self.assertEqual(kill_key(kills[change["id"]]), key)
             # Nothing else changed: every other kill is there once, as it was read.
@@ -152,6 +153,9 @@ class CorrectedReportTests(ReportCase):
         now = self.round()
         self.assertEqual([kill["killer"] for kill in now["kills"]], [SECOND])
         self.assertEqual([(row["key"], row["killer"]) for row in now["rejected_kills"]], [(key, ACE)])
+        self.start(round_(1, kills=((6, SECOND, OPPONENT[1]),)))
+        self.assertEqual([(row["key"], row["killer"]) for row in self.round()["rejected_kills"]], [(key, ACE)])
+        self.start(round_(1, kills=((3, ACE, THEIRS), (6, SECOND, OPPONENT[1]))))
         self.say(key, {"rejected": None})
         self.assertEqual(self.part(), before)
 
@@ -193,6 +197,29 @@ class CorrectedReportTests(ReportCase):
         self.say(key, None)
         self.say(lost, None)
         self.assertNotIn("corrections_to_check", self.part())
+
+
+    def test_the_report_says_when_a_corrected_kill_is_gone_or_can_be_another_one(self):
+        kills = lambda *more: round_(1, kills=((3, ACE, THEIRS), *more))
+        for name, before, again, said in (
+                ("the same", kills(), kills(), None),
+                ("gone", kills(), round_(1, kills=((7, ACE, OPPONENT[1]),)), "no longer reads the kill"),
+                ("another killer", kills(), round_(1, kills=((3.2, SECOND, THEIRS),)), "reads other names there"),
+                ("one more beside it", kills(), kills((3.9, SECOND, OPPONENT[1])), "reads other names there"),
+                ("one less beside it", kills((3.9, SECOND, OPPONENT[1])), kills(), "no longer fits one kill")):
+            with self.subTest(name):
+                self.setUp()
+                self.start(before)
+                key = self.key(1, 0)
+                self.say(key, {"killer": THIRD})
+                self.start(again)
+                to_check = self.part().get("corrections_to_check", [])
+                self.assertEqual([row["key"] for row in to_check], [key] if said else [])
+                self.assertIn(said or "", " ".join(self.part()["unknowns"]))
+                if said and "fits" not in said:  # Said once more, it is about what the app reads now.
+                    self.say(key, {"killer": THIRD})
+                    self.assertNotIn("corrections_to_check", self.part())
+                    self.assertIn(THIRD, [kill["killer"] for kill in self.round()["kills"]])
 
 
 class RefusedTests(ReportCase):
@@ -264,10 +291,41 @@ class RefusedTests(ReportCase):
         self.assertEqual(self.key(1, 0), kill)
 
 
+class SavedReportTests(TwoMaps):
+    def test_a_correction_of_a_reading_rebuilds_and_hides_nothing(self):
+        """Also on a map that already has a correction, after which its saved report was rebuilt."""
+
+        self.correct_ascent()
+        service, main = self.built.service(), _main()
+        stages = lambda: [(row.id, row.stage_key, row.status, row.stale) for row in self.stages()]
+        before, report = stages(), self.report()
+        row = next(row for row in report["machine_read_rounds"]["rounds"] if row["map_game_id"] == str(self.ascent))
+        with mock.patch.object(main, "workflow", service), TestClient(main.app, base_url="http://127.0.0.1") as client:
+            answer = client.post("/workflow/readings/corrections", json={
+                "map_game_id": self.ascent, "key": row["key"], "change": {"side": "defense" if row["side"] == "attack" else "attack"},
+                "author": "Ana", "reason": "Seen.", "saw": row["state"]})
+            self.assertEqual(answer.status_code, 200, answer.text)
+            refused = client.post("/workflow/review/corrections", json={
+                "correction_kind": "reading", "map_game_id": self.ascent, "target_id": self.ascent,
+                "replacement": {row["key"]: {"side": "attack"}}, "author": "Ana", "reason": "Seen."})
+            self.assertEqual(refused.status_code, 400)
+        self.assertEqual(stages(), before)
+        now = self.report()
+        self.assertEqual({name for name in now if now[name] != report[name]}, {"machine_read_rounds"})
+        self.assertNotEqual(row["side"], next(
+            each for each in now["machine_read_rounds"]["rounds"] if each["key"] == row["key"]
+            and each["map_game_id"] == row["map_game_id"])["side"])
+
+    def stages(self):
+        with self.built.store.session() as session:
+            return list(session.scalars(select(StageRun).order_by(StageRun.id)))
+
+
 class NewerReaderTests(TwoMaps):
     def test_a_corrected_map_is_read_again_only_when_a_person_asks_and_keeps_its_corrections(self):
         service = self.built.service()
-        own = lambda: next(row for row in self.report()["machine_read_rounds"]["rounds"] if row["map_game_id"] == str(self.ascent))
+        own = lambda: next(row for row in self.report()["machine_read_rounds"]["rounds"]
+                           if row["map_game_id"] == str(self.ascent))
         service.correct_reading(map_game_id=self.ascent, key=own()["kills"][0]["key"], change={"killer": THIRD}, author="Ana",
                                 reason="Seen.")
         saved = self.readings(self.ascent)

@@ -9,6 +9,7 @@ Rows are the app's saved rounds of one map ("machine_read_rounds"). Kills are th
 from __future__ import annotations
 
 import re
+from collections import Counter
 from typing import Any, Iterable, Mapping, NamedTuple, Sequence
 
 from .round_facts import round_key
@@ -89,6 +90,29 @@ def find(key: str, rows: Sequence[Row], *, around: Mapping[str, Any] | None = No
                  others)
 
 
+def newcomers(kill: Row, rows: Sequence[Row], around: Mapping[str, Any]) -> bool:
+    """Whether another kill is read at the time of this corrected one that was not read there before.
+
+    Then the app may have mixed up two names, and the person has to be told where the correction went.
+    """
+    others = [(at, _fold(name)) for at, name in around.get("others", ())]
+    return bool(_changed(kill["timestamp_ms"], others, [each for row in rows for each in kills_of(row) if each is not kill])[1])
+
+
+def _changed(ms: int, before: list[tuple[int, str]], now: Sequence[Row]) -> tuple[set[str], set[str]]:
+    """The victims around this time that are read less often than before, and those that are read more often."""
+
+    now = [(kill["timestamp_ms"], _fold(_victim(kill))) for kill in now]
+
+    def missing(ones: list[tuple[int, str]], others: list[tuple[int, str]]) -> set[str]:
+        near = Counter(name for at, name in ones if abs(at - ms) <= SAME_KILL_MS)
+        return {name for name, count in near.items() if count > sum(
+            each == name and any(one == name and abs(at - when) <= SAME_KILL_MS for when, one in ones
+                                 if abs(when - ms) <= SAME_KILL_MS) for at, each in others)}
+
+    return missing(before, now), missing(now, before)
+
+
 def _round(ms: int, rows: Sequence[Row], around: Mapping[str, Any]) -> Row | None:
     within = lambda span, at: span["start_ms"] <= at < span["end_ms"]
     holds = [row for row in rows if within(row, ms)]
@@ -128,12 +152,20 @@ def _kill(ms: int, rows: Sequence[Row], victims: set[str], others: list[tuple[in
             return 0
         return (6 if name(index) in names else 2) - late / SAME_KILL_MS
 
+    def sure(index: int) -> tuple[Row, Row]:
+        """The kill, unless the ones beside it changed so that the app may have given its victim to another one."""
+        row, kill = read[index]
+        gone, new = _changed(ms, others, [each for _row, each in read if each is not kill])
+        if gone or "" in new:
+            raise Unclear([row])
+        return row, kill
+
     # Names that only one kill has, before and now, settle it, also where two kills changed places.
     for old in list(before):
         same = [index for index in now if name(index) in old[1]]
         if len(same) == 1 and fits(old, same[0]) and sum(bool(old[1] & other[1]) for other in before) == 1:
             if old[2]:
-                return read[same[0]]
+                return sure(same[0])
             before.remove(old)
             now.remove(same[0])
     now.sort(key=at)
@@ -163,11 +195,11 @@ def _kill(ms: int, rows: Sequence[Row], victims: set[str], others: list[tuple[in
                 for index in range(len(read)) if read[index][0] is own):
             raise Unclear([own])
         return own, None
-    # Another victim can also mean another kill, which was not read before.
-    if len(chosen) > 1 or name(chosen[0]) and victims and name(chosen[0]) not in victims:
+    # Without the same victim, it can also be another kill, which was not read before.
+    if len(chosen) > 1 or name(chosen[0]) not in victims:
         doubtful = [own, *(read[index][0] for index in chosen if index is not None)]
         raise Unclear({id(row): row for row in doubtful if row is not None}.values())
-    return read[chosen[0]]
+    return sure(chosen[0])
 
 
 def _middle(row: Row) -> int:

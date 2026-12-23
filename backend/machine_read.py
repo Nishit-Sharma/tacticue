@@ -104,7 +104,7 @@ def machine_read_report(
             label = source.label(game_id, names)
             changes = changes_for(session, game_id)
             laid = corrected(rows, changes, target_key=teams["key"], opponent_key=teams["opponent_key"])
-            for key, text in laid.lost.items():
+            for key, text in {**laid.lost, **laid.doubtful}.items():
                 unknowns.append(f"{label}: {text}")
                 to_check.append({"map_game_id": str(game_id), "map_label": label, "key": key, "text": text,
                                  "state": str(changes[key]["id"])})

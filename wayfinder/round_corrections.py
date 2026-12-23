@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from .domain import GroundTruthCorrection, MapGame, SourcePublication
 from .extraction.vision import clock_text
-from .reading_moments import SAME_KILL_MS, Moment, Unclear, find, kills_of, moment, surroundings
+from .reading_moments import SAME_KILL_MS, Moment, Unclear, find, kills_of, moment, newcomers, surroundings
 from .review import _published_analysis
 from .round_facts import OPPONENT, SIDES, TARGET, kill_key, round_key
 from .store import WayfinderStore
@@ -39,6 +39,8 @@ class Corrected(NamedTuple):
     rows: list[dict[str, Any]]
     # Each correction that is not used, or not as a whole, with what to tell the person.
     lost: dict[str, str]
+    # Each one that is used, but on a kill that is gone or can be another one, with the same.
+    doubtful: dict[str, str]
 
 
 def changes_for(session: Any, map_game_id: int) -> dict[str, dict[str, Any]]:
@@ -67,6 +69,7 @@ def corrected(rows: Sequence[Row], changes: Changes, *, target_key: str, opponen
     place = {id(row): copy for row, copy in zip(rows, result)}
     keys = {TARGET: target_key, OPPONENT: opponent_key or OPPONENT}
     lost: dict[str, str] = {}
+    doubtful: dict[str, str] = {}
     found: dict[str, tuple[Row | None, Row | None]] = {}
     in_doubt: dict[str, list[Row]] = {}
     for key, change in changes.items():
@@ -83,10 +86,10 @@ def corrected(rows: Sequence[Row], changes: Changes, *, target_key: str, opponen
         if len(same) > 1:
             in_doubt.update({key: [found.pop(key)[0]] for key in same})
 
-    for key, doubtful in in_doubt.items():
+    for key, unclear in in_doubt.items():
         kind, ms = moment(key)[:2]
         lost[key] = f"Your correction at {clock_text(ms)} no longer fits one {kind}. Check it again."
-        for row in doubtful:
+        for row in unclear:
             _doubt(place[id(row)], kind, changes[key], lost[key])
     for key, (row, kill) in found.items():
         change, (kind, ms) = changes[key], moment(key)[:2]
@@ -97,6 +100,12 @@ def corrected(rows: Sequence[Row], changes: Changes, *, target_key: str, opponen
             _change_round(place[id(row)], key, change, keys)
         else:
             _change_kill(place[id(row)], key, change, kill)
+            if kill is None and change.get("read"):
+                doubtful[key] = (f"The app no longer reads the kill at {clock_text(ms)}, so only your correction says it. "
+                                 "Check it again.")
+            elif kill is not None and _another(kill, change, rows):
+                doubtful[key] = (f"Your correction at {clock_text(ms)} is on the kill at {clock_text(kill['timestamp_ms'])} "
+                                 "now, but the app reads other names there than before. Check it again.")
     # Last, because a person confirmed the round with every other correction in it.
     for key, (row, _kill) in found.items():
         if row is None or not changes[key].get("complete"):
@@ -107,7 +116,14 @@ def corrected(rows: Sequence[Row], changes: Changes, *, target_key: str, opponen
         else:
             lost[key] = (f"Your correction at {clock_text(moment(key).ms)}, that the round is right and no kill is missing, is "
                          "no longer used, because the round now shows something else. Check it again.")
-    return Corrected(result, lost)
+    return Corrected(result, lost, doubtful)
+
+
+def _another(kill: Row, change: Row, rows: Sequence[Row]) -> bool:
+    """Whether the kill that a correction was found for can be another one, whose victim got the same name."""
+
+    before, now = (change.get("read") or {}).get("killer"), _values(kill)["killer"]
+    return bool(before and now and before.casefold() != now.casefold()) or newcomers(kill, rows, change["around"])
 
 
 def state_of(row: Row) -> str:
@@ -129,7 +145,7 @@ def _change_round(row: dict[str, Any], key: str, change: Row, keys: Mapping[str,
 
 def _change_kill(row: dict[str, Any], key: str, change: Row, kill: Row | None) -> None:
     if change.get("rejected"):
-        gone = {**change.get("read", {}), **(_values(kill) if kill else {})}
+        gone = _values(kill) if kill else change.get("read") or change
         row.setdefault("rejected_kills", []).append({
             "key": key, "correction_id": change["id"], "time_ms": kill["timestamp_ms"] if kill else change["around"]["ms"],
             "killer": gone.get("killer"), "victim": gone.get("victim")})
@@ -339,6 +355,10 @@ def _to_save(rows: Sequence[Row], changes: Changes, key: str, named: Moment, cha
     if kill is not None:
         saved = {**kept, **values, "around": surroundings(key, rows, row, kill), "read": dict(kill["attributes"]["vision_value"]),
                  "evidence_ids": list(kill["evidence_ids"])}
+    elif before and not values.get("rejected"):
+        # The app does not read it anymore, so from now on this kill is the person's own.
+        kept["around"] = surroundings(key, rows, row)
+        saved = {**{name: value for name, value in kept.pop("read", {}).items() if name in _KILL_VALUES}, **kept, **values}
     elif before:
         saved = {**kept, **values}
     else:
@@ -356,7 +376,8 @@ def _missed_kill(rows: Sequence[Row], key: str, named: Moment, values: dict[str,
         raise ValueError(f"The app reads no such kill at {clock_text(named.ms)}. Reload the page.")
     if not {"killer", "victim", "killer_role", "victim_role"} <= set(values):
         raise ValueError("For a kill that the app missed, give both names and both teams.")
-    if any(abs(kill["timestamp_ms"] - named.ms) <= SAME_KILL_MS
-           and (_values(kill)["victim"] or "").casefold() == values["victim"].casefold() for each in shown for kill in kills_of(each)):
+    victim = values["victim"].casefold()
+    if any(abs(kill["timestamp_ms"] - named.ms) <= SAME_KILL_MS and (_values(kill)["victim"] or "").casefold() == victim
+           for each in shown for kill in kills_of(each)):
         raise ValueError(f"The report already has this kill of {values['victim']}. Correct that one.")
     return {**values, "around": surroundings(key, rows, row), "clip": ""}

@@ -255,10 +255,12 @@ class ReviewService:
         )
 
     def corrections(self, map_game_id: int) -> list[dict[str, Any]]:
+        """Those of the Review page. The report itself shows the ones of a round that the app read."""
+
         with self.store.session() as session:
             if session.get(MapGame, map_game_id) is None:
                 raise ValueError(f"map game {map_game_id} does not exist")
-        rows = self.store.corrections_for_map_game(map_game_id)
+        rows = self.store.report_corrections([map_game_id])
         return [self.correction_dict(row) for row in rows]
 
     def correction_dict(self, correction: GroundTruthCorrection) -> dict[str, Any]:
