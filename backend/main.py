@@ -84,7 +84,9 @@ async def only_plain_values(request: Request) -> None:
         return
     try:
         left = [(json.loads(await request.body()), 0)]
-    except (ValueError, RecursionError):
+    except RecursionError:
+        raise HTTPException(status_code=400, detail="Something in this request cannot be saved. Check what you typed.") from None
+    except ValueError:
         return  # Every route refuses a body that is not JSON itself.
     while left:
         value, depth = left.pop()

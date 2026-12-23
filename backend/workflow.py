@@ -1020,6 +1020,10 @@ class LocalWorkflowService:
                         target_team_hint=batch["target_team"],
                         job_key=source_job_key,
                     )
+                    expected = self._source_inputs(batch_id, index).get("recording")
+                    if expected and result.content_sha256 != expected:
+                        raise ContractError("Another file is now where this recording was, so it was not read again. Add the "
+                                            "recording again from its new place.")
                     with self.store.process_lock("source", result.content_sha256):
                         # A person can choose another match until this recording is locked.
                         window = self.recorded_context.source_window(result.content_sha256)

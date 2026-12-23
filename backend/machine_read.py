@@ -30,7 +30,7 @@ _ROLES = ("target_team", "opponent")
 # What can still be said about a round after a person said that it is right and that no kill is missing.
 _AFTER_CONFIRMING = {kind.value for kind in (
     NoticeKind.WINNER_UNKNOWN, NoticeKind.SIDE_UNKNOWN, NoticeKind.SCORE_WITHOUT_TEAMS, NoticeKind.OFFICIAL_WINNER,
-    NoticeKind.OFFICIAL_SCORE)}
+    NoticeKind.OFFICIAL_SCORE, NoticeKind.KILL_TIME_LATE)}
 Score = Mapping[str, int] | None
 
 
@@ -108,7 +108,8 @@ def machine_read_report(
             shown_map = teams["official_map"]
             label = source.label(game_id, names)
             changes = changes_for(session, game_id)
-            laid = corrected(rows, changes, target_key=teams["key"], opponent_key=teams["opponent_key"])
+            laid = corrected(rows, changes, target_key=teams["key"], opponent_key=teams["opponent_key"],
+                             record_shown=not teams["corrected"])
             for key, text in {**laid.lost, **laid.doubtful}.items():
                 unknowns.append(f"{label}: {text}")
                 to_check.append({"map_game_id": str(game_id), "map_label": label, "key": key, "text": text,
@@ -133,8 +134,8 @@ def machine_read_report(
             if changes and played:
                 # A person's version is held against the record, not what the app had read.
                 target_key = next((team for team in played["team_keys"] if team.casefold() == teams["key"]), teams["key"])
-                compared, summary = check_rounds(rows, played, target_key, kills_read=record["kills_compared"], name_of=dict(
-                    zip(played["team_keys"], played["teams"])))
+                compared, summary = check_rounds(rows, played, target_key, kills_read=record["kills_compared"], name_of={
+                    key: context.team_name(key) for key in played["team_keys"]})
                 rows, record = compared, {**record, **summary, "kills_compared": record["kills_compared"]}
             if record:
                 if teams["corrected"]:
@@ -432,11 +433,11 @@ def has_other_corrections(session: Any, map_game_id: int) -> bool:
         GroundTruthCorrection.correction_kind != READING_CORRECTION).limit(1)) is not None
 
 
-def team_keys(session: Any, context: RecordedContext, game: MapGame) -> tuple[str, str | None, dict[str, str]]:
+def team_keys(session: Any, context: RecordedContext, game: MapGame) -> tuple[str, str | None, dict[str, str], bool]:
     """The keys of the Target Team and its opponent, as the saved Rounds name them, and their full names by role."""
 
     teams = _teams(session, context, game, game.series.target_team)
-    return teams["key"], teams["opponent_key"], {role: teams[role] for role in _ROLES}
+    return teams["key"], teams["opponent_key"], {role: teams[role] for role in _ROLES}, not teams["corrected"]
 
 
 def _map_rounds(

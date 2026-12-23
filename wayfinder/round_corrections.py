@@ -62,10 +62,13 @@ def _history(session: Any, map_game_id: int) -> list[GroundTruthCorrection]:
         .order_by(GroundTruthCorrection.id)))
 
 
-def corrected(rows: Sequence[Row], changes: Changes, *, target_key: str, opponent_key: str | None) -> Corrected:
-    """The saved rounds of one map as people corrected them. What fits nothing, or two things, is in lost and not used."""
+def corrected(rows: Sequence[Row], changes: Changes, *, target_key: str, opponent_key: str | None,
+              record_shown: bool = True) -> Corrected:
+    """The saved rounds of one map as people corrected them. What fits nothing, or two things, is in lost and not used.
 
-    result = [{**row, "observations": list(row["observations"]), "critical_ambiguities": list(row["critical_ambiguities"])}
+    record_shown is False for a map whose comparison with the official record the report leaves out."""
+
+    result = [{**row, "record_shown": record_shown, "observations": list(row["observations"]), "critical_ambiguities": list(row["critical_ambiguities"])}
               for row in rows]
     place = {id(row): copy for row, copy in zip(rows, result)}
     keys = {TARGET: target_key, OPPONENT: opponent_key or OPPONENT}
@@ -156,7 +159,8 @@ def state_of(row: Row) -> str:
 
     seen = [_winner(row), row["side"], row.get("correction_id"), bool((row.get("person") or {}).get("complete")),
             [[kill["timestamp_ms"], *_values(kill).values(), kill.get("correction_id")] for kill in kills_of(row)],
-            [kill["correction_id"] for kill in row.get("rejected_kills", ())]]
+            [kill["correction_id"] for kill in row.get("rejected_kills", ())],
+            (row["record_shown"] and row.get("official") or {}).get("differences") or []]
     return hashlib.sha256(json.dumps(seen).encode()).hexdigest()[:16]
 
 
@@ -219,7 +223,7 @@ def _values(kill: Row) -> dict[str, Any]:
 def _winner(row: Row) -> str | None:
     """The one that a report shows. Where the app read none, it is from the official record."""
 
-    return row["winner"] or (row.get("official") or {}).get("winner")
+    return row["winner"] or (row["record_shown"] and (row.get("official") or {}).get("winner") or None)
 
 
 def _shown(row: Row, target_key: str) -> dict[str, Any]:
@@ -238,7 +242,7 @@ def _same(before: Row, now: Row) -> bool:
 
 def correct_reading(
     store: WayfinderStore, *, map_game_id: int, key: str, change: Mapping[str, Any] | None, author: str, reason: str,
-    teams_of: Callable[[Any, MapGame], tuple[str, str | None, Mapping[str, str]]], cut_clip: Callable[[MapGame, int, int, int], str],
+    teams_of: Callable[[Any, MapGame], tuple[str, str | None, Mapping[str, str], bool]], cut_clip: Callable[[MapGame, int, int, int], str],
     saw: str | None = None, from_page: bool = False,
 ) -> int | None:
     """Save what a person changed about one round or kill that the app read, or take that back with None.
@@ -262,10 +266,11 @@ def correct_reading(
             rows, published = _published_rows(session, game)
             changes, latest = changes_for(session, map_game_id), _latest(session, map_game_id)
             leaf = next((row for row in reversed(_history(session, map_game_id)) if key in row.replacement_json), None)
-            target_key, opponent_key, names = teams_of(session, game)
+            target_key, opponent_key, names, record_shown = teams_of(session, game)
             change = None if change is None else _checked(named, change, names)
             source_id = game.series.segment.source_id
-            lay = lambda all_changes: corrected(rows, all_changes, target_key=target_key, opponent_key=opponent_key)
+            lay = lambda all_changes: corrected(
+                rows, all_changes, target_key=target_key, opponent_key=opponent_key, record_shown=record_shown)
             if from_page:
                 _refuse_unseen(lay(changes).rows, changes, named, key, saw, bool((change or {}).get("complete")), session,
                                names)
