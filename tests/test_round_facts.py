@@ -215,6 +215,21 @@ class OfficialRecordTests(FactCase):
                 self.assert_first(fact, first)
                 self.assertEqual((fact.won, fact.side, dict(fact.notes), fact.agrees), (True, "attack", notes, agrees))
 
+    def test_a_confirmed_round_with_a_late_kill_keeps_the_doubt_about_the_order(self):
+        """Whoever confirms the kills cannot correct a time. So only a late kill that changes no order is without doubt."""
+
+        late = lambda second: [notice(NoticeKind.KILL_TIME_LATE, f"up to 5 seconds late: {moment_text(second * 1000)}")]
+        for name, second, doubted, first, until in (
+                ("it can have been the first", 34, 34, facts.LATE_CONFIRMED, 29_000),
+                ("at the same moment at the earliest", 35, 35, facts.LATE_CONFIRMED, 30_000),
+                ("it cannot have been the first", 36, 36, "A", None),
+                ("the first one is late", 34, 30, "A", None),
+                ("it can have happened before the end", 63, 63, "A", 58_000)):
+            with self.subTest(name):
+                fact, = read(row(kills=[kill(30, "A", "v"), kill(second, "w", "B")], person={"complete": True}), said=late(doubted))
+                self.assert_first(fact, first)
+                self.assertEqual((fact.reviewed, fact.kills_known_until_ms), (True, until))
+
     def test_a_record_that_says_nothing_about_kills_or_the_round_is_not_taken_for_one_that_agrees(self):
         fact, = self.compare(row(), kills_compared=False, rounds=[played(kills=())])
         self.assert_first(fact, "A")

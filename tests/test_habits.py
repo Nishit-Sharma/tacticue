@@ -1,12 +1,13 @@
 import random
 import unittest
+from collections import Counter
 from dataclasses import replace
 
 from tools.habits import NO_HABIT, Style, page, play_map, play_series
 from wayfinder.analysis.aggregate import RoundContext, RoundRef
 from wayfinder.analysis.habits import (
-    CAME_BACK, CUT_SHORT, DISAGREES_WITH_RECORD, NO_END, NO_SIDE, NO_START, NO_WINNER, NOT_COMPLETE, OPPONENT, OTHER_DEATH,
-    NOT_ANSWERABLE, RULE, TARGET, UNSURE_KILL, HabitKill, HabitRound, find_habits,
+    CAME_BACK, CUT_SHORT, NO_END, NO_SIDE, NO_START, NO_WINNER, NOT_COMPLETE, OPPONENT, OTHER_DEATH,
+    NOT_ANSWERABLE, RULE, SIDES_DISAGREE, TARGET, TIME_NOT_EXACT, UNSURE_KILL, HabitKill, HabitRound, find_habits,
 )
 from wayfinder.extraction.killfeed import add_trade_candidates
 from wayfinder.extraction.observations import CombatEvent, DetectedFact, DetectorVersion, ObservationKind, TeamRole
@@ -245,15 +246,42 @@ class GapTests(unittest.TestCase):
         rows = [round_(1), round_(2, side="defense"), round_(13, side="defense")]
         self.assertIsNone(found(rows, "rounds_won", "side=attack"))
         self.assertEqual(pair(rows, "rounds_won", "side=defense"), (1, 1))
-        self.assertEqual(out(rows, "rounds_won", "side=defense"), {NO_SIDE: 2})
+        self.assertEqual(out(rows, "rounds_won", "side=defense"), {SIDES_DISAGREE: 2})
         overtime = [round_(25), round_(26, side="defense")]
         self.assertEqual(pair(overtime, "rounds_won", "side=attack"), (1, 1))
 
-    def test_a_round_against_the_official_record_is_left_out_until_reviewed(self):
-        rows = [round_(1, reviewed=False, official="disagrees"), round_(2, official="disagrees"), round_(3)]
-        report = find_habits(rows)
-        self.assertEqual((report.rounds, report.left_out), (2, ((DISAGREES_WITH_RECORD, 1),)))
-        self.assertEqual(find_habits(rows[:1]).findings, ())
+    def test_a_round_against_the_official_record_counts_with_what_its_best_source_says_and_is_named(self):
+        rows = [round_(1, reviewed=False, official="app_differs"), round_(2, official="agrees"), round_(3)]
+        row = found(rows, "rounds_won")
+        self.assertEqual((row.total, row.agrees, row.app_differs), (3, 1, 1))
+        self.assertIn("1 of 3 agree with the official record. The app read 1 of the 3 differently. 1 was not fully compared.", row.checked)
+        person = found([replace(rows[0], official="person_differs"), *rows[1:]], "rounds_won").checked
+        self.assertIn("In 1 of the 3, a person said something else than the record.", person)
+        self.assertNotIn("The app read", person)
+        self.assertIn("None was fully compared with the official record.", found(rows[2:], "rounds_won").checked)
+
+    def test_a_time_that_may_be_late_is_no_measure_of_five_seconds(self):
+        late = lambda text, at: replace(round_(1, text), kills=tuple(
+            replace(kill, exact=place != at) for place, kill in enumerate(round_(1, text).kills)))
+        good = round_(9, "10 A>a, 12 b>A")
+        for text, at, exact in (("10 A>a, 12 b>A", 0, False), ("10 A>a, 12 b>A", 1, False), ("10 A>a, 19 b>A", 1, False),
+                                ("10 A>a, 20.001 b>A", 1, True)):
+            with self.subTest(text, at=at):
+                rows = [late(text, at), good]
+                self.assertEqual(out(rows, "first_death_answered"), {} if exact else {TIME_NOT_EXACT: 1})
+                self.assertEqual(pair(rows, "first_kill"), (0, 2))
+        self.assertEqual(out([late("10 A>a, 12 b>A", 0), good, round_(3, "9 a>A"), round_(4, "8 a>A")], "first_kill_early", "side=attack"), {TIME_NOT_EXACT: 1})
+
+    def test_only_rounds_in_which_the_question_comes_up_lack_a_side_for_it(self):
+        rows = [round_(1), *(round_(n, side="unknown") for n in range(2, 12)), round_(13, side="unknown")]
+        self.assertEqual(out(rows, "first_of_half", "side=attack"), {NO_SIDE: 1})
+        self.assertEqual(found(rows, "rounds_won", "side=attack").left_out_rounds[0][1][:2], (RoundRef("g1", 2), RoundRef("g1", 3)))
+
+    def test_what_is_said_elsewhere_is_not_said_again(self):
+        report = find_habits(play_series(1), said_elsewhere={"rounds_won", "first_kill_by"})
+        kinds = {row.kind for row in (*report.highlights, *report.findings)}
+        self.assertFalse(kinds & {"rounds_won", "first_kill_by"})
+        self.assertIn("first_kill", kinds)
 
 
 class MatchTests(unittest.TestCase):
@@ -279,7 +307,8 @@ class MatchTests(unittest.TestCase):
         self.assertEqual(find_habits(rows).rounds, len(rows))
         cut = [row for row in rows if row.context.map_game_id == "g2"]
         self.assertEqual(found(rows, "second_half").total, sum(12 < row.context.round_number <= 24 for row in rows))
-        self.assertEqual(found(rows, "rounds_won", "official_map=Split/side=defense").total, 12)
+        self.assertEqual(found(rows, "rounds_won", "official_map=Split").total, 15)
+        self.assertIsNone(found(rows, "rounds_won", "official_map=Split/side=defense"))  # Too little to say anything.
         self.assertEqual(len(cut), 15)
 
     def test_every_count_adds_up_and_swapping_the_teams_mirrors_it(self):
@@ -396,7 +425,7 @@ class TrustTests(unittest.TestCase):
         row = found(rows, "first_kill")
         self.assertEqual(row.agrees, 4)
         self.assertTrue({ref.round_number for ref in row.to_confirm} <= {7, 8})
-        self.assertIn("A person reviewed 0 of the 48 rounds behind this, and 4 agree", row.checked)
+        self.assertIn("A person reviewed 0 of the 48 rounds behind this. 4 of 48 agree with the official record.", row.checked)
 
     def test_a_finding_that_flips_without_unreviewed_rounds_says_so(self):
         rows = first_kills(reviewed=False)
@@ -421,7 +450,11 @@ class TrustTests(unittest.TestCase):
         rows = [round_(n, won=n <= 12 or n % 2 == 0, game=game, map_=game, side="attack" if n <= 12 else "defense")
                 for game in ("g1", "g2", "g3") for n in range(1, 25)]
         row = found(rows, "rounds_won", "side=attack")
-        self.assertEqual((row.stands_out, row.tell, row.label), ("often", None, ""))
+        self.assertEqual((row.stands_out, row.tell, row.label, row.to_confirm), ("often", None, "", ()))
+        # It asks for the same rounds to be confirmed as a Tell would.
+        row = found([replace(row, reviewed=False) for row in rows], "rounds_won", "side=attack")
+        self.assertEqual((row.tell, len(row.to_confirm), len({ref.map_game_id for ref in row.to_confirm})), (None, 3, 2))
+        self.assertIn("A person should confirm 3 more before you build on it.", row.checked)
 
     def test_the_score_is_no_highlight(self):
         rows = [round_(n, won=game != "g3", game=game, map_="Split" if game == "g3" else "Ascent")
@@ -453,6 +486,62 @@ class LuckTests(unittest.TestCase):
         self.assertEqual((row.count, row.total, row.opponent), (7, 10, (1, 2)))
         self.assertEqual((row.stands_out, row.tell), (None, None))
         self.assertIn("More than half of the rounds that could count for this finding were left out", row.sureness)
+
+    def test_a_report_without_highlights_says_why(self):
+        one, few = play_series(3, 1), [round_(n, "10 a>A", game=game) for game in ("g1", "g2") for n in range(1, 4)]
+        gaps = [replace(row, kills_known_until_ms=0) for row in play_series(3, 2)]
+        for rows, words in ((one, "All rounds that count are from one map"), (few, "at least two maps, at least 10 cases"),
+                            ([*first_kills(("g1",)), round_(1, "10 a>A", game="other", won=None, kills_known_until_ms=0)], "All rounds that count are from one map"),
+                            (gaps, "rounds the first kill is not known, so little can be said about kills"), (play_series(4, 3), "luck could explain every one of them")):
+            with self.subTest(words):
+                report = find_habits(rows)
+                self.assertEqual(report.highlights, ())
+                self.assertIn(words, report.why_none)
+        self.assertIsNone(find_habits(first_kills()).why_none)
+
+    def test_a_question_that_no_round_answers_is_said_once(self):
+        rows = [round_(n, "10 a>A" if n < 3 else "", game=game, kills_known_until_ms=0 if n >= 3 else 11_000)
+                for game in ("g1", "g2") for n in range(1, 9)]
+        asked = dict(find_habits(rows).unanswered)
+        self.assertNotIn("first_kill", asked)
+        self.assertEqual({reason: len(refs) for reason, refs in asked["won_after_first_death"]}, {NOT_COMPLETE: 12})
+        self.assertEqual(find_habits([round_(1, "10 a>A, 12 B>a")]).unanswered, ())  # Not asked is not unknown.
+        nothing = find_habits([round_(n, won=None, kills_known_until_ms=0, game=game) for game in ("g1", "g2") for n in (1, 2)])
+        self.assertIn("No round answers any of the questions", nothing.why_none)
+
+    def test_a_finding_that_one_or_two_misread_rounds_could_undo_says_so(self):
+        """What it says is held against the whole report made again with one or two rounds read the other way."""
+
+        def rows(theirs, reviewed=False):
+            """The opponent gets the first kill in `theirs` of 32 rounds."""
+
+            return [round_(n, "10 A>a, 30 b>B" if 16 * at + n <= theirs else "10 a>A, 30 B>b", won=n % 2 == 0, game=game,
+                           side="attack" if n <= 8 else "defense", reviewed=reviewed)
+                    for at, game in enumerate(("g1", "g2")) for n in range(1, 17)]
+
+        kinds = Counter()
+        for theirs in range(12):
+            row = found(rows(theirs), "first_kill")
+            if not row.stands_out:
+                self.assertIsNone(found(rows(theirs + 1), "first_kill").stands_out)
+                continue
+            kinds[row.fragile] += 1
+            still = [found(rows(theirs + more), "first_kill").stands_out for more in (1, 2)]
+            self.assertEqual(row.fragile, None in still, theirs)
+            self.assertEqual("one or two misread rounds could undo this" in row.sureness, row.fragile)
+            self.assertFalse(found(rows(theirs, reviewed=True), "first_kill").fragile)
+        self.assertTrue(kinds[True] and kinds[False], kinds)
+        # Of a player too: whoever just stands out is undone by two rounds of another one.
+        def first_deaths(his):
+            names = "a" * his + "bcde" * 5
+            lines = [round_(n // 2 + 1, f"10 {'ABCDE'[n % 5]}>{name}", game=f"g{n % 2}", reviewed=False) for n, name in enumerate(names[:24])]
+            lines += [round_(13 + n // 2, f"10 {'abcde'[n % 5]}>{'ABCDE'[n % 5]}", game=f"g{n % 2}", side="defense", reviewed=False)
+                      for n in range(24)]
+            return found(lines, "first_death_of")
+
+        shown = [row for row in map(first_deaths, range(8, 24)) if row.stands_out]
+        self.assertTrue(shown[0].fragile and not shown[-1].fragile, [(row.count, row.fragile) for row in shown])
+        self.assertEqual([row.fragile for row in shown], sorted((row.fragile for row in shown), reverse=True))
 
     def test_the_limits_for_a_comparison(self):
         def report(lost, theirs):
