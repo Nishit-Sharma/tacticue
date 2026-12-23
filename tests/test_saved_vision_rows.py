@@ -1,15 +1,21 @@
 """A saved sample or observation names the stage input it came from. Rows saved by older versions hold a copy of it."""
+import importlib
 import json
+import os
+import sys
+import tempfile
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
 from unittest import mock
 
+from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from backend.workflow import LocalWorkflowService
 from tests.killfeed_video import analyzed
 from wayfinder.domain import Detection, Observation, RawSample, StageRun
+from wayfinder.extraction.vision import load_production_vision_adapters
 from wayfinder.review import ReviewService
 
 KILL_ROWS = ((4, 8), (17, 21))
@@ -98,6 +104,43 @@ class SavedVisionRowTests(unittest.TestCase):
                 reader = LocalWorkflowService(service.store, service.artifacts)
                 served = reader.dossier(target_team="Fnatic", meta_window_id=batch["meta_window_id"])
                 self.assertEqual(served["round_explorer"], dossier["round_explorer"])
+
+    def test_a_saved_run_that_names_a_model_still_opens(self):
+        """Such a run stays readable in an app that no longer has the model, or any code for its kind."""
+
+        def with_models(root):
+            adapters = load_production_vision_adapters(root)
+            return {**adapters, "model_hashes": {"ability_classifier": "e" * 64, "minimap_detector": "f" * 64}}
+
+        with (
+            mock.patch("tests.killfeed_video.load_production_vision_adapters", with_models),
+            analyzed(rows=KILL_ROWS) as (service, batch, dossier),
+            tempfile.TemporaryDirectory() as directory,
+        ):
+            with service.store.session() as session:
+                saved = session.scalar(select(StageRun.input_json).where(StageRun.stage_key == "vision_detections"))
+            self.assertEqual(set(saved["model_hashes"]), {"ability_classifier", "minimap_detector"})
+            if "backend.main" not in sys.modules:
+                with mock.patch.dict(os.environ, {"WAYFINDER_DB_PATH": f"{directory}/http.sqlite3",
+                                                  "WAYFINDER_ARTIFACTS_PATH": f"{directory}/http-artifacts"}):
+                    importlib.import_module("backend.main")
+            main = sys.modules["backend.main"]
+            app = LocalWorkflowService(service.store, service.artifacts)
+            with (
+                mock.patch.multiple(main, store=service.store, artifact_store=service.artifacts, workflow=app),
+                TestClient(main.app, base_url="http://localhost") as client,
+            ):
+                def opened(path, **query):
+                    answer = client.get(path, params=query)
+                    self.assertEqual(answer.status_code, 200, answer.text)
+                    return answer
+
+                again = opened(f"/workflow/batches/{batch['id']}").json()
+                self.assertEqual((again["status"], len(again["map_games"])), ("completed", 1))
+                kinds = {row["kind"] for row in opened("/workflow/review").json()["items"]}
+                self.assertIn("vision_observation", kinds)
+                report = opened("/workflow/dossiers/Fnatic", meta_window_id=batch["meta_window_id"]).json()
+                self.assertEqual(report["round_explorer"], json.loads(json.dumps(dossier["round_explorer"])))
 
     def test_saving_again_after_an_interrupted_stage_adds_no_rows(self):
         for older in (False, True):
