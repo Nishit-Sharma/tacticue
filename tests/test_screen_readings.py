@@ -105,12 +105,14 @@ class NormalRuns(unittest.TestCase):
                     (target, "right", "target_team"), (opponent, "left", "opponent")) for name, agent in zip(names, AGENTS[side])})
             self.assertNotIn("screen_readings", part)
 
-            # The same recording again: nothing is read.
-            before = stages(built)
+    def test_the_same_recording_again_and_corrections_read_nothing(self):
+        with screen_app() as built, doors(built) as ask:
+            batch = upload(ask, built, "Fnatic", built.window)
+            part, before = report_of(ask, batch)["machine_read_rounds"], stages(built)
             with mock.patch.object(screen_readings, "visit_selective", side_effect=AssertionError("read again")):
                 self.assertEqual(report_of(ask, upload(ask, built, "Fnatic", built.window))["machine_read_rounds"], part)
                 self.assertEqual(stages(built), before)
-                # A person's corrections change the facts, and nothing is read for them either.
+                # A person's corrections change the facts.
                 game_id, = games(built).values()
                 built.service().correct_reading(map_game_id=game_id, key=part["rounds"][1]["key"], change={"side": "attack"},
                                                 author="Dana", reason="Seen.")
