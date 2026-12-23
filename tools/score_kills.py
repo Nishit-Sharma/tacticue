@@ -23,9 +23,9 @@ TOLERANCE_MS = 1_500
 def read_labels(folder: Path) -> dict[int, list[dict[str, str]]]:
     """Return the labelled kills of each round, also of a round without kills."""
 
-    with open(folder / "rounds.csv", encoding="utf-8", newline="") as file:
+    with open(folder / "rounds.csv", encoding="utf-8-sig", newline="") as file:
         rounds: dict[int, list[dict[str, str]]] = {int(row["round_number"]): [] for row in csv.DictReader(file)}
-    with open(folder / "kills.csv", encoding="utf-8", newline="") as file:
+    with open(folder / "kills.csv", encoding="utf-8-sig", newline="") as file:
         for row in csv.DictReader(file):
             rounds[int(row["round_number"])].append(row)
     return rounds

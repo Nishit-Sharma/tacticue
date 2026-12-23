@@ -90,7 +90,7 @@ def read_round(args: argparse.Namespace, number: int, start_s: int, end_s: int) 
         facts.extend(tracker.observe(sample))
 
     started = time.time()
-    times = range((start_s - MARGIN_S) * 1_000, (end_s + MARGIN_S) * 1_000, args.step)
+    times = range(max(0, start_s - MARGIN_S) * 1_000, (end_s + MARGIN_S) * 1_000, args.step)
     plan = DecodePlan.requested(timestamps_ms=tuple(times))
     killfeed._apple_vision_ocr = text
     try:
@@ -121,7 +121,7 @@ def main() -> int:
     parser.add_argument("output", type=Path, help="file to write the kills to")
     parser.add_argument("--recording", type=Path, required=True)
     parser.add_argument("--recording-sha256", required=True, help="the layout of the picture is found by it")
-    parser.add_argument("--rounds-file", type=Path, required=True, help="when each round starts and ends, see above")
+    parser.add_argument("--rounds-file", type=Path, required=True, help="when each round starts and ends in whole seconds, see above")
     parser.add_argument("--match", required=True, help="key of the match in data/competitive")
     parser.add_argument("--map", type=int, required=True, help="number of the map in the match, from 1")
     parser.add_argument("--team", required=True, help="the team that the report is about")
