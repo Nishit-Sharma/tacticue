@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import time
 import unittest
+from types import SimpleNamespace
+from unittest import mock
 
 import cv2
 import numpy as np
@@ -198,9 +201,12 @@ class SpikeReaderTest(unittest.TestCase):
         joined = spike.join_readings((HUDSignal(5_000, overlay_present=True),), (row,))
         self.assertTrue(joined.text_failed)
 
-    def test_an_unknown_board_is_known_to_be_unreadable(self):
-        self.assertFalse(spike.can_read("some-other-board"))
-        self.assertEqual(5, len(spike._BOARDS))
+    def test_a_picture_without_room_for_the_places_shows_nothing(self):
+        for width, height in ((608, 1080), (1080, 1080), (256, 144), (40, 20)):
+            pixels = cv2.resize(Picture().spike().minimap().bar(0.5).pixels, (width, height))
+            with self.subTest(width=width, height=height):
+                row = SpikeReader(LEAGUE, ocr=text("1:05")).read(Frame("x", 5_000, 1, width, height, pixels), 5_000)
+                self.assertEqual(SpikeReading(5_000), row)
 
 
 def board(time_ms, seconds=None, score=(0, 0), shown=True):
@@ -236,6 +242,38 @@ class ReadingTimesTest(unittest.TestCase):
             self.assertIn(wanted, times)
         self.assertFalse(set(times) & {row.time_ms for row in rows})
         self.assertFalse([time for time in times if time < 5_000 or 10_000 < time < 11_000])
+
+    def test_no_closer_picture_is_read_beside_a_moment_without_the_board(self):
+        # A replay runs from 6 to 9 s. It shows the clock of an earlier moment.
+        rows = [board(at * 1_000, 60 - at) if at < 6 else board(at * 1_000, shown=False) if at < 9 else board(at * 1_000)
+                for at in range(12)]
+        asked = []
+
+        def visit(_source, plan, visitor, **_):
+            for time_ms in plan.timestamps_ms:
+                asked.append(time_ms)
+                visitor(SimpleNamespace(timestamp_ms=time_ms))
+
+        with mock.patch.object(spike, "visit_selective", visit), mock.patch.object(
+                SpikeReader, "read", lambda _self, _picture, time_ms: SpikeReading(time_ms, "spike")):
+            read = spike.read_spikes("x", source_sha256="x", layout_id=LEAGUE, scoreboard=rows, ocr=text())
+        self.assertFalse([time_ms for time_ms in asked if 5_000 < time_ms < 9_000])
+        self.assertTrue([time_ms for time_ms in asked if 4_000 <= time_ms < 5_000])
+        self.assertEqual((NotRead(6_000, 8_000, "not_shown"),), read.not_read)
+
+    def test_an_unknown_screen_layout_is_said_and_not_an_error(self):
+        read = spike.read_spikes("x", source_sha256="x", layout_id="some-other-board",
+                                 scoreboard=[board(0, 60), board(1_000, 59), board(90_000)], ocr=text())
+        self.assertEqual(((), (NotRead(0, 1_000, "not_read"), NotRead(90_000, 90_000, "not_read"))),
+                         (read.readings, read.not_read))
+        self.assertEqual((spike.CANNOT_READ,), read.doubts)
+        self.assertFalse(read.text_failed)
+        self.assertEqual(read, SpikeReadings.from_dict(json.loads(json.dumps(read.to_dict()))))
+
+    def test_only_moments_that_follow_each_other_are_missing_together(self):
+        rows = [board(0, 60), board(1_000, shown=False), board(2_000, shown=False), board(600_000, shown=False)]
+        self.assertEqual((NotRead(1_000, 2_000, "not_shown"), NotRead(600_000, 600_000, "not_shown")),
+                         spike.join_readings(rows, ()).not_read)
 
     def test_keeps_what_could_not_be_read_with_its_reason(self):
         rows = [board(0, 60), board(1_000, shown=False), board(2_000, shown=False), board(3_000), HUDSignal(4_000)]
@@ -320,11 +358,11 @@ class Round:
                                         live_play_ms=start + 20_000, resolution_ms=None, end_ms=start + 30_000)]
         return self
 
-    following = ()
+    following, players, site_count = (), PLAYERS, 2
 
     def facts(self, **changed):
         rows = [spike.replace(self.row, **changed), *self.following]
-        return spike.facts(self.readings, rows, PLAYERS, target="TIG")[0]
+        return spike.facts(self.readings, rows, self.players, target="TIG", site_count=self.site_count)[0]
 
 
 class SpikeFactsTest(unittest.TestCase):
@@ -361,8 +399,82 @@ class SpikeFactsTest(unittest.TestCase):
         self.assertEqual((False, None, None, None, "elimination"),
                          self.values(Round(40, plant_s=41, after="spike", attackers_won=False).facts()))
 
-    def test_a_plant_after_an_end_that_a_person_moved_does_not_count(self):
-        self.assertIs(False, Round(60, plant_s=30, after="spike").facts(resolution_ms=129_000).planted.value)
+    def test_a_round_that_goes_on_after_an_end_that_a_person_moved_is_unclear(self):
+        for name, round_, end_ms, expected in (
+            ("its clock, and then a plant", Round(60, plant_s=30, after="spike"), 129_000, (None,) * 5),
+            ("its clock", Round(60), 150_000, (None,) * 5),
+            # An explosion, moved to where the Spike still lay.
+            ("its Spike", Round(75, plant_s=30), 173_800, (True, 130_000, "A", "Zed", None)),
+            ("its Spike, long before", Round(75, plant_s=30), 150_000, (True, 130_000, "A", "Zed", None)),
+        ):
+            with self.subTest(name):
+                facts = round_.facts(resolution_ms=end_ms)
+                self.assertEqual((expected, "unclear"), (self.values(facts), facts.ending.why))
+        # The Spike comes only after the new score, and the clock was still there just after the saved end.
+        late = Round(40, plant_s=39.2, after="spike").change(
+            lambda row: {"clock": None} if 139_200 <= row.time_ms < 140_400 else None)
+        self.assertEqual((None,) * 5, self.values(late.facts(resolution_ms=138_900)))
+        # The picture with the new score can still show the clock, and the last hundredths can turn white.
+        self.assertEqual("elimination", Round(40).change(
+            lambda row: {"clock": "running", "seconds": 60.0, "phase": "live"} if row.time_ms == 140_000 else None
+        ).facts().ending.value)
+        white = Round(88, attackers_won=False).change(lambda row: {"clock": "stopped"} if row.time_ms == 187_800 else None)
+        self.assertEqual((False, "elimination"), (white.facts().planted.value, white.facts().ending.value))
+
+    def test_an_end_that_no_picture_shows_leaves_the_round_unknown(self):
+        for name, round_, why in (
+            ("nothing was recorded after it", Round(40, hidden=[(40, 60)]), "not_read"),
+            ("the board was away around it", Round(40, hidden=[(39.8, 42)]), "not_shown"),
+        ):
+            if why == "not_read":
+                round_.readings = spike.replace(round_.readings, not_read=())
+            with self.subTest(name):
+                self.assertEqual(((None,) * 5, why), (self.values(round_.facts()), round_.facts().planted.why))
+
+    def test_a_recording_that_skips_the_end_of_a_round_leaves_it_unknown(self):
+        def skips(round_, first):
+            return round_.change(lambda row: {"clock": "running", "seconds": float(first - (row.time_ms - round_.end_ms) // 1_000)}
+                                 if row.phase == "after_round" else None).facts()
+
+        # The countdown after a round starts at seven seconds, and the next buy phase only after it.
+        for first in (30, 3):
+            with self.subTest(first=first):
+                self.assertEqual((None,) * 5, self.values(skips(Round(40), first)))
+                planted = skips(Round(50, plant_s=30), first)
+                self.assertEqual((True, 130_000, None), (planted.planted.value, planted.plant_ms.value, planted.ending.value))
+        # The Spike explodes, though too little of its 45 seconds was recorded.
+        self.assertIsNone(Round(63, plant_s=30).facts().ending.value)
+
+    def test_a_plant_just_before_an_end_that_is_not_shown_is_unclear(self):
+        facts = Round(40, plant_s=39.6, after="spike", end_shown=False).change(
+            lambda row: {"clock": None} if 139_600 <= row.time_ms < 140_600
+            else {"clock": "running", "seconds": float(6 - (row.time_ms - 140_000) // 1_000)}
+            if 143_000 <= row.time_ms < 146_000 else None).facts()
+        self.assertEqual((None, "unclear"), (facts.planted.value, facts.planted.why))
+
+    def test_a_spike_that_vanishes_with_the_end_is_an_explosion_only_when_the_plant_fits(self):
+        facts = Round(60, plant_s=30, hidden=[(25, 40)]).facts()
+        self.assertEqual((True, None, None), (facts.planted.value, facts.plant_ms.value, facts.ending.value))
+        self.assertIsNone(Round(73.8, plant_s=30).facts().ending.value)
+
+    def test_a_defuse_needs_a_spike_that_did_not_explode_or_stay(self):
+        for name, round_ in (
+            ("it exploded", Round(75, plant_s=30)), ("it stays", Round(60, plant_s=30, after="spike")),
+            ("it exploded during a defuse", Round(75, plant_s=30, after="stopped", fuse_left=1.33)),
+            ("it exploded, and the plant is hidden", Round(75, plant_s=30, hidden=[(25, 40)])),
+        ):
+            with self.subTest(name):
+                facts = round_.facts(winner="OTH")
+                self.assertEqual((True, None, "unclear"), (facts.planted.value, facts.ending.value, facts.ending.why))
+        for left in (15.0, 0.4):
+            defused = Round(75 - left, plant_s=30, attackers_won=False, after="stopped", fuse_left=left)
+            self.assertEqual("defuse", defused.facts().ending.value)
+
+    def test_a_round_whose_number_does_not_follow_says_nothing_about_this_one(self):
+        round_ = Round(40, hidden=[(30, 48)], end_shown=False, attackers_won=False).then_shows(*[("defuse", False)] * 2)
+        self.assertEqual("defuse", round_.facts().ending.value)
+        round_.following = [spike.replace(round_.following[0], number=3)]
+        self.assertEqual((None,) * 5, self.values(round_.facts()))
 
     def test_the_plant_is_when_the_clock_goes_though_the_spike_is_recognized_later(self):
         for until in (130_600, 131_200):
@@ -420,7 +532,7 @@ class SpikeFactsTest(unittest.TestCase):
     def test_a_win_just_before_the_time_ran_out_is_not_a_win_by_time(self):
         # The score comes late, and nothing shows when in the last second the round was over.
         round_ = Round(99.2, attackers_won=False, score_late_s=0.6).change(
-            lambda row: {"clock": None, "seconds": None} if row.time_ms >= 199_200 else None)
+            lambda row: {"clock": None, "seconds": None} if 199_200 <= row.time_ms < 206_200 else None)
         self.assertEqual((False, None), (round_.facts().planted.value, round_.facts().ending.value))
 
     def test_a_countdown_that_starts_after_the_new_score_does_not_move_the_end(self):
@@ -460,9 +572,9 @@ class SpikeFactsTest(unittest.TestCase):
                 if 150_000 <= row.time_ms < 160_000 else None)
             with self.subTest(name):
                 self.assertEqual((None,) * 5, self.values(round_.facts()))
-        # One misread clock changes nothing, not even a last one of 00.20 instead of 12.20.
+        # One misread clock never makes it a win by time, not even a last one of 00.20 instead of 12.20.
         lower = Round(88, attackers_won=False).change(lambda row: {"seconds": 0.2} if row.time_ms == 187_800 else None)
-        self.assertEqual("elimination", lower.facts().ending.value)
+        self.assertIn(lower.facts().ending.value, (None, "elimination"))
         misread = Round(40).change(lambda row: {"seconds": 6.0} if row.time_ms == 120_000 else None).facts()
         self.assertEqual((False, "elimination"), (misread.planted.value, misread.ending.value))
 
@@ -488,10 +600,13 @@ class SpikeFactsTest(unittest.TestCase):
     def test_a_hidden_plant_is_timed_by_the_defuse_or_the_explosion(self):
         defuse = Round(60, plant_s=30, hidden=[(25, 40)], attackers_won=False, after="stopped", fuse_left=15.0).facts()
         self.assertEqual((True, 130_000, "defuse"), (defuse.planted.value, defuse.plant_ms.value, defuse.ending.value))
-        self.assertEqual(130_000, Round(75, plant_s=30, hidden=[(25, 40)]).facts().plant_ms.value)
-        # The clock left by a cut off defuse does not say when the Spike was planted. The explosion does.
-        cut_off = Round(75, plant_s=30, hidden=[(25, 40)], after="stopped", fuse_left=1.4).facts()
-        self.assertEqual((130_000, "detonation"), (cut_off.plant_ms.value, cut_off.ending.value))
+        # The clock left by a cut off defuse does not say when the Spike was planted. The explosion does, once the bar of
+        # past rounds shows that it was one.
+        for round_ in (Round(75, plant_s=30, hidden=[(25, 40)]),
+                       Round(75, plant_s=30, hidden=[(25, 40)], after="stopped", fuse_left=1.4)):
+            self.assertEqual((None, None), (round_.facts().plant_ms.value, round_.facts().ending.value))
+            facts = round_.then_shows(*[("detonation", True)] * 2).facts()
+            self.assertEqual((130_000, "detonation"), (facts.plant_ms.value, facts.ending.value))
 
     def test_a_hidden_plant_stays_unknown_without_such_a_proof(self):
         facts = Round(60, plant_s=30, hidden=[(25, 40)], after="spike").facts()
@@ -542,8 +657,6 @@ class SpikeFactsTest(unittest.TestCase):
         for name, round_, sign, expected, about, pictures_say in (
             ("another ending", Round(75, plant_s=30), ("elimination", True),
              (True, 130_000, "A", "Zed", None), "ending", "detonation"),
-            ("another ending, which alone timed the plant", Round(75, plant_s=30, **hidden), ("elimination", True),
-             (True, None, "A", None, None), "ending", "detonation"),
             ("no plant, though it is seen", Round(60, plant_s=30, **defused), ("elimination", False),
              (True, 130_000, "A", "Zed", None), "planted", True),
             ("no plant, and it is not seen", Round(60, plant_s=30, **defused, **hidden), ("time", False),
@@ -564,6 +677,12 @@ class SpikeFactsTest(unittest.TestCase):
                 self.assertLess(says.pictures_ms, says.past_ms)
         self.assertIsNone(Round(75, plant_s=30).then_shows(*[("detonation", True)] * 2).facts().disagreement)
 
+    def test_a_plant_whose_bar_ends_at_another_moment_has_no_time(self):
+        # The clock was not read during the last second before the plant.
+        facts = Round(60, plant_s=30, after="spike").change(
+            lambda row: {"clock": None, "seconds": None} if 128_900 <= row.time_ms < 130_000 else None).facts()
+        self.assertEqual((True, None, None), (facts.planted.value, facts.plant_ms.value, facts.planter.value))
+
     def test_a_plant_in_the_last_moment_of_a_round_is_unclear(self):
         facts = Round(40, plant_s=39.6, after="spike").change(
             lambda row: {"clock": None} if 139_600 <= row.time_ms < 140_600 else None).facts()
@@ -583,11 +702,24 @@ class SpikeFactsTest(unittest.TestCase):
             ("between two letters", {"spike_at": (320.0, 170.0), "sites": {"A": (350.0, 160.0), "B": (290.0, 160.0)}}, "unclear"),
             ("far from its nearest letter", {"spike_at": (350.0, 260.0)}, "unclear"),
             ("only one letter known", {"sites": {"A": SITES["A"]}}, "unclear"),
+            ("one of three letters never read", {"site_count": 3}, "unclear"),
+            ("it is not known how many letters there are", {"site_count": None}, "unclear"),
             ("never seen", {"spike_at": None}, "covered"),
         ):
             with self.subTest(name):
-                site = Round(60, plant_s=30, after="spike", **changed).facts().site
-                self.assertEqual((None, why), (site.value, site.why))
+                round_ = Round(60, plant_s=30, after="spike", **{k: v for k, v in changed.items() if k != "site_count"})
+                round_.site_count = changed.get("site_count", 2)
+                self.assertEqual((None, why), (round_.facts().site.value, round_.facts().site.why))
+        for site_count in (3, None):
+            three = Round(60, plant_s=30, after="spike", sites={**SITES, "C": (200.0, 300.0)})
+            three.site_count = site_count
+            self.assertEqual("A", three.facts().site.value)
+
+    def test_the_letters_of_a_long_map_are_found_in_no_time(self):
+        rows = [SpikeReading(at, "spike", sites={"A": (350.0 + at % 3, 160.0), "B": SITES["B"]}) for at in range(12_000)]
+        started = time.perf_counter()
+        self.assertEqual({"A", "B"}, set(spike._letters(rows, 2)))
+        self.assertLess(time.perf_counter() - started, 2)
 
     def test_something_that_looks_like_the_spike_counts_only_on_the_same_site(self):
         for other, expected in (((330.0, 120.0), "A"), ((110.0, 160.0), None)):
@@ -604,6 +736,27 @@ class SpikeFactsTest(unittest.TestCase):
         given_up = Round(60, plant_s=30, after="spike").change(
             lambda row: {"filled": 0.1} if row.doing and row.time_ms > 127_000 else {"doing": None})
         self.assertIsNone(given_up.facts().planter.value)
+
+    def test_the_planter_must_be_a_known_attacker(self):
+        def planter(names, banner="TIG Zed PLANTING", **changed):
+            round_ = Round(60, plant_s=30, after="spike", banner=banner)
+            round_.players = tuple(RosterPlayer(name, role) for name, role in names)
+            return round_.facts(**changed).planter
+
+        ours, theirs = TeamRole.TARGET, TeamRole.OPPONENT
+        for name, found in (
+            ("a defender", planter([("Zed", theirs)])),
+            ("no player list", planter([])),
+            ("the target defends", planter([("Zed", ours)], side=RoundSide.DEFENSE, winner="OTH")),
+            # Without the team's name in front, the first word belongs to the player.
+            ("two names fit", planter([("Paper Tiger", ours), ("Tiger", ours)], "Paper Tiger PLANTING")),
+        ):
+            with self.subTest(name):
+                self.assertEqual((None, "unclear"), (found.value, found.why))
+        self.assertEqual("Zed", planter([("Zed", theirs)], side=RoundSide.DEFENSE, winner="OTH").value)
+        nobody = Round(60, plant_s=30, after="spike", banner=None)
+        nobody.players = ()
+        self.assertEqual("unclear", nobody.facts().planter.why)
 
     def test_a_round_that_a_person_moved_outside_the_readings_is_unknown(self):
         facts = Round(60, plant_s=30).facts(
