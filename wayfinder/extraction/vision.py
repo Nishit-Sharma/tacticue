@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -674,7 +674,9 @@ class UnnamedRows:
     def observe(self, sample: KillfeedSample, pixels: Any, round_number: int, live_from_ms: int) -> None:
         shortest, longest = (share * pixels.shape[0] / self.ROWS for share in self.BAND)
         bands = sum(shortest <= end - start <= longest for start, end in _localized_row_crops(pixels, self.ROWS)[1])
-        self._samples.append((sample.timestamp_ms, bands, len(sample.rows), (round_number, live_from_ms)))
+        # Two teammates share one color, so a band of two colors is never theirs.
+        read = sum(not row.teammates for row in sample.rows)
+        self._samples.append((sample.timestamp_ms, bands, read, (round_number, live_from_ms)))
 
     def notices(self, official_map: str, named: Iterable[tuple[int, int]]) -> tuple[str, ...]:
         """Name each time with more bands than rows. `named` holds when each row that was ever read was on screen."""
@@ -809,7 +811,7 @@ class VisionAccumulator:
         The look only refines times, so when it fails the kills already read stay as they are.
         """
 
-        self.facts.extend(self.killfeed.flush())
+        self._end_killfeed()
         look_back = KillfeedLookBack(
             {
                 detection_id: seen
@@ -821,7 +823,8 @@ class VisionAccumulator:
                 timestamp_ms >= (self.first_timestamp_ms or 0)
                 and round_at(self.game_state, timestamp_ms) is not None
             ),
-            rows_seen=self.killfeed.rows_seen,
+            # The revived player can be killed again while the row of the revive still shows.
+            rows_seen=(*self.killfeed.rows_seen, *(seen for seen in self.killfeed.teammate_rows if seen.revive)),
         )
         try:
             look_back.run(
@@ -836,6 +839,21 @@ class VisionAccumulator:
         self.shown_from = look_back.shown_from()
         self.facts = list(look_back.apply(self.facts))
         self.look_back = look_back
+
+    def _end_killfeed(self) -> None:
+        """End the rows still on screen, and mark each kill whose row showed that the victim may come back.
+
+        A failed text read makes the kill at once, and the sign can show after it, so this waits for the last sample.
+        """
+
+        self.facts.extend(self.killfeed.flush())
+        returns = {detection_id for detection_id, seen in self.killfeed.sightings.items() if seen.comes_back}
+        self.facts = [
+            replace(fact, evidence=tuple(dict.fromkeys((*fact.evidence, MAY_COME_BACK))))
+            if fact.detection_id in returns
+            else fact
+            for fact in self.facts
+        ]
 
     def _live_from(self, timestamp_ms: int) -> int:
         return next(
@@ -853,18 +871,12 @@ class VisionAccumulator:
         ) | (self.look_back.already_shown() if self.look_back else frozenset())
 
     def _named_rows(self) -> tuple[tuple[int, int], ...]:
-        """Return when each row that was ever read was on screen, also where its names were not readable.
-
-        Two teammates can be a misread name, so such a row stands only for the time it was read.
-        """
+        """Return when each row that was ever read was on screen, also where its names were not readable."""
 
         starts = {id(seen): self.shown_from.get(key, seen.first_ms) for key, seen in self.killfeed.sightings.items()}
         rows = {id(seen): seen for seen in (*self.killfeed.rows_seen, *self.killfeed.sightings.values())}
         return tuple(
-            (
-                starts.get(key, seen.first_ms),
-                seen.last_ms if seen.row.teammates else max(seen.last_ms, seen.read_ms + KILLFEED_ROW_LIFE_MS),
-            )
+            (starts.get(key, seen.first_ms), max(seen.last_ms, seen.read_ms + KILLFEED_ROW_LIFE_MS))
             for key, seen in rows.items()
         )
 
@@ -891,7 +903,7 @@ class VisionAccumulator:
     def _settle_kills(self) -> tuple[str, ...]:
         """Keep the kills of each Round, and name every other row that no counted kill explains."""
 
-        self.facts.extend(self.killfeed.flush())
+        self._end_killfeed()
         kept, left_out = settle_kills(
             self.facts,
             owner_at=lambda timestamp_ms: round_at(self.game_state, timestamp_ms),

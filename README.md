@@ -143,9 +143,9 @@ unknowns. Sometimes that is only a wall behind the killfeed.
 - **Who killed whom:** the name on the left of a row is the killer and the name on the right
   is the victim. A row that does not clearly show two different players gives no kill.
 - **Two teammates in one row:** this is usually one bringing the other back to life, so it is never
-  counted. Some abilities can kill a teammate, though. When the row stays for a second or more, shows
+  counted. Some abilities can kill a teammate, though. When the row is read for a second or more, shows
   no ring and its left player is not Sage, the report names both players and the time, so that a
-  person can check it.
+  person can check it. This needs a Mac: with Tesseract, a row in one team color is not read.
 - **Misread names:** a name with one or two letters taken for look-alikes, such as I for l, is
   still accepted. When the text could just as well be another player of either team, it stays unread.
 - **Which kills count:** a kill counts when its row first appears between the start
@@ -191,7 +191,8 @@ unknowns. Sometimes that is only a wall behind the killfeed.
   counts no death, so that row is not a kill. Their real death afterwards is. If the picture cuts
   away within about 1.5 seconds of such a row, a death shown there can be hard to tell from that
   row. It is then left out and named. For any other agent, or when the agent is not known, the kill
-  counts and the report asks a person to check it.
+  counts and the report asks a person to check it. The same goes for KAY/O and Phoenix when the ring
+  only becomes clear more than about 1.5 seconds after the row was first read.
 - **Kill times:** after the first pass, the app takes a second look at the five
   seconds before each row was read, ten frames per second, and times the kill at the
   first frame from which the row stays on screen. If the killfeed is hidden for a

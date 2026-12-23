@@ -248,6 +248,9 @@ class KillfeedVisionTests(unittest.TestCase):
             [("Charlie", "Alpha")],
         )
 
+    def test_two_teammates_in_a_band_of_both_colors_are_read_once(self):
+        self.assertEqual(self._names_in_one_band(("Alpha", 0.45, 0.09), ("Bravo", 0.78, 0.09)), [("Alpha", "Bravo")])
+
     def _names_in_one_band(self, *boxes):
         """Read one band of color, one and a half rows high, with names at the given (x, y) middles."""
         pixels = np.zeros((240, 480, 3), dtype=np.uint8)

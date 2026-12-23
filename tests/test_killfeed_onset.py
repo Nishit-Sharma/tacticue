@@ -77,7 +77,8 @@ class Scene:
 
     def __init__(self, *rows, bands=True, spoiled=(), glare_from=None, until_ms=NEXT_SETUP_MS,
                  from_ms=LIVE_MS, fails_after=None, players=PLAYERS, state=None, step_ms=STEP_MS,
-                 failed=(), missed=frozenset(), soft=(), blurred=(), joined=False):
+                 failed=(), missed=frozenset(), soft=(), blurred=(), joined=False, misread=None,
+                 washed=()):
         self.rows, self.bands, self.spoiled, self.glare_from, self.until_ms = (
             rows, bands, spoiled, glare_from, until_ms
         )
@@ -92,6 +93,10 @@ class Scene:
         self.blurred = blurred
         # Whether both names of a row come back as one text, so nothing says where the victim's name is.
         self.joined = joined
+        # What each name is read as in some samples, by the time of the sample.
+        self.misread = misread or {}
+        # Spans where the icon of the top row is lost in a bright wall, so that its ring does not show.
+        self.washed = washed
 
     def visible(self, timestamp_ms):
         return [row for row in self.rows if row[2] <= timestamp_ms < row[3]]
@@ -104,6 +109,8 @@ class Scene:
                 killer in self.players and victim in self.players
                 and self.players[killer].team_role == self.players[victim].team_role,
             )
+        if any(start <= timestamp_ms < end for start, end in self.washed):
+            pixels[TOP : TOP + ROW, 280:322] = (200, 205, 200)
         if any(start <= timestamp_ms < end for start, end in self.soft):
             # The wall behind the feed is busy and as bright as the text, so the rows match only in part.
             busy = np.random.default_rng(timestamp_ms).integers(0, 255, (HEIGHT // 2, WIDTH // 2, 3), dtype=np.uint8)
@@ -137,7 +144,7 @@ class Scene:
             if now[0] in self.failed:
                 raise _UnreadableOCR("request failed")
             return tuple(
-                OCRBox(name, 0.99, x, (TOP + slot * 38) / HEIGHT, width, ROW / HEIGHT)
+                OCRBox(self.misread.get(now[0], {}).get(name, name), 0.99, x, (TOP + slot * 38) / HEIGHT, width, ROW / HEIGHT)
                 for slot, row in readable()
                 for name, x, width in (
                     ((f"{row[0]} {row[1]}", 0.12, 0.76),) if self.joined else ((row[0], 0.12, 0.2), (row[1], 0.7, 0.18))

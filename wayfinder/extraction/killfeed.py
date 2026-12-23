@@ -39,8 +39,8 @@ MIN_RIGHT_LETTERS = 3
 VICTIM_MIN_X = 0.55
 _NAME_OCR = "--psm 7 --oem 3"
 _ADAPTER_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
-# The one agent whose ultimate lets a killed player be revived: the row carries a ring icon.
-# A ring beside the victim says that they may come back. The game counts no death for these agents then.
+# A ring beside the victim says that they may come back. The game counts no death for these agents then:
+# KAY/O, knocked down in his ultimate, can be revived, and Phoenix returns from his.
 _RING_IS_NO_DEATH = frozenset({"kayo", "phoenix"})
 _REVIVER_AGENT = "sage"
 KNOCKDOWN_MIN_RING = 0.85
@@ -49,6 +49,8 @@ _RING_CONTRAST = 40
 _REVIVE_RING_CONTRAST = 15
 # How much of a row between two teammates shows their color.
 TEAMMATE_MIN_COLOR = 0.3
+# From this score on, a row shows the colors of both teams.
+MIN_BOTH_COLORS = 0.2
 MAY_COME_BACK = "ring:the victim may come back"
 KNOCKDOWN_MISREAD_MS = 1_500
 TEXT_CHECK_WORD = "KILLFEED"
@@ -190,7 +192,7 @@ class KillfeedReader:
         row_presence: Callable[[Any], float] | None = None,
         icons: Callable[[Any], KillfeedIconRead | None] | None = None,
         row_count: int = 6,
-        min_presence: float = 0.2,
+        min_presence: float = MIN_BOTH_COLORS,
         min_ocr_confidence: float = 0.40,
         match_threshold: float = 0.82,
         match_margin: float = 0.08,
@@ -324,9 +326,7 @@ class KillfeedReader:
                 rows = [self._with_named_image(pixels, row, roi_reads or (), players) for row in rows]
             else:
                 rows = self._read_roi_rows(crops, bounds, roi_reads, players, pixels.shape[0])
-            teammate_rows = self._teammate_rows(pixels, bounds, roi_reads or (), players)
-            placed = {row.key for row in teammate_rows}
-            rows = [*(row for row in rows if row.key not in placed), *teammate_rows]
+            rows += self._teammate_rows(pixels, bounds, roi_reads or (), players)
         except _UnreadableOCR:
             return self.read(
                 frame, layout, players, round_id=round_id, coverage=CoverageState.UNREADABLE
@@ -632,12 +632,23 @@ class RowSighting:
     # Whether two rows with these names were on screen at once, and this is the lower or the upper one.
     beside: bool = False
     upper: bool = False
-    # Whether any picture of the row showed that the victim may come back.
+    # Whether any picture of the row showed that the victim may come back, also one from after its kill was made.
     comes_back: bool = False
 
     @property
     def unclear(self) -> bool:
         return self.follows is not None and self.follows.row.knockdown and not self.row.knockdown
+
+    @property
+    def revive(self) -> bool:
+        """Whether the picture is one of a revive. A row in both team colors is a kill with a misread name."""
+
+        return (
+            self.row.teammates
+            and self.comes_back
+            and self.row.image is not None
+            and _structural_presence(self.row.image) < MIN_BOTH_COLORS
+        )
 
 
 @dataclass
@@ -664,7 +675,8 @@ class KillfeedTracker:
         self._prime = False
         self._last_ms: int | None = None
         self.sightings: dict[str, RowSighting] = {}
-        # Every row with a picture, also the ones that are not kills.
+        # Every row between two opponents with a picture, also the ones that are not kills. A row that names two
+        # teammates is kept apart, as it can be a moment's misread of one of these.
         self.rows_seen: list[RowSighting] = []
         # Rows that name two players of one team.
         self.teammate_rows: list[RowSighting] = []
@@ -807,7 +819,7 @@ class KillfeedTracker:
         sighting = RowSighting(
             row, sample.round_id, first_ms, read_ms, read_ms, follows, comes_back=row.comes_back, **seen
         )
-        if row.image is not None:
+        if row.image is not None and not row.teammates:
             self.rows_seen.append(sighting)
         return sighting
 
@@ -821,11 +833,16 @@ class KillfeedTracker:
 
         The icon can wash out over a bright background. Two rows for the same pair in one
         frame are a real knockdown followed by a real kill. When the knockdown is read again,
-        the kill that was only an unclear icon is dropped.
+        the kill that was only an unclear icon is dropped. After a longer time it stays, with a sign
+        that the victim may have come back.
         """
 
         twin_key = replace(row, knockdown=not row.knockdown).key
         twin = self._active.get(twin_key)
+        if row.knockdown and twin_key not in keys and row.key not in self._active:
+            kill = twin.sighting if twin else self._blocked.get(twin_key)
+            if kill is not None and timestamp_ms - kill.first_ms <= KILLFEED_ROW_LIFE_MS:
+                kill.comes_back = True
         if twin is None or twin_key in keys:
             return None
         if row.knockdown:
@@ -885,9 +902,7 @@ class KillfeedTracker:
             DetectorVersion("killfeed-roi", "1.4"),
             active.confidence,
             "killfeed",
-            evidence=tuple(
-                dict.fromkeys((*active.evidence, *((MAY_COME_BACK,) if active.sighting.comes_back else ())))
-            ),
+            evidence=tuple(dict.fromkeys(active.evidence)),
             end_ms=active.last_ms + 1,
             coverage=CoverageState.VISIBLE,
             layout_id=layout_id,
