@@ -3,6 +3,7 @@
 
     tools/habits.py luck [--reports N]      reports about teams without any habit: how many highlight something
     tools/habits.py planted [--reports N]   teams with one planted habit: how many maps it takes to find it
+    tools/habits.py price [--reports N]     what the findings about the Spike cost the others, and how often they find a habit
     tools/habits.py sample OUT.html         one page about a made-up series of three maps
 """
 from __future__ import annotations
@@ -24,6 +25,7 @@ from wayfinder.analysis.aggregate import RoundContext  # noqa: E402
 from wayfinder.analysis.habits import (  # noqa: E402
     OPPONENT, TARGET, Finding, HabitKill, HabitReport, HabitRound, find_habits,
 )
+from wayfinder.round_facts import Spike  # noqa: E402
 
 MAPS = ("Ascent", "Haven", "Lotus", "Split", "Sunset", "Icebox", "Bind")
 TEAM, OTHER = "Night Owls", "River City"
@@ -38,6 +40,9 @@ class Style:
     answers: float = 0.35  # Chance that a teammate kills the killer within 5 seconds.
     attack_wait_s: float = 0.0  # Seconds the first kill comes later when this team attacks.
     first_kill_player: float | None = None  # Share of the first kills of one player, by itself one in five.
+    plants: float | None = None  # Chance to plant where the round leaves it open, by itself 0.85 when won and 0.6 when lost.
+    lost_plants: float | None = None  # The same, only for the rounds that this team loses on attack.
+    plant_wait_s: float = 0.0  # Seconds its plants come later.
     # Not habits: both teams have these alike.
     defense_edge: float = 1.12
     streak_edge: float = 1.15  # For the winner of the round before, as money gives it.
@@ -46,6 +51,12 @@ class Style:
 
 
 NO_HABIT = Style()
+PLANT_HABITS = {
+    "plants in 95 % of the attack rounds that leave it open": (Style(plants=0.95), "planted"),
+    "plants in 35 % of the attack rounds that leave it open": (Style(plants=0.35), "planted"),
+    "seldom plants in the attack rounds it loses, so it wins most of its plants": (Style(lost_plants=0.15), "won_after_plant"),
+    "plants 15 seconds later": (Style(plant_wait_s=15.0), "plant_early plant_late"),
+}
 PLANTED = {
     "first kill in 80 % of attack rounds instead of 47 %": Style(attack_first_kill=0.8),
     "first kill in 70 % of attack rounds instead of 47 %": Style(attack_first_kill=0.7),
@@ -100,14 +111,40 @@ def play_round(rng: random.Random, start: int, attacker: str, style: Style, last
     return kills, bool(alive[TARGET]), kills[-1].time_ms
 
 
+def play_plant(rng: random.Random, kills: list[HabitKill], won: bool, attacker: str, start: int, end: int, style: Style) -> Spike:
+    """A plant, a site and an ending that fit the kills and the winner of a round, or that there was no plant.
+
+    The Spike would explode 45 seconds after the plant. The rounds were made without that, so the times do not keep it.
+    """
+
+    ours, attack_won = attacker == TARGET, won == (attacker == TARGET)
+    dead = Counter(kill.victim_role for kill in kills)
+    attackers_dead, defenders_dead = (dead[role] == len(PLAYERS[role]) for role in (attacker, OPPONENT if ours else TARGET))
+    must = attack_won and not defenders_dead  # Without a plant, attackers win only by killing everybody.
+    chance = 0.85 if attack_won else 0.6
+    if ours:
+        chance = style.plants if style.plants is not None else chance
+        chance = style.lost_plants if style.lost_plants is not None and not attack_won else chance
+    length = end - start
+    after = int(1000 * (rng.lognormvariate(3.4, 0.35) + (style.plant_wait_s if ours else 0)))
+    share, wanted = rng.uniform(0.5, 0.95), rng.random() < chance
+    site = rng.choice("AB")
+    if after >= length:  # The round was over by then. A team in a hurry still gets it down in some of these.
+        after, wanted = int(share * length), wanted and after < length + 15_000
+    if not must and not wanted:
+        return Spike(False, ending="elimination" if attack_won or attackers_dead else "time")
+    return Spike(True, start + after, site, "defuse" if not attack_won else "detonation" if must else "elimination")
+
+
 def play_map(rng: random.Random, game: str, official_map: str, attacks_first: bool, style: Style = NO_HABIT, *,
              missed: float = 0.0, hidden_end: float = 0.0, busy_lost: float = 0.0, reviewed: float = 1.0,
-             last_round: int | None = None) -> list[HabitRound]:
+             last_round: int | None = None, plants: random.Random | None = None) -> list[HabitRound]:
     """One made-up Map Game to 13, with overtime when it is level at 12.
 
     `missed` is the share of kills lost, nobody knows where. `hidden_end` is the share of rounds whose picture leaves
     up to 6 seconds before the end. `busy_lost` is the chance, for each kill of a round, that the round's kills are not
-    known, so a round in which many die is seldom complete.
+    known, so a round in which many die is seldom complete. `plants` draws what the app reads about the Spike. Without it
+    the rounds have the same kills and were never read for the Spike.
     """
 
     rounds: list[HabitRound] = []
@@ -137,15 +174,20 @@ def play_map(rng: random.Random, game: str, official_map: str, attacks_first: bo
             RoundContext("made-up", game, number, end, official_map, TEAM, OTHER, "attack" if first_side else "defense",
                          won=won, evidence_ids=(f"score-{game}-{number}",)),
             kept, known, start, end, checked, "agrees" if rng.random() < 0.9 else "not_compared",
+            plant=play_plant(plants, kills, won, TARGET if first_side else OPPONENT, start, end, style) if plants else None,
         ))
     return rounds
 
 
-def play_series(seed: int, maps: int = 3, style: Style = NO_HABIT, **options: float) -> list[HabitRound]:
-    rng = random.Random(seed)
+def play_series(seed: int, maps: int = 3, style: Style = NO_HABIT, *, plants: bool = False, half: bool = False,
+                **options: float) -> list[HabitRound]:
+    """`half` ends the recording of the last map at half time."""
+
+    rng, drawn = random.Random(seed), random.Random(f"plants {seed}") if plants else None
     start = rng.random() < 0.5
     return [row for at in range(maps)
-            for row in play_map(rng, f"map-{at + 1}", MAPS[at % len(MAPS)], start == (at % 2 == 0), style, **options)]
+            for row in play_map(rng, f"map-{at + 1}", MAPS[at % len(MAPS)], start == (at % 2 == 0), style, plants=drawn,
+                                last_round=12 if half and at == maps - 1 else None, **options)]
 
 
 def _highlights(job: tuple[int, int, Style, dict[str, float]]) -> tuple[list[tuple[str, str]], int]:
@@ -159,11 +201,11 @@ def _all(jobs: list[tuple[int, int, Style, dict[str, float]]]) -> list[tuple[lis
         return list(pool.map(_highlights, jobs, chunksize=20))
 
 
-def luck(reports: int) -> None:
+def _luck_cases() -> tuple[tuple[str, int, Style, dict[str, float]], ...]:
     # As one-sided as the six map scores in data/competitive, whose losers won 7.0 rounds on average.
     days = Style(day=0.43)
     uneven, openers = Style(defense_edge=1.4, streak_edge=1.4), Style(opener_share=0.4)
-    cases = (
+    return (
         ("1 map", 1, NO_HABIT, {}),
         ("3 maps", 3, NO_HABIT, {}),
         ("10 maps", 10, NO_HABIT, {}),
@@ -172,6 +214,8 @@ def luck(reports: int) -> None:
         ("3 maps, about 6 of 10 rounds complete, fewer when many die", 3, NO_HABIT, {"busy_lost": 0.08}),
         ("3 maps, about 1 of 4 rounds complete, fewer when many die", 3, NO_HABIT, {"busy_lost": 0.2}),
         ("10 maps, about 1 of 4 rounds complete, fewer when many die", 10, NO_HABIT, {"busy_lost": 0.2}),
+        ("2 maps, the second only to half time", 2, NO_HABIT, {"half": True}),
+        ("3 maps, the last only to half time, one-sided", 3, days, {"half": True}),
         ("1 map, strong defence and long streaks", 1, uneven, {}),
         ("3 maps, strong defence and long streaks", 3, uneven, {}),
         ("1 map, one-sided", 1, days, {}),
@@ -180,10 +224,13 @@ def luck(reports: int) -> None:
         ("3 maps, one player of each team opens 40 % of the fights", 3, openers, {}),
         ("3 maps, the same with about 1 of 4 rounds complete", 3, openers, {"busy_lost": 0.2}),
     )
-    for name, maps, style, options in cases:
-        found = _all([(seed, maps, style, options) for seed in range(reports)])
-        wrong = [kinds for kinds, _ in found if kinds]
-        print(f"{name}: {len(wrong)} of {reports} reports highlight something",
+
+
+def luck(reports: int) -> None:
+    for name, maps, style, options in _luck_cases():
+        found = {plants: _all([(seed, maps, style, {**options, "plants": plants}) for seed in range(reports)]) for plants in (False, True)}
+        before, wrong = ([kinds for kinds, _ in found[plants] if kinds] for plants in (False, True))
+        print(f"{name}: {len(wrong)} of {reports} reports highlight something, {len(before)} without the Spike",
               dict(Counter(kind for kinds in wrong for kind, _ in kinds).most_common(4)), flush=True)
 
 
@@ -196,6 +243,22 @@ def planted(reports: int) -> None:
                            for row, _ in kinds) for kinds, _ in found)
             rounds = sum(count for _, count in found) / reports
             print(f"{name}: {maps:2} maps, about {rounds:.0f} rounds: found in {hits} of {reports}", flush=True)
+
+
+def price(reports: int) -> None:
+    """The same matches before and after: which of today's highlights are gone, and how often a plant habit is found."""
+
+    for name, style in PLANTED.items():
+        for maps in (3, 6, 10):
+            before, after = (_all([(seed, maps, style, {"missed": 0.03, "plants": plants}) for seed in range(reports)]) for plants in (False, True))
+            shown = [row for kinds, _ in before for row in kinds]
+            gone = Counter(row[0] for (old, _), (new, _) in zip(before, after) for row in old if row not in new)
+            print(f"{name}: {maps:2} maps: {gone.total()} of {len(shown)} highlights are gone", dict(gone.most_common(4)), flush=True)
+    for name, (style, kinds) in PLANT_HABITS.items():
+        for maps in (3, 6, 10):
+            found = _all([(seed, maps, style, {"plants": True}) for seed in range(reports)])
+            hits = sum(any(kind in kinds.split() for kind, _ in rows) for rows, _ in found)
+            print(f"{name}: {maps:2} maps: found in {hits} of {reports}", flush=True)
 
 
 STYLE = """
@@ -277,11 +340,11 @@ def sample(out: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
-    for command in ("luck", "planted"):
+    for command in ("luck", "planted", "price"):
         commands.add_parser(command).add_argument("--reports", type=int, default=1000)
     commands.add_parser("sample").add_argument("out", type=Path)
     given = parser.parse_args()
     if given.command == "sample":
         sample(given.out)
     else:
-        {"luck": luck, "planted": planted}[given.command](given.reports)
+        {"luck": luck, "planted": planted, "price": price}[given.command](given.reports)

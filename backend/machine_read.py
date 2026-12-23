@@ -27,7 +27,9 @@ from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
 from wayfinder.round_corrections import READING_CORRECTION, changes_for, both_in_doubt, corrected, first_in_doubt, state_of, with_side
-from wayfinder.round_facts import HALF, RECORD, RoundFact, kill_key, one_per_round, round_facts, round_key, with_sides_of_halves
+from wayfinder.round_facts import (
+    HALF, RECORD, RoundFact, kill_key, one_per_round, round_facts, round_key, with_sides_of_halves, with_spikes,
+)
 from wayfinder.scoreboard_rounds import KILLS_MISSING
 from wayfinder.unknown_match import NOT_KNOWN, NOT_READ_YET, READ_NEXT, is_unknown, scouted_name
 
@@ -238,6 +240,7 @@ def machine_read_report(
         if row["side"] is None and (fact := not_read_there.get(place)):
             _show_side(row, fact, no_side[place])
     unknowns.extend(screen.make([*facts, *unmatched]))
+    facts = with_spikes(facts, rounds)
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns)), "read_again": read_again}
     if rounds:
         shown_rounds = {(fact.map_key, fact.number) for fact in facts}
