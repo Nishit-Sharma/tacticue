@@ -172,10 +172,16 @@ class OfficialWorkflowTests(unittest.TestCase):
             if companion:
                 self.assertIn("Earlier note", after)
 
+    # Two tests, so that they can run at the same time.
     def test_an_unpublished_analysis_changes_nothing_in_the_earlier_report(self):
-        for first_event, new_event in itertools.product((False, True), repeat=2):
+        for new_event in (False, True):
             self.assert_the_earlier_report_is_kept(
-                companion=False, first_event=first_event, new_event=new_event, stops=self.STOPS)
+                companion=False, first_event=False, new_event=new_event, stops=self.STOPS)
+
+    def test_an_unpublished_analysis_changes_nothing_in_the_earlier_report_of_a_found_event(self):
+        for new_event in (False, True):
+            self.assert_the_earlier_report_is_kept(
+                companion=False, first_event=True, new_event=new_event, stops=self.STOPS)
 
     def test_an_unpublished_analysis_of_a_team_typed_by_its_tag_changes_nothing_in_the_earlier_report(self):
         self.assert_the_earlier_report_is_kept(
