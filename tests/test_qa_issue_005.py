@@ -305,7 +305,7 @@ class CompetitiveIdentityBindingRegressionTests(unittest.TestCase):
                     np.zeros((1080, 1920, 3), dtype=np.uint8),
                 )
             )
-            return None
+            return SimpleNamespace(backend="generated"), 30.0
 
         adapters = {
             "ability_classifier": classifier,

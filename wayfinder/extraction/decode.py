@@ -28,7 +28,7 @@ _FRAME_WIDTH = 3
 _FRAME_HEIGHT = 4
 _FPS = 5
 _VIDEOTOOLBOX_MAX_LINEAR_GAP_MS = 2_000
-# Some Macs refuse other codecs, so those are always read in software.
+# Some Macs refuse other codecs, so those are left to OpenCV on every Mac.
 _HARDWARE_CODECS = {"h264", "hevc", "vp9", "av1"}
 # Decoding is slower than reading the frames, and one decoder leaves half of the video hardware idle.
 _DECODERS = 2
@@ -709,6 +709,8 @@ def _visit_videotoolbox(
             ),
             fps,
         )
+    if codec not in _HARDWARE_CODECS:
+        raise ContractError(f"{codec} video is not read with the hardware decoder")
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
         raise ContractError("ffmpeg is required for VideoToolbox decode")
@@ -717,8 +719,8 @@ def _visit_videotoolbox(
     frame_size = width * height * 3
     frames_read = copies = seeks = 0
     # Why software is used, and from when. The backend is saved with what is read from the pictures.
-    fallback_reason = None if codec in _HARDWARE_CODECS else f"{codec} video is always read in software"
-    backend = "ffmpeg-videotoolbox-corevideo" if fallback_reason is None else "ffmpeg-software"
+    fallback_reason: str | None = None
+    backend = "ffmpeg-videotoolbox-corevideo"
 
     def start(group: tuple[int, ...]) -> _PartDecoder:
         # Pictures are chosen by their stored time, and only the first of two that share one.
