@@ -70,10 +70,14 @@ class Matcher:
 
     def __call__(self, view: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Chances of nothing, attacker and defender, and likeness to every portrait, per 2 x 2 pixels."""
-        picture = torch.from_numpy(view.transpose(2, 0, 1)[None].copy()).to(self.device).float() / 255
-        height, width = picture.shape[2:]
-        picture = functional.pad(picture, (0, -width % 8, 0, -height % 8))
+        return self.many([view])[0]
+
+    def many(self, views: Sequence[np.ndarray]) -> list[tuple[np.ndarray, np.ndarray]]:
+        """The same for views of one size, looked at together."""
+        pictures = torch.from_numpy(np.stack(views).transpose(0, 3, 1, 2)).to(self.device).float() / 255
+        height, width = pictures.shape[2:]
+        pictures = functional.pad(pictures, (0, -width % 8, 0, -height % 8))
         with torch.inference_mode():
-            side, feature = self.net.look(picture)
-            likeness = torch.einsum("ehw,ae->ahw", feature[0], self.known) * self.net.sharpness.exp()
-            return torch.softmax(side[0], 0).cpu().numpy(), likeness.cpu().numpy()
+            side, feature = self.net.look(pictures)
+            likeness = torch.einsum("behw,ae->bahw", feature, self.known) * self.net.sharpness.exp()
+            return list(zip(torch.softmax(side, 1).cpu().numpy(), likeness.cpu().numpy()))
