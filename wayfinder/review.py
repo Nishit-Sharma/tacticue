@@ -30,7 +30,7 @@ from .domain import (
 from .extraction.contract import CoverageState
 from .extraction.vision import NO_READER_REASONS
 from .pipeline import downstream_stages_for_correction, recompute_keys
-from .review_text import CHECK_FIRST, NOT_COUNTED, UNKNOWN_STRETCH, UPDATES_THE_REPORT, coverage_text, plain, plain_row
+from .review_text import CHECK_FIRST, NOT_COUNTED, UNKNOWN_STRETCH, UPDATES_THE_REPORT, coverage_text, map_not_finished, plain, plain_row
 from .stage_input import StageInput
 from .store import WayfinderStore
 from .corrections import (
@@ -885,6 +885,9 @@ def _vision_items(
             index[id(row)] = number
             rows.append(row)
     spans = [(index[id(span[0])], span, frames) for span, frames in coverage_spans(rows) if _needs_attention(span[0])]
+    unfinished = [span for span in spans if map_not_finished(span[1][0])]
+    # The same thing is saved for every lane, and a person needs to read it once.
+    spans = [span for span in spans if span not in unfinished or span is unfinished[0]]
     items = [_coverage_item(map_game_id, number, span, frames, artifact_sha256)
              for number, span, frames in sorted(spans, key=lambda value: value[0])]
     for detection in detections:

@@ -54,6 +54,10 @@ class TradeTests(unittest.TestCase):
             self.assertIn(second, [player["player"] for player in report["map_playbooks"][0]["combat_summary"]["players"]])
             self.assertEqual(report["map_playbooks"][0]["combat_summary"]["ordinary_kill_count"], 2)
             self.assertEqual(kinds, ["kill", "kill", "trade"])
+            other = next(fact for fact in facts if fact["correction_kind"] == "detection"
+                         and fact["original"]["output_json"]["value"]["killer"] == avenger)
+            decide(other, decision="reject")
+            self.assertEqual(shown()[1], ["kill"])
 
 
 class ReviewPageTests(unittest.TestCase):
@@ -87,9 +91,10 @@ class ReviewPageTests(unittest.TestCase):
         stopped = lambda _root, _source: mock.patch(
             "wayfinder.extraction.vision.visit_selective", side_effect=OSError("the decoder stopped")).start()
         with analyzed(rows=((8, 12),), patches=(stopped,)) as (service, _batch, _report):
-            said = [item.message for item in review_list(service) if item.kind == "vision_coverage" and item.code == "killfeed"]
+            said = [item.message for item in review_list(service) if item.kind == "vision_coverage"]
+            self.assertEqual(len([item for item in review_list(service) if item.kind == "vision_coverage"]), 1)
         self.assertTrue(said)
-        self.assertIn("The app could not finish reading this map, so it did not read the killfeed", said[0])
+        self.assertIn("The app could not finish reading this map, so kills, plants, defuses and abilities may be missing", said[0])
         self.assertIn("Run it again.", said[0])
         self.assertNotIn("could not open the video", " ".join(said))
 

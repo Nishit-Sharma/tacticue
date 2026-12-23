@@ -54,7 +54,7 @@ _WHY_NOT_READ = {
     "canonical reviewed live Round ownership is unavailable":
         "No confirmed round covers this, so the app did not read {lane} here",
 }
-_MAP_NOT_FINISHED = "The app could not finish reading this map, so it did not read {lane}"
+_MAP_NOT_FINISHED = "The app could not finish reading this map, so kills, plants, defuses and abilities may be missing"
 _RUN_AGAIN = " Run it again. If it says the same, check that the video plays to the end, or get it again."
 _FAILURES = {
     "reviewed layout or map revision is unavailable: ": "The app could not prepare this map, so it did not read {lane}",
@@ -84,6 +84,13 @@ def plain_row(row: Mapping[str, Any]) -> dict[str, Any]:
             for key, value in row.items()}
 
 
+def map_not_finished(row: Mapping[str, Any]) -> bool:
+    """Whether this says that the whole map was not read. It is saved once for every lane."""
+    reason = row.get("reason")
+    return isinstance(reason, str) and any(
+        reason.strip().startswith(prefix) for prefix, why in _FAILURES.items() if why == _MAP_NOT_FINISHED)
+
+
 def coverage_text(row: Mapping[str, Any]) -> str:
     """Say why a stretch was not read and what may be missing there."""
     if row.get("review_candidate"):
@@ -96,7 +103,7 @@ def coverage_text(row: Mapping[str, Any]) -> str:
         prefix = next((value for value in _FAILURES if reason.startswith(value)), None)
         why = _FAILURES[prefix] if prefix else _WHY_BY_COVERAGE.get(coverage, "The app could not read {lane} here")
         if why == _MAP_NOT_FINISHED:
-            detail = _RUN_AGAIN
+            return f"{_MAP_NOT_FINISHED}.{_RUN_AGAIN} Saved reason: {reason.removeprefix(prefix)}"
         # A reason nobody has put in plain words yet is shown as it is. "Sampled" says only that the app looked.
         if reason and not reason.endswith(" sampled"):
             detail += f" Saved reason: {reason.removeprefix(prefix or '')}"

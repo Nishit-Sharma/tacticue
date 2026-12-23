@@ -209,9 +209,12 @@ class NoticeTests(unittest.TestCase):
         self.assertEqual(text("reviewed objective ROI sampled", "objective", "hidden"),
                          "The spike was not on screen here, so plants and defuses may be missing.")
         self.assertEqual(text("selective vision decode failed closed: no such file"),
-                         "The app could not finish reading this map, so it did not read the killfeed and kills may be missing. "
+                         "The app could not finish reading this map, so kills, plants, defuses and abilities may be missing. "
                          "Run it again. If it says the same, check that the video plays to the end, or get it again. "
                          "Saved reason: no such file")
+        self.assertEqual(text("reviewed layout or map revision is unavailable: no file"),
+                         "The app could not prepare this map, so it did not read the killfeed and kills may be missing. "
+                         "Saved reason: no file")
         self.assertEqual(text("something new"), f"{UNREADABLE_TEXT} Saved reason: something new")
 
 
