@@ -18,7 +18,6 @@ export function isWorkflowBatch(value) {
 }
 
 export function isBatchList(value) {
-  const isCount = (count) => Number.isInteger(count) && count >= 0;
   return isRecord(value) && isCount(value.total) && Array.isArray(value.items) && value.items.every((row) => (
     isRecord(row) && isText(row.id) && orNull(Number.isFinite)(row.started_at_ms) && (row.readable === false || (
       row.readable === true &&
@@ -133,7 +132,12 @@ export function isDossier(value) {
 }
 
 const orNull = (check) => (value) => value === null || check(value);
+const orAbsent = (check) => (value) => value === undefined || check(value);
 const isText = (value) => typeof value === "string";
+const isFilled = (value) => isText(value) && value.trim() !== "";
+const isCount = (value) => Number.isInteger(value) && value >= 0;
+const isClip = (value) => Boolean(evidenceArtifactHref(value));
+const isSide = (value) => value === null || value === "attack" || value === "defense";
 const isPair = (value, check) => Array.isArray(value) && value.length === 2 && value.every(check);
 const isTeamRole = orNull((value) => value === "target_team" || value === "opponent");
 const isScore = orNull((value) => isRecord(value) && Number.isInteger(value.target_team) && Number.isInteger(value.opponent));
@@ -155,14 +159,87 @@ function hasEveryNotice(round) {
       orNull(isText)(notice.kind) && orNull(isText)(notice.line));
 }
 
+// Reports from before corrections have no key, and nobody reviewed their rounds.
+function hasCorrectionState(round) {
+  if (round.key === undefined) return round.reviewed === false;
+  return (
+    isFilled(round.key) && isFilled(round.state) && typeof round.reviewed === "boolean" && typeof round.corrected === "boolean" &&
+    isRecord(round.read) && orAbsent(isTeamRole)(round.read.winner) && orAbsent(isSide)(round.read.side) &&
+    Array.isArray(round.rejected_kills) && round.rejected_kills.every((kill) => (
+      isRecord(kill) && isFilled(kill.key) && Number.isFinite(kill.time_ms) && orNull(isText)(kill.killer) && orNull(isText)(kill.victim)
+    )) &&
+    Array.isArray(round.kills) && round.kills.every((kill) => (
+      isRecord(kill) && isFilled(kill.key) && typeof kill.corrected === "boolean" && (!kill.corrected || (
+        isRecord(kill.read) && ["killer", "victim"].every((name) => orAbsent(orNull(isText))(kill.read[name])) &&
+        ["killer_role", "victim_role"].every((name) => orAbsent(orNull(isText))(kill.read[name]))
+      ))
+    ))
+  );
+}
+
+const isRoundRef = (value) => (
+  isRecord(value) && isText(value.map_game_id) && isText(value.official_map) && Number.isInteger(value.round_number) &&
+  orNull(isClip)(value.clip)
+);
+// Only a round that a coach can look at is counted.
+const isCountedRound = (value) => isRoundRef(value) && value.clip !== null;
+
+function isClaim(value) {
+  return (
+    isRecord(value) &&
+    ["rounds_won", "first_kills"].includes(value.kind) &&
+    (value.kind === "rounds_won" ? value.player === null : orNull(isFilled)(value.player)) &&
+    orNull(isFilled)(value.official_map) && isSide(value.side) && value.side !== null && isFilled(value.text) &&
+    ["maps", "count", "out_of"].every((name) => isCount(value[name])) &&
+    Array.isArray(value.rounds) && value.rounds.every(isCountedRound) &&
+    Array.isArray(value.against) && value.against.every(isCountedRound) &&
+    value.count === value.rounds.length && value.out_of === value.rounds.length + value.against.length &&
+    Array.isArray(value.left_out) && value.left_out.every((row) => isRoundRef(row) && isFilled(row.reason))
+  );
+}
+
+function isCorrectionToCheck(value) {
+  return isRecord(value) && ["map_game_id", "map_label", "key", "text", "state"].every((name) => isFilled(value[name]));
+}
+
+function isFindings(value) {
+  if (!isRecord(value) || !Array.isArray(value.rounds) || !value.rounds.every((row) => (
+    isRoundRef(row) && typeof row.reviewed === "boolean" && orNull((agrees) => typeof agrees === "boolean")(row.agrees)
+  ))) return false;
+  const areRounds = (list, usable = () => true) => Array.isArray(list) &&
+    list.every((index) => isCount(index) && index < value.rounds.length && usable(value.rounds[index]));
+  const hasClip = (row) => row.clip !== null;
+  const isFinding = (row) => (
+    isRecord(row) && isFilled(row.id) && isFilled(row.sentence) && isFilled(row.sureness) &&
+    ["comparison", "checked", "label"].every((name) => isText(row[name])) &&
+    ["suggestion", "official_map", "player"].every((name) => orNull(isText)(row[name])) && isSide(row.side) &&
+    ["rounds", "deaths"].includes(row.unit) &&
+    ["count", "out_of", "maps", "reviewed", "agrees"].every((name) => isCount(row[name])) && row.count <= row.out_of &&
+    areRounds(row.rounds, hasClip) && areRounds(row.against, hasClip) && areRounds(row.to_confirm) &&
+    (row.unit === "deaths" || (row.count === row.rounds.length && row.out_of === row.rounds.length + row.against.length)) &&
+    [row.reviewed, row.agrees].every((number) => number <= new Set([...row.rounds, ...row.against]).size) &&
+    Array.isArray(row.left_out) && row.left_out.every((left) => isRecord(left) && isFilled(left.reason) && areRounds(left.rounds))
+  );
+  return (
+    ["highlights", "others"].every((name) => Array.isArray(value[name]) && value[name].every(isFinding)) &&
+    // A highlight says what a person checked. The page has no words of its own for that.
+    value.highlights.every((row) => isFilled(row.checked) && isFilled(row.label)) &&
+    new Set([...value.highlights, ...value.others].map((row) => row.id)).size === value.highlights.length + value.others.length &&
+    (value.highlights.length > 0 || isFilled(value.why_none)) && isText(value.rule)
+  );
+}
+
 function isMachineReadPart(value) {
   return isRecord(value) && Array.isArray(value.unknowns) &&
+    (value.claims === undefined || (Array.isArray(value.claims) && value.claims.every(isClaim))) &&
+    (value.corrections_to_check === undefined || (Array.isArray(value.corrections_to_check) && value.corrections_to_check.every(isCorrectionToCheck))) &&
+    (value.findings === undefined || isFindings(value.findings)) &&
     (value.official_record === undefined || (Array.isArray(value.official_record) && value.official_record.every(isOfficialRecord))) && Array.isArray(value.rounds) && value.rounds.every((round) => (
     isRecord(round) &&
-    round.reviewed === false &&
+    hasCorrectionState(round) &&
     ["map_game_id", "official_map", "map_label", "recording", "target_team", "opponent"].every((key) => isText(round[key])) &&
     Number.isInteger(round.round_number) &&
-    orNull((side) => side === "attack" || side === "defense")(round.side) &&
+    isSide(round.side) &&
     isTeamRole(round.winner) &&
     isScore(round.score_before) &&
     isScore(round.score_after) &&
