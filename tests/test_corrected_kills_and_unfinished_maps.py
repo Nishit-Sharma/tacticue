@@ -53,7 +53,7 @@ class TradeTests(unittest.TestCase):
             report, kinds = shown()
             self.assertIn(second, [player["player"] for player in report["map_playbooks"][0]["combat_summary"]["players"]])
             self.assertEqual(report["map_playbooks"][0]["combat_summary"]["ordinary_kill_count"], 2)
-            self.assertEqual(kinds.count("kill"), 2)
+            self.assertEqual(kinds, ["kill", "kill", "trade"])
 
 
 class ReviewPageTests(unittest.TestCase):
