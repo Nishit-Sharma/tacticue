@@ -75,6 +75,27 @@ class MachineReadCorrectionTests(unittest.TestCase):
         # Its kills cannot be reviewed, so they do not hold the rebuilt report back.
         self.assertIn(str(game_id), built.dossier().get("effective_ground_truth", {}))
 
+    def test_a_corrected_reading_neither_hides_nor_rebuilds_the_report(self):
+        built, before = self.built, self.built.dossier()
+        self.assertTrue(before["machine_read_rounds"]["rounds"])
+        with built.store.session() as session:
+            reading = GroundTruthCorrection(
+                correction_kind="reading", map_game_id=self.ids(MapGame)[0], target_type="rounds", target_id=self.ids(Round)[0],
+                replacement_json={}, reason="checked on the recording", reviewer="analyst", stale_stage_keys=["dossier"])
+            session.add(reading)
+        self.addCleanup(self.forget, reading.id)
+        self.assertEqual(built.dossier(), before)
+        self.assertEqual(built.run()["status"], "completed")
+        self.assertEqual(built.dossier(), before)
+        with built.store.session() as session:
+            rebuilt = [run.id for run in session.scalars(select(StageRun))
+                       if (run.input_json or {}).get("correction_id") == reading.id]
+        self.assertEqual(rebuilt, [])
+
+    def forget(self, correction_id):
+        with self.built.store.session() as session:
+            session.delete(session.get(GroundTruthCorrection, correction_id))
+
 
 class ReviewedFileAfterwardsTests(unittest.TestCase):
     def test_a_reviewed_file_added_later_is_refused_in_plain_words_and_changes_nothing(self):

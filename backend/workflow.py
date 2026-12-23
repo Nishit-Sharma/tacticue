@@ -459,11 +459,10 @@ class LocalWorkflowService:
             published = published_maps(session, [
                 game for game in report_scope_games(session, batch["target_team"], batch["meta_window_id"])
                 if game.id not in map_game_ids])
-            latest = session.scalar(select(GroundTruthCorrection).where(
-                GroundTruthCorrection.map_game_id.in_([*published, *map_game_ids])
-            ).order_by(GroundTruthCorrection.id.desc()).limit(1))
-        if latest is None or latest.map_game_id not in published:
+        corrections = self.store.report_corrections([*published, *map_game_ids])
+        if not corrections or corrections[-1].map_game_id not in published:
             return
+        latest = corrections[-1]
         try:
             recompute_correction(store=self.store, artifacts=self.artifacts, runner=self.runner, correction=latest,
                                  veto_trends=self.recorded_context.team_map_profiles(batch["meta_window_id"]),
@@ -897,11 +896,8 @@ class LocalWorkflowService:
             input_json={"target_team": target_team, "meta_window_id": meta_window_id, "map_game_ids": ids},
             operation=lambda: self.artifacts.put_bytes(
                 json.dumps(dossier, sort_keys=True).encode(), "application/vnd.wayfinder.dossier+json"))
-        with self.store.session() as session:
-            latest = session.scalar(select(GroundTruthCorrection).where(
-                GroundTruthCorrection.map_game_id.in_(ids)).order_by(GroundTruthCorrection.id.desc()).limit(1))
-        if latest is not None:
-            recompute_correction(store=self.store, artifacts=self.artifacts, runner=self.runner, correction=latest,
+        if corrections := self.store.report_corrections(ids):
+            recompute_correction(store=self.store, artifacts=self.artifacts, runner=self.runner, correction=corrections[-1],
                                  veto_trends=self.recorded_context.team_map_profiles(meta_window_id))
 
     def pick_match(self, batch_id: str, index: int, series_id: str, ordinal: int,
@@ -1108,8 +1104,7 @@ class LocalWorkflowService:
                     ),
                 )
                 for map_game_id in map_game_ids:
-                    baseline_watermark = self._correction_watermark(map_game_id)
-                    if baseline_watermark:
+                    if self.store.report_corrections([map_game_id]):
                         continue
                     with self.store.report_lock(batch["target_team"], batch["meta_window_id"]):
                         self.runner.run_stage(
@@ -1117,7 +1112,7 @@ class LocalWorkflowService:
                             stage_key="dossier",
                             idempotency_key=(
                                 f"map-game:{map_game_id}:dossier:"
-                                f"{dossier_result.artifact.sha256}:baseline:{baseline_watermark}"
+                                f"{dossier_result.artifact.sha256}:baseline:0"
                             ),
                             map_game_id=map_game_id,
                             input_json={
@@ -1135,15 +1130,7 @@ class LocalWorkflowService:
             baselines = {game_id: stages for _, _, source_baselines in publications
                          for game_id, stages in source_baselines.items()}
             if map_game_ids:
-                with self.store.session() as session:
-                    corrections = list(
-                        session.scalars(
-                            select(GroundTruthCorrection)
-                            .where(GroundTruthCorrection.map_game_id.in_(map_game_ids))
-                            .order_by(GroundTruthCorrection.id)
-                        )
-                    )
-                latest = {row.map_game_id: row for row in corrections}
+                latest = {row.map_game_id: row for row in self.store.report_corrections(map_game_ids)}
                 for correction in latest.values():
                     recompute_correction(
                         store=self.store,
@@ -1432,7 +1419,7 @@ class LocalWorkflowService:
     def apply_correction(self, **payload: Any) -> dict[str, Any]:
         review = ReviewService(self.store, self.artifacts)
         correction = review.apply_correction(**payload)
-        history = self.store.corrections_for_map_game(correction.map_game_id)
+        history = self.store.report_corrections([correction.map_game_id])
         latest_correction = history[-1] if history else correction
         recompute_correction(
             store=self.store,
@@ -2188,9 +2175,8 @@ class LocalWorkflowService:
                 )
             )
         for game_id in {int(row.context.map_game_id) for row in tactical_rounds}:
-            baseline_watermark = self._correction_watermark(game_id)
             owned_rounds = [row.to_dict() for row in tactical_rounds if int(row.context.map_game_id) == game_id]
-            if baseline_watermark:
+            if self.store.report_corrections([game_id]):
                 existing_baselines = self.store.stage_runs_for_job(f"map-game:{game_id}")
                 if not any(row.stage_key in {"tactical_claims", "tactical_baseline"} and row.status == "completed"
                            and not (row.input_json or {}).get("correction_id") for row in existing_baselines):
@@ -2215,8 +2201,7 @@ class LocalWorkflowService:
                     job_key=f"map-game:{game_id}",
                     stage_key=stage_key,
                     idempotency_key=(
-                        f"map-game:{game_id}:{stage_key}:{hashlib.sha256(encoded).hexdigest()}:"
-                        f"baseline:{baseline_watermark}"
+                        f"map-game:{game_id}:{stage_key}:{hashlib.sha256(encoded).hexdigest()}:baseline:0"
                     ),
                     map_game_id=game_id,
                     operation=lambda value=encoded: self.artifacts.put_bytes(value, "application/json"),
@@ -2943,7 +2928,7 @@ class LocalWorkflowService:
     ) -> None:
         with self.store.session() as session:
             revision = _rounds_revision(session.get(MapGame, game_id))
-        if self._correction_watermark(game_id):
+        if self.store.report_corrections([game_id]):
             return
         self.runner.run_stage(
             job_key=f"map-game:{game_id}",
@@ -3049,9 +3034,6 @@ class LocalWorkflowService:
                 artifact.media_type,
             )
         )
-
-    def _has_corrections(self, map_game_id: int) -> bool:
-        return self._correction_watermark(map_game_id) > 0
 
     def _is_published(self, map_game_id: int) -> bool:
         with self.store.session() as session:
@@ -3283,7 +3265,7 @@ class LocalWorkflowService:
             (f"progressive:{source_sha256}:{game_id}", None),
             (f"map-game:{game_id}", game_id),
         ):
-            if map_game_id is not None and self._has_corrections(map_game_id):
+            if map_game_id is not None and self.store.report_corrections([map_game_id]):
                 continue
             self.runner.run_stage(
                 job_key=job_key,

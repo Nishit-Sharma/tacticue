@@ -87,13 +87,7 @@ def _recompute_locked(
         identities = [(row.series.segment.source_id, row.series.external_id, row.ordinal) for row in games]
         if len(identities) != len(set(identities)):
             raise ValueError("multiple Map Game versions for one source require correction-aware reconciliation")
-        corrections = list(
-            session.scalars(
-                select(GroundTruthCorrection)
-                .where(GroundTruthCorrection.map_game_id.in_([row.id for row in games]))
-                .order_by(GroundTruthCorrection.id)
-            )
-        )
+        corrections = store.report_corrections(row.id for row in games)
         corrections_by_game = {
             row.id: [value for value in corrections if value.map_game_id == row.id]
             for row in games
@@ -538,14 +532,7 @@ def _guarded_reference(
     expected_correction_id: int,
     reference: ArtifactReference,
 ) -> ArtifactReference:
-    with store.session() as session:
-        current = session.scalar(
-            select(GroundTruthCorrection.id)
-            .where(GroundTruthCorrection.map_game_id.in_(map_game_ids))
-            .order_by(GroundTruthCorrection.id.desc())
-            .limit(1)
-        )
-    if (current or 0) != expected_correction_id:
+    if max((row.id for row in store.report_corrections(map_game_ids)), default=0) != expected_correction_id:
         raise RuntimeError("correction changed while recomputation was running")
     return reference
 
@@ -580,7 +567,7 @@ def _source_stage_payload(
             try:
                 run = tactical_baseline(session, session.get(MapGame, map_game_id))
             except ValueError:
-                if store.corrections_for_map_game(map_game_id):
+                if store.report_corrections([map_game_id]):
                     raise
                 run = tactical_baseline_runs(session, session.get(MapGame, map_game_id))[-1]
     return _artifact_json(store, artifacts, run.output_artifact_id) if run else None

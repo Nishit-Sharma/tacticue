@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from wayfinder.analysis import (
     AnalysisObservation,
@@ -134,11 +134,7 @@ class Report:
             if stale_map_game_ids and not stale_map_game_ids.issubset(map_game_ids):
                 continue
             scope_ids = {*map_game_ids, *published}
-            with self.store.session() as session:
-                corrected = dict(session.execute(
-                    select(GroundTruthCorrection.map_game_id, func.max(GroundTruthCorrection.id))
-                    .where(GroundTruthCorrection.map_game_id.in_(scope_ids))
-                    .group_by(GroundTruthCorrection.map_game_id)).tuples().all())
+            corrected = {row.map_game_id: row.id for row in self.store.report_corrections(scope_ids)}
             revision = (run.input_json or {}).get("correction_id")
             if corrected and (type(revision) is not int or revision < max(corrected.values())
                               or not corrected.keys() <= set(map_game_ids)):
@@ -176,12 +172,7 @@ class Report:
                 ]
                 unsafe = [map_game_id for map_game_id in blocked if map_game_id not in readiness
                     or readiness[map_game_id].blocking_review_item_keys or readiness[map_game_id].stale_stage_keys]
-                with self.store.session() as session:
-                    final_correction = session.scalar(
-                        select(GroundTruthCorrection.id)
-                        .where(GroundTruthCorrection.map_game_id.in_(scope_ids))
-                        .order_by(GroundTruthCorrection.id.desc()).limit(1)
-                    ) if scope_ids else None
+                final_correction = max((row.id for row in self.store.report_corrections(scope_ids)), default=None)
                 machine_read, said_as, reviewed_labels = self._machine_read_part(target_team, meta_window_id, payload)
                 source_unknowns, unfinished = self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id)
                 _, final_version, final_unpublished = self._publication_state(target_team, meta_window_id)
