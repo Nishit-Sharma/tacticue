@@ -25,13 +25,15 @@ pageTest("a round says what is known about its Spike, and its closed row has a s
   assert.deepEqual(page.errors, []);
 });
 
-pageTest("the clip of a plant opens with the keyboard and names its round", async () => {
+pageTest("the clip of a plant opens with the keyboard, and a name that was only read is not certain", async () => {
   await scene({ scene: "spikes" });
   const page = await open({ change: (part) => {
     part.rounds[0].spike.clip = part.rounds[0].kills[0].evidence_ids[0];
     part.rounds[2].spike.clip = null;
+    part.rounds[0].spike.planter.as_read = true;
   } });
   const card = await openRound(page, 1);
+  assert.match(await facts(card).textContent(), /by Kestrel \(name not certain\) at 0:00:05/);
   const button = card.getByRole("button", { name: "Play clip of the plant in round 1", exact: true });
   await button.focus();
   await page.keyboard.press("Enter");
@@ -104,6 +106,8 @@ pageTest("what was not read from a recording stands once above the maps", async 
   const note = page.locator("#app-rounds").getByText(notes[0].text, { exact: true });
   assert.equal(await note.count(), 1);
   assert.ok(await note.evaluate((row) => row.compareDocumentPosition(document.querySelector("#app-rounds article")) & Node.DOCUMENT_POSITION_FOLLOWING));
+  const twice = await open({ change: (part) => { part.unknowns.push(notes[0].text); } });
+  assert.equal(await twice.getByText(notes[0].text, { exact: true }).count(), 1);
   const without = await open({ change: (part) => { delete part.screen_readings; } });
   assert.equal(await without.getByText(notes[0].text).count(), 0);
   assert.deepEqual([...page.errors, ...without.errors], []);

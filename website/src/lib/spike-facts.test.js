@@ -26,6 +26,13 @@ test("a plant is told with everything that is known, and the endings in words", 
   assert.equal(said({ ...planted, ending: known("something new") }), "Spike planted on A by Boaster at 0:46:12, about 1:12 left.");
 });
 
+test("a planter's name that was only read from the screen is told as not certain", () => {
+  const as_read = { value: "fOrsakeN", picture_ms: 1, why: null, as_read: true };
+  assert.equal(said({ ...planted, planter: as_read }), "Spike planted on A by fOrsakeN (name not certain) at 0:46:12, about 1:12 left. It exploded.");
+  assert.doesNotMatch(said({ ...planted, planter: { ...as_read, value: null, why: "unclear" } }), /not certain/);
+  assert.doesNotMatch(said({ ...planted, planter: { ...as_read, as_read: false } }), /not certain/);
+});
+
 test("a team is named as killed only where the winner is certain", () => {
   const killed = { ...planted, ending: known("elimination") };
   for (const change of [{ winner: null }, { official: { differences: ["Another winner"] } }, { winner: "opponent" }, { side: "defense" }]) {

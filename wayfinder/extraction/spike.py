@@ -854,7 +854,10 @@ class _RoundReadings:
 
         last = next(row for row in reversed(self.played) if row.clock not in (None, SPIKE) and row.time_ms < plant.picture_ms)
         # After a cut or a pause, only the last pictures have the clock that counts, and one of them alone can be misread.
-        return max(0, round(_runs_out_ms([last]) - plant.value)) if self._own_clock(last) else None
+        # Without the bar that filled up as the clock went, the recording can leave out the plant itself.
+        if not self._own_clock(last) or not any(row.doing == PLANTING and _ends_at(row, plant.value) for row in self.played):
+            return None
+        return max(0, round(_runs_out_ms([last]) - plant.value))
 
     def _bar_filled_up(self, gone: SpikeReading, first: SpikeReading, bars: Sequence[SpikeReading]) -> bool:
         """Whether the bar of a plant was full when the clock went, and nothing is missing from there to the Spike."""

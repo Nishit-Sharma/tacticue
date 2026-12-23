@@ -55,7 +55,7 @@ function plantText(round) {
   const [site, planter, plantMs] = ["site", "planter", "plant_ms"].map((name) => valueOf(spike, name));
   const left = timeLeft(spike.left_ms);
   return [
-    isPlantDoubted(spike) ? "The pictures show a plant" : "Spike planted", site && ` on ${site}`, planter && ` by ${planter}`,
+    isPlantDoubted(spike) ? "The pictures show a plant" : "Spike planted", site && ` on ${site}`, planter && ` by ${planter}${spike.planter.as_read === true ? " (name not certain)" : ""}`,
     plantMs !== null && ` at ${clock(plantMs)}`, left && `, about ${left} left`, ".",
   ].filter(Boolean).join("");
 }
