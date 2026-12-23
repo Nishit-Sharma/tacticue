@@ -4,6 +4,7 @@ import hashlib
 import itertools
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -120,6 +121,22 @@ def picture():
     sys.stdout.flush()
 """
 
+# Waits for one picture, with its own limits for silence and for being busy. The decoder gives it once a file exists.
+PAUSED_JOB = """
+import sys
+from wayfinder.extraction import decode
+decode._LOOK_EVERY_S, decode._SILENT_S, decode._BUSY_S = 0.1, float(sys.argv[1]), float(sys.argv[2])
+steps = "import os, sys, time\\nwhile not os.path.exists(sys.argv[1]): time.sleep(0.02)\\nprint('p', end='')"
+decoder = decode._PartDecoder((sys.executable, "-c", steps, sys.argv[3]), 1, 1, 0)
+print("waiting", flush=True)
+try:
+    print(bytes(decoder.frame(0)))
+except decode.ContractError as error:
+    print(error)
+decoder.stop()
+sys.stdin.read()
+"""
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs FFmpeg")
 class TroubledDecoderTests(unittest.TestCase):
@@ -128,6 +145,9 @@ class TroubledDecoderTests(unittest.TestCase):
     def outcome(self, steps, survives_kill=False, silent_s=3.0):
         """The pictures that were given and how the decode ended. After 20 s the caller counts as waiting forever."""
         _directory, source = recording()
+        # Runs after the processes are killed: a thread that is still ending would be counted by the next test.
+        before = set(threading.enumerate())
+        self.addCleanup(lambda: [thread.join(5) for thread in set(threading.enumerate()) - before])
         self.processes, seen, result, real = [], [], ["still waiting"], subprocess.Popen
 
         def start(command, *args, **options):
@@ -208,6 +228,61 @@ class TroubledDecoderTests(unittest.TestCase):
             seen, result = self.outcome("time.sleep(2)\nfor _ in range(count): picture()", silent_s=0.5)
         self.assertEqual((len(seen), result), (SECONDS - 1, "finished"))
 
+    def test_a_decoder_is_waited_for_when_its_processor_time_is_unknown(self):
+        with mock.patch.object(decode, "_processor_seconds", return_value=None):
+            seen, result = self.outcome("time.sleep(1)\nfor _ in range(count): picture()", silent_s=0.1)
+        self.assertEqual((len(seen), result), (SECONDS - 1, "finished"))
+
+    def test_a_long_part_may_take_ten_times_its_length(self):
+        with mock.patch.object(decode, "_BUSY_S", 0.1):
+            seen, result = self.outcome("time.sleep(1)\nfor _ in range(count): picture()", silent_s=60)
+        self.assertEqual((len(seen), result), (SECONDS - 1, "finished"))
+
+    def test_time_in_which_the_job_is_paused_does_not_count(self):
+        with tempfile.TemporaryDirectory() as directory:
+            jobs = []
+            for silent_s, busy_s in ((1.5, 600), (600, 1.5)):
+                job = subprocess.Popen(
+                    (sys.executable, "-c", PAUSED_JOB, str(silent_s), str(busy_s), f"{directory}/ready"),
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, start_new_session=True)
+                self.addCleanup(job.communicate)
+                self.addCleanup(job.kill)
+                jobs.append(job)
+            for job in jobs:
+                self.assertEqual(job.stdout.readline(), "waiting\n")
+            for _pause in range(2):
+                time.sleep(0.2)
+                for job in jobs:
+                    os.killpg(job.pid, signal.SIGSTOP)
+                time.sleep(1.6)
+                for job in jobs:
+                    os.killpg(job.pid, signal.SIGCONT)
+            time.sleep(0.2)
+            Path(directory, "ready").touch()
+            self.assertEqual([job.communicate(timeout=10)[0] for job in jobs], ["b'p'\n"] * 2)
+
+    def test_a_decoder_that_gives_every_picture_and_then_fails_is_an_error(self):
+        seen, result = self.outcome("for _ in range(count): picture()\nsys.exit(1)", silent_s=60)
+        self.assertEqual(len(seen), 29)
+        self.assertIn("at 0:28 of the recording: some pictures", result)
+
+    def test_an_error_does_not_wait_for_a_decoder_that_cannot_be_killed(self):
+        with mock.patch.object(decode, "_read_exact", side_effect=MemoryError("no room for a frame")):
+            _seen, result = self.outcome("time.sleep(600)", survives_kill=True)
+        self.assertEqual(result, "no room for a frame")
+
+    def test_a_decode_goes_on_when_its_errors_cannot_be_kept(self):
+        with mock.patch.object(decode.tempfile, "TemporaryFile", side_effect=OSError("No space left on device")):
+            seen, result = self.outcome("sys.stderr.write('lost')\nfor _ in range(count): picture()", silent_s=60)
+            _seen, failed = self.outcome("sys.stderr.write('lost')\nsys.exit(1)", silent_s=60)
+        self.assertEqual((len(seen), result), (SECONDS - 1, "finished"))
+        self.assertIn("at 0:00 of the recording: some pictures", failed)
+
+    def test_minutes_and_hours_of_processor_time_are_read(self):
+        for shown, seconds in (("  2:03.50\n", 123.5), ("01:02:03\n", 3_723)):
+            with mock.patch.object(decode.subprocess, "run", return_value=mock.Mock(stdout=shown)):
+                self.assertEqual(decode._processor_seconds(1), seconds)
+
     def test_the_processor_time_of_a_program_is_read(self):
         before = time.process_time()
         shown = decode._processor_seconds(os.getpid())
@@ -221,7 +296,10 @@ class TroubledDecoderTests(unittest.TestCase):
         with mock.patch.object(decode, "_BUSY_S", 1):
             decoder = decode._PartDecoder((sys.executable, "-c", "while True: pass"), 1, 1, 0)
             self.addCleanup(decoder.stop)
-            with mock.patch.object(decode, "_LOOK_EVERY_S", 0.1), self.assertRaisesRegex(ContractError, "at 62:05 of the recording"):
+            # The looks run out after about 5 s, so that a missing limit fails here instead of waiting forever.
+            with (mock.patch.object(decode, "_LOOK_EVERY_S", 0.1),
+                  mock.patch.object(decode, "_processor_seconds", side_effect=range(1, 50)),
+                  self.assertRaisesRegex(ContractError, "at 62:05 of the recording")):
                 decoder.frame(3_725_000)
 
 

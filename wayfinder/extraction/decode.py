@@ -579,7 +579,10 @@ class _PartDecoder:
         self._ready: queue.Queue[memoryview | Exception] = queue.Queue(_FRAMES_AHEAD)
         self._stopped = threading.Event()
         # A file, because ffmpeg waits when a pipe is full, and this one would be read only after the last picture.
-        self._errors = tempfile.TemporaryFile()
+        try:
+            self._errors = tempfile.TemporaryFile()
+        except OSError:  # A full disk costs the cause of a failure, not the decode.
+            self._errors = open(os.devnull, "r+b", buffering=0)
         try:
             # Without an input of its own, ffmpeg takes keys typed in the terminal, which stops it in a background job.
             self._process = subprocess.Popen(
@@ -600,19 +603,20 @@ class _PartDecoder:
         """The next picture. The caller is never left waiting for a decoder that will not give one."""
 
         moment = f"at {shown_ms // 60_000}:{shown_ms // 1_000 % 60:02d} of the recording"
-        asked = alive = time.monotonic()
-        used = 0.0
+        # Empty looks are added up, not read from a clock: a clock goes on while this job and its decoder are paused.
+        waited = silent = used = 0.0
         while True:
             try:
                 value = self._ready.get(timeout=_LOOK_EVERY_S)
             except queue.Empty:
-                now, uses = time.monotonic(), _processor_seconds(self._process.pid)
+                waited, silent = waited + _LOOK_EVERY_S, silent + _LOOK_EVERY_S
+                uses = _processor_seconds(self._process.pid)
                 if uses is None or uses - used >= _SIGN_OF_LIFE_S:
-                    alive, used = now, uses or used
-                if now - alive < _SILENT_S and now - asked < self._busy_s:
+                    silent, used = 0.0, uses or used
+                if silent < _SILENT_S and waited < self._busy_s:
                     continue
                 raise ContractError(
-                    f"the video decoder stopped answering {moment}: it gave no picture for {now - asked:.0f} s"
+                    f"the video decoder stopped answering {moment}: it gave no picture for {waited:.0f} s"
                 )
             if isinstance(value, ContractError):
                 raise ContractError(f"{moment}: {value}")
