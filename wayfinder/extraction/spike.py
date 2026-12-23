@@ -744,9 +744,21 @@ class _RoundReadings:
         if gone.time_ms - last.time_ms > _NEXT_MS:
             return None
         # The Spike is in the clock's place, and red, only up to a second and a half later.
-        if first.time_ms - gone.time_ms <= _NEXT_MS:
+        if first.time_ms - gone.time_ms <= _NEXT_MS or self._bar_filled_up(gone, first):
             return Fact(gone.time_ms, first.time_ms)
         return None
+
+    def _bar_filled_up(self, gone: SpikeReading, first: SpikeReading) -> bool:
+        """Whether the bar of a plant was full when the clock went, and nothing is missing from there to the Spike."""
+
+        between = [row for row in self.played if gone.time_ms <= row.time_ms <= first.time_ms]
+        if any(row.clock for row in between[:-1]) or any(
+            after.time_ms - before.time_ms > _NEXT_MS for before, after in zip(between, between[1:])
+        ):
+            return False
+        bars = [row for row in self.played if row.doing == PLANTING and 0 < gone.time_ms - row.time_ms <= _PLANT_MS]
+        return (len(bars) >= 2 and gone.time_ms - bars[-1].time_ms <= _NEXT_MS
+                and all(_ends_at(row, gone.time_ms) for row in bars))
 
     def plant_from_its_end(self) -> Fact:
         """The plant when only its end is shown, by how long the Spike then lay."""

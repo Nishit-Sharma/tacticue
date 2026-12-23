@@ -370,6 +370,31 @@ class SpikeFactsTest(unittest.TestCase):
                 lambda row: {"clock": None, "doing": None} if 130_000 <= row.time_ms < until else {"doing": None}).facts()
             self.assertEqual((130_000, until), (pale.plant_ms.value, pale.plant_ms.picture_ms))
 
+    def test_a_spike_that_is_recognized_late_needs_the_bar_that_filled_up_as_the_clock_went(self):
+        def late(**changed):
+            return Round(60, plant_s=30, after="spike", **changed).change(
+                lambda row: {"clock": None} if 130_000 <= row.time_ms < 131_800 else None)
+
+        facts = late().facts()
+        self.assertEqual((130_000, 131_800, "Zed"), (facts.plant_ms.value, facts.plant_ms.picture_ms, facts.planter.value))
+        # A plant given up a while before does not count against it.
+        twice = late().change(lambda row: {"doing": "planting", "banner": "TIG Zed PLANTING", "filled": 0.2}
+                              if 118_000 < row.time_ms < 119_000 else None)
+        self.assertEqual(130_000, twice.facts().plant_ms.value)
+        for name, round_ in (
+            ("no bar", late(banner=None)),
+            ("the bar was not full yet", late().change(lambda row: {"filled": row.filled / 2} if row.filled else None)),
+            ("the bar went long before", late().change(
+                lambda row: {"doing": None, "filled": None} if row.time_ms > 128_000 else None)),
+            ("a single picture of the bar", late().change(
+                lambda row: {"doing": None, "filled": None} if row.time_ms != 129_800 else None)),
+            ("something else in the clock's place", late().change(
+                lambda row: {"clock": "stopped", "seconds": 15.0} if row.time_ms == 131_000 else None)),
+            ("the board was away in between", late(hidden=[(30.2, 31.8)])),
+        ):
+            with self.subTest(name):
+                self.assertEqual((True, None), (round_.facts().planted.value, round_.facts().plant_ms.value))
+
     def test_the_countdown_after_a_round_is_not_the_time_left(self):
         for end_s, end_shown, expected in ((100, True, "time"), (87.2, True, "elimination"), (87.2, False, "elimination"),
                                            (60, False, "elimination"), (100, False, "time")):
