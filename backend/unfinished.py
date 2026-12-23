@@ -231,10 +231,11 @@ def left_out(analyses: Iterable[Mapping[str, Any] | None]) -> set[int]:
 _COPY = " Until then, the report shows an earlier saved copy."
 
 
-def results_missing(names: Sequence[str], *, copy_shown: bool = False) -> str:
-    """What to say about recordings whose saved results are not where the app keeps them."""
+def results_missing(names: Sequence[str], *, copy_shown: bool = False, can_run: bool = False) -> str:
+    """What to say about recordings whose saved results are not where the app keeps them. can_run: all of them can be read again."""
 
     return (f"The saved results of {_listed(names)} are missing from the app's data folder. They show again once the missing files are back."
+            + f" Running {'the recording' if len(names) == 1 else 'these recordings'} again can also bring them back." * can_run
             + _COPY * copy_shown)
 
 

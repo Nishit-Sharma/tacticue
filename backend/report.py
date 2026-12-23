@@ -128,6 +128,8 @@ class Opened(NamedTuple):
     damaged: Collection[int] = ()
     # The report could not be made from its recordings. What is shown is an earlier saved copy, or nothing.
     not_made: bool = False
+    # Those of gone whose recording can still be read.
+    can_run: Collection[int] = ()
 
     def shows_copy_of(self, source_id: int) -> bool:
         """Whether rounds of this recording are shown, when they can only be from an earlier saved copy of the report."""
@@ -334,9 +336,13 @@ class Report:
         opened.payload["unknowns"] = [*first, *opened.payload["unknowns"], *said]
         opened.payload["partial"] = opened.payload["partial"] or opened.not_made
         if opened.gone:
+            with self.store.session() as session:
+                opened = opened._replace(can_run={source_id for source_id in opened.gone
+                                                  if self._has_recording(session.get(Source, source_id))})
             # The page has this on top, so it is not among the unknowns.
             opened.payload["results_missing"] = unfinished.results_missing(
-                [opened.names[source_id] for source_id in opened.gone], copy_shown=any(map(opened.shows_copy_of, opened.gone)))
+                [opened.names[source_id] for source_id in opened.gone], copy_shown=any(map(opened.shows_copy_of, opened.gone)),
+                can_run=len(opened.can_run) == len(opened.gone))
         return opened
 
     def _open(self, *, target_team: str, meta_window_id: str) -> Opened:

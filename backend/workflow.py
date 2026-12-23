@@ -2014,17 +2014,14 @@ class LocalWorkflowService:
             if self._correction_watermark(map_game_id) != (corrections[-1].id if corrections else 0):
                 raise RuntimeError("a correction was saved while this recording was being analyzed; run the analysis again")
 
+        readings = {"facts": fact_payload, "coverage": list(result.coverage)}
+        save_readings = lambda: self.artifacts.put_bytes(
+            json.dumps(readings, sort_keys=True, separators=(",", ":")).encode(), "application/vnd.wayfinder.vision-detections+json")
+
         def persist_detections() -> ArtifactReference:
             refuse_a_correction_saved_meanwhile()
             self._persist_vision_detections(map_game_id, result, stage_input)
-            return self.artifacts.put_bytes(
-                json.dumps(
-                    {"facts": fact_payload, "coverage": list(result.coverage)},
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode(),
-                "application/vnd.wayfinder.vision-detections+json",
-            )
+            return save_readings()
 
         job_key = f"map-game:{map_game_id}"
         detection_key = f"vision-detections:{source_sha256}:{map_game_id}:{stage_input.sha256}"
@@ -2041,7 +2038,8 @@ class LocalWorkflowService:
             candidates = sorted((run for run in self.store.stage_runs_for_job(job_key) if run.stage_key == "vision_detections"
                                  and run.status == "completed" and not run.stale),
                                 key=lambda run: (run.idempotency_key == detection_key, run.id), reverse=True)
-        readings = {"facts": fact_payload, "coverage": list(result.coverage)}
+        if any(self._file_is_gone(run.output_artifact_id) for run in candidates):
+            save_readings()  # The same readings are the same file.
         saved = next((run for run in candidates if run.idempotency_key == detection_key
                       or (run.input_json or {}).get("rounds_revision", 0) == revision
                       and (corrections or reader_version.same_data_files(run.input_json or {}, provenance))
@@ -3770,14 +3768,9 @@ class LocalWorkflowService:
             artifact = session.scalar(select(Artifact).where(Artifact.sha256 == sha256))
         if artifact is None:
             raise ValueError("acquired source artifact is missing")
-        return self.artifacts.resolve(
-            ArtifactReference(
-                artifact.sha256,
-                artifact.relative_path,
-                artifact.size_bytes,
-                artifact.media_type,
-            )
-        )
+        if not (path := self._artifact_path(artifact)).exists():
+            raise ValueError("The app's copy of this recording is missing from its data folder. Run the recording again.")
+        return path
 
     def _is_published(self, map_game_id: int) -> bool:
         with self.store.session() as session:

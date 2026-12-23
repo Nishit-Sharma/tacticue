@@ -79,7 +79,8 @@ def recordings(session: Any, context: RecordedContext, *, target_team: str, meta
     for source_id, source in sources.items():
         own, last = by_source.get(source_id, []), next(reversed(by_source.get(source_id, [])), None)
         name = names.get(source_id) or Path(source.locator).name
-        broken = (unfinished.results_missing([name], copy_shown=opened.shows_copy_of(source_id)) if source_id in opened.gone else
+        broken = (unfinished.results_missing([name], copy_shown=opened.shows_copy_of(source_id),
+                                             can_run=source_id in opened.can_run) if source_id in opened.gone else
                   unfinished.result_damaged(name, copy_shown=opened.shows_copy_of(source_id)) if source_id in opened.damaged else None)
         state, text = _state(source_id in choices, analyses.get(source_id), source_id in analyses, maps[source_id], opened, last, broken,
                              copy_shown=opened.not_made and opened.shows_copy_of(source_id))

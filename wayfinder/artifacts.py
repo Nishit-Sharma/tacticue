@@ -42,6 +42,7 @@ class ArtifactStore:
         On macOS the saved file shares the space of the source until one of them changes, where the disk can do that.
         """
 
+        self.root.mkdir(parents=True, exist_ok=True)
         # Opening it first refuses a folder, which could be cloned too.
         with Path(source).open("rb") as stream:
             return self._put_clone(source, media_type, expected) or self._put_stream(stream, media_type, expected=expected)
@@ -88,6 +89,8 @@ class ArtifactStore:
 
     def _put_stream(self, stream: BinaryIO, media_type: Optional[str], *, anew: bool = False,
                     expected: Optional[str] = None) -> ArtifactReference:
+        # A person can have removed the folder while the app runs.
+        self.root.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256()
         size = 0
         temp_path: Path | None = None
