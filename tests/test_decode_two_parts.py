@@ -213,7 +213,7 @@ class TroubledDecoderTests(unittest.TestCase):
     def test_a_reported_picture_is_not_waited_for(self):
         started = time.monotonic()
         self.assert_software_took_over(
-            self.outcome("picture()\nlose()\ntime.sleep(600)", ALL, limit_s=60), "0:0[01]", "hardware accelerator failed")
+            self.outcome("picture()\ntime.sleep(0.5)\nlose()\ntime.sleep(600)", ALL, limit_s=60), "0:0[01]", "hardware accelerator failed")
         self.assertLess(time.monotonic() - started, 15)
 
     def test_a_picture_lost_in_a_later_part_costs_none_of_the_parts_before(self):
