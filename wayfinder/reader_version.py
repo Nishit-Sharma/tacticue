@@ -13,7 +13,7 @@ READER_VERSION = 1
 
 # Results from before this number name the source files that read them, by hash. These are the files of the last such
 # release, which read what version 1 reads. A result of any other files counts as older. They are the output of
-# sha256sum for wayfinder/extraction/<name>.py at commit 26d5adf906, and never change again, whatever happens to the files.
+# sha256sum for wayfinder/extraction/<name>.py at commit 067875f3fd, and never change again, whatever happens to the files.
 LAST_RELEASE: dict[str, str] = {
     "abilities": "f33a361411e4e904c8212aa40a066603f810d7d1c87ac7aa2854edba2fff00ab",
     "champions_killfeed": "3f3060f4b10e11a52ce8b296af72433d769c69466d3e46a5f02781f1fb8d8022",
