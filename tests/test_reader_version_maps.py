@@ -24,6 +24,7 @@ from wayfinder.store import WayfinderStore
 BOARD = maps_board(*STARTS[:2], other=recap)
 # A reader that no longer sees the kill of every second round, and where the first round of each map starts.
 OTHER_READER = recognize(KILL_ROWS[:1], board=BOARD, hidden=((4, 7.5), (64, 67.5)))
+NEWER_EXISTS = "A newer version of the reader exists."
 UPDATE = "A newer version of the app has read this recording, so its result was kept. Update this app"
 
 
@@ -109,6 +110,58 @@ class TwoMaps(unittest.TestCase):
         return stored.id
 
 
+class CorrectedMapTests(TwoMaps):
+    def test_a_corrected_map_keeps_its_readings_and_the_other_one_gets_the_new_ones(self):
+        self.correct_ascent()
+        (rounds, kept), (_rounds, before) = self.readings(self.ascent), self.readings(self.bind)
+        with self.version(2, OTHER_READER):
+            for run in ("first", "second"):
+                with self.subTest(run=run):
+                    source = self.analyze()
+                    self.assertEqual((source["status"], source["error"]), ("completed", None))
+                    self.assertEqual(self.readings(self.ascent), (rounds, kept))
+                    self.assertNotEqual(self.readings(self.bind)[1], before)
+                    self.assertEqual(self.published()[1]["kept_maps"], {str(self.ascent): 1})
+                    said = [text for text in self.notes() if NEWER_EXISTS in text]
+                    self.assertEqual(len(said), 1, said)
+                    self.assertTrue(said[0].startswith("Ascent: "), said)
+                    self.assertNotIn("read it differently", " ".join(self.notes()))
+                    truth = self.report()["effective_ground_truth"][str(self.ascent)]
+                    self.assertEqual(truth["map_game"]["opponent"], "KOI Reviewed")
+                    rows = self.rows() if run == "first" else rows
+                    self.assertEqual(self.rows(), rows)
+
+    def test_a_corrected_map_with_an_unknown_old_hash_is_kept_too(self):
+        self.publish(reader_version=None)
+        self.correct_ascent()
+        before, rows = self.readings(self.ascent), self.rows()
+        source = self.analyze()
+        self.assertEqual((source["status"], source["error"]), ("completed", None))
+        self.assertEqual((self.readings(self.ascent), self.rows()), (before, rows))
+        self.assertIn(NEWER_EXISTS, " ".join(self.notes()))
+
+    def test_a_corrected_map_of_the_last_release_is_read_as_usual_when_its_hashes_are_known(self):
+        self.publish(reader_version=None)
+        self.correct_ascent()
+        with self.built.store.session() as session:
+            files = session.scalar(select(StageRun).where(StageRun.stage_key == "vision_detections")).input_json
+        known = {"contract": files["contract_hash"], **files["detector_hashes"]}
+        with mock.patch.dict(reader_version.LAST_RELEASE, known):
+            self.assertIsNone(self.analyze()["error"])
+        self.assertNotIn(NEWER_EXISTS, " ".join(self.notes()))
+        self.assertNotIn("kept_maps", self.published()[1])
+
+    def test_a_reader_that_changed_without_a_new_version_still_replaces_no_corrected_map(self):
+        self.correct_ascent()
+        before = self.readings(self.ascent), self.readings(self.bind), self.published()
+        with self.version(1, recognize(KILL_ROWS[:1], board=BOARD)), mock.patch.object(
+                workflow, "SCOREBOARD_READER_VERSION", "other"):
+            source = self.analyze()
+        self.assertEqual(source["status"], "failed")
+        self.assertIn("read it differently", source["error"])
+        self.assertEqual((self.readings(self.ascent), self.readings(self.bind), self.published()), before)
+
+
 class SameReadingsTests(TwoMaps):
     def test_another_wording_of_a_notice_refuses_nothing_and_saves_nothing_twice(self):
         for corrected in (False, True):
@@ -149,6 +202,7 @@ class OlderAppTests(TwoMaps):
         self.assertEqual(self.published(), before)
 
     def test_an_older_app_leaves_a_newer_result_alone(self):
+        self.correct_ascent()
         with self.version(2, OTHER_READER):
             self.analyze()
         self.assertEqual(self.published()[1]["reader_version"], 2)

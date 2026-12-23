@@ -158,8 +158,8 @@ from wayfinder.official_match import (
     shown_maps,
 )
 from wayfinder.recorded_context import RecordedContext, default_recorded_context, waiting_choices
-from backend.machine_read import MachineReadReport, machine_read_report, map_place, opponent_name
-from backend.recompute import list_map_games, recompute_correction
+from backend.machine_read import MachineReadReport, machine_read_report, map_place, opponent_name, saved_notices
+from backend.recompute import list_map_games, recompute_correction, saved_observation
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
 from wayfinder.stage_input import StageInput
@@ -183,6 +183,8 @@ _HASH_WORKERS = 8
 _FROM_GRID = "application/vnd.wayfinder.official-match+json"
 _OTHER_EVENT = "The official match that fits belongs to another event than the one you chose"
 _KEPT = "{}: the result of the earlier run was kept, because"
+_KEPT_FOR_CORRECTION = ("a person corrected this map, so it keeps the readings that the corrections were made on. "
+                        "A newer version of the reader exists.")
 _NEWER_READER = ("A newer version of the app has read this recording, so its result was kept. "
                  "Update this app, then run the recording again")
 _CORRECTED_ANALYSIS_KEPT = ("this recording has saved corrections, so its report keeps the analysis they were made on; "
@@ -2059,6 +2061,7 @@ class LocalWorkflowService:
             ))
             published = self._published(session, source_id, target_team, meta_window_id)
             _refuse_newer(published)
+            keep = _maps_to_keep(session, existing_games, published)
         if existing_games:
             if file_sha256(source_path) != source_sha256:
                 raise ContractError("reviewed companion revision requires correction-aware reconciliation: source bytes changed")
@@ -2276,6 +2279,7 @@ class LocalWorkflowService:
                 unread_frames=scoreboard.unread_frames,
                 unknowns=map_unknowns.get(candidate.deep_queue_key, ()),
                 claimed={value[2] for value in candidate_states.values()},
+                keep=keep,
             )
             if current:
                 self._save_canonical_state(game_id, source_id, candidate, reference)
@@ -2391,6 +2395,21 @@ class LocalWorkflowService:
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
             said: list[Notice] = []
+            if game_id in keep:
+                kept = _kept_map(published, game_id, {key[2]: value for key, value in contexts.items()
+                                                      if value.map_game_id == str(game_id)})
+                baselines[game_id] = kept.baselines
+                vision_observations.extend(kept.observations)
+                machine_read_rounds.extend(kept.rounds)
+                official_record.extend(kept.official_record)
+                notice = Notice(NoticeKind.MAP, candidate.official_map or "Unknown", _KEPT_FOR_CORRECTION)
+                place = map_place(kept.rounds or [{"start_ms": candidate.start_ms, "end_ms": candidate.end_ms}])
+                if named[candidate.official_map] > 1:
+                    notice = notice.at(place)
+                notices.update({**kept.notices, notice: {"map_game_id": str(game_id), "place": place, "kind": notice.kind.value,
+                                                         "round_number": None, "body": notice.body}})
+                vision_unknowns.extend([*kept.notices, notice])
+                continue
             candidate_observations, baselines[game_id], unread = self._extract_candidate_vision(
                 candidate=candidate,
                 game_state=state,
@@ -2501,6 +2520,8 @@ class LocalWorkflowService:
         return {
             "review_status": manifest["review_status"],
             "reader_version": reader_version.READER_VERSION,
+            **({"kept_maps": {str(game_id): version for game_id, version in keep.items() if game_id in baselines}}
+               if keep else {}),
             "baselines": {str(game_id): stages for game_id, stages in baselines.items()},
             "unknowns": list(dict.fromkeys([*manifest.get("unknowns", []), *(revision or {}).get("unknowns", []), *vision_unknowns])),
             "manifest_artifact_id": manifest_result.artifact.id,
@@ -3045,8 +3066,12 @@ class LocalWorkflowService:
         unread_frames: int,
         unknowns: tuple[str, ...],
         claimed: set[int],
+        keep: Collection[int],
     ) -> tuple[ArtifactReference, int, bool]:
-        """Save a map found in the recording. Return its state, its Map Game and whether that holds this state."""
+        """Save a map found in the recording. Return its state, its Map Game and whether that needs no other Rounds.
+
+        The maps to keep stay as they are, whatever was found.
+        """
 
         reference = self.artifacts.put_bytes(
             json.dumps(
@@ -3062,6 +3087,8 @@ class LocalWorkflowService:
             if existing is None and not reviewed_override:
                 existing = next((game for game in reversed(games) if (game.series.external_id, game.ordinal)
                                  == (candidate.series_key, candidate.ordinal or 1)), None)
+            if existing is not None and existing.id in keep:
+                return reference, existing.id, True
             if existing is not None:
                 # Without a readable scoreboard a rerun reuses the index and reads no frames, so its state is always empty.
                 still_empty = (not existing.rounds and not state.rounds
@@ -4171,6 +4198,55 @@ def _refuse_changed_corrected_baseline(session: Any, baselines: Mapping[int, Map
                 GroundTruthCorrection.map_game_id == game_id).limit(1)) is not None:
             raise ValueError(f"a correction was saved for Map Game {game_id} while its source was reanalyzed; "
                              "the previously published analysis is kept")
+
+
+def _maps_to_keep(session: Any, games: Iterable[MapGame], published: Mapping[str, Any]) -> dict[int, int]:
+    """The corrected maps in a published analysis that an older reader read, with its version.
+
+    They keep the readings that their corrections were made on, and are not read again.
+    """
+    corrected = set(session.scalars(select(GroundTruthCorrection.map_game_id)))
+    keep = {}
+    for game in games:
+        stages = (published.get("baselines") or {}).get(str(game.id))
+        if game.id not in corrected or stages is None:
+            continue
+        kept = published.get("kept_maps") or {}
+        if str(game.id) in kept:
+            saved = {"reader_version": kept[str(game.id)]}
+        elif "reader_version" in published:
+            saved = published
+        else:
+            run = session.get(StageRun, stages.get("vision_detections", 0))
+            saved = run.input_json if run is not None else {}
+        if reader_version.read_by(saved) == "older":
+            keep[game.id] = reader_version.version_of(saved)
+    return keep
+
+
+class _KeptMap(NamedTuple):
+    baselines: dict[str, int]
+    rounds: list[Mapping[str, Any]]
+    observations: list[AnalysisObservation]
+    official_record: list[Mapping[str, Any]]
+    notices: dict[str, dict[str, Any]]
+
+
+def _kept_map(published: Mapping[str, Any], game_id: int, contexts: Mapping[int, RoundContext]) -> _KeptMap:
+    """What a published analysis has about one map. contexts are its reviewed Rounds, by number."""
+    own = lambda name: [row for row in published.get(name) or () if str(row["map_game_id"]) == str(game_id)]
+    in_context = lambda name: [row for row in published.get(name) or () if row["context"]["map_game_id"] == str(game_id)]
+    return _KeptMap(
+        dict(published["baselines"][str(game_id)]),
+        in_context("machine_read_rounds"),
+        # What a person saw comes from the reviewed file again.
+        [saved_observation(row, contexts[row["context"]["round_number"]]) for row in in_context("observations")
+         if not row["reviewed"]],
+        own("official_record"),
+        {row.text: {"map_game_id": str(game_id), "place": row.place, "kind": row.kind,
+                    "round_number": row.round_number, "body": row.body}
+         for row in saved_notices(published) if row.game_id == game_id and row.body != _KEPT_FOR_CORRECTION},
+    )
 
 
 def _recording_names(session: Any, target_team: str, meta_window_id: str) -> dict[int, str]:
