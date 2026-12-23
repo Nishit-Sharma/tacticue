@@ -15,7 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from sqlalchemy import LargeBinary, cast, delete, func, select, text, update
+from sqlalchemy import Integer, LargeBinary, cast, delete, func, select, text, update
 from sqlalchemy.exc import OperationalError
 
 from wayfinder.analysis import (
@@ -1272,7 +1272,9 @@ class LocalWorkflowService:
 
         with self.store.session() as session:
             version = (
-                session.execute(select(func.count(), func.max(StageRun.id), func.max(StageRun.updated_at_ms), func.sum(StageRun.stale))
+                session.execute(select(func.count(), func.max(StageRun.id), func.max(StageRun.updated_at_ms),
+                                       func.sum(cast(StageRun.stale, Integer)),
+                                       func.sum(cast(StageRun.status == "completed", Integer)))
                                 .where(StageRun.map_game_id.is_not(None) | (StageRun.stage_key == "dossier"))).one(),
                 session.execute(select(SourcePublication.id, SourcePublication.status, SourcePublication.result_artifact_id)
                                 .order_by(SourcePublication.id)).all(),
