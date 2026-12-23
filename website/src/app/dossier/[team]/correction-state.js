@@ -270,7 +270,7 @@ export function mapsToReadAgain(part) {
 export function whyNothing({ counted, maps, compared }) {
   if (counted === 0) return "Nothing stands out: no round can be counted yet.";
   if (maps === 1) return "Nothing stands out: all rounds that count are from one map.";
-  if (compared > 0) return "Nothing stands out: luck could explain every result.";
+  if (compared > 0) return "Nothing stands out: luck could explain every result with enough rounds.";
   return "Nothing stands out: there is too little to tell a habit from luck.";
 }
 

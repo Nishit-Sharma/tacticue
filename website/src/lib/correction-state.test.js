@@ -160,7 +160,7 @@ test("the short reason why nothing stands out follows the numbers of the report"
   const says = (counted, maps, compared) => whyNothing({ counted, maps, compared }).split(": ")[1];
   assert.equal(says(0, 0, 0), "no round can be counted yet.");
   assert.equal(says(20, 1, 0), "all rounds that count are from one map.");
-  assert.equal(says(60, 3, 7), "luck could explain every result.");
+  assert.equal(says(60, 3, 7), "luck could explain every result with enough rounds.");
   assert.equal(says(6, 2, 0), "there is too little to tell a habit from luck.");
 });
 
