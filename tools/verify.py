@@ -103,7 +103,9 @@ class TestProcess:
         self.log = Path(log)
         self.ran: list[str] = []
         self.process = subprocess.Popen(
-            [sys.executable, "-c", TEST_PROCESS, log, str(time_limit)], cwd=ROOT, env={**os.environ, "OMP_NUM_THREADS": "2"},
+            [sys.executable, "-c", TEST_PROCESS, log, str(time_limit)], cwd=ROOT,
+            # The processes share the recordings that the tests draw and decode, see tests/generated.py.
+            env={**os.environ, "OMP_NUM_THREADS": "2", "TACTICUE_TEST_SHARED": str(directory)},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
 

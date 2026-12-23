@@ -16,6 +16,7 @@ from unittest import mock
 import cv2
 import numpy as np
 
+from tests.generated import decoded_once
 from tests.killfeed_video import ROOT, players
 from tests.scoreboard_video import App, board_at
 from wayfinder.extraction import killfeed
@@ -181,6 +182,7 @@ def unlisted_app(*, rows=(), board=board_at, failed=(), chinese=None, **drawing)
             chinese=chinese,
         )
         with (
+            decoded_once(),
             mock.patch.object(killfeed, "_apple_vision_ocr", lambda *args: built.reader(*args)),
             mock.patch("wayfinder.extraction.scoreboard._apple_vision_ocr", lambda *args: built.reader(*args)),
             mock.patch("wayfinder.extraction.automatic_broadcast._tesseract", return_value=""),
