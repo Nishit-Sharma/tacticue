@@ -41,7 +41,8 @@ def _paste(picture: np.ndarray, shape: np.ndarray, x: float, y: float, size: int
     cell[:] = np.uint8(cell * (1 - share) + 235 * share)
 
 
-def draw(layout: str, cards, *, look: int = 0, height: int = 1080, style=None) -> np.ndarray:
+def draw(layout: str, cards, *, look: int = 0, height: int = 1080, style=None, name: str = "PLAYER",
+         letters: float = 0.7) -> np.ndarray:
     """A picture with these cards: (side, place, agent, alive, charges, ready, health)."""
 
     style = style or STYLES[layout][look]
@@ -61,8 +62,8 @@ def draw(layout: str, cards, *, look: int = 0, height: int = 1080, style=None) -
             color = (250, 250, 250) if ready or part < 4 else (70, 70, 70)
             cv2.ellipse(picture, center, (style.ring, style.ring), 0, *turn, color, 3)
         left, top, wide, tall = style.name
-        cv2.putText(picture, "PLAYER", (left if side == LEFT else 1920 - left - wide, top + down + tall - 8),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (240, 240, 240), 2)
+        cv2.putText(picture, name, (left if side == LEFT else 1920 - left - wide, top + down + tall - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, letters, (240, 240, 240), max(1, int(3 * letters)))
         if not alive:
             continue
         start, end, line = style.bar
@@ -157,6 +158,24 @@ class Cards(unittest.TestCase):
                 with self.subTest(layout, side=card.side, place=card.place):
                     self.assertEqual((card.alive, card.ultimate_ready), (None, None))
 
+    def test_a_cover_with_a_texture_is_no_name(self) -> None:
+        texture = np.random.default_rng(1).normal(110, 30, (1080, 1920, 1))
+        texture = np.uint8(np.clip(texture, 0, 255)).repeat(3, 2)
+        for layout, (style, *_) in STYLES.items():
+            picture = draw(layout, LIVING)
+            edge = round(style.ultimate[0]) + style.ring + 3
+            picture[:, edge : 1920 - edge] = texture[:, edge : 1920 - edge]
+            for card in CardReader(layout, ICONS).read(picture):
+                with self.subTest(layout, side=card.side, place=card.place):
+                    self.assertIsNone(card.alive)
+
+    def test_a_dead_player_with_a_very_short_name_is_dead(self) -> None:
+        dead = [(side, place, "ash", False, None, False, 0) for side in (LEFT, RIGHT) for place in range(5)]
+        for layout in STYLES:
+            for card in CardReader(layout, ICONS).read(draw(layout, dead, name="Rb", letters=0.45)):
+                with self.subTest(layout, side=card.side, place=card.place):
+                    self.assertIs(card.alive, False)
+
     def test_a_faint_card_states_nothing(self) -> None:
         random = np.random.default_rng(1)
         ground = cv2.GaussianBlur(random.normal(size=(270, 480, 3)).astype(np.float32), (0, 0), 6)
@@ -220,6 +239,23 @@ class Track(unittest.TestCase):
             track.read(cv2.resize(picture, (wide, tall)), second * 1_000)
         self.assertEqual([(row["since_ms"], row["until_ms"], row["why"]) for row in track.saved()["not_read"]],
                          [(0, 1_000, NOT_READ)])
+
+    def test_a_picture_that_is_almost_16_to_9_is_read(self) -> None:
+        picture = draw(self.layout, TEAMS)
+        for size, why in (((848, 480), []), ((854, 480), []), ((1920, 1088), [NOT_READ]), ((1440, 1080), [NOT_READ])):
+            track = CardTrack(self.layout, ICONS, ocr=lambda _pixels: ())
+            track.read(cv2.resize(picture, size, interpolation=cv2.INTER_AREA), 0)
+            with self.subTest(size):
+                self.assertEqual([row["why"] for row in track.saved()["not_read"]], why)
+
+    def test_a_missing_picture_is_a_break_even_when_its_neighbours_are_a_bit_off(self) -> None:
+        for later, rows in ((1_499, [(0, 1_499)]), (1_500, [(0, 0), (1_500, 1_500)]),
+                            (1_983, [(0, 0), (1_983, 1_983)])):
+            track, blank = CardTrack(self.layout, ICONS), draw(self.layout, ())
+            track.read(blank, 0)
+            track.read(blank, later)
+            with self.subTest(later):
+                self.assertEqual([(row["since_ms"], row["until_ms"]) for row in track.saved()["not_read"]], rows)
 
     def test_two_stretches_of_pictures_do_not_become_one(self) -> None:
         track, blank = CardTrack(self.layout, ICONS), draw(self.layout, ())
@@ -380,6 +416,31 @@ class Players(unittest.TestCase):
             _seen((LEFT, "Boaster", "elm", 9), (LEFT, "SpiritZ1", "ash", 4), (LEFT, "Sp1ritZ1", "ash", 3)), listed)
         self.assertEqual(doubts, (
             {"what": NOT_LISTED, "name": "SpiritZ1", "side": LEFT, "seen": "ash", "pictures": 7},))
+
+    def test_a_few_misread_names_of_a_listed_player_are_no_stranger(self) -> None:
+        listed = [RosterPlayer("Boaster", "target_team", "Ash")]
+        misread = [(LEFT, text, "ash", 1) for text in ("Bo", "xx", "qqq", "vvv", "zz")]
+        players, doubts = decide_players(_seen((LEFT, "Boaster", "ash", 200), *misread), listed)
+        self.assertEqual((players[0].agent, players[0].sure, doubts), ("ash", True, ()))
+
+    def test_a_stand_in_is_a_doubt(self) -> None:
+        listed = [RosterPlayer("Boaster", "target_team", "Ash"), RosterPlayer("kaajak", "target_team", "Elm")]
+        stranger = {"what": NOT_LISTED, "name": "SpiritZ1", "side": LEFT, "seen": "ash"}
+        # For the whole map, with an agent nobody listed was seen with, and for a part of it.
+        _, doubts = decide_players(_seen((LEFT, "SpiritZ1", "ash", 200), (LEFT, "kaajak", "elm", 200)), listed)
+        self.assertEqual([row["what"] for row in doubts], [NOT_SEEN, NOT_LISTED])
+        _, doubts = decide_players(_seen((LEFT, "SpiritZ1", "ash", 5), (LEFT, "kaajak", "elm", 200)), listed)
+        self.assertIn({**stranger, "pictures": 5}, doubts)
+        _, doubts = decide_players(_seen((LEFT, "Boaster", "ash", 170), (LEFT, "SpiritZ1", "ash", 30)), listed[:1])
+        self.assertEqual(doubts, ({**stranger, "pictures": 30},))
+
+    def test_without_a_list_a_few_unlike_readings_are_no_other_name(self) -> None:
+        # Few by number, and few beside all the others.
+        for right, wrong in ((9, 4), (200, 5)):
+            players, doubts = decide_players(_seen((LEFT, "Boaster", "ash", right), (LEFT, "Bo", "ash", wrong)))
+            with self.subTest(right=right, wrong=wrong):
+                self.assertEqual([(row.name, row.agent, row.sure) for row in players], [("Boaster", "ash", True)])
+                self.assertEqual(doubts, ())
 
     def test_without_a_list_two_unlike_names_with_one_agent_are_a_doubt(self) -> None:
         players, doubts = decide_players(_seen((LEFT, "Boaster", "ash", 9), (LEFT, "kaajak", "ash", 8)))

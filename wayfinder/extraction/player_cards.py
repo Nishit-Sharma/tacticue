@@ -101,10 +101,12 @@ BULLETS = ("chamber", 1)  # The one ability with more than three.
 
 # A player's agent counts from this many pictures on, when this share of them agrees.
 MIN_PICTURES, MIN_SHARE = 5, 0.9
-# Without a list, a text read that often and less like the name than this is another name.
+# Without a list, a text less like the name than this is another name, when it has MIN_PICTURES and is not just the
+# share that may disagree.
 MIN_SAME_NAME = 0.6
-# Of 255, how far the ultimate's icon and the name stand out. On 350 labelled cards never under 122 and 76.
-MIN_CONTRAST, MIN_NAME_CONTRAST = 110, 55
+# Of 255, how far the ultimate's icon and the name stand out. On 350 labelled cards the icon is never under 122, the
+# name never under 137 on a dead card and 153 on a living one. What covers a card can have a texture of its own.
+MIN_CONTRAST, MIN_NAME_CONTRAST = 110, 90
 
 
 @dataclass(frozen=True)
@@ -315,7 +317,8 @@ def _name_cell(style: Style, light: np.ndarray, side: str, place: int) -> np.nda
 
 
 def _has_name(cell: np.ndarray) -> bool:
-    return float(np.percentile(cell, 98) - np.median(cell)) >= MIN_NAME_CONTRAST
+    # The letters of a very short name fill less than two hundredths of the cell.
+    return float(np.percentile(cell, 99.5) - np.median(cell)) >= MIN_NAME_CONTRAST
 
 
 def _ring(light: np.ndarray, x: float, y: float, radius: int) -> np.ndarray:
@@ -405,8 +408,8 @@ class CardTrack:
 
     def _read(self, picture: np.ndarray, time_ms: int) -> str | None:
         height, width = picture.shape[:2]
-        # The places are those of a 16:9 picture. Some sizes, such as 854x480, are that only almost.
-        if self._reader is None or abs(width / height - 16 / 9) > 0.01:
+        # The places are those of a 16:9 picture. Some sizes, such as 848x480, are that only almost.
+        if self._reader is None or abs(width / height - 16 / 9) > 0.012:
             return NOT_READ
         why, cards = None, self._reader.read(picture)
         if not any(card.shown for card in cards):
@@ -430,7 +433,7 @@ class CardTrack:
 
         seen = sorted(self._why)
         if asked is None:
-            breaks = [at for at in range(1, len(seen)) if seen[at] - seen[at - 1] >= 2 * step_ms]
+            breaks = [at for at in range(1, len(seen)) if 2 * (seen[at] - seen[at - 1]) >= 3 * step_ms]
             asked = [seen[start:end] for start, end in zip([0, *breaks], [*breaks, len(seen)])]
         missing: list[dict[str, Any]] = []
         for stretch in asked:
@@ -559,8 +562,10 @@ def decide_players(
         players.append(MapPlayer(name, agent if sure else None, side if sure else None, sure, count, total - count,
                                  tuple(spellings[name].most_common())))
     for (side, agent), texts in sorted(strangers.items()):
-        count = sum(texts.values())
-        if count >= MIN_PICTURES:  # One player, however the name was read.
+        count = sum(texts.values())  # One player, however the name was read.
+        known = max((row.pictures for row in players if row.sure and (row.side, row.agent) == (side, agent)), default=0)
+        # Next to many pictures of a listed player with this agent, a few other texts are that name misread.
+        if count >= MIN_PICTURES and known < MIN_SHARE * (known + count):
             text = texts.most_common(1)[0][0]
             doubts.append({"what": NOT_LISTED, "name": text, "side": side, "seen": agent, "pictures": count})
     # A team stays on its side, so a name read on the other one is somebody else's.
@@ -594,11 +599,13 @@ def _names_read(seen: Mapping[tuple[str, str], Counter[str]]) -> dict[tuple[str,
     for side in (LEFT, RIGHT):
         team = sorted((row for key, row in texts.items() if key[0] == side), key=lambda row: -sum(row.values()))
         for row in team[:5]:
-            if sum(row.values()) >= MIN_PICTURES:
+            total = sum(row.values())
+            if total >= MIN_PICTURES:
                 name = row.most_common(1)[0][0]
+                enough = max(MIN_PICTURES, (1 - MIN_SHARE) * total)
                 for text, count in row.items():
                     like = SequenceMatcher(None, text.casefold(), name.casefold()).ratio()
-                    found[side, text] = text if count >= MIN_PICTURES and like < MIN_SAME_NAME else name
+                    found[side, text] = text if count >= enough and like < MIN_SAME_NAME else name
     return found
 
 
