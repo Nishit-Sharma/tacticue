@@ -15,7 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from sqlalchemy import LargeBinary, Text, cast, delete, func, select, text, type_coerce, update
+from sqlalchemy import LargeBinary, cast, delete, func, select, text, update
 from sqlalchemy.exc import OperationalError
 
 from wayfinder.analysis import (
@@ -122,6 +122,7 @@ from wayfinder.review import (
     _extracted_by,
     _published_analysis,
     _round_clip_bounds,
+    games_of_teams,
     published_extraction,
     published_maps,
     report_publication,
@@ -250,6 +251,7 @@ class LocalWorkflowService:
         self._evidence_clip_cache: dict[str, EvidenceClip] = {}
         self._evidence_files: dict[str, VerifiedFile] = {}
         self._result_sources: dict[int | None, int] = {}
+        self._shown: tuple[Any, dict[tuple[str, str], set[int]]] = None, {}
         self.recorded_context = recorded_context or default_recorded_context(
             Path(__file__).resolve().parents[1], official.matches if official else None
         )
@@ -293,10 +295,9 @@ class LocalWorkflowService:
         team = self.recorded_context.report_team
         with self.store.session() as session:
             corrected = set(session.scalars(select(GroundTruthCorrection.map_game_id)))
-            names = {game.series.target_team for game in session.scalars(select(MapGame))
+            names = {game.series.target_team for game in games_of_teams(session, lambda name: (
+                         name.casefold() != target_team.casefold() and team(name).casefold() == team(target_team).casefold()))
                      if game.metadata_json.get("meta_window_id") == meta_window_id
-                     and game.series.target_team.casefold() != target_team.casefold()
-                     and team(game.series.target_team).casefold() == team(target_team).casefold()
                      and (corrected_source is None
                           or game.id in corrected and game.series.segment.source_id == corrected_source)}
         return " and ".join(f'"{name}"' for name in sorted(names))
@@ -1220,7 +1221,6 @@ class LocalWorkflowService:
                            cast(StageRun.input_json, LargeBinary).label("inputs"))
                     .where(StageRun.job_key.in_(parts), StageRun.stage_key != "batch").order_by(StageRun.id)):
                 parts[part.job_key].append(part)
-            reported = self._reported_sources(session)
         team_name = cache(lambda team: self.recorded_context.team_name(self.recorded_context.metadata.resolve_team(team) or team))
         window_name = cache(self.recorded_context.window_name)
         items = []
@@ -1238,14 +1238,14 @@ class LocalWorkflowService:
                 searches = sorted((part for part in parts[row.job_key] if part.stage_key.startswith("official_match:")),
                                   key=lambda part: int(part.stage_key.split(":", 1)[1]))
                 team, window = self._batch_scope(inputs, map(self._official_match, searches))
-                held = reported.get((self.recorded_context.report_team(team).casefold(), window), set())
+                own = {self._result_source_id(part.output_artifact_id) for part in recordings
+                       if part.status == "completed" and part.output_artifact_id} - {None}
                 listed = {
                     **item, "readable": True, "status": _batch_status(row.status, states, bool(searches)),
                     "target_team": team, "target_team_name": team_name(team),
                     "meta_window_id": window, "meta_window_name": window_name(window),
                     "recordings": {"total": len(states), "done": states.count("completed"), "failed": states.count("failed")},
-                    "has_dossier": bool(held) and any(
-                        self._result_source_id(part.output_artifact_id) in held for part in recordings if part.status == "completed"),
+                    "has_dossier": self._links_to_dossier(own, team_name(team) or team, window),
                 }
                 json.dumps(listed, ensure_ascii=False).encode()  # Half a character in a name cannot be sent.
                 items.append(listed)
@@ -1264,55 +1264,38 @@ class LocalWorkflowService:
             self._result_sources[artifact_id] = source_id
         return self._result_sources[artifact_id]
 
-    def _reported_sources(self, session: Any) -> dict[tuple[str, str], set[int]]:
-        """The recordings with something in the report that dossier() shows, by team and Meta Window, without opening one.
+    def _shown_sources(self, target_team: str, meta_window_id: str) -> set[int]:
+        """The recordings with a map in the report that dossier() opens. Only dossier() decides what that is.
 
-        Of the saved reports it shows the newest whose maps are all published, or else the newest. It adds the rounds that the
-        app read itself in every published recording, except of a map that a person reviewed in any recording."""
+        The answer is kept until a publication, a correction, a report or a step of any map's analysis is saved or
+        withdrawn. A file changed on disk alone does not renew it."""
 
-        source_of: dict[int, int] = {}
-        map_of: dict[int, tuple[str, int]] = {}
-        games_of: dict[tuple[str, str], set[int]] = {}
-        for game_id, ordinal, saved_game, team, series_key, source_id in session.execute(
-                select(MapGame.id, MapGame.ordinal, cast(MapGame.metadata_json, LargeBinary), Series.target_team,
-                       Series.external_id, Segment.source_id)
-                .join(Series, MapGame.series_id == Series.id).join(Segment, Series.segment_id == Segment.id)):
-            source_of[game_id] = source_id
-            if series_key:
-                map_of[game_id] = series_key, ordinal
-            if values := _saved_inputs(saved_game):
-                games_of.setdefault((team.casefold(), str(values.get("meta_window_id"))), set()).add(game_id)
-        by_app = type_coerce(Round.metadata_json, Text).contains('"machine_read"')
-        app_read, reviewed = (set(session.scalars(select(Round.map_game_id).where(kind).distinct())) for kind in (by_app, ~by_app))
-        published: dict[tuple[str, str], set[int]] = {}
-        for team, window, source_id in session.execute(
-                select(SourcePublication.target_team, SourcePublication.meta_window_id, SourcePublication.source_id)
-                .where(SourcePublication.status == "complete")):
-            published.setdefault((team, window), set()).add(source_id)
-        # Several rows can name one report, each with some of its maps.
-        maps: dict[int, set[int]] = {}
-        saved: dict[tuple[str, str], list[int]] = {}
-        for row in session.execute(
-                select(StageRun.output_artifact_id, StageRun.map_game_id, cast(StageRun.input_json, LargeBinary).label("inputs"))
-                .where(StageRun.stage_key == "dossier", StageRun.status == "completed", StageRun.stale.is_(False),
-                       StageRun.output_artifact_id.is_not(None)).order_by(StageRun.id.desc())):
-            if (inputs := _saved_inputs(row.inputs)) is None:
-                continue
-            named = inputs.get("map_game_ids")
-            maps.setdefault(row.output_artifact_id, set()).update(
-                game_id for game_id in (*(named if isinstance(named, list) else ()), row.map_game_id) if type(game_id) is int)
-            saved.setdefault((str(inputs.get("target_team", "")).casefold(), str(inputs.get("meta_window_id", ""))), []).append(
-                row.output_artifact_id)
-        reported = {}
-        for scope, reports in saved.items():
-            complete = published.get(scope, set())
-            shown = next((maps[report] for report in reports if maps[report]
-                          and {source_of.get(game_id) for game_id in maps[report]} <= complete), maps[reports[0]])
-            settled = {map_of.get(game_id) for game_id in shown & reviewed} - {None}
-            added = {game_id for game_id in games_of.get(scope, set()) & app_read
-                     if source_of[game_id] in complete and map_of.get(game_id) not in settled}
-            reported[scope] = {source_of[game_id] for game_id in shown | added if game_id in source_of}
-        return reported
+        with self.store.session() as session:
+            version = (
+                session.execute(select(func.count(), func.max(StageRun.id), func.max(StageRun.updated_at_ms), func.sum(StageRun.stale))
+                                .where(StageRun.map_game_id.is_not(None) | (StageRun.stage_key == "dossier"))).one(),
+                session.execute(select(SourcePublication.id, SourcePublication.status, SourcePublication.result_artifact_id)
+                                .order_by(SourcePublication.id)).all(),
+                session.scalar(select(func.max(GroundTruthCorrection.id))))
+        kept = self._shown
+        if kept[0] != version:
+            kept = self._shown = version, {}
+        scope = target_team, meta_window_id
+        if scope not in kept[1]:
+            report = self.dossier(target_team=target_team, meta_window_id=meta_window_id)
+            maps = {int(game_id) for playbook in report["map_playbooks"] for game_id in playbook["map_games"]}
+            maps |= {int(row["map_game_id"]) for part in ("round_explorer", "machine_read_rounds") for row in report[part]["rounds"]}
+            with self.store.session() as session:
+                kept[1][scope] = set(session.scalars(select(Segment.source_id).join(Series, Series.segment_id == Segment.id)
+                                                     .join(MapGame, MapGame.series_id == Series.id).where(MapGame.id.in_(maps))))
+        return kept[1][scope]
+
+    def _links_to_dossier(self, own: set[int], target_team: str, meta_window_id: str) -> bool:
+        try:
+            return bool(own and meta_window_id) and not own.isdisjoint(self._shown_sources(target_team, meta_window_id))
+        except Exception as error:  # The page of the dossier fails the same way, so there is nothing to link to.
+            logger.warning("the dossier of %s does not open: %s", target_team, error)
+            return False
 
     def _official_match(self, search: StageRun | None) -> dict[str, Any] | None:
         """What the search for a recording's match found, with the match the recording has now."""

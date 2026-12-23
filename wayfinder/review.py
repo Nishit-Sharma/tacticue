@@ -5,10 +5,10 @@ import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping
 
 from sqlalchemy import select
-from sqlalchemy.orm import joinedload, selectinload
+from sqlalchemy.orm import contains_eager, joinedload, selectinload
 
 from .artifacts import ArtifactReference, ArtifactStore, file_sha256, is_sha256
 
@@ -497,9 +497,16 @@ def _extracted_by(extraction: StageRun | None, detections: Iterable[Detection]) 
 
 
 def report_scope_games(session: Any, target_team: str, meta_window_id: Any) -> list[MapGame]:
-    return [game for game in session.scalars(select(MapGame).order_by(MapGame.id))
-            if game.series.target_team.casefold() == target_team.casefold()
-            and game.metadata_json.get("meta_window_id") == meta_window_id]
+    return [game for game in games_of_teams(session, lambda team: team.casefold() == target_team.casefold())
+            if game.metadata_json.get("meta_window_id") == meta_window_id]
+
+
+def games_of_teams(session: Any, wanted: Callable[[str], bool]) -> list[MapGame]:
+    """The Map Games of the wanted Target Teams with their recordings, in one query, because a database holds thousands."""
+
+    teams = [team for team in session.scalars(select(Series.target_team).distinct()) if wanted(team)]
+    return list(session.scalars(select(MapGame).join(MapGame.series).where(Series.target_team.in_(teams))
+                                .options(contains_eager(MapGame.series).joinedload(Series.segment)).order_by(MapGame.id)))
 
 
 def _review_scope(

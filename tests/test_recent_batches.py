@@ -18,7 +18,7 @@ from tests.test_end_to_end import _reviewed_manifest, _video
 from tests.test_machine_read_report import SERIES, add_reviewed_recording
 from tests.test_official_workflow import setup as official_app
 from wayfinder.artifacts import ArtifactStore
-from wayfinder.domain import MapGame, Round, Segment, Series, SourcePublication, StageRun
+from wayfinder.domain import MapGame, Segment, Series, SourcePublication, StageRun
 from wayfinder.store import WayfinderStore
 
 
@@ -69,29 +69,42 @@ class RecentBatchesTests(unittest.TestCase):
             for stage in stages:
                 session.get(StageRun, self.runs(batch)[stage].id).status = status
 
-    def recording(self, batch, index=0, *, status="complete", app_read=False):
-        """Save one map found in a recording of the batch, and the result that names the recording. Return the map's id."""
+    def recording(self, batch, index=0, *, status="complete"):
+        """Save one map found in a recording of the batch, and the result that publishes it. Return the map's id."""
         name = f"{batch}:{index}"
         source, _ = self.store.get_or_create_source(
             kind="local_file", locator=name, content_sha256=hashlib.sha256(name.encode()).hexdigest())
-        result = self.store.register_artifact(self.service.artifacts.put_bytes(
-            json.dumps({"source_id": source.id, "analysis": {}}).encode(), "application/json"))
-        with self.store.session() as session:
-            session.get(StageRun, self.runs(batch)[f"source:{index}"].id).output_artifact_id = result.id
         with self.store.session() as session:
             game = MapGame(ordinal=1, official_map="Ascent", metadata_json={"meta_window_id": self.window}, series=Series(
                 target_team="Fnatic", opponent="KOI", segment=Segment(source_id=source.id, start_ms=0, end_ms=1_000)))
-            session.add_all([game, SourcePublication(source_id=source.id, target_team="fnatic", meta_window_id=self.window, status=status)])
-            if app_read:
-                session.add(Round(map_game=game, number=1, setup_start_ms=0, metadata_json={"machine_read": True}))
+            session.add(game)
             session.flush()
-            return game.id
+            game_id = game.id
+        result = self.store.register_artifact(self.service.artifacts.put_bytes(json.dumps({
+            "source_id": source.id, "meta_window_id": self.window,
+            "analysis": {"companion_revision_artifact_id": 1, "baselines": {str(game_id): {}}}}).encode(), "application/json"))
+        with self.store.session() as session:
+            session.get(StageRun, self.runs(batch)[f"source:{index}"].id).output_artifact_id = result.id
+            session.add(SourcePublication(source_id=source.id, target_team="fnatic", meta_window_id=self.window, status=status,
+                                          result_artifact_id=result.id, artifact_root=str(self.service.artifacts.root)))
+        return game_id
 
     def report(self, name, *, game=None, **inputs):
+        inputs = {"target_team": "Fnatic", "meta_window_id": self.window, **inputs}
+        maps = inputs.get("map_game_ids", [game] if game else [])
+        lists = lambda *names: {key: [] for key in names}
+        payload = {
+            **inputs, "veto_forecast": None, **lists("veto_trends", "unknowns"),
+            "emergency_brief": lists("strengths", "weaknesses", "tells", "ranked_counterplay", "unknowns"),
+            "pattern_library": lists("claims", "unknowns"), "round_explorer": lists("rounds", "unknowns"),
+            "map_playbooks": [{
+                "official_map": "Ascent", "round_count": 0, "map_games": [str(row) for row in maps],
+                "combat_summary": lists("teams", "players", "ordinary_kills", "spike_detonation_deaths"),
+                **lists("setups", "mid_round_pivots", "utility_usage", "site_pressure", "reactions", "claims",
+                        "ranked_counterplay", "unknowns")}] if maps else []}
         self.service.runner.run_stage(
-            job_key=name, stage_key="dossier", idempotency_key=name, map_game_id=game,
-            input_json={"target_team": "Fnatic", "meta_window_id": self.window, **inputs},
-            operation=lambda: self.service.artifacts.put_bytes(name.encode(), "application/json"))
+            job_key=name, stage_key="dossier", idempotency_key=name, map_game_id=game, input_json=inputs,
+            operation=lambda: self.service.artifacts.put_bytes(json.dumps(payload).encode(), "application/json"))
 
     def linked(self):
         return {row["id"]: row["has_dossier"] for row in self.listed()["items"] if row["readable"]}
@@ -169,6 +182,7 @@ class RecentBatchesTests(unittest.TestCase):
             database.execute("INSERT INTO stage_runs (job_key, stage_key, idempotency_key, status, input_json, stale, created_at_ms,"
                              " updated_at_ms) VALUES ('batch:no-id', 'batch', 'no-id', 'pending', '{}', 0, 'no time', 1)")
         self.report("whole", map_game_ids=[game])
+        self.assertTrue(self.linked()[whole])
         for number, saved in enumerate((*inputs, '{"target_team": [], "map_game_ids": 5}', '{"map_game_ids": [[], null, "1"]}')):
             self.report(f"damaged {number}")
             with sqlite3.connect(self.root / "db.sqlite3") as database:
@@ -181,7 +195,10 @@ class RecentBatchesTests(unittest.TestCase):
         self.assertEqual([(row["id"], row["readable"]) for row in rows],
                          [("no-id", False), ("\ufffd", False), (whole, True), (name, False), (state, False), (search, False), (recording, False), *((batch, False) for batch in damaged[::-1])])
         self.assertIsNone(rows[0]["started_at_ms"])
-        self.assertTrue(rows[2]["has_dossier"])
+        # One damaged report row keeps every dossier from opening.
+        self.assertFalse(rows[2]["has_dossier"])
+        with self.assertRaises(Exception):
+            self.service.dossier(target_team="Fnatic", meta_window_id=self.window)
 
     def test_a_dossier_is_offered_only_when_it_holds_something_of_the_batch(self):
         typo, first = self.submit("typo.mp4"), self.submit("first.mp4")
@@ -213,16 +230,11 @@ class RecentBatchesTests(unittest.TestCase):
         self.assertEqual(self.linked(), {typo: False, first: False, second: True}, "the newest report holds only the later batch")
         again = self.submit("first.mp4")
         self.assertFalse(self.linked()[again])
-        third = self.submit("third.mp4")
-        self.recording(third, app_read=True)
-        self.put("completed", third, "source:0")
-        self.assertEqual(self.linked(), {typo: False, first: False, second: True, again: False, third: True},
-                         "every report also lists the rounds that the app read")
-        with mock.patch.object(self.service, "_artifact_json", side_effect=AssertionError("a result was opened again")):
-            self.answer()
-        self.put("failed", third, "source:0")
-        self.assertFalse(self.linked()[third], "a failed recording does not count")
-        self.put("completed", third, "source:0")
+        with mock.patch.object(self.service, "_artifact_json", side_effect=AssertionError("a result or a report was opened again")):
+            self.assertEqual([row["has_dossier"] for row in self.answer().json()["items"]], [False, True, False, False])
+        self.put("failed", second, "source:0")
+        self.assertFalse(self.linked()[second], "a failed recording does not count")
+        self.put("completed", second, "source:0")
         with sqlite3.connect(self.root / "db.sqlite3") as database:
             database.execute("UPDATE stage_runs SET stale = 1 WHERE stage_key = 'dossier'")
         self.assertFalse(any(self.linked().values()))
@@ -329,18 +341,30 @@ class RealReportTests(unittest.TestCase):
             self.run_batch(built, built.source, team="KOI", window="")
             self.assertEqual(self.links(built), [True, True, True])
 
-    def test_several_reviewed_recordings_and_a_replaced_file(self):
+    def test_a_failed_rerun_a_second_reviewed_recording_and_a_replaced_file(self):
         built = self.enterContext(app())
+        built.match_known = False
+        built.run()
         add_reviewed_recording(built)
-        self.assertEqual(self.links(built), [True])
+        self.assertEqual(self.links(built), [False, True])
+        built.match_known, during = True, []
+
+        def fail(*_args, **_kwargs):
+            during.append(self.links(built))
+            raise RuntimeError("the killfeed cannot be read")
+
+        with mock.patch.object(LocalWorkflowService, "_extract_candidate_vision", fail):
+            built.run()
+        self.assertEqual(during, [[False, True, False]], "the map just found is not in the published result")
+        self.assertEqual(self.links(built), [False, True, False], "and the failed rerun did not add it")
         self.run_batch(built, built.root / "missing.mp4", built.source, built.root / "reviewed.mp4")
-        self.assertEqual(self.links(built), [True, True])
+        self.assertEqual(self.links(built), [True, True, False, True])
         reviewed = built.root / "reviewed.mp4"
         _video(reviewed, broadcast_text=True)
         reviewed.with_name("reviewed.mp4.wayfinder.json").write_text(
             json.dumps(_reviewed_manifest(hashlib.sha256(reviewed.read_bytes()).hexdigest())))
         built.run(reviewed)
-        self.assertEqual(self.links(built), [False, True, True], "the newest report does not hold the earlier reviewed recording")
+        self.assertEqual(self.links(built), [True, False, False, True, True], "the newest report does not hold the earlier reviewed recording")
 
 
 if __name__ == "__main__":
