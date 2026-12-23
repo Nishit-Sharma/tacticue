@@ -1,7 +1,7 @@
 """Which version of the readers a saved result comes from.
 
 A person raises READER_VERSION in the change that makes the app read a recording differently. A comment, a new name or
-another wording leaves it alone, and then every saved result stays in use. tests/test_reader_version.py notices a change
+another wording leaves it alone, and then every saved result stays in use. tests/test_saved_readings.py notices a change
 in the readings that forgot to raise it.
 """
 from __future__ import annotations
