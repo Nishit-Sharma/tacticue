@@ -189,6 +189,8 @@ class EndClipTests(unittest.TestCase):
             session.scalars(select(SourcePublication)).one().result_artifact_id = older.id
         # Only what the report counts from the rounds may say that a clip is missing.
         opened = built.dossier()["machine_read_rounds"]
+        for before, after in zip(opened["rounds"], shown["rounds"], strict=True):
+            self.assertLessEqual(before.pop("clip_starts").items(), after.pop("clip_starts").items())
         self.assertEqual((opened["rounds"], opened["unknowns"]), (shown["rounds"], shown["unknowns"]))
         with mock.patch.object(workflow, "read_scoreboard", side_effect=AssertionError("the scoreboard was read again")):
             again = built.analysis()

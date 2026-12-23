@@ -112,6 +112,7 @@ class HabitRound:
     # something else) or "not_compared".
     official: str = "not_compared"
     first_kill_unknown: Optional[str] = None  # Why the first kill is not known, where the source of the round says so.
+    first_kill_id: Optional[str] = None  # The first kill, where a person said which one it was. Its time can be late.
 
     def __post_init__(self) -> None:
         if self.official not in {"agrees", "app_differs", "person_differs", "not_compared"}:
@@ -215,6 +216,8 @@ class _View:
 
         if self.row.first_kill_unknown:
             return self.row.first_kill_unknown
+        if self.row.first_kill_id:
+            return next(kill for kill in self.row.kills if kill.id == self.row.first_kill_id)
         first = self.row.kills[0] if self.row.kills else None
         # Once the round is decided, a kill is no longer its first.
         if first is None or (self.row.end_ms is not None and first.time_ms > self.row.end_ms):

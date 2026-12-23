@@ -2,8 +2,8 @@
 
 import React from "react";
 import {
-  clipsByRound, isAddedKill, killChange, killChanges, killFields, killNow, killText, killValues, knownPlayers, onlyThisChange, refusalText,
-  roundId, roundNow, roundsById, savedText, sendCorrection, teamName, timeFromText, timeProblem,
+  clipsByRound, hasClipTimes, isAddedKill, killChange, killChanges, killFields, killNow, killText, killValues, knownPlayers, momentInClip, onlyThisChange,
+  refusalText, roundId, roundNow, roundsById, savedText, sendCorrection, teamName, timeFromText, timeProblem, timeText,
 } from "./correction-state";
 import { clock } from "./page-state";
 
@@ -129,6 +129,7 @@ function NameDialog({ asking, onAnswer }) {
 /** What every part of the rounds shares: the clips, the one clip that plays, and the way to save a correction. */
 export function CorrectionsProvider({ part, reload, children }) {
   const [playing, setPlaying] = React.useState(null);
+  const usedClip = React.useRef(null);
   const [said, setSaid] = React.useState({ text: "", turn: 0 });
   const [name, setName] = React.useState("");
   const [asking, setAsking] = React.useState(false);
@@ -188,7 +189,7 @@ export function CorrectionsProvider({ part, reload, children }) {
   }, [name, askName, correctNow]);
 
   const value = React.useMemo(() => ({
-    part, rounds: roundsById(part), clips: clipsByRound(part), playing, setPlaying, correct, say, name, askName, drafts,
+    part, rounds: roundsById(part), clips: clipsByRound(part), playing, setPlaying, usedClip, correct, say, name, askName, drafts,
   }), [part, playing, correct, say, name, askName, drafts]);
   return (
     <Corrections.Provider value={value}>
@@ -325,7 +326,7 @@ const TEAMS = ["target_team", "opponent"];
 
 /** The names and teams of one kill. Without a kill, it adds one that the app missed. */
 export function KillForm({ round, kill, isGone = false, autoFocus = true, onSaved, onCancel }) {
-  const { part, drafts } = useCorrections();
+  const { part, drafts, say, usedClip } = useCorrections();
   const state = useSave();
   const id = React.useId();
   const formRef = React.useRef(null);
@@ -351,6 +352,17 @@ export function KillForm({ round, kill, isGone = false, autoFocus = true, onSave
   function refuse(name, message) {
     setWrong({ name, message });
     formRef.current.querySelector(`[name="${name}"]`)?.focus();
+  }
+  function takeMoment() {
+    const { sha, video } = usedClip.current ?? {};
+    // Without a picture on screen, nobody has seen this moment. Then readyState is below 2.
+    const ms = video?.isConnected && video.readyState >= 2 ? momentInClip(round, sha, video.currentTime) : null;
+    if (ms === null) return refuse("time", "Play a clip of this round and pause it at the kill first.");
+    video.pause();
+    choose("time", timeText(ms));
+    const problem = timeProblem(ms, round);
+    if (problem) refuse("time", problem);
+    else say(`Time set to ${timeText(ms)}.`);
   }
   function submit(event) {
     event.preventDefault();
@@ -398,6 +410,12 @@ export function KillForm({ round, kill, isGone = false, autoFocus = true, onSave
           <small id={`${id}-time-help`}>From {clock(round.start_ms)} to {clock(round.end_ms)}. Two kills in one second? Add tenths, such as {clock(round.start_ms)}.5.</small>
         </label>
       )}
+      {!kill && hasClipTimes(round) ? (
+        <div className="form-actions">
+          <button type="button" className="secondary-button" aria-describedby={`${id}-moment-help`} onClick={takeMoment}>Use this moment</button>
+          <small id={`${id}-moment-help`} className="muted">Pause a clip of this round when the kill line appears, then press this. It gives the time of that picture to about a tenth of a second.</small>
+        </div>
+      ) : null}
       <div className="kill-fields">
         {field("killer", "Killer")}{team("killer_role", "Team of the killer")}
         {field("victim", "Killed player")}{team("victim_role", "Team of the killed player")}
@@ -421,7 +439,7 @@ export function killWithTeams(kill, round) {
 }
 
 /** One button that saves one change right away. It can be undone in the same place. */
-export function ChangeButton({ round, name, change, children, label, saw, onSaved, tone, primary, refuse }) {
+export function ChangeButton({ round, name, change, children, label, saw, onSaved, tone, primary, refuse, inRow = false }) {
   const state = useSave();
   function press() {
     const message = refuse?.();
@@ -430,7 +448,7 @@ export function ChangeButton({ round, name, change, children, label, saw, onSave
   }
   return (
     <>
-      <button type="button" className={primary ? "primary-button" : "secondary-button"} data-tone={tone} aria-disabled={state.saving} onClick={press}>
+      <button type="button" className={`${primary ? "primary-button" : "secondary-button"}${inRow ? " kill-edit" : ""}`} data-tone={tone} aria-disabled={state.saving} onClick={press}>
         {state.saving ? "Saving…" : children}{label ? <span className="sr-only"> {label}</span> : null}
       </button>
       {state.problem || state.slow ? <div className="full-row"><SaveState state={state} now={roundNow(round)} typed={false} /></div> : null}
@@ -468,14 +486,15 @@ export function KillCorrection({ kill, round, onSaved }) {
   );
 }
 
-/** The same for the winner and the side of a round, and for a person's word that it is right. */
+/** The same for the winner and the side of a round, for its first kill, and for a person's word that it is right. */
 export function RoundCorrection({ round, onSaved }) {
   const said = [
     ["winner", "winner", (role) => (role ? `${round[role]} won` : "no winner")],
     ["side", "side", (side) => (side ? `${round.target_team} on ${side}` : "no side")],
   ].filter(([name]) => name in (round.read ?? {}));
-  if (!said.length && !round.reviewed) return null;
-  const several = said.length + Number(round.reviewed) > 1;
+  const first = round.first_said ? round.kills.find((kill) => kill.key === round.first_said) : null;
+  if (!said.length && !round.reviewed && !first) return null;
+  const several = said.length + Number(round.reviewed) + Number(Boolean(first)) > 1;
   const undo = (change, label, text) => <ChangeButton round={round} name={round.key} change={change} label={label} onSaved={onSaved}>{text}</ChangeButton>;
   return (
     <div className="corrected-note">
@@ -492,7 +511,13 @@ export function RoundCorrection({ round, onSaved }) {
           {undo(several ? { complete: null } : null, `the confirmation of round ${round.round_number}`, several ? "Undo this" : "Undo")}
         </span>
       ) : null}
-      {several ? undo(null, `everything about the winner, the side and the confirmation of round ${round.round_number}`, "Undo all") : null}
+      {first ? (
+        <span className="status-line">
+          <span><strong>A person says that this kill came first:</strong> {killWithTeams(first, round)}.</span>
+          {undo(several ? { first: null } : null, `the first kill of round ${round.round_number}`, several ? "Undo this" : "Undo")}
+        </span>
+      ) : null}
+      {several ? undo(null, `everything that a person said about round ${round.round_number}`, "Undo all") : null}
     </div>
   );
 }

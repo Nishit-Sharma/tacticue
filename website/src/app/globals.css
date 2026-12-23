@@ -1155,6 +1155,8 @@ button:disabled {
 
 .kill-row:has(> .kill-edit) {
   grid-template-columns: 4rem minmax(0, 1fr) auto auto;
+  /* An open clip or message takes a whole row, and the button after it stays beside the others. */
+  grid-auto-flow: dense;
 }
 
 .kill-row > .kill-wide {

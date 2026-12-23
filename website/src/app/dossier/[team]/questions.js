@@ -3,16 +3,19 @@
 import React from "react";
 import { ClipToggle, ClipVideo } from "./clip";
 import {
-  changeBack, changeToKeep, differenceIn, inRounds, killText, onlyThisChange, otherRecordings, placeOfCheck, questions, roundId, roundNow,
+  changeBack, changeToKeep, differenceIn, firstKillChoices, inRounds, killText, onlyThisChange, orderId, otherRecordings, placeOfCheck, questions, roundId, roundNow,
 } from "./correction-state";
 import { ChangeButton, killWithTeams, RoundForm, useCorrections } from "./corrections";
 import { clipStartSeconds, clock } from "./page-state";
 import { RoundLink } from "./round-link";
 
+// Who cannot tell which kill came first is not asked again until the page is loaded again, also after a look at another page.
+const cannotTell = new Set();
+
 /** One round at a time that is not in every count, with its clip beside the question. */
 export function Questions({ kills: Kills }) {
   const { part, rounds, drafts } = useCorrections();
-  const open = questions(part);
+  const open = questions(part, cannotTell);
   const [passed, setPassed] = React.useState(() => new Set());
   const [current, setCurrent] = React.useState(() => open[0]?.id ?? null);
   // What was asked last, so that a form with unsaved text stays when somebody else answers first.
@@ -22,7 +25,7 @@ export function Questions({ kills: Kills }) {
   const waiting = open.filter((row) => !passed.has(row.id));
   const question = open.find((row) => row.id === current);
   const round = rounds.get(current);
-  if (!open.length && !round && !last) return null;
+  if (!open.length && !round && !last && !passed.size) return null;
 
   const focusHeading = () => window.requestAnimationFrame(() => headingRef.current?.focus());
   function show(row) {
@@ -42,7 +45,7 @@ export function Questions({ kills: Kills }) {
     const isOwn = what && onlyThisChange(round, after, what.key, what.change);
     setLast(isOwn ? { round, saw: after.state, key: what.key, change: changeBack(round, what.key, what.change) } : null);
     if (!newPart) return;
-    const now = questions(newPart);
+    const now = questions(newPart, cannotTell);
     const still = now.find((row) => row.id === current);
     // What was typed for this round and is not saved keeps it here.
     if (drafts.ofRound(round)) return;
@@ -50,12 +53,16 @@ export function Questions({ kills: Kills }) {
     if (still && still.ask.join() !== asked.join()) show(still);
     else goOn(current, now);
   }
+  function leaveOrderOpen() {
+    cannotTell.add(orderId(round));
+    goOn(current, questions(part, cannotTell));
+  }
   function tookBack(newPart) {
     const id = roundId(last.round);
     setLast(null);
     setPassed((before) => new Set([...before].filter((row) => row !== id)));
     if (drafts.ofRound(round ?? last.round) || !newPart) return;
-    show(questions(newPart).find((row) => row.id === id) ?? { id: null });
+    show(questions(newPart, cannotTell).find((row) => row.id === id) ?? { id: null });
   }
 
   const heading = (text) => <h3 id="questions-heading" ref={headingRef} tabIndex={-1}>{text}</h3>;
@@ -81,7 +88,9 @@ export function Questions({ kills: Kills }) {
     );
   }
   const ask = question?.ask ?? asked;
-  const fields = ask.filter((name) => name !== "kills");
+  const fields = ask.filter((name) => name === "winner" || name === "side");
+  // The clip of the first of these kills shows the moment that is asked about.
+  const clip = question && ((ask.includes("first") && firstKillChoices(round)[0]?.evidence_ids[0]) || question.clip);
   const others = waiting.filter((row) => row.id !== current).length;
   const differences = question ? (round.official?.differences ?? []).filter((text) => ask.includes(differenceIn(text))) : [];
   const twins = question && !differences.length ? otherRecordings(round, part) : [];
@@ -97,11 +106,12 @@ export function Questions({ kills: Kills }) {
       </div>
       <div className="question-grid">
         <div className="stack">
-          {question ? <ClipVideo key={question.clip} sha={question.clip} label={`round ${round.round_number} on ${round.map_label}`} /> : null}
+          {question ? <ClipVideo key={clip} sha={clip} label={`round ${round.round_number} on ${round.map_label}`} /> : null}
           <p className="muted">The clip shows a part of the round. The round is in {round.recording} from {clock(round.live_start_ms ?? round.start_ms)} to {clock(round.resolution_ms ?? round.end_ms)}.</p>
         </div>
         <div className="stack">
           {fields.length ? <RoundForm key={current} round={round} ask={fields} onSaved={answered} /> : null}
+          {question && ask.includes("first") ? <FirstKillQuestion key={current} round={round} onSaved={answered} onCannotTell={leaveOrderOpen} /> : null}
           {ask.includes("kills") ? (
             <div className="stack">
               <strong>Are these all the kills of the round, and is each one right?</strong>
@@ -112,6 +122,27 @@ export function Questions({ kills: Kills }) {
         </div>
       </div>
     </section>
+  );
+}
+
+/** Which of these kills came first? One press is the answer. */
+function FirstKillQuestion({ round, onSaved, onCannotTell }) {
+  return (
+    <div className="stack">
+      <strong>Which kill came first?</strong>
+      <p className="muted">The time of a kill can be some seconds late here, so the times do not say.</p>
+      <ul className="kill-list" aria-label={`Kills that can have been first in round ${round.round_number}`}>
+        {firstKillChoices(round).map((kill) => (
+          <li key={kill.id} className="kill-row">
+            <span className="mono muted">{clock(kill.timestamp_ms)}</span>
+            <span>{killWithTeams(kill, round)}</span>
+            <ClipToggle sha={kill.evidence_ids[0]} start={clipStartSeconds(kill)} name={killText(kill)} label={`${killText(kill)} at ${clock(kill.timestamp_ms)}`} />
+            <ChangeButton round={round} name={round.key} change={{ first: kill.key }} label={`: ${killText(kill)}`} inRow onSaved={onSaved}>This one</ChangeButton>
+          </li>
+        ))}
+      </ul>
+      <div className="form-actions"><button type="button" className="secondary-button" onClick={onCannotTell}>I can’t tell</button></div>
+    </div>
   );
 }
 
@@ -148,7 +179,7 @@ function CheckItem({ item, onSaved }) {
       {round ? <p className="muted">{kill ? `The report counts: ${killWithTeams(kill, round)}.` : `Round ${round.round_number} now: ${roundNow(round)}.`}</p> : null}
       <div className="form-actions">
         {keep ? <ChangeButton round={target} name={item.key} change={keep} saw={keep.complete ? round.state : item.state} label={label} onSaved={onSaved}>{keep.complete ? "The round is right, confirm it again" : "Keep it"}</ChangeButton> : null}
-        <ChangeButton round={target} name={item.key} change={null} saw={item.state} label={label} onSaved={onSaved}>Take it back</ChangeButton>
+        <ChangeButton round={target} name={item.key} change={item.about === "first" ? { first: null } : null} saw={item.state} label={label} onSaved={onSaved}>Take it back</ChangeButton>
         {kill ? <ClipToggle sha={kill.evidence_ids[0]} start={clipStartSeconds(kill)} name={killText(kill)} label={`${killText(kill)} at ${clock(kill.timestamp_ms)}`} /> : null}
         {round ? <RoundLink row={round}>Open round {round.round_number} to change it</RoundLink> : null}
       </div>

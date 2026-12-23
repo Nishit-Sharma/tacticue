@@ -1,5 +1,6 @@
 {
   "tests.test_clip_sequences.ClipSequenceTests.test_random_requests_claim_only_the_pictures_they_show": 17,
+  "tests.test_clip_starts.ClipStartTests": 12,
   "tests.test_companion_reconciliation.CompanionReconciliationTests.test_a_new_note_waits_until_its_analysis_is_published": 5,
   "tests.test_companion_reconciliation.CompanionReconciliationTests.test_an_older_analysis_that_does_not_keep_notes_and_gaps_apart_loses_neither": 7,
   "tests.test_companion_reconciliation.CompanionReconciliationTests.test_interrupted_source_result_can_retry_without_duplicate_map": 6,
@@ -67,6 +68,7 @@
   "tests.test_first_ingestion_concurrency.FirstIngestionTests.test_two_processes_conflicting_first_companions_do_not_publish_two_baselines": 7,
   "tests.test_first_ingestion_concurrency.FirstIngestionTests.test_two_processes_same_first_companion_create_one_canonical_set": 11,
   "tests.test_first_ingestion_concurrency.FirstIngestionTests.test_unmarked_legacy_early_correction_is_blocked_and_preserved": 5,
+  "tests.test_first_kill_said.SavedAnswerTests": 28,
   "tests.test_habits.LuckTests.test_a_planted_habit_is_found": 1,
   "tests.test_habits.LuckTests.test_a_player_who_opens_as_often_as_the_opponents_opener_is_no_highlight": 1,
   "tests.test_habits.LuckTests.test_teams_without_habits_get_a_highlight_in_at_most_one_of_twenty_reports": 4,
@@ -256,6 +258,7 @@
   "tests.test_screen_readings.NormalRuns.test_the_same_recording_again_and_corrections_read_nothing": 10,
   "tests.test_screen_readings.WithoutMatch.test_a_map_without_a_match_has_spike_facts_and_they_turn_with_its_teams": 14,
   "tests.test_screen_readings.WithoutMatch.test_a_match_found_later_turns_the_facts_and_nothing_is_read_again": 13,
+  "tests.test_sides_of_halves.SideInTheReportTests": 30,
   "tests.test_source_hash_reuse.ClipStageTests.test_a_source_altered_between_two_clips_of_a_stage_stops_it": 8,
   "tests.test_source_hash_reuse.ClipStageTests.test_clips_are_cut_side_by_side_once_each_and_returned_in_order": 3,
   "tests.test_source_hash_reuse.ClipStageTests.test_kills_and_a_trade_add_no_read_of_the_source_to_a_run": 48,
