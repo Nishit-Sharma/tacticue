@@ -322,7 +322,9 @@ Python, FFmpeg and Tesseract come from a cache that the run on main saves
 the backend tests. So that no test can depend on one, the other runs delete them first.
 
 The verification tool runs Python/API/end-to-end tests, Ground Truth validation, the
-website tests, ESLint, the production build, and `npm audit`. The website remains on Next 15.5 and pins its vulnerable transitive
+website tests, ESLint, the production build, the browser tests, and `npm audit`. The browser tests
+(`website/browser-tests`) open the built report page in Google Chrome over the real backend, with a
+recording drawn for them. They need Chrome, or another Chromium named in `BROWSER_PATH`. The website remains on Next 15.5 and pins its vulnerable transitive
 PostCSS and Sharp packages to patched releases; `npm audit --audit-level=high` is a
 required gate.
 
