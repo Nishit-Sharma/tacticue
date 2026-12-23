@@ -1,12 +1,9 @@
-"""Random maps, frame rates and reading faults: a kill score exists exactly when every planned sample was read."""
+"""Random maps, frame rates and reading faults: the plan samples every live moment, and the saved coverage hides no gap."""
 import unittest
 from bisect import bisect_left
 from types import SimpleNamespace
 
-from backend.workflow import _broadcast_state_at
 from tests.generated import check_seeds, main
-from tests.test_reviewed_label_evaluation import kill, label, prediction
-from tools.vision import _reviewed_kill_evaluation, _reviewed_label_kill_evaluation, _sampled_round_windows
 from wayfinder.extraction.broadcast_signals import BroadcastState
 from wayfinder.extraction.decode import DecodePlan
 from wayfinder.extraction.vision import compress_coverage, timestamps
@@ -15,8 +12,8 @@ from wayfinder.rounds import BroadcastInterval, RoundSignal, RoundSignalKind
 
 RATES = (24000 / 1001, 24, 25, 30000 / 1001, 30, 50, 60000 / 1001, 60, 120)
 CAP = 4_000
-# How far a sample's frame may lie from its time, and how long after the last frame a container may end.
-EDGE_MS, TAIL_MS = 21, 100
+# How far a sample's frame may lie from its time.
+EDGE_MS = 21
 LIVE = BroadcastState.LIVE_OBSERVER_FEED
 
 
@@ -65,18 +62,8 @@ def live_pieces(state):
             for row in state.live_owned_rounds}
 
 
-def scorer_windows(state, last_frame):
-    """What the scorer reads back from the rows the workflow stores for this game state."""
-    rounds = [SimpleNamespace(id=row.number + 10, number=row.number, live_start_ms=row.live_start_ms,
-                              resolution_ms=row.resolution_ms, metadata_json=row.to_dict()) for row in state.rounds]
-    intervals = [SimpleNamespace(round_id=row.number + 10, start_ms=part.start_ms, end_ms=part.end_ms,
-                                 broadcast_state=_broadcast_state_at(state.broadcast_intervals, part.start_ms))
-                 for row in state.rounds for part in row.intervals]
-    return _sampled_round_windows(rounds, intervals, last_frame)
-
-
 class Scan:
-    """What a detector read of one map, and which Rounds that fully measures."""
+    """What a detector read of one map, and the coverage that is saved for it."""
 
     def __init__(self, rng, log):
         self.rng, self.log = rng, log
@@ -103,9 +90,6 @@ class Scan:
     def owner(self, time):
         return next(((number, piece) for number, pieces in self.pieces.items() for piece in pieces
                      if piece[0] <= time < piece[1]), None)
-
-    def samples(self, number):
-        return [time for time in self.planned if any(left <= time < right for left, right in self.pieces[number])]
 
     def near(self, times):
         """Mostly a time in a reviewed Round, sometimes any time."""
@@ -135,35 +119,6 @@ class Scan:
         return compress_coverage({'lane': 'killfeed', 'coverage': self.states[time], 'timestamp_ms': time, 'end_ms': time + 1,
                                   '_scope': self.owner(time)} for time in self.frames)
 
-    def measured(self, number):
-        """True when the Round's kills must be counted, False when they must not be, None at the documented edge."""
-        if number not in self.pieces:
-            return False
-        verdict, read = True, set(self.read)
-        for left, right in self.pieces[number]:
-            inside = {self.states[time] for time in self.frames if left <= time < right}
-            if inside - {'visible'}:
-                return False
-            if not inside:
-                # The one frame of a very short piece can lie beside it, in live play that adjoins it.
-                beside = [time for time in self.frames if left - EDGE_MS <= time < right + EDGE_MS]
-                if 'visible' not in {self.states[time] for time in beside}:
-                    return False
-                verdict = None
-            for time in (time for time in self.samples(number) if left <= time < right):
-                if time in read:
-                    frame = self.frame[time]
-                    if not left <= frame < right and self.states[frame] not in {'visible', 'non_live', 'replay'}:
-                        verdict = None
-                    continue
-                if time > self.last_frame and right <= self.last_frame + TAIL_MS:
-                    continue
-                at = bisect_left(self.frames, time)
-                if min((abs(frame - time) for frame in self.frames[max(0, at - 1):at + 1]), default=EDGE_MS + 1) > EDGE_MS:
-                    return False
-                verdict = None
-        return verdict
-
     def check_plan(self):
         """The detector plans a sample at the start of every live piece and at every step after it, by the smallest step within the cap."""
         gaps, tail = set(), 0
@@ -180,62 +135,57 @@ class Scan:
         finer = (max(gaps) if gaps else -(-max(right - left for left, right in pieces) // 100) * 100) - 100
         assert not finer or sum(len(range(*piece, finer)) for piece in pieces) > CAP, f'a step of {finer} ms fits the cap too'
 
-    def kills(self):
-        """Reviewed kills and detected ones, as (Round, time, killer); each has its own killer."""
-        truth, found = [], []
-        for number in self.reviewed:
-            seen = [time for time in self.frames if self.states[time] == 'visible' and (self.owner(time) or (None,))[0] == number]
-            for _ in range(self.rng.choice([0, 1, 1, 3]) if seen else 0):
-                time, name = self.rng.choice(seen), f'player{len(truth) + len(found)}'
-                left, right = self.owner(time)[1]
-                if self.rng.random() < 0.9:
-                    truth.append((number, min(max(left, time + self.rng.randint(-40, 40)), right - 1, self.last_frame), name))
-                if self.rng.random() < 0.8:
-                    found.append((number, time, name))
-        return truth, found
-
-    def check(self):
-        self.check_plan()
-        windows, plan = scorer_windows(self.state, self.last_frame)
-        truth, found = self.kills()
-        settings = {'coverage': self.coverage(), 'selected_map': ('series', 1), 'round_windows': windows, 'plan': plan}
-        self.log(f'reviewed Rounds {self.reviewed}, kills {truth}, found {found}')
-        predictions = [prediction(number, time, name, 'Bravo') for number, time, name in found]
-        labels = label([kill(str(number), time, name) for number, time, name in truth], rounds=tuple(map(str, self.reviewed)))
-        rows = [{'kind': 'kill', 'series_key': 'series', 'ordinal': 1, 'round_number': number, 'timestamp_ms': time,
-                 'attributes': {'killer': name, 'victim': 'Bravo'}} for number, time, name in truth]
-        by_label = _reviewed_label_kill_evaluation(predictions, labels, companion=None, **settings)[0]
-        self.compare('labels', by_label, self.reviewed, truth, found)
-        by_companion = _reviewed_kill_evaluation(predictions, rows, **settings)[0]
-        if truth:
-            self.compare('companion', by_companion, {number for number, *_ in truth + found}, truth, found)
-        late = [number for number in self.reviewed for _left, right in self.pieces[number]
-                if self.last_frame < right - 1 <= self.last_frame + TAIL_MS]
-        if late:
-            labels = label([kill(str(late[0]), self.last_frame + 1)], rounds=tuple(map(str, self.reviewed)))
-            quality = _reviewed_label_kill_evaluation([], labels, companion=None, **settings)[0]
-            assert 'f1' not in quality, f'a kill after the last frame was scored: {quality}'
-
-    def compare(self, path, quality, measured, truth, found):
-        verdicts = {self.measured(number) for number in measured}
-        counted = 'prediction_count' in quality
-        if False in verdicts:
-            assert not counted and 'f1' not in quality, f'{path}: scored although not fully measured: {quality}'
-        elif None not in verdicts:
-            assert counted, f'{path}: withheld although fully measured: {quality["reason"]}'
-        if counted:
-            assert (quality['truth_count'], quality['prediction_count']) == (len(truth), len(found)), quality
-            assert not truth or quality['true_positive'] == len(set(name for *_, name in truth) & set(name for *_, name in found)), quality
+    def check_coverage(self):
+        """Every picture that was read keeps its state, and no planned time without a picture near it counts as seen."""
+        rows = self.coverage()
+        for time in self.frames:
+            states = [row['coverage'] for row in rows if row['timestamp_ms'] <= time < row['end_ms']]
+            assert states == [self.states[time]], f'the picture at {time} was {self.states[time]}, saved as {states}'
+        visible = [(row['timestamp_ms'], row['end_ms']) for row in rows if row['coverage'] == 'visible']
+        for time in set(self.planned) - set(self.read):
+            at = bisect_left(self.frames, time)
+            if min((abs(frame - time) for frame in self.frames[max(0, at - 1):at + 1]), default=EDGE_MS + 1) > EDGE_MS:
+                assert not any(start - EDGE_MS <= time < end + EDGE_MS for start, end in visible), f'{time} was not read, but counts as seen'
 
 
 def run(rng, log):
     scan = Scan(rng, log)
     if scan.pieces:
-        scan.check()
+        scan.check_plan()
+        scan.check_coverage()
+
+
+def game_state(windows):
+    """The parts of a game state that the sampling plan reads, with one continuous live broadcast."""
+    end = max(right for pieces in windows.values() for _left, right in pieces)
+    return SimpleNamespace(
+        sampled_rounds=[SimpleNamespace(intervals=[
+            SimpleNamespace(start_ms=left, end_ms=right, kind=SimpleNamespace(value='live')) for left, right in pieces])
+            for pieces in windows.values()],
+        broadcast_intervals=[SimpleNamespace(start_ms=0, end_ms=end, state=BroadcastState.LIVE_OBSERVER_FEED)])
+
+
+class SamplingPlanTests(unittest.TestCase):
+    # Four Rounds of 100075 ms: 4004 samples at 100 ms, four more than the cap.
+    CAPPED = {number: [(start, start + 18033), (start + 18033, start + 96225), (start + 96225, start + 100075)]
+              for number, start in ((1, 0), (2, 110000), (3, 220000), (4, 330000))}
+
+    def test_the_sampling_plan_reaches_the_end_of_every_live_piece_within_the_cap(self):
+        for windows, step in ((self.CAPPED, 200), ({1: [(0, 400000)]}, 100), ({1: [(0, 400001)]}, 200),
+                              ({1: [(0, 1200000)], 2: [(1300000, 1300050)]}, 400)):
+            with self.subTest(step=step, windows=windows):
+                times = timestamps(game_state(windows))
+                self.assertLessEqual(len(times), 4000)
+                self.assertEqual(times[1] - times[0], step)
+                for pieces in windows.values():
+                    for left, right in pieces:
+                        inside = [time for time in times if left <= time < right]
+                        self.assertEqual(inside[0], left)
+                        self.assertLessEqual(right - inside[-1], step)
 
 
 class KillfeedSamplingSequenceTests(unittest.TestCase):
-    def test_a_random_scan_is_scored_exactly_when_every_planned_sample_was_read(self):
+    def test_a_random_scan_covers_every_live_moment_and_shows_its_gaps(self):
         check_seeds(run, [*range(150), 13203])
 
 

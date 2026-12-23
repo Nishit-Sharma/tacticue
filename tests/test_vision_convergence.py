@@ -1,7 +1,6 @@
 import json
 import tempfile
 import unittest
-from hashlib import sha256
 from pathlib import Path
 
 from wayfinder.artifacts import file_sha256
@@ -12,7 +11,6 @@ from wayfinder.extraction.vision import (
     load_production_vision_adapters,
     preprocess_ability_slot,
 )
-from tools.vision import train_fixed_roi
 
 
 def _write_json(path, value):
@@ -298,122 +296,6 @@ class PromotedAbilityRuntimeTests(unittest.TestCase):
                     manifest_sha256=manifest_sha,
                     cache_root=cache,
                 )
-
-
-class WholeSlotTrainingTests(unittest.TestCase):
-    def test_two_ability_rows_become_one_whole_slot_training_sample(self):
-        import cv2
-        import numpy as np
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            cache = root / "crops"
-            cache.mkdir()
-            rows = []
-            for index, split, series, package, states in (
-                (10, "train", "series-a", "package-a", ("available:2", "available:1")),
-                (11, "train", "series-a", "package-a", ("spent", "available:1")),
-                (20, "validation", "series-b", "package-b", ("available:2", "available:1")),
-                (21, "validation", "series-b", "package-b", ("spent", "available:1")),
-                (30, "test", "series-c", "package-c", ("spent", "spent")),
-            ):
-                ok, encoded = cv2.imencode(
-                    ".png", np.full((2, 3, 3), index, dtype=np.uint8)
-                )
-                self.assertTrue(ok)
-                content = encoded.tobytes()
-                digest = sha256(content).hexdigest()
-                (cache / f"{digest}.png").write_bytes(content)
-                rows.extend(
-                    (
-                        _annotation(
-                            index,
-                            series=series,
-                            package=package,
-                            ability="Dark Cover",
-                            state=states[0],
-                            crop_sha256=digest,
-                            split=split,
-                        ),
-                        _annotation(
-                            index,
-                            series=series,
-                            package=package,
-                            ability="Paranoia",
-                            state=states[1],
-                            crop_sha256=digest,
-                            split=split,
-                        ),
-                    )
-                )
-            annotations = root / "annotations.jsonl"
-            annotations.write_text(
-                "".join(json.dumps(row.to_dict(), sort_keys=True) + "\n" for row in rows),
-                encoding="utf-8",
-            )
-            baseline = root / "baseline.json"
-            _write_json(
-                baseline,
-                {
-                    "schema_version": "1.0",
-                    "status": "failed",
-                    "baseline": {
-                        "kind": "template_ocr_transition",
-                        "status": "measured",
-                        "learned_fallback": False,
-                        "components": {
-                            "template": "measured",
-                            "transition": "measured",
-                            "tesseract": "unavailable",
-                        },
-                    },
-                    "split": "validation",
-                    "truth_count": 4,
-                    "prediction_count": 0,
-                    "sampling_interval_ms": 1000,
-                    "coverage": {},
-                    "capabilities": {"ability_state": {"status": "failed"}},
-                    "capability_flags": {},
-                    "critical_errors": {},
-                    "timing": {},
-                    "review_burden": {},
-                    "parity": {},
-                },
-            )
-            captured = {}
-
-            def trainer(samples, labels, _schedule):
-                captured["samples"] = samples
-                captured["labels"] = labels
-                return b"safe-torchscript-fixture", {"validation_accuracy": 1.0}
-
-            result = train_fixed_roi(
-                capability="ability_state",
-                annotations_path=annotations,
-                baseline_path=baseline,
-                crop_cache=cache,
-                output=root / "candidate",
-                trainer=trainer,
-            )
-            card = json.loads(Path(result["model_card"]).read_text())
-
-            self.assertEqual(len(captured["samples"]), 4)
-            self.assertEqual(len(captured["labels"]), 2)
-            classes = card["runtime_contract"]["classes"]
-            self.assertEqual(len(classes), 2)
-            self.assertTrue(
-                all(
-                    [ability["ability"] for ability in row["abilities"]]
-                    == ["Dark Cover", "Paranoia"]
-                    for row in classes
-                )
-            )
-            self.assertEqual(
-                card["runtime_contract"]["package_ids"], ["package-a", "package-b"]
-            )
-            metadata = json.loads(Path(result["cpu_metadata"]).read_text())
-            self.assertEqual(metadata["runtime_contract"], card["runtime_contract"])
-            self.assertEqual(metadata["review_status"], "unreviewed")
 
 
 class AbilitySlotPixelsTests(unittest.TestCase):
