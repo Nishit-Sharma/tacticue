@@ -563,13 +563,16 @@ class Facts(unittest.TestCase):
 
     def test_without_a_list_a_name_that_can_be_misread_is_marked_wherever_it_stands(self):
         def often(**counts):
-            return [name for name, count in counts.items() for _ in range(count)]
+            return [name.replace("_", "¡") for name, count in counts.items() for _ in range(count)]
 
         for card, name, marked in (
             ("f0rsakeN", "f0rsakeN", True), ("fOrsakeN", "fOrsakeN", True),
-            (often(jkura=64, jkuro=31), "jkura", True), ("jkuro", "jkuro", True),
-            ("M8", "M8", True), ("Bee", "Bee", True), ("mil", "mil", True), ("trent", "trent", False),
-            (often(trent=54, trcnt=36), "trent", False), (often(trent=53, trcnt=37), "trent", True),
+            ("YOU", "YOU", True), ("d4v41", "d4v41", True), ("BerLIN", "BerLIN", True), ("Chronicle", "Chronicle", False),
+            ("leaf", "leaf", False), ("MIL", "MIL", False), ("trent", "trent", False),
+            (often(jkura=64, jkuro=31), "jkura", True), (often(slowly=84, slawly=5), "slowly", False),
+            (often(leaf=74, Teaf=16), "leaf", True), (often(trent=81, trcnt=9), "trent", False),
+            (often(trent=80, trcnt=10), "trent", True), (often(Filu=49, _Filu=41), "Filu", False),
+            (often(_Filu=49, Filu=41), "¡Filu", True),
         ):
             with self.subTest(card=name, marked=marked):
                 pictures = len(card) if isinstance(card, list) else 6
@@ -588,6 +591,7 @@ class Facts(unittest.TestCase):
     def test_a_name_that_can_be_a_teammate_misread_names_no_planter(self):
         for card, teammate, name in (
             ("jkuro", "jkura", "jkuro"), ("jkuro", "jkura", "jkura"), ("f0x", "fOx", "fOx"), ("mil", "mll", "mil"), ("M8", "MB", "MB"),
+            ("leaf", "Teaf", "leaf"),
             # The card of one was once read as the name of the other, so the line can be read like that too.
             ("Zed", ["Ned"] * 9 + ["Zed"], "Zed"), (["Zed"] * 9 + ["Ned"], "Ned", "Ned"),
             (["jkura"] * 6 + ["jkuro"] * 4, ["jkuro"] + [None] * 9, "jkura"),

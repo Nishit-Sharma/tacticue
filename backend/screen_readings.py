@@ -379,11 +379,15 @@ SITES = {"abyss": 2, "ascent": 2, "bind": 2, "breeze": 2, "corrode": 2, "fractur
 _ENDINGS = {spike.ELIMINATION: "an elimination", spike.DEFUSE: "a defuse", spike.DETONATION: "an explosion",
             spike.TIME: "the time running out"}
 _UNKNOWN = spike.Fact(why=spike.UNCLEAR)
-# A name counts as certain without a list when this share of its readings on the cards has the same spelling and it has
-# no letter or digit that text recognition takes for another one. That error repeats, so many readings prove nothing.
-_SAME_SPELLING = 0.6
-_EASILY_MISREAD = re.compile("[0Ooa1lI8B]")
-_SAME_LOOK = str.maketrans("0a1i8", "oollb")  # of a name in small letters
+# When a name is not certain without a list, by about 100 to 170 readings of each of 40 players.
+# A 0 was read as an O in 313 of 314 readings on three maps, with no other spelling beside it.
+_ALWAYS_IN_DOUBT = re.compile("[0O]")
+# These were never mistaken for each other in the commonest spelling, but in a name such as BerLIN nothing would show it.
+_IN_DOUBT_WHEN_MIXED = re.compile("[1lI]")
+# Other errors split the readings: jkuro was read 64 times as jkura and 31 times right. No right name had less than 0.94.
+_SAME_SPELLING = 0.9
+# Letters and digits read for each other, in small letters. Teammates whose names differ only by them can be mixed up.
+_SAME_LOOK = str.maketrans("0a1it8", "oolllb")
 
 
 class ScreenFacts:
@@ -579,8 +583,18 @@ def _round(row: Mapping[str, Any], fact: RoundFact) -> OfficialRound:
 def _certain(player: player_cards.MapPlayer) -> bool:
     """Whether the name can be trusted without a list, as far as the cards alone can say."""
 
-    counts = Counter(dict(player.spellings))
-    return counts[player.name] >= _SAME_SPELLING * counts.total() and not _EASILY_MISREAD.search(player.name)
+    name, counts = player.name, Counter()
+    for text, count in player.spellings:
+        counts[_without_signs(text)] += count
+    mixed = name not in (name.lower(), name.upper(), name.capitalize()) or re.search(r"\d", name)
+    return (name == _without_signs(name) and counts[name] >= _SAME_SPELLING * counts.total()
+            and not _ALWAYS_IN_DOUBT.search(name) and not (mixed and _IN_DOUBT_WHEN_MIXED.search(name)))
+
+
+def _without_signs(text: str) -> str:
+    """The name without what was read around it, as in ¡Filu."""
+
+    return re.sub(r"^\W+|\W+$", "", text)
 
 
 def _mark(name: str | None, as_read: frozenset[str]) -> dict[str, bool]:
