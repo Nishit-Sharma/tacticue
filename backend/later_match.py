@@ -19,6 +19,8 @@ from wayfinder.indexer import SourceBinding
 from wayfinder.official_match import same_part
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis
+from wayfinder.round_corrections import change_teams, changes_for
+from wayfinder.round_facts import SIDES
 from wayfinder.unknown_match import NOT_READ_YET, is_unknown, still_unknown
 
 KEPT_WITHOUT_MATCH = ("a person corrected this map before the app knew its match, so it keeps the rounds that the corrections "
@@ -63,7 +65,10 @@ def give_match(session: Any, artifacts: ArtifactStore, context: RecordedContext,
         if not analysis and session.scalar(select(GroundTruthCorrection.id).where(
                 GroundTruthCorrection.map_game_id.in_([game.id for game in own])).limit(1)):
             raise ValueError("the saved result of a corrected map cannot be read, so its match was not changed")
-        renamed = {str(game.id): _rename(session, context, game, _binding(context, source_sha256, game), window_id) for game in own}
+        turned = {str(game.id) for game in own if analysis and analysis.get("team_questions")
+                  and _was_the_wrong_team(session, context, game, analysis, source_sha256)}
+        renamed = {str(game.id): {**_rename(session, context, game, _binding(context, source_sha256, game), window_id),
+                                  "turned": str(game.id) in turned} for game in own}
         # An answer about the scouted team can be wrong or just changed. The match knows better, so its analysis comes first.
         answered = analysis and analysis.get("team_questions") and any(row["matched"] for row in renamed.values())
         if not analysis or answered and not any(map(came_later, own)):
@@ -79,6 +84,28 @@ def give_match(session: Any, artifacts: ArtifactStore, context: RecordedContext,
             result_artifact_id=session.scalar(select(Artifact.id).where(Artifact.sha256 == saved.sha256)),
             artifact_root=str(artifacts.root)))
     return published
+
+
+def _was_the_wrong_team(session: Any, context: RecordedContext, game: MapGame, analysis: Mapping[str, Any], source_sha256: str) -> bool:
+    """Whether a person had chosen the wrong team, by who won the official rounds. Then what people corrected turns around."""
+
+    binding = _binding(context, source_sha256, game)
+    if binding is None:
+        return False
+    record = context.official_record(source_sha256, binding.series_key, binding.map_ordinal) or {"team_keys": (), "rounds": ()}
+    target = game.series.target_team.casefold()
+    won = [record["team_keys"][row["winner"]].casefold() == target for row in record["rounds"]]
+    agrees = [(row["winner"].casefold() == target) == won[row["number"] - 1] for row in analysis["machine_read_rounds"]
+              if row["context"]["map_game_id"] == str(game.id) and row["winner"] and row["number"] <= len(won)]
+    wrong = 2 * sum(agrees) < len(agrees)
+    renamed = [row.replacement_json for row in session.scalars(select(GroundTruthCorrection).where(
+        GroundTruthCorrection.map_game_id == game.id, GroundTruthCorrection.target_type == "map_games"))]
+    if 2 * sum(agrees) == len(agrees) and (renamed or changes_for(session, game.id)) or wrong and any("opponent" in row for row in renamed):
+        raise ValueError("The match was not changed, because a person corrected this map and nothing shows for sure which of its teams "
+                         "that was about")
+    if wrong:
+        change_teams(session, game.id)
+    return wrong
 
 
 def _binding(context: RecordedContext, source_sha256: str, game: MapGame) -> SourceBinding | None:
@@ -104,13 +131,16 @@ def _rename(session: Any, context: RecordedContext, game: MapGame, binding: Sour
         series.external_id, series.opponent = binding.series_key, other
         game.ordinal, game.official_map = binding.map_ordinal, facts["official_map"]
         game.metadata_json = {**game.metadata_json, "competitive_context": facts, "identity_evidence": list(binding.evidence), NOT_READ_YET: True,
+                              # What people corrected is about the published answer, and the match has settled the team now.
+                              "teams_changed": False,
                               **({_MARK: True} if has_other_corrections(session, game.id) else {})}
         for row in game.rounds:
             if (row.winner or "").casefold() == before.casefold():
                 row.winner = other
                 row.metadata_json = {**row.metadata_json, "winner": other}
     game.metadata_json = {**game.metadata_json, "meta_window_id": window_id}
-    return {"map": game.official_map, "opponent": series.opponent, "before": before, "window": window_id, "matched": binding is not None}
+    return {"map": game.official_map, "team": series.target_team, "opponent": series.opponent, "before": before, "window": window_id,
+            "matched": binding is not None}
 
 
 def _analysis(saved: Mapping[str, Any], renamed: Mapping[str, Mapping[str, Any]], *, only_these: bool) -> dict[str, Any]:
@@ -121,8 +151,11 @@ def _analysis(saved: Mapping[str, Any], renamed: Mapping[str, Mapping[str, Any]]
     for row in analysis["machine_read_rounds"]:
         if new := renamed.get(row["context"]["map_game_id"]):
             row["context"].update(meta_window_id=new["window"], official_map=new["map"], opponent=new["opponent"])
-            if (row["winner"] or "").casefold() == new["before"].casefold():
-                row["winner"] = new["opponent"]
+            if row["winner"]:
+                other_won = (row["winner"].casefold() == new["before"].casefold()) != new["turned"]
+                row["winner"] = new["opponent"] if other_won else new["team"]
+            if new["turned"] and row["side"]:
+                row["side"] = next(side for side in SIDES if side != row["side"])
     gone = {text for text, about in analysis["notices"].items() if renamed.get(str(about.get("map_game_id")), {}).get("matched")
             or not kept(about.get("map_game_id"))}
     if all(new["matched"] for new in renamed.values()):  # Why there was no match then is not true any more.

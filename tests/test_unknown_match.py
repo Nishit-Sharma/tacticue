@@ -450,6 +450,29 @@ class SearchAgainTests(unittest.TestCase):
                 match_search.look(built.service())
                 self.assertEqual(report_of(ask, scope)["machine_read_rounds"]["rounds"][0]["winner"], "target_team")
 
+    def test_corrections_made_under_a_wrong_answer_keep_their_team_when_the_match_is_found(self):
+        # FNATIC is on the right. A person says that the team on the right won round 2, whichever team was chosen.
+        for chosen, winner in ((LEFT, "opponent"), (RIGHT, "target_team")):
+            for renamed in (False, True):
+                with (self.subTest(chosen=chosen, renamed=renamed), setup(key=None) as built, doors(built) as ask,
+                      mock.patch("wayfinder.official_match._teams_known", return_value=True)):
+                    built.recognize = tagged(None, None)
+                    batch = answer(ask, upload(ask, built, "Fnatic"), [LEFT, RIGHT], chosen)
+                    row = report_of(ask, batch)["machine_read_rounds"]["rounds"][1]
+                    game_id = int(row["map_game_id"])
+                    built.service().correct_reading(map_game_id=game_id, key=row["key"], change={"winner": winner},
+                                                    author="Dana", reason="Seen.")
+                    if renamed:
+                        correct(built, "map_revision", game_id, game_id, {"official_map": "Haven"})
+                    built.key = KEY
+                    with doors(built) as ask:
+                        ask("POST", "/workflow/match-search", json={
+                            "target_team": "Fnatic", "meta_window_id": NOT_KNOWN_WINDOW, "again": True})
+                        window = built.service().recorded_context.source_window(built.digest).id
+                        part = report_of(ask, {"target_team": "Fnatic", "meta_window_id": window})["machine_read_rounds"]
+                    self.assertEqual([(row["map_label"], row["target_team"], row["winner"]) for row in part["rounds"]],
+                                     [("Haven" if renamed else "Ascent", "FNATIC", "target_team")] * 2)
+
     def test_a_moved_map_is_analyzed_at_the_next_start_once_and_a_failing_one_ends(self):
         with setup(key=None) as built, doors(built) as ask:
             upload(ask, built, "Fnatic")

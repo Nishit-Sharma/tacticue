@@ -675,7 +675,7 @@ class LocalWorkflowService:
 
         try:
             self._keep_matches(sha256, context, saved)
-        except _MatchInUse as error:
+        except (_MatchInUse, ValueError) as error:
             return _nothing_found(str(error))
         return _nothing_found(None)
 
