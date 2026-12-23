@@ -949,17 +949,22 @@ class VisionAccumulator:
             else ()
         )
 
-    def _kills_to_check(self) -> tuple[str, ...]:
+    def _kills_to_check(self) -> tuple[Notice, ...]:
         """Name the rows whose picture leaves open whether they are kills: a sign of a return, or two teammates."""
 
         returns = [
-            f"{self.context.official_map} round {round_at(self.game_state, fact.timestamp_ms).number}: the row that "
-            f"shows {fact.value.killer} killing {fact.value.victim} at {moment_text(fact.timestamp_ms)} has a sign that "
-            f"{fact.value.victim} may have come back. It is counted as a kill, so check whether it was one"
+            Notice(
+                NoticeKind.MAY_HAVE_COME_BACK,
+                self.context.official_map,
+                f"the row that shows {fact.value.killer} killing {fact.value.victim} at {moment_text(fact.timestamp_ms)} "
+                f"has a sign that {fact.value.victim} may have come back. It is counted as a kill, so check whether it "
+                "was one",
+                round_at(self.game_state, fact.timestamp_ms).number,
+            )
             for fact in self.facts
             if MAY_COME_BACK in fact.evidence
         ]
-        teammates: dict[tuple[int, str, str], str] = {}
+        teammates: dict[tuple[int, str, str], Notice] = {}
         for seen in sorted(self.killfeed.teammate_rows, key=lambda seen: seen.first_ms):
             lasted_ms = seen.last_ms - seen.first_ms
             if seen.comes_back or lasted_ms < UnnamedRows.MIN_MS or not self._can_count(seen.first_ms):
@@ -968,9 +973,14 @@ class VisionAccumulator:
             killer, victim = seen.row.killer.player, seen.row.victim.player
             teammates.setdefault(
                 (number, killer, victim),
-                f"{self.context.official_map} round {number}: a killfeed row shows two teammates, {killer} and {victim}, "
-                f"at {moment_text(seen.first_ms)}, without a sign that {killer} brought {victim} back. It is not "
-                f"counted, so check whether {killer} killed {victim}",
+                Notice(
+                    NoticeKind.TEAMMATES_IN_ROW,
+                    self.context.official_map,
+                    f"a killfeed row shows two teammates, {killer} and {victim}, at {moment_text(seen.first_ms)}, without "
+                    f"a sign that {killer} brought {victim} back. It is not counted, so check whether {killer} killed "
+                    f"{victim}",
+                    number,
+                ),
             )
         return (*returns, *teammates.values())
 

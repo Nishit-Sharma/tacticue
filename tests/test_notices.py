@@ -18,6 +18,7 @@ from sqlalchemy import select
 
 from backend import machine_read, workflow
 from tests.scoreboard_video import KILL_ROWS, app, maps_board, recognize, write_video
+from tests.test_killfeed_returns import row_notices, scene
 from tests.test_machine_read_report import OTHER_SERIES, SERIES, add_reviewed_recording, correct, games
 from tests.test_official_workflow import second_recording, setup
 from tests.test_scoreboard_rounds import hide, play, read
@@ -179,6 +180,42 @@ class RoundNoticeTests(unittest.TestCase):
             first = self.part()["rounds"][0]
         self.assertIn("Scoreboard gone during the round", [row["line"] for row in first["notices"]])
         self.assertNotIn("may be missing", str(first["notices"]))
+
+    def assert_reaches_its_round(self, found, code, line):
+        found.starts()
+        notice, = row_notices(found)
+
+        def read_too(analysis, _place):
+            game = analysis["machine_read_rounds"][0]["context"]["map_game_id"]
+            analysis["unknowns"] = [str(notice)]
+            analysis["notices"] = {str(notice): {"map_game_id": game, "place": "", "kind": notice.kind.value,
+                                                 "round_number": notice.round_number, "body": notice.body}}
+            for saved in analysis["machine_read_rounds"]:
+                saved["critical_ambiguities"] = []
+
+        def before_kinds(analysis, place):
+            read_too(analysis, place)
+            without_kinds(analysis, place)
+
+        with changed_analysis(read_too):
+            first, second = self.part()["rounds"]
+        self.assertEqual(first["notices"], [{"kind": code, "line": line, "text": notice.body}])
+        self.assertEqual((first["partly_read"], second["partly_read"]), (True, False))
+        # An analysis saved before the kinds has only the text.
+        with changed_analysis(before_kinds):
+            first, _second = self.part()["rounds"]
+        self.assertEqual(first["unknowns"], [notice.body])
+        self.assertNotIn("notices", first)
+
+    def test_a_killed_player_who_may_have_come_back_is_named_in_the_round(self):
+        self.assert_reaches_its_round(
+            scene(("Alpha", "Delta", 40_000, 45_000, 0, "ring")), "killed_player_may_have_come_back",
+            "A killed player may have come back, one kill may be too many")
+
+    def test_two_teammates_in_a_row_are_named_in_the_round(self):
+        self.assert_reaches_its_round(
+            scene(("Charlie", "Delta", 40_000, 45_000, 0)), "killfeed_teammates_in_row",
+            "A kill line shows two teammates, a kill may be missing")
 
     def test_strengths_of_a_team_without_finished_reviews_are_not_checked_yet(self):
         brief = self.built.dossier()["emergency_brief"]
