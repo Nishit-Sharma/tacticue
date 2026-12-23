@@ -1,7 +1,7 @@
 import json
 import tempfile
 import unittest
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import numpy as np
@@ -9,7 +9,6 @@ import numpy as np
 from wayfinder.extraction import (
     AbilityState,
     AbilityUse,
-    AnnotationRow,
     BroadcastInterval,
     BroadcastState,
     CombatEvent,
@@ -27,11 +26,9 @@ from wayfinder.extraction import (
     crop_region,
     extract_observations,
     identify_layout,
-    load_annotations,
     load_layout_registry,
-    validate_split_groups,
-    write_annotations,
 )
+from wayfinder.extraction.ability_corpus import AnnotationRow, load_annotations, validate_split_groups
 from wayfinder.rounds import SpikeState
 from tests.test_observations import _game_state
 
@@ -300,28 +297,21 @@ class VisionAnnotationContractTests(unittest.TestCase):
         values.update(changes)
         return AnnotationRow(**values)
 
-    def test_jsonl_round_trip_is_deterministic_and_strict(self):
-        rows = (self._row(), self._row(timestamp_ms=2_000, crop_sha256="c" * 64))
+    def test_jsonl_rows_are_read_strictly(self):
+        values = asdict(self._row())
         with tempfile.TemporaryDirectory() as directory:
-            first = Path(directory) / "first.jsonl"
-            second = Path(directory) / "second.jsonl"
-            write_annotations(first, rows)
-            loaded = load_annotations(first)
-            write_annotations(second, loaded)
+            path = Path(directory) / "rows.jsonl"
+            path.write_text(json.dumps(values) + "\n", encoding="utf-8")
+            self.assertEqual(load_annotations(path), (self._row(),))
 
-            self.assertEqual(loaded, rows)
-            self.assertEqual(first.read_bytes(), second.read_bytes())
-
-            payload = json.loads(first.read_text(encoding="utf-8").splitlines()[0])
-            payload["schema_version"] = "99"
-            first.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+            path.write_text(json.dumps({**values, "schema_version": "99"}) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ContractError, "annotation schema"):
-                load_annotations(first)
+                load_annotations(path)
 
-            payload.pop("schema_version")
-            first.write_text(json.dumps(payload) + "\n", encoding="utf-8")
+            values.pop("schema_version")
+            path.write_text(json.dumps(values) + "\n", encoding="utf-8")
             with self.assertRaisesRegex(ContractError, "schema_version"):
-                load_annotations(first)
+                load_annotations(path)
 
         with self.assertRaisesRegex(ContractError, "SHA-256"):
             self._row(source_sha256="A" * 64)

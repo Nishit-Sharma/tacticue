@@ -192,17 +192,6 @@ class Ingestor:
     def progress(self, result: IngestResult):
         return self.runner.progress(result.job_key, result.total_stages)
 
-    def ingest_bulk_file(
-        self, path: str | Path, *, target_team_hint: Optional[str] = None
-    ) -> BulkIngestResult:
-        bulk_path = Path(path).expanduser().resolve(strict=True)
-        if not bulk_path.is_file():
-            raise InputValidationError("bulk input must be a regular file")
-        return self.ingest_many(
-            bulk_path.read_text(encoding="utf-8").splitlines(),
-            target_team_hint=target_team_hint,
-        )
-
 
 def validate_input(input_value: str | Path) -> tuple[str, str]:
     value = str(input_value).strip()

@@ -30,8 +30,6 @@ COMMANDS = {
 
 # Tests that need packages or video which neither the pinned requirements nor the repository provide.
 KNOWN_SKIPS = {
-    "tests.test_coreml_parity.CoreMLParityTests.test_tiny_reviewed_mlprogram_matches_cpu_reference",
-    "tests.test_nvidia_parity.NVIDIAParityTests.test_reviewed_torchscript_exports_and_validates_on_cpu_when_available",
     "tests.test_objective_vision.ObjectiveVisionTests.test_real_vod_low_clock_is_not_a_plant_and_spike_icon_is",
 }
 # How long the slow units took on GitHub, only to share the work out evenly.
@@ -258,11 +256,6 @@ def main() -> int:
         "schema_version": "1.0",
         "status": "passed" if all(row["status"] == "passed" for row in results) else "failed",
         "checks": results,
-        "external_gates": {
-            "m5_real_corpus": "Source acquisition and sparse-decode measurements exist; complete reviewed companions are still required for end-to-end budgets.",
-            "coreml_hardware": "The minimap candidate has M5 Pro parity and timing evidence; reviewed minimap quality and training lineage are still gated.",
-            "nvidia_hardware": "Requires CUDA, TensorRT, NVDEC, and ONNX parity on target NVIDIA hardware.",
-        },
     }
     encoded = json.dumps(payload, indent=2, sort_keys=True) + "\n"
     if args.output:

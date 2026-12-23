@@ -74,7 +74,7 @@ def only_json(request: Request) -> None:
         raise HTTPException(status_code=415, detail="Send this request as application/json")
 
 
-app = FastAPI(title="VOD-Net Backend", version="0.2.0", lifespan=lifespan, dependencies=[Depends(only_json)])
+app = FastAPI(title="TactiCue", version="0.2.0", lifespan=lifespan, dependencies=[Depends(only_json)])
 
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
 
@@ -145,44 +145,6 @@ def health():
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
-
-@app.get("/review/items")
-def list_review_items(map_game_id: Optional[int] = None, include_resolved: bool = False):
-    try:
-        return [
-            item.to_dict()
-            for item in ReviewService(store).review_list(
-                map_game_id=map_game_id, include_resolved=include_resolved
-            )
-        ]
-    except ValueError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-
-
-@app.get("/review/corrections")
-def list_corrections(map_game_id: int):
-    try:
-        return ReviewService(store).corrections(map_game_id)
-    except ValueError as error:
-        raise HTTPException(status_code=404, detail=str(error)) from error
-
-
-@app.post("/review/corrections")
-def apply_correction(payload: CorrectionSubmit):
-    try:
-        return workflow.apply_correction(**payload.model_dump())
-    except ValueError as error:
-        raise HTTPException(status_code=400, detail=str(error)) from error
-
-
-@app.get("/review/map-games")
-def list_map_game_readiness():
-    service = ReviewService(store, artifact_store)
-    readiness = service.readiness_many()
-    return {
-        "ready_map_game_ids": [row.map_game_id for row in readiness if row.ready],
-        "map_games": [row.to_dict() for row in readiness],
-    }
 
 @app.post("/workflow/batches", status_code=202)
 def submit_batch(payload: BatchSubmit, background_tasks: BackgroundTasks):
@@ -267,7 +229,10 @@ def workflow_review(map_game_id: Optional[int] = None):
 
 @app.post("/workflow/review/corrections")
 def workflow_apply_correction(payload: CorrectionSubmit):
-    return apply_correction(payload)
+    try:
+        return workflow.apply_correction(**payload.model_dump())
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 @app.get("/workflow/dossiers/{target_team:path}")
