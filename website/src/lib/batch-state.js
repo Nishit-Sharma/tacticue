@@ -13,6 +13,14 @@ export function sourceNote(source) {
   return source.stopped?.text || source.no_rounds || null;
 }
 
+/** Why a finished batch lists no map although one was read: the report has them from another run, or the saved results are gone. */
+export function keptMapsText(batch) {
+  if (!isFinished(batch.status) || batch.map_games.length) return null;
+  const names = [...new Set(batch.sources.flatMap((row) => row.report_has || []))];
+  return names.length ? `This run saved no map. The report has ${new Intl.ListFormat("en-GB").format(names)} from another run.`
+    : batch.sources.some((row) => row.results_missing) ? "The saved results are missing from the app's data folder." : null;
+}
+
 /** The state of one recording in plain words. */
 export function sourceStateText(source) {
   if (source.stopped) return "read in part";
@@ -49,9 +57,9 @@ export function recordingsText({ total, done, failed, partly_read = 0, no_rounds
   return parts.join(", ");
 }
 
-/** Event, stage and patch, or "" when the batch has none yet. An older analyzer sends no name, only the id. */
-export function windowText(batch) {
-  return batch.meta_window_name || batch.meta_window_id.split("@")[0].replace("&", " × ");
+/** Event, stage and patch of a batch or a report, or "" when it has none yet. An older analyzer sends no name, only the id. */
+export function windowText({ meta_window_name: name, meta_window_id: id }) {
+  return name || NO_MATCH_WINDOWS[id] || id.split("@")[0].replaceAll("-", " ").replace("&", " × ");
 }
 
 /** In how many milliseconds to ask for the list again, or null for not at all. After a failure the analyzer can come back. */

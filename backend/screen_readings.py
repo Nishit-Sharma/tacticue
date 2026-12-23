@@ -360,6 +360,7 @@ class ScreenFacts:
 
     def __init__(self, artifacts: ArtifactStore) -> None:
         self._artifacts = artifacts
+        self._maps: list[dict[str, Any]] = []
         self._players: list[dict[str, Any]] = []
         self._texts: dict[str, str] = {}
 
@@ -378,13 +379,27 @@ class ScreenFacts:
 
     def add(self, recording: str, analysis: Mapping[str, Any], shown: Sequence[dict[str, Any]], rows: Sequence[Mapping[str, Any]],
             facts: Sequence[RoundFact], *, label: str, official_map: str, listed: Sequence[RosterPlayer],
-            target_place: int | None) -> list[str]:
-        """Put the facts beside the shown rounds of one map. Returns what somebody has to check about its players.
+            target_place: int | None) -> None:
+        """Take in one map. rows are its rounds as people corrected them, with one fact for each.
 
-        rows are the rounds as people corrected them, and facts has the winner and the side of each from its best source.
         target_place is 0 when the Target Team is on the left of the screen, 1 on the right."""
 
         self._note(recording, analysis)
+        self._maps.append({"analysis": analysis, "shown": shown, "rows": rows, "facts": facts, "label": label,
+                           "official_map": official_map, "listed": listed, "target_place": target_place})
+
+    def make(self, facts: Iterable[RoundFact]) -> list[str]:
+        """Put the facts beside the shown rounds of every map. Returns what somebody has to check about the players.
+
+        facts has the winner and the side of each round from its best source, also a side that no picture showed."""
+
+        best = {(fact.map_game_id, fact.key): fact for fact in facts}
+        return [text for row in self._maps for text in self._make(**{
+            **row, "facts": [best.get((fact.map_game_id, fact.key), fact) for fact in row["facts"]]})]
+
+    def _make(self, analysis: Mapping[str, Any], shown: Sequence[dict[str, Any]], rows: Sequence[Mapping[str, Any]],
+              facts: Sequence[RoundFact], label: str, official_map: str, listed: Sequence[RosterPlayer],
+              target_place: int | None) -> list[str]:
         rounds = tuple(_round(row, fact) for row, fact in zip(rows, facts, strict=True))
         texts: list[str] = []
         players: tuple[player_cards.MapPlayer, ...] = ()

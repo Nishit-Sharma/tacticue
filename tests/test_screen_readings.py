@@ -7,6 +7,7 @@ import json
 import tempfile
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -408,9 +409,10 @@ class Facts(unittest.TestCase):
                            live_start_ms=None, end_ms=None, kills=(), kills_known_until_ms=None) for row in rounds]
         shown = [{"map_game_id": "7", "round_number": row.number, "unknowns": [], "notices": []} for row in rounds]
         facts_of = ScreenFacts(self.artifacts)
-        texts = facts_of.add("a.mp4", analysis, shown, rows, facts, label="Ascent", official_map=official_map, listed=listed,
-                             target_place=place)
-        return shown, texts, facts_of.part()
+        # A side that no picture showed is known only after every map was looked at.
+        facts_of.add("a.mp4", analysis, shown, rows, [replace(fact, side=None) for fact in facts], label="Ascent",
+                     official_map=official_map, listed=listed, target_place=place)
+        return shown, facts_of.make(facts), facts_of.part()
 
     def test_the_winner_and_the_side_say_who_won_whatever_the_teams_are_called(self):
         """The defenders win when the time runs out. The attackers can only have won it in another way."""

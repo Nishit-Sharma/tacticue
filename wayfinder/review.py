@@ -451,17 +451,25 @@ def _publication_scope(game: MapGame) -> tuple[int, str, Any]:
     return game.series.segment.source_id, game.series.target_team.casefold(), game.metadata_json.get("meta_window_id")
 
 
+def result_file(session: Any, publication: SourcePublication) -> Path | None:
+    """Where the result of a publication is, in the data folder that the app has open now.
+
+    The folder that was saved with it is only for a session that knows no other, because a data folder can be moved."""
+    artifact = session.get(Artifact, publication.result_artifact_id) if publication.result_artifact_id else None
+    if artifact is None or not publication.artifact_root:
+        return None
+    root = Path(session.info.get("artifact_root") or publication.artifact_root).resolve()
+    path = (root / artifact.relative_path).resolve()
+    return path if root in path.parents else None
+
+
 def _published_analysis(session: Any, publication: SourcePublication) -> Mapping[str, Any] | None:
     """The analysis in a complete publication's hash-verified result, or None when it cannot be trusted."""
-    if publication.status != "complete" or not publication.artifact_root or not publication.result_artifact_id:
+    if publication.status != "complete" or (path := result_file(session, publication)) is None:
         return None
     artifact = session.get(Artifact, publication.result_artifact_id)
-    if artifact is None:
-        return None
     try:
-        root = Path(publication.artifact_root).resolve()
-        path = (root / artifact.relative_path).resolve()
-        content = path.read_bytes() if root in path.parents else b""
+        content = path.read_bytes()
         if len(content) != artifact.size_bytes or hashlib.sha256(content).hexdigest() != artifact.sha256:
             return None
         result = json.loads(content)

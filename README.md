@@ -161,6 +161,13 @@ unknowns. Sometimes that is only a wall behind the killfeed.
   since then clearly lacks, is left out, and the report names it with the span its kill
   must be from. When the scoreboard leaves while kills still count, the report says that
   kills there may be missing. After a restart, only play after the last start counts.
+- **A side that could not be read:** in rounds 1 to 12 a team is on one side, and in rounds 13
+  to 24 on the other. When the known rounds of the half agree and the other half does not contradict
+  them, the round gets their side, and it says so. That needs two other rounds that were read when
+  the other half was on the other side, and three without that. One is enough when a person or the
+  official record gives its side. Nothing of this is saved, so a correction changes it at once. When
+  a person confirms the round, the side they were shown is saved as their word. Overtime rounds never
+  get a side this way.
 - **One map at a time:** a scoreboard of another match, or of an old round, does not
   change the map being read, and neither does a score that is misread for some seconds:
   a score that falls back was not this map's. When nothing shows whether the round went on

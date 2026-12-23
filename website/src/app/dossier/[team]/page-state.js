@@ -72,11 +72,12 @@ export function appRoundsPlace(dossier) {
 
 // What the head of a report says about it as a whole. "partial" alone would let one without a round pass for a report.
 export function reportState(dossier) {
+  const missing = dossier.results_missing ? [dossier.results_missing] : [];
   if (!rows(dossier.machine_read_rounds?.rounds).length && !rows(dossier.round_explorer?.rounds).length) {
-    return { text: "No rounds saved", tone: "partial", alerts: ["No round is saved in this report. What the app knows about the reason is below."] };
+    return { text: "No rounds saved", tone: "partial", alerts: missing.length ? missing : ["No round is saved in this report. What the app knows about the reason is below."] };
   }
   if (!dossier.partial) return { text: "Ready", tone: "ready", alerts: [] };
-  return { text: "Partial dossier", tone: "partial", alerts: [...rows(dossier.machine_read_rounds?.maps_not_read),
+  return { text: "Partial dossier", tone: "partial", alerts: [...missing, ...rows(dossier.machine_read_rounds?.maps_not_read),
     "This dossier is partial. Critical review or analysis stages are still incomplete; unknowns remain explicit below."] };
 }
 
