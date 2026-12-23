@@ -417,8 +417,11 @@ class LocalWorkflowService:
                 if same is None:
                     raise RuntimeError(_CORRECTED_MAP_LOST.format(_KEPT.format(game.official_map)))
                 others.remove(same)
-                kept.append((game.official_map, saved.start_ms, saved.end_ms))
-        # A kept map stays where the older reader found it, so a newly read one must not share a part of it.
+                # Between two maps lies a part without play, and where it is divided can move a little.
+                played = session.execute(select(func.min(StateInterval.start_ms), func.max(StateInterval.end_ms)).join(
+                    Round, StateInterval.round_id == Round.id).where(Round.map_game_id == game.id)).one()
+                kept.append((game.official_map, *(played if None not in played else (saved.start_ms, saved.end_ms))))
+        # The rounds of a kept map stay where the older reader found them, so a newly read map must not share a part of them.
         for official_map, start_ms, end_ms in kept:
             if any(row.start_ms < end_ms and start_ms < row.end_ms for row in others):
                 raise RuntimeError(_CORRECTED_MAP_SHARED.format(_KEPT.format(official_map)))

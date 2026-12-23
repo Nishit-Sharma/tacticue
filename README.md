@@ -109,7 +109,8 @@ of the Chinese league, from 2025 and 2026. It looks at about 150 pictures spread
 recording and uses a scoreboard only when it is certain. Otherwise it reads no rounds or
 kills, and the report says why: the scoreboard is not known, too little play was shown, or
 the picture has another size than 1920 by 1080 or 1280 by 720. Choose 1080p where you can.
-The decision is saved with the recording and used again until the version of the reader changes.
+The decision is saved with the recording and used again until the version of the reader or the
+list of known scoreboards changes.
 
 Use the original full picture. One that was clearly moved, cropped or resized is refused, but
 a small change can pass. In tests on four recordings, some copies moved by up to 20 pixels
@@ -212,19 +213,20 @@ unknowns. Sometimes that is only a wall behind the killfeed.
 
 ### After an update of the app
 
-Every saved result says which version of the reader made it. That version changes only when the
-app reads recordings differently, so after any other update the saved results stay in use and
-nothing is saved twice. When it has changed, the next run of a recording reads it again.
+Every new result says which version of the reader made it. That version changes only when the
+app reads recordings differently. After an update that changes neither it nor the list of known
+scoreboards, the saved results stay in use and nothing is saved twice. After any other, the next
+run of a recording reads it again.
 
 - **Corrected maps:** you can run their recording again. A map that you corrected keeps the
   readings your corrections were made on, and the report says that a newer reader exists. The
   other maps of the recording get the new readings. If the new reader no longer finds the
-  corrected map in the same place, or finds another map in a part of it, the run stops and
-  the earlier result stays.
+  corrected map in the same place, or finds another map where its rounds are, the run stops
+  and the earlier result stays.
 - **An older app on the same data:** it does not replace what a newer one has read, and says
   that it needs an update. Apps from before results had a version do not have this check.
-- **A page left open:** when a map was analyzed again since you opened the Review page, or the
-  app was updated, a correction from that page is refused. The form keeps what you wrote.
+- **A page left open:** when a map got new readings since you opened the Review page, or the page
+  is from before results had a version, a correction from it is refused. The form keeps what you wrote.
 
 ### Checking against the official record
 

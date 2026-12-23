@@ -227,7 +227,7 @@ class CorrectedMapTests(TwoMaps):
             "another map of the match": lambda first, second: (replace(first, ordinal=3), second),
             # The kept map ends where it did, so the next one would share its last seconds.
             "the next one begins too early": lambda first, second: (
-                replace(first, end_ms=first.end_ms - 6_000), replace(second, start_ms=first.end_ms - 5_000)),
+                replace(first, end_ms=first.end_ms - 9_000), replace(second, start_ms=33_000)),
         }.items():
             with self.subTest(name=name), self.version(2, OTHER_READER), found(change):
                 source = self.analyze()
@@ -238,10 +238,15 @@ class CorrectedMapTests(TwoMaps):
                     f"of the reader {reason}")))
                 self.assertEqual((self.readings(self.ascent), self.readings(self.bind), self.published(), self.rows(),
                                   self.report()), before)
-        with self.version(2, OTHER_READER), found(lambda first, second: (
-                replace(first, start_ms=first.start_ms + 2_000), second)):
-            self.assertIsNone(self.analyze()["error"])
-        self.assertEqual(self.readings(self.ascent), before[0])
+        for name, change in {
+            "a little later": lambda first, second: (replace(first, start_ms=first.start_ms + 2_000), second),
+            # Between two maps lies a part without play, and where it is divided can move.
+            "divided a little earlier": lambda first, second: (
+                replace(first, end_ms=first.end_ms - 300), replace(second, start_ms=second.start_ms - 300)),
+        }.items():
+            with self.subTest(name=name), self.version(2, OTHER_READER), found(change):
+                self.assertIsNone(self.analyze()["error"])
+                self.assertEqual(self.readings(self.ascent), before[0])
 
 
 class SameReadingsTests(TwoMaps):
@@ -276,6 +281,10 @@ class OlderAppTests(TwoMaps):
         with self.version(2, OTHER_READER):
             self.analyze()
         self.assertEqual(self.published()[1]["reader_version"], 2)
+        with self.built.store.session() as session:
+            newest = session.scalars(select(StageRun).where(
+                StageRun.map_game_id == self.bind, StageRun.stage_key == "vision_detections").order_by(StageRun.id.desc())).first()
+            self.assertEqual(newest.input_json["reader_version"], 2)
         before, state = self.published(), (self.readings(self.ascent), self.readings(self.bind), self.rows())
         self.assert_refused(self.built.run(), before)
         self.assertEqual((self.readings(self.ascent), self.readings(self.bind), self.rows()), state)
