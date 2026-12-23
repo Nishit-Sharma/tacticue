@@ -850,7 +850,10 @@ class KillfeedTracker:
         if not row.knockdown and row.image is not None and twin_key not in keys:
             # The ring can stay lost for as long as the row shows. The second look tells whether this is that row.
             ring = twin.sighting if twin else self._blocked.get(twin_key)
-            shown = ring is not None and timestamp_ms - ring.first_ms <= KILLFEED_ROW_LIFE_MS
+            shown = ring is not None and (
+                timestamp_ms - ring.first_ms <= KILLFEED_ROW_LIFE_MS
+                or timestamp_ms - ring.last_ms <= KNOCKDOWN_MISREAD_MS
+            )
             return ring if shown and row.top <= ring.top + len(row.image) / 2 else None
         if twin is None or twin_key in keys:
             return None

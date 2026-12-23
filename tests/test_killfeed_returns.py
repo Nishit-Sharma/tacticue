@@ -102,6 +102,16 @@ class ReturnTests(unittest.TestCase):
                 (_killer, _victim, found_ms), = [row for row in found.starts() if row[1] == "Delta"]
                 self.assertLessEqual(abs(found_ms - 41_700), NEAR_MS)
 
+    def test_a_death_below_the_ring_row_is_kept_when_only_the_ring_row_is_read_after_it(self):
+        ring, death = ("Alpha", "Delta", 40_000, 44_900, 0, "ring"), ("Alpha", "Delta", 41_700, 46_600, 0)
+        # In the second case the rows move up, so the death is not seen below the place of the ring row.
+        for reads, above in (((42_000,), ()), ((42_000, 42_800), (("Bravo", "Charlie", 36_900, 41_800, 0),))):
+            with self.subTest(reads=len(reads)):
+                found = scene(*above, ring, death, Delta="Phoenix", options={"missed": {
+                    *((ring, time) for time in reads), *((death, time) for time in range(40_400, 48_000, 800) if time not in reads)}})
+                (_killer, _victim, found_ms), = [row for row in found.starts() if row[1] == "Delta"]
+                self.assertLessEqual(abs(found_ms - 41_700), NEAR_MS)
+
     def test_a_knockdown_read_once_on_a_blank_picture_is_no_kill(self):
         found = scene(("Alpha", "Echo", 37_850, 42_650, 0, "ring"), options={"spoiled": ((42_000, 42_100),)})
         self.assertEqual(found.starts(), [])
