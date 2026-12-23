@@ -19,8 +19,7 @@ from .store import WayfinderStore
 
 
 _REMOTE_HOSTS = ("youtube.com", "youtu.be", "twitch.tv")
-_MOVED = "The recording is no longer where it was, and the app has no copy of it. Add it again from its new place."
-_NOT_THERE = "There is no recording at this place. If it was moved, add it again from its new place."
+_NOT_THERE = "There is no file {} at this place. If the recording was moved, add it again from its new place."
 # What a run says when the app's own copy is gone and the same recording cannot be had again.
 _CHANGED = ("This recording has changed since the app read it, and the app's own copy of it is missing. Put the original file back, "
             "or save the changed one under another name and add that.")
@@ -242,7 +241,7 @@ def recording_path(store: WayfinderStore, artifacts: ArtifactStore, source: str,
     if Path(source).is_file() and (saved is None or Path(source).stat().st_size == saved.size_bytes):
         return source
     if copy is None or not copy.is_file():
-        raise ValueError(_MOVED)
+        raise ValueError("The recording is no longer where it was, and the app has no copy of it. Add it again from its new place.")
     return str(copy)
 
 
@@ -267,7 +266,7 @@ def validate_input(input_value: str | Path) -> tuple[str, str]:
     try:
         path = Path(value).expanduser().resolve(strict=True)
     except (FileNotFoundError, NotADirectoryError) as error:
-        raise InputValidationError(_NOT_THERE) from error
+        raise InputValidationError(_NOT_THERE.format(Path(value).name)) from error
     if not path.is_file():
         raise InputValidationError("local source must be a regular file")
     return "local_file", str(path)

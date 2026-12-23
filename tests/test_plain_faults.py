@@ -342,7 +342,7 @@ class MovedFolderTests(unittest.TestCase):
             with self.subTest(gone.name):
                 gone.rename(away)
                 report = built.dossier()
-                self.assertEqual(report["results_missing"], said("map.mp4"))
+                self.assertEqual(report["results_missing"], said("map.mp4") + " Running the recording again can also bring them back.")
                 self.assertNotIn(report["results_missing"], report["unknowns"], "the page shows it once, on top")
                 self.assertFalse([text for text in report["unknowns"] if "is incomplete" in text], report["unknowns"])
                 source, = built.service().batch(self.batch)["sources"]

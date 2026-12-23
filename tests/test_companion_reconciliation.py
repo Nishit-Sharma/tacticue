@@ -203,7 +203,7 @@ class CompanionReconciliationTests(unittest.TestCase):
             dossier = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)
             # The rounds are still there, so the report has to say where they are from.
             self.assertTrue(dossier['round_explorer']['rounds'])
-            damaged, missing = result_damaged(name, copy_shown=True), results_missing([name], copy_shown=True)
+            damaged, missing = result_damaged(name, copy_shown=True), results_missing([name], copy_shown=True, can_run=True)
             for text in (damaged, missing):
                 self.assertTrue(text.endswith(' Until then, the report shows an earlier saved copy.'), text)
             self.assertEqual((damaged in dossier['unknowns'], dossier.get('results_missing')),

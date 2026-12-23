@@ -139,7 +139,7 @@ class IngestTests(unittest.TestCase):
                 ingest(local)
             self.assertEqual(len(files()), 1, "only what is known of the video, and nothing of the other recordings")
             local.unlink()
-            with self.assertRaisesRegex(InputValidationError, "^There is no recording at this place"):
+            with self.assertRaisesRegex(InputValidationError, "^There is no file map.mp4 at this place"):
                 ingest(local)
 
     def test_validation_rejects_credentials_and_non_video_hosts(self):

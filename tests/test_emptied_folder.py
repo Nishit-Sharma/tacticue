@@ -81,7 +81,7 @@ class ReadByTheAppTests(unittest.TestCase):
         self.assertEqual(self.app.dossier()["results_missing"], GONE)
         self.assertNotIn(RUN_AGAIN, self.app.dossier()["recordings"][0]["text"])
         self.assertEqual(self.run_again(), (
-            "failed", "There is no recording at this place. If it was moved, add it again from its new place."))
+            "failed", "There is no file map.mp4 at this place. If the recording was moved, add it again from its new place."))
         self.assertEqual(self.app.dossier()["results_missing"], GONE)
 
     def test_a_changed_recording_is_not_taken_for_the_old_one(self):
