@@ -445,7 +445,11 @@ class TrustTests(unittest.TestCase):
         rows = [round_(n, won=n <= 12 or n % 2 == 0, game=game, map_=game, side="attack" if n <= 12 else "defense")
                 for game in ("g1", "g2", "g3") for n in range(1, 25)]
         row = found(rows, "rounds_won", "side=attack")
-        self.assertEqual((row.stands_out, row.tell, row.label), ("often", None, ""))
+        self.assertEqual((row.stands_out, row.tell, row.label, row.to_confirm), ("often", None, "", ()))
+        # It asks for the same rounds to be confirmed as a Tell would.
+        row = found([replace(row, reviewed=False) for row in rows], "rounds_won", "side=attack")
+        self.assertEqual((row.tell, len(row.to_confirm), len({ref.map_game_id for ref in row.to_confirm})), (None, 3, 2))
+        self.assertIn("A person should confirm 3 more before you build on it.", row.checked)
 
     def test_the_score_is_no_highlight(self):
         rows = [round_(n, won=game != "g3", game=game, map_="Split" if game == "g3" else "Ascent")

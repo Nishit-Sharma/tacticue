@@ -151,7 +151,8 @@ class Finding:
     sureness: str = ""
     tell: Optional[str] = None
     label: str = ""  # The Tell in words, with what weakens it.
-    # The fewest rounds a person has to confirm before a Candidate Tell is a Confirmed Tell.
+    # The fewest rounds a person has to confirm before a Candidate Tell is a Confirmed Tell. The same for a result that
+    # stands out, which is never a Tell.
     to_confirm: Tuple[RoundRef, ...] = ()
     # What is left without the rounds nobody reviewed: "holds", "fades" (no longer stands out), "flips", "other_player"
     # (another one leads) or "nothing".
@@ -1071,6 +1072,8 @@ def _finish(row: _Tested, passed: bool, chosen: bool, without: Optional[Tuple[_T
     # A pattern is what stands out. How it is named then follows CONTEXT.md: Rounds and Map Games that show it.
     tell, to_confirm, shown = None, (), finding.pattern_rounds
     denied = reviewed_only in ("flips", "other_player")
+    if direction and not finding.behavior and not denied:
+        to_confirm = _to_confirm(shown, seen)  # A result is no Tell, and it can rest on misread rounds just the same.
     if direction and finding.behavior:
         confirmed = [ref for ref in shown if seen[ref].reviewed]
         enough = len(confirmed) >= 3 and len({ref.map_game_id for ref in confirmed}) >= 2
@@ -1099,6 +1102,9 @@ def _finish(row: _Tested, passed: bool, chosen: bool, without: Optional[Tuple[_T
             checked.append("So this stays a Candidate Tell until more rounds are reviewed.")
         else:
             checked.append("It is a Candidate Tell: that takes fewer rounds and maps than a Confirmed Tell.")
+    elif to_confirm:
+        checked.append(f"The app read rounds behind this that nobody reviewed. A person should confirm {len(to_confirm)} more "
+                       "before you build on it.")
     kind = next((kind for kind in _KINDS if kind.name == finding.kind), None)
     advice = finding.suggestion
     if finding.kind == "second_half":
