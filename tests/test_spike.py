@@ -656,7 +656,7 @@ class SpikeFactsTest(unittest.TestCase):
 
     def test_the_time_left_arrives_in_the_report(self):
         row = {"unknowns": []}
-        screen_readings._add_spike(row, Round(60, plant_s=30, after="spike").facts())
+        screen_readings._add_spike(row, Round(60, plant_s=30, after="spike").facts(), frozenset())
         self.assertAlmostEqual(70_000, row["spike"]["left_ms"], delta=1_000)
 
     def test_one_picture_of_the_spike_is_not_enough(self):
