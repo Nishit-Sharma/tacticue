@@ -238,6 +238,11 @@ def results_missing(names: Sequence[str], *, copy_shown: bool = False) -> str:
             + _COPY * copy_shown)
 
 
+# What a run says when the facts that a recording was first saved with are gone and are not the ones it has now.
+FACTS_GONE = ("The facts that this recording was first saved with are missing from the app's data folder, and the app cannot make "
+              "them again. Put the missing files back. Nothing was changed.")
+
+
 def result_damaged(name: str, *, copy_shown: bool = False) -> str:
     """The same of a recording whose saved result is there, but was changed since."""
 

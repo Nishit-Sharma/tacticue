@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import mimetypes
@@ -11,13 +12,22 @@ from urllib.parse import urlsplit, urlunsplit
 
 from sqlalchemy import select
 
-from .artifacts import ArtifactReference, ArtifactStore
-from .domain import Artifact
+from .artifacts import ArtifactReference, ArtifactStore, OtherContentError
+from .domain import Artifact, Source
 from .jobs import JobRunner
 from .store import WayfinderStore
 
 
 _REMOTE_HOSTS = ("youtube.com", "youtu.be", "twitch.tv")
+_MOVED = "The recording is no longer where it was, and the app has no copy of it. Add it again from its new place."
+_NOT_THERE = "There is no recording at this place. If it was moved, add it again from its new place."
+# What a run says when the app's own copy is gone and the same recording cannot be had again.
+_CHANGED = ("This recording has changed since the app read it, and the app's own copy of it is missing. Put the original file back, "
+            "or save the changed one under another name and add that.")
+_OTHER_DOWNLOAD = ("The app's copy of this video is missing, and the video it downloaded again is not the same file, so nothing was "
+                   "changed. Put the app's missing files back, or download the video yourself and add that file.")
+_NOT_DOWNLOADED = ("The app's copy of this video is missing, and it could not be downloaded again. Check the internet connection and "
+                   "that the video is still online, then run it again.")
 
 
 class InputValidationError(ValueError):
@@ -67,7 +77,7 @@ class Ingestor:
     ):
         self.store = store
         self.artifacts = artifacts
-        self.runner = JobRunner(store)
+        self.runner = JobRunner(store, artifacts)
         self.probe = probe or _probe_remote
         self.download = download or _download_remote
 
@@ -98,14 +108,13 @@ class Ingestor:
         probe_metadata: dict[str, Any] = {}
 
         if kind == "remote_url":
+            save = lambda values: self.artifacts.put_bytes(json.dumps(dict(values), sort_keys=True).encode("utf-8"), "application/json")
             probe_stage = self.runner.run_stage(
                 job_key=key,
                 stage_key="source_probe",
                 idempotency_key=f"source-probe:{_digest(locator)}",
-                operation=lambda: self.artifacts.put_bytes(
-                    json.dumps(dict(self.probe(locator)), sort_keys=True).encode("utf-8"),
-                    "application/json",
-                ),
+                operation=lambda: save(self.probe(locator)),
+                remake=lambda _saved: save(self._saved_probe(locator) or _had_again(lambda: self.probe(locator))),
                 input_json={"locator": locator},
             )
             probe_reference = ArtifactReference(
@@ -118,10 +127,10 @@ class Ingestor:
                 json.loads(self.artifacts.resolve(probe_reference).read_text(encoding="utf-8"))
             )
 
-        def acquire() -> ArtifactReference:
+        def acquire(expected: str | None = None) -> ArtifactReference:
             if kind == "local_file":
                 path = Path(locator)
-                return self.artifacts.put_file(path, mimetypes.guess_type(path.name)[0])
+                return self.artifacts.put_file(path, mimetypes.guess_type(path.name)[0], expected=expected)
 
             with tempfile.TemporaryDirectory(dir=self.artifacts.root) as directory:
                 staging = Path(directory).resolve()
@@ -131,14 +140,21 @@ class Ingestor:
                         "downloader returned a path outside its staging directory"
                     )
                 return self.artifacts.put_file(
-                    downloaded, mimetypes.guess_type(downloaded.name)[0] or "video/mp4"
+                    downloaded, mimetypes.guess_type(downloaded.name)[0] or "video/mp4", expected=expected
                 )
+
+        def acquire_again(saved: Artifact) -> ArtifactReference:
+            try:
+                return acquire(saved.sha256) if kind == "local_file" else _had_again(lambda: acquire(saved.sha256))
+            except OtherContentError as error:
+                raise InputValidationError(_CHANGED if kind == "local_file" else _OTHER_DOWNLOAD) from error
 
         stage = self.runner.run_stage(
             job_key=key,
             stage_key="source_acquire",
             idempotency_key=idempotency_key,
             operation=acquire,
+            remake=acquire_again,
             input_json={"kind": kind, "locator": locator, "target_team_hint": hint},
         )
         duration_ms = _duration_ms(probe_metadata)
@@ -169,6 +185,13 @@ class Ingestor:
             resumed=stage.resumed,
         )
 
+    def _saved_probe(self, locator: str) -> Mapping[str, Any] | None:
+        """What was known of this video when it was downloaded."""
+
+        with self.store.session() as session:
+            return next((row["values"] for saved in session.scalars(select(Source.metadata_json))
+                         for row in saved.get("probes") or () if row["locator"] == locator), None)
+
     def ingest_many(
         self,
         inputs: Iterable[str | Path],
@@ -196,6 +219,17 @@ class Ingestor:
         return self.runner.progress(result.job_key, result.total_stages)
 
 
+def _had_again(fetch: Callable[[], Any]) -> Any:
+    try:
+        return fetch()
+    except (InputValidationError, OtherContentError):
+        raise
+    except Exception as error:  # The downloader has errors of its own, whose words name its options.
+        if getattr(error, "errno", None) in (errno.ENOSPC, errno.EDQUOT):
+            raise
+        raise InputValidationError(_NOT_DOWNLOADED) from error
+
+
 def recording_path(store: WayfinderStore, artifacts: ArtifactStore, source: str, sha256: str) -> str:
     """Where to read a recording that the app has read before: its own place, or the app's copy when it has left that."""
 
@@ -208,7 +242,7 @@ def recording_path(store: WayfinderStore, artifacts: ArtifactStore, source: str,
     if Path(source).is_file() and (saved is None or Path(source).stat().st_size == saved.size_bytes):
         return source
     if copy is None or not copy.is_file():
-        raise ValueError("The recording is no longer where it was, and the app has no copy of it. Add it again from its new place.")
+        raise ValueError(_MOVED)
     return str(copy)
 
 
@@ -230,7 +264,10 @@ def validate_input(input_value: str | Path) -> tuple[str, str]:
         )
         return "remote_url", normalized
 
-    path = Path(value).expanduser().resolve(strict=True)
+    try:
+        path = Path(value).expanduser().resolve(strict=True)
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise InputValidationError(_NOT_THERE) from error
     if not path.is_file():
         raise InputValidationError("local source must be a regular file")
     return "local_file", str(path)

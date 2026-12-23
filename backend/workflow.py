@@ -310,7 +310,7 @@ class LocalWorkflowService:
         self.store = store
         self.artifacts = artifacts
         store.artifact_root = artifacts.root
-        self.runner = JobRunner(store)
+        self.runner = JobRunner(store, artifacts)
         self.ingestor = Ingestor(store=store, artifacts=artifacts)
         # The recordings whose match is being looked for again right now.
         self.looking: set[str] = set()
@@ -2291,6 +2291,12 @@ class LocalWorkflowService:
             if len(artifact_ids) != 1:
                 raise ContractError("reviewed companion revision requires correction-aware reconciliation: conflicting baseline identities")
             artifact_id = next(iter(artifact_ids))
+            if type(artifact_id) is int and self._file_is_gone(artifact_id):
+                # The file is found by its hash, so only the same facts can take its place.
+                self.artifacts.put_bytes(json.dumps(revision or unavailable_manifest(
+                    source_sha256=source_sha256, reason=NO_COMPANION), sort_keys=True).encode())
+                if self._file_is_gone(artifact_id):
+                    raise ContractError(unfinished.FACTS_GONE)
             previous = self._artifact_json(artifact_id, verify=True) if type(artifact_id) is int else None
             if not isinstance(previous, Mapping) or previous.get("source_sha256") != source_sha256:
                 raise ContractError("reviewed companion revision requires correction-aware reconciliation: baseline unavailable")
@@ -2782,9 +2788,9 @@ class LocalWorkflowService:
             owned_rounds = [row.to_dict() for row in tactical_rounds if int(row.context.map_game_id) == game_id]
             if self.store.report_corrections([game_id]):
                 existing_baselines = self.store.stage_runs_for_job(f"map-game:{game_id}")
+                encoded = json.dumps(owned_rounds, sort_keys=True).encode()
                 if not any(row.stage_key in {"tactical_claims", "tactical_baseline"} and row.status == "completed"
                            and not (row.input_json or {}).get("correction_id") for row in existing_baselines):
-                    encoded = json.dumps(owned_rounds, sort_keys=True).encode()
                     self.runner.run_stage(job_key=f"map-game:{game_id}", stage_key="tactical_baseline",
                         idempotency_key=f"map-game:{game_id}:tactical-baseline:{hashlib.sha256(encoded).hexdigest()}",
                         map_game_id=game_id, operation=lambda value=encoded: self.artifacts.put_bytes(value, "application/json"))
@@ -2792,6 +2798,8 @@ class LocalWorkflowService:
                     game = session.get(MapGame, game_id)
                     corrected = tactical_baseline(session, game)
                     baselines[game_id]["tactical"] = corrected.id
+                if self._file_is_gone(corrected.output_artifact_id):
+                    self.artifacts.put_bytes(encoded, "application/json")  # The same rounds are the same file.
                 continue
             owned_observations = [
                 row.to_dict() for row in observations if int(row.context.map_game_id) == game_id
@@ -3975,8 +3983,11 @@ class LocalWorkflowService:
         source_sha256 = source.sha256()
         if source_sha256 != spec.source_sha256:
             raise ContractError("clip source content does not match the recorded fingerprint")
+        known = self._evidence_clip_cache.get(_clip_key(spec, of_end))
+        if known is not None and self.artifacts.resolve(known).is_file():
+            return known
         try:
-            return self._evidence_clip_cache.get(_clip_key(spec, of_end)) or regenerate_clip(
+            return regenerate_clip(
                 spec,
                 source.path,
                 self.artifacts,

@@ -4,7 +4,7 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional
 
-from .artifacts import ArtifactReference
+from .artifacts import ArtifactReference, ArtifactStore
 from .domain import Artifact, StageRun
 from .store import WayfinderStore
 
@@ -37,8 +37,11 @@ class JobProgress:
 class JobRunner:
     """Run small local stages using StageRun as the durable queue."""
 
-    def __init__(self, store: WayfinderStore):
+    def __init__(self, store: WayfinderStore, artifacts: Optional[ArtifactStore] = None):
+        """With artifacts, a completed stage whose saved file is gone makes it again."""
+
         self.store = store
+        self.artifacts = artifacts
 
     def run_stage(
         self,
@@ -50,8 +53,11 @@ class JobRunner:
         input_json: Optional[dict] = None,
         map_game_id: Optional[int] = None,
         recover_abandoned: bool = False,
+        remake: Optional[Callable[[Artifact], ArtifactReference]] = None,
     ) -> StageResult:
         """Run or resume one stage.
+
+        remake takes the place of operation when a completed stage has lost its file, and is given what was saved.
 
         Pass recover_abandoned only while holding the process lock that every writer of this stage holds:
         a stage still marked running then belongs to a dead worker.
@@ -73,7 +79,9 @@ class JobRunner:
             )
             if artifact is None:
                 raise RuntimeError("completed stage has no output artifact")
-            return StageResult(stage, artifact, True)
+            if self._has_file(artifact):
+                return StageResult(stage, artifact, True)
+            return self._make_again(stage, artifact, remake or (lambda _saved: operation()))
         if stage.stale:
             raise RuntimeError("stale stage requires a new idempotency key")
 
@@ -103,6 +111,24 @@ class JobRunner:
             except RuntimeError:
                 pass  # A newer owner or completed run keeps its terminal state.
             raise
+
+    def _has_file(self, artifact: Artifact) -> bool:
+        # Only a look at the folder. To read the file as well would cost every start the time of a whole recording.
+        return self.artifacts is None or self.artifacts.resolve(ArtifactReference(
+            artifact.sha256, artifact.relative_path, artifact.size_bytes, artifact.media_type)).is_file()
+
+    def _make_again(
+        self, stage: StageRun, artifact: Artifact, operation: Callable[[Artifact], ArtifactReference]
+    ) -> StageResult:
+        """The stage stays completed meanwhile, so a failure here leaves the next run to try again."""
+
+        reference = operation(artifact)
+        if reference.sha256 != artifact.sha256:
+            # Some files also say how long the reading took, so they never come out the same twice.
+            made = self.store.register_artifact(reference)
+            stage = self.store.replace_lost_output(stage.id, artifact.id, made.id)
+            artifact = self.store.artifact(stage.output_artifact_id)
+        return StageResult(stage, artifact, False)
 
     def _wait_for_stage(self, stage: StageRun) -> StageResult:
         deadline = time.monotonic() + STAGE_WAIT_TIMEOUT_SECONDS

@@ -534,7 +534,9 @@ class Report:
                 continue
             source = source or self._artifact_json(run.output_artifact_id, verify=True)
             if not isinstance(source, Mapping):
-                if run.output_artifact_id in named:
+                if run.output_artifact_id in named or self._nothing_lost_with(run, {
+                        source_id for source_id, row in published.items() for other in runs
+                        if other.output_artifact_id == row[0] and (other.input_json or {}).get("source") == inputs.get("source")}):
                     continue
                 unknowns.append("A saved source result is unavailable or altered; companion notes may be incomplete")
                 continue
@@ -562,6 +564,17 @@ class Report:
         # What a published analysis says stays, also when a newer one says it too.
         kept = {str(row) for _artifact_id, analysis in published.values() for row in analysis.get("unknowns") or ()}
         return unknowns, not_published.difference(unknowns, kept)
+
+    def _nothing_lost_with(self, run: StageRun, read_again: set[int]) -> bool:
+        """Whether an earlier result is gone, but its recording was read again and every file with a person's notes on it is there."""
+
+        if not read_again or (self.artifacts.root / self.store.artifact(run.output_artifact_id).relative_path).exists():
+            return False
+        with self.store.session() as session:
+            notes = [row.output_artifact_id for row in session.scalars(select(StageRun).where(
+                StageRun.stage_key.in_(("reviewed_override_manifest", "reviewed_companion_revision")), StageRun.status == "completed"))
+                if (row.input_json or {}).get("source_id") in read_again]
+        return all(self._artifact_json(artifact_id, verify=True) is not None for artifact_id in notes)
 
     def _dossier_evidence_resolves(self, payload: Mapping[str, Any]) -> bool:
         records = [
