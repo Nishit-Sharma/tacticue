@@ -29,6 +29,16 @@ pageTest("a recording is left out and taken back with the keyboard, and the focu
   assert.deepEqual(page.errors, []);
 });
 
+pageTest("the bar leads to the list from the end of the page and opens it", async () => {
+  await scene({ scene: "small" });
+  const page = await open();
+  await page.locator("#veto-trends").scrollIntoViewIfNeeded();
+  await page.getByRole("navigation", { name: "Dossier sections" }).getByRole("link", { name: "Recordings" }).click();
+  const button = list(page).getByRole("button", { name: "Leave out map.mp4" });
+  await button.waitFor();
+  assert.ok(await button.evaluate((one) => one.getBoundingClientRect().top >= 0 && one.getBoundingClientRect().bottom <= window.innerHeight));
+});
+
 pageTest("a choice that is refused says so and changes nothing, and a double click saves once", async () => {
   await scene({ scene: "small" });
   const page = await open();

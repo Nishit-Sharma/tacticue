@@ -5,6 +5,11 @@ import { mapsText, recordingsSummary, STATES } from "@/lib/recordings-state";
 
 const DAY = new Intl.DateTimeFormat("en-GB", { day: "numeric", month: "short", year: "numeric" });
 
+/** The way back to the list from any part of the page. It opens the list, because a closed one shows no button. */
+export function RecordingsLink() {
+  return <a href="#recordings" onClick={() => { document.getElementById("recordings").open = true; }}>Recordings</a>;
+}
+
 /** Every recording of this report, with one button each that leaves it out or takes it back. */
 export function Recordings({ rows, team, window: metaWindow, reload }) {
   const [saving, setSaving] = React.useState(null);
@@ -43,7 +48,7 @@ export function Recordings({ rows, team, window: metaWindow, reload }) {
   };
 
   return (
-    <details className="panel recordings" id="recordings">
+    <details className="panel recordings" id="recordings" style={{ scrollMarginTop: "8rem" }}>
       <summary><h2>Recordings</h2><span className="muted">{recordingsSummary(rows)}</span></summary>
       <div className="panel-body stack">
         <p className="muted">Leaving a recording out takes it out of every count and list on this page. Nothing is deleted, and you can take it back at any time.</p>

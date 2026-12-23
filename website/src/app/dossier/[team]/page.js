@@ -11,7 +11,7 @@ import { AppRounds } from "./app-rounds";
 import {
   appRoundsPlace, emptyPatternText, onlyUnmatched, patternState, placeAfterMove, reportState, resultState, roundIdFromHash, teamFromAddress,
 } from "./page-state";
-import { Recordings } from "./recordings";
+import { Recordings, RecordingsLink } from "./recordings";
 import { openRoundCard, roundAnchorId, roundKey, RoundLink } from "./round-link";
 
 const STAGE_ORDER = ["setup", "opening", "mid_round", "commitment", "resolution"];
@@ -426,6 +426,7 @@ export default function DossierPage() {
             <a href="#brief">Emergency brief</a><a href="#maps">Map playbooks</a><a href="#patterns">Patterns</a><a href="#rounds">Rounds</a>
             {appRounds === "after_reviewed" ? appRoundsLink : null}
             <a href="#veto">Veto Forecast</a><a href="#veto-trends">Veto trends</a>
+            {dossier.recordings ? <RecordingsLink /> : null}
           </nav>
           <Recordings rows={dossier.recordings} team={dossier.target_team} window={metaWindow} reload={load} />
           <MatchSearch team={dossier.target_team} window={metaWindow} onFound={load} />
