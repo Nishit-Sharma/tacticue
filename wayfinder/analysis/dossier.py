@@ -8,6 +8,9 @@ from .counterplay import Recommendation
 from .tactics import TacticalRound, _outcome_claims
 
 
+STRENGTHS_NOT_CHECKED = "Strengths and weaknesses: not checked yet. There are no finished round reviews to compare."
+
+
 @dataclass(frozen=True)
 class Dossier:
     target_team: str
@@ -90,7 +93,7 @@ def build_dossier(
         for official_map in maps
     )
     trend_rows = tuple(_profile_payload(row) for row in veto_trends)
-    emergency = _emergency_brief(claim_rows, recommendation_rows, veto_forecast)
+    emergency = _emergency_brief(claim_rows, recommendation_rows, veto_forecast, checked=bool(round_rows))
     pattern_claims = tuple(
         row for row in claim_rows if row.claim_type in {"tell", "tendency"}
     )
@@ -134,16 +137,19 @@ def _emergency_brief(
     claims: Sequence[Claim],
     recommendations: Sequence[Recommendation],
     veto_forecast: Optional[Any],
+    *,
+    checked: bool,
 ) -> dict[str, object]:
     strengths = [row for row in claims if row.claim_type == "strength"]
     weaknesses = [row for row in claims if row.claim_type == "weakness"]
     tells = [row for row in claims if row.claim_type == "tell"]
-    unknowns = []
+    # Without a reviewed Round nothing was looked for, so "no evidence-backed strengths" would sound like a finding.
+    unknowns = [] if checked else [STRENGTHS_NOT_CHECKED]
     for label, rows in (
         ("strengths", strengths),
         ("weaknesses", weaknesses),
     ):
-        if not rows:
+        if checked and not rows:
             unknowns.append(f"no evidence-backed {label}")
     unknowns.append("Tactical tells and counterplay unavailable until per-kind Round coverage is reviewed")
     if veto_forecast is None:

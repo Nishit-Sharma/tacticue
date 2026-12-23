@@ -4,7 +4,7 @@ TactiCue is a local-first Valorant VOD analyzer for fast professional opponent p
 
 ## Architecture
 
-- `wayfinder/` contains local ingestion, durable SQLite jobs, source/round truth, review corrections, tactical analysis, dossiers, veto forecasts, and portable acceleration contracts.
+- `wayfinder/` contains local ingestion, durable SQLite jobs, source/round truth, review corrections, tactical analysis, dossiers, and veto forecasts.
 - `backend/` exposes the local FastAPI workflow. It uses SQLite WAL and content-addressed artifacts; Redis, Celery, Postgres, cloud services, and authentication are not required.
 - `website/` is the Next.js analyst interface for Ingest, Review, and Dossier.
 
@@ -13,7 +13,6 @@ TactiCue is a local-first Valorant VOD analyzer for fast professional opponent p
 - Python 3.11 or 3.12 (3.12 verified)
 - Node.js 20+
 - `ffmpeg` with `libx264` and AAC encoders, `ffprobe`, `yt-dlp`, and the `tesseract` executable needed by the source and OCR paths
-- Optional reviewed model checkpoints for detector or accelerator-specific stages
 
 ## Install once
 
@@ -30,8 +29,7 @@ cd ..
 
 Use a Python 3.11 or 3.12 interpreter to create the environment; `python3.12` above is
 an example. Install from the pinned backend requirements for the default local
-runtime. The root and optional ONNX/NVIDIA requirement files inherit that same
-baseline. The standard OpenCV distribution provides `cv2`. Do not install a headless
+runtime. The root `requirements.txt` points to the same file. The standard OpenCV distribution provides `cv2`. Do not install a headless
 OpenCV wheel alongside it in the same environment.
 
 ## Run locally
@@ -100,7 +98,7 @@ store to generate new clips; existing artifacts are not automatically replaced.
 
 1. **Ingest** accepts local files and YouTube/Twitch URLs in one batch. Invalid sources fail independently.
 2. **Review** presents critical ambiguities, source evidence, competing facts, and the downstream effect before recording an append-only correction.
-3. **Dossier** presents the emergency brief, map playbooks, pattern evidence, Round explorer, and Veto Forecast. Expand a claim to inspect evidence, Observations, sample/denominator, confidence, contradictions, and unknowns. **Rounds read by the app** lists, apart from everything reviewed, the Rounds and kills the app read itself, each kill with its clip. Nobody has checked them.
+3. **Dossier** presents the emergency brief, map playbooks, pattern evidence, Round explorer, and Veto Forecast. Expand a claim to inspect evidence, Observations, sample/denominator, confidence, contradictions, and unknowns. **Rounds read by the app** lists, apart from everything reviewed, the Rounds and kills the app read itself, each kill with its clip. Nobody has checked them. **What may be missing on <map>** groups the notices of that map by kind; each round number opens its Round, where the full notice is. **Partly read** marks a Round with any notice other than only that the scoreboard left right after it.
 
 The Round explorer uses live stage intervals only. Replay and replay-transition wall time is excluded, and Setup through Resolution remains visible alongside Reaction and Pivot evidence.
 
@@ -167,7 +165,8 @@ unknowns. Sometimes that is only a wall behind the killfeed.
   more than one map, the report names each with its times. The app reads the one between
   the two registered teams if there is only one; otherwise it reads none and says why. When
   the last score read is not a final score, the report says the map is not finished in the
-  recording. Overtime rounds are read like the others.
+  recording. Overtime rounds are read like the others. A score in a notice names its teams, or says
+  that it is in the order on screen when the app does not know which side is which team.
 - **Replays:** broadcasts replay kills after a round, and the same rows show again.
   A row that repeats a kill already counted in that round is left out if it appears
   three seconds or more after the outcome. Before that it counts, because a revived
@@ -291,27 +290,9 @@ Python, FFmpeg and Tesseract come from a cache that the run on main saves
 the backend tests. So that no test can depend on one, the other runs delete them first.
 
 The verification tool runs Python/API/end-to-end tests, Ground Truth validation, the
-website tests, ESLint, the production build, and `npm audit`. Core ML and ONNX
-hardware tests skip explicitly when their optional runtime dependencies are
-unavailable. The website remains on Next 15.5 and pins its vulnerable transitive
+website tests, ESLint, the production build, and `npm audit`. The website remains on Next 15.5 and pins its vulnerable transitive
 PostCSS and Sharp packages to patched releases; `npm audit --audit-level=high` is a
 required gate.
-
-Release performance is measured separately:
-
-```bash
-WAYFINDER_BENCH_SINGLE_MAP=/absolute/map.mp4 \
-WAYFINDER_BENCH_LONG_BROADCAST=/absolute/broadcast.mp4 \
-WAYFINDER_BENCH_META_WINDOW='exact-id-from-/workflow/meta-windows' \
-python tools/benchmark.py --output data/benchmark-report.json
-```
-
-Both sources need hash-matched reviewed companions. The report checks the 30-minute
-first Map Game, 90-minute full-dossier, and 5x cached-rerun budgets. It records peak memory
-and temporary disk use. Without both representative sources, their reviewed inputs,
-an exact recorded Meta Window, real M5 Pro evidence, and a reviewed Core ML primary
-extraction run, the gate is `gated`, not passed. NVIDIA remains a separate explicit
-hardware gate.
 
 ## Tools
 
@@ -319,58 +300,16 @@ hardware gate.
 - `tools/corpus.py` validates the hash-bound external complete-map and full-broadcast corpus.
 - `tools/dev.py` starts the complete local application.
 - `tools/verify.py` runs local release checks and writes a machine-readable report.
-- `tools/benchmark.py` measures representative end-to-end and cache budgets without treating synthetic samples as hardware evidence.
-- `tools/benchmark_m5.py` records truthful Apple Silicon timing, copy, and memory evidence.
-- `tools/export_coreml.py` and `tools/export_onnx.py` export reviewed portable model artifacts.
+- `tools/killbench.py` runs the killfeed reader over each round of a recording and writes the kills it found.
+- `tools/score_kills.py` compares those kills with labels made by a person: matched, missed, extra, and the timing error.
+- `tools/positions.py` fetches the pictures for the minimap reader and trains and measures its network.
 
-Focused vision release evidence is generated separately:
-
-```bash
-python3 tools/vision.py real-vod /absolute/five-minute.mp4 \
-  --target-team Fnatic --output /tmp/wayfinder-real-vod.json
-python3 tools/benchmark_m5.py /absolute/five-minute.mp4 \
-  --timestamp-ms 30000 --timestamp-ms 60000 \
-  --output /tmp/wayfinder-m5.json
-```
-
-To exercise correction and selective recomputation, add a persisted reviewed
-companion plus a human-reviewed decision file and its explicit SHA-256. Production
-vision assets are local-only: set `WAYFINDER_VISION_RUNTIME_MANIFEST`,
-`WAYFINDER_VISION_RUNTIME_MANIFEST_SHA256`, and `WAYFINDER_VISION_CACHE` together,
-or pass the equivalent `real-vod` flags. Ability rules remain hash-bound reviewed
-assets. Objective templates additionally require a separate hash-bound review
-record for the source Broadcast VOD, crop, layout, Patch Window, reviewer/time,
-and calibration; downloaded candidate icons cannot load. A fixed-ROI ability
-classifier additionally requires a single promotion record that cross-binds its
-checkpoint, model card, held-out gate report, exact Core ML artifact/parity
-report, reviewed corpus and prediction lineage, and rollback checkpoint; missing
-or partial configuration fails closed.
-Seeded crop bytes and unreviewed training
-candidates must be written to external directories:
-
-```bash
-python3 tools/vision.py seed /absolute/five-minute.mp4 /tmp/seed.jsonl \
-  --plan data/vision/five-minute-seed-plan.json --crop-cache /tmp/vision-crops
-python3 tools/vision.py train /absolute/reviewed.jsonl /absolute/baseline.json \
-  --capability ability_state --crop-cache /absolute/reviewed-crops \
-  --output /absolute/candidate-output
-```
-
-The M5 report records first-call/repeat selective-sample decode throughput,
-latency, memory, host/runtime identity, provider, and artifact fields. A true
-cold/warm-cache comparison stays gated because the command does not control the
-OS cache.
-Sparse VideoToolbox requests seek across gaps longer than two seconds and stop
-after the requested frame count, so a broadcast sample does not decode through
-the rest of the source. `data/vision/minimap-runtime-review.json` records the
-hash-bound minimap checkpoint/Core ML candidate and its real M5 Pro parity while
-keeping quality promotion and `full_core_vision` gated.
-CPU FP32 and Core ML FP16 remain gated until reviewed TorchScript and ML Program
-artifacts plus explicit metadata hashes and a source-bound reviewed side-rail ROI
-are supplied with `--cpu-artifact`, `--cpu-metadata`,
-`--cpu-metadata-sha256`, `--coreml-artifact`, `--coreml-metadata`,
-`--coreml-metadata-sha256`, `--layout-registry`,
-`--layout-registry-sha256`, `--layout-id`, and `--rail-slot`; INT8 is explicitly
-excluded. `tools/export_coreml.py --metadata <candidate-model-card>` preserves
-the legacy detector path and emits the fixed-ROI classifier logits contract used
-by this benchmark.
+Reviewed vision assets are local-only and optional: set `WAYFINDER_VISION_RUNTIME_MANIFEST`,
+`WAYFINDER_VISION_RUNTIME_MANIFEST_SHA256`, and `WAYFINDER_VISION_CACHE` together. Ability
+rules are hash-bound reviewed assets. Objective templates additionally require a separate
+hash-bound review record for the source Broadcast VOD, crop, layout, Patch Window,
+reviewer/time, and calibration; downloaded candidate icons cannot load. A model that reads
+the ability icons additionally requires a single promotion record that cross-binds its
+checkpoint, model card, held-out gate report, Core ML artifact/parity report, reviewed
+corpus and prediction lineage, and rollback checkpoint. No such model is approved, and this
+repository has no tool to make one. Missing or partial configuration fails closed.

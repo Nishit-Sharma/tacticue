@@ -135,12 +135,20 @@ function isOfficialRecord(value) {
   );
 }
 
+// The lines above a map's rounds must not lose a notice that the round itself has.
+function hasEveryNotice(round) {
+  return typeof round.partly_read === "boolean" && Array.isArray(round.notices) &&
+    round.notices.length === round.unknowns.length &&
+    round.notices.every((notice, index) => isRecord(notice) && notice.text === round.unknowns[index] &&
+      orNull(isText)(notice.kind) && orNull(isText)(notice.line));
+}
+
 function isMachineReadPart(value) {
   return isRecord(value) && Array.isArray(value.unknowns) &&
     (value.official_record === undefined || (Array.isArray(value.official_record) && value.official_record.every(isOfficialRecord))) && Array.isArray(value.rounds) && value.rounds.every((round) => (
     isRecord(round) &&
     round.reviewed === false &&
-    ["map_game_id", "official_map", "recording", "target_team", "opponent"].every((key) => isText(round[key])) &&
+    ["map_game_id", "official_map", "map_label", "recording", "target_team", "opponent"].every((key) => isText(round[key])) &&
     Number.isInteger(round.round_number) &&
     orNull((side) => side === "attack" || side === "defense")(round.side) &&
     isTeamRole(round.winner) &&
@@ -151,6 +159,7 @@ function isMachineReadPart(value) {
     orNull(Number.isFinite)(round.live_start_ms) &&
     orNull(Number.isFinite)(round.resolution_ms) &&
     Array.isArray(round.unknowns) &&
+    (round.notices === undefined || hasEveryNotice(round)) &&
     (round.official == null || (isRecord(round.official) && Array.isArray(round.official.differences) && round.official.differences.every(isText))) &&
     Array.isArray(round.kills) &&
     round.kills.every(isMachineReadKill)

@@ -82,6 +82,7 @@ class VerifyToolTest(unittest.TestCase):
                     code, output = verify({f"tests/{file}.py": "import no_such_module"}, "--part", part)
                     self.assertNotEqual(0, code, output)
                     self.assertIn("No module named 'no_such_module'", output)
+                    self.assertIn("requirements-dev.txt", output)
 
     def test_a_file_that_ends_the_process_while_it_is_loaded_fails_every_part(self):
         # The failing test comes after that file, so a list that stops there would not name it.
