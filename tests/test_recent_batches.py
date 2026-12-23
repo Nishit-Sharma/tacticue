@@ -331,17 +331,16 @@ class RealReportTests(unittest.TestCase):
 
     def test_several_reviewed_recordings_and_a_replaced_file(self):
         built = self.enterContext(app())
-        built.run()
         add_reviewed_recording(built)
-        self.assertEqual(self.links(built), [True, True])
+        self.assertEqual(self.links(built), [True])
         self.run_batch(built, built.root / "missing.mp4", built.source, built.root / "reviewed.mp4")
-        self.assertEqual(self.links(built), [True, True, True])
+        self.assertEqual(self.links(built), [True, True])
         reviewed = built.root / "reviewed.mp4"
         _video(reviewed, broadcast_text=True)
         reviewed.with_name("reviewed.mp4.wayfinder.json").write_text(
             json.dumps(_reviewed_manifest(hashlib.sha256(reviewed.read_bytes()).hexdigest())))
         built.run(reviewed)
-        self.assertEqual(self.links(built), [True, False, True, True], "the newest report does not hold the earlier reviewed recording")
+        self.assertEqual(self.links(built), [False, True, True], "the newest report does not hold the earlier reviewed recording")
 
 
 if __name__ == "__main__":
