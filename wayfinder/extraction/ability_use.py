@@ -31,7 +31,7 @@ from .player_cards import BULLETS, LEFT, LIVE, NOT_READ, NOT_SHOWN, RIGHT, SLOTS
 USED, NOT_USED, NOT_SEEN = "used", "not_used", "not_seen"
 # Why an ability was not seen, besides the reasons of the saved readings.
 UNCLEAR, GONE_BEFORE, NO_CHARGE_SHOWN, AFTER_DEATH = "unclear", "gone_before", "no_charge_shown", "after_death"
-BEFORE_DEATH, SHARED_CHARGE = "before_death", "shared_charge"
+BEFORE_DEATH, SHARED_CHARGE, MAYBE_RUNNING = "before_death", "shared_charge", "maybe_running"
 
 # A lower count has to stay this long. The cards are read once a second, give or take some milliseconds.
 HOLD_MS = 900
@@ -53,6 +53,8 @@ TAKEN_BACK = {
     ("vyse", "ability2"),
 }
 ACTS_AFTER_DEATH = "clove"
+# The ring of these ultimates stays full until they are over, at most this long after they were used.
+RUNS_MS = {"phoenix": 15_000, "clove": 5_000}
 # Devour and Dismiss take from one pool, so a charge that goes says only that one of the two was used.
 SHARED = {("reyna", "ability1"), ("reyna", "ability2")}
 
@@ -140,8 +142,8 @@ def _nothing() -> dict[str, Any]:
             for slot in SLOTS
         },
         "ultimate": {
-            "ready_ms": None, "ready_at_start": None, "used_ms": [], "ready_last": None, "last_seen_ms": None,
-            "ready_at_death": None, "not_seen": [_unseen(None, None, NOT_READ)],
+            "ready_ms": None, "ready_at_start": None, "used_ms": [], "used_since_ms": [], "ready_last": None,
+            "last_seen_ms": None, "ready_at_death": None, "not_seen": [_unseen(None, None, NOT_READ)],
         },
     }
 
@@ -277,7 +279,7 @@ class _Player:
 
         clear = [(look.at_ms, look.card["ultimate_ready"], _whole(look.card)) for look in self.looks]
         clear = [(at, int(ready), whole) for at, ready, whole in clear if ready is not None]
-        steps, doubtful, _ = _steps(clear)
+        steps, doubtful, (_, full) = _steps(clear)
         unseen = [_unseen(a, self.end_ms if b is None else b, UNCLEAR) for a, b in doubtful]
         living = {look.at_ms for look in self.looks if look.card["alive"]}
         last_ms, last = _steps([one for one in clear if one[0] in living])[2]
@@ -285,15 +287,21 @@ class _Player:
         if self.died_ms is not None and last and after is None:
             unseen.append(_unseen(last_ms, self.died_ms, BEFORE_DEATH))
         unseen += self._gaps([one[0] for one in clear], self.start_ms, self.end_ms)
-        ready, used = [], []
+        ready, used, used_since = [], [], []
+        runs, filled = RUNS_MS.get(self.agent, 0), self.start_ms
         for step in steps:
             if step.after:
                 ready.append(step.at_ms)
+                filled = step.since_ms
             elif self.agent == ACTS_AFTER_DEATH or any(a <= step.since_ms and step.at_ms < b for a, b in self.lives):
                 used.append(step.at_ms)
+                used_since.append(max(filled, step.since_ms - runs))
             else:
                 dies = any(a <= step.since_ms < b <= step.at_ms for a, b in self.lives)
                 unseen.append(_unseen(step.since_ms, step.at_ms, BEFORE_DEATH if dies else UNCLEAR))
+        # Phoenix uses it alive and Clove only after death.
+        if runs and full and (self.died_ms is None) != (self.agent == ACTS_AFTER_DEATH):
+            unseen.append(_unseen(max(filled, self.end_ms - runs), self.end_ms, MAYBE_RUNNING))
         at_start = None
         if clear:
             first_ms, first, _ = clear[0]
@@ -306,7 +314,8 @@ class _Player:
         return {
             "ready_ms": ready[0] if ready else None,
             "ready_at_start": at_start,
-            "used_ms": used,
+            "used_ms": used,  # the first picture without a full ring
+            "used_since_ms": used_since,  # for each, the earliest moment it can have been used
             "ready_last": None if last is None else bool(last),  # in the last clear picture of a living player
             "last_seen_ms": last_ms,
             "ready_at_death": bool(last) if last is not None and last == after else None,

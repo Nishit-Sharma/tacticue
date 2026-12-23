@@ -4,8 +4,8 @@ from __future__ import annotations
 import unittest
 
 from wayfinder.extraction.ability_use import (
-    AFTER_DEATH, BEFORE_DEATH, GONE_BEFORE, NO_CHARGE_SHOWN, NOT_SEEN, NOT_USED, SHARED_CHARGE, UNCLEAR, USED, RoundSpan,
-    facts,
+    AFTER_DEATH, BEFORE_DEATH, GONE_BEFORE, MAYBE_RUNNING, NO_CHARGE_SHOWN, NOT_SEEN, NOT_USED, SHARED_CHARGE, UNCLEAR,
+    USED, RoundSpan, facts,
 )
 from wayfinder.extraction.player_cards import (
     LEFT, NOT_READ, NOT_SHOWN, RIGHT, SLOTS, TEXT_FAILED, MapPlayer,
@@ -264,7 +264,8 @@ class AbilityUseTests(unittest.TestCase):
                          [(4, 5, BEFORE_DEATH), (5, 10, AFTER_DEATH)])
         self.assertEqual(found["ultimate"]["used_ms"], [START + 7000])
         hidden = self.one("clove", [(1, 1, 2)] * 5 + [DEAD] * 5, ready=[True] * 10, end=12)
-        self.assertEqual(self.unseen(hidden["ultimate"]["not_seen"]), [(9, 12, NOT_READ)])
+        self.assertEqual(self.unseen(hidden["ultimate"]["not_seen"]),
+                         [(7, 12, MAYBE_RUNNING), (9, 12, NOT_READ)])
         self.assertEqual(self.one("sova", [(1, 1, 2)] * 5 + [DEAD] * 5, end=12)["ultimate"]["not_seen"], [])
 
     def test_a_player_who_is_down_uses_nothing(self):
@@ -298,6 +299,25 @@ class AbilityUseTests(unittest.TestCase):
                          (START + 4000, False, [START + 5000]))
         never = self.one("sova", looks)["ultimate"]
         self.assertEqual((never["ready_ms"], never["used_ms"], never["not_seen"]), (None, [], []))
+
+    def test_the_ring_of_phoenix_stays_full_until_the_ultimate_is_over(self):
+        looks = [(1, 1, 2)] * 40
+        ready = [False] * 4 + [True] * 26
+        used = {agent: self.one(agent, looks, ready=ready)["ultimate"] for agent in ("phoenix", "sova")}
+        self.assertEqual([one["used_ms"] for one in used.values()], [[START + 30_000]] * 2)
+        self.assertEqual(used["phoenix"]["used_since_ms"], [START + 14_000])
+        self.assertEqual(used["sova"]["used_since_ms"], [START + 29_000])
+        soon = self.one("phoenix", looks, ready=[False] * 4 + [True] * 6)["ultimate"]
+        self.assertEqual(soon["used_since_ms"], [START + 3_000])
+        held = {agent: self.one(agent, looks, ready=[True] * 40)["ultimate"] for agent in ("phoenix", "sova", "clove")}
+        self.assertEqual(self.unseen(held["phoenix"]["not_seen"]), [(25, 40, MAYBE_RUNNING)])
+        self.assertEqual((held["sova"]["not_seen"], held["clove"]["not_seen"]), ([], []))
+        late = self.one("phoenix", looks, ready=[False] * 37 + [True] * 3)["ultimate"]
+        self.assertEqual(self.unseen(late["not_seen"]), [(36, 40, MAYBE_RUNNING)])
+        died = self.one("phoenix", looks[:30] + [DEAD] * 10, ready=[True] * 40)["ultimate"]
+        self.assertEqual((died["not_seen"], died["ready_at_death"]), ([], True))
+        clove = self.one("clove", looks[:30] + [DEAD] * 10, ready=[True] * 40)["ultimate"]
+        self.assertEqual(self.unseen(clove["not_seen"]), [(35, 40, MAYBE_RUNNING)])
 
     def test_an_ultimate_that_goes_with_the_player_was_not_seen(self):
         looks = [(1, 2, 1)] * 5 + [DEAD] * 5
@@ -345,7 +365,8 @@ class AbilityUseTests(unittest.TestCase):
 
         pictures = [(at, [card(agent, look, ready=ready)]) for at, (look, ready) in looks.items()]
         pictures += [(end + 60 + at, [card(agent, full)]) for at in range(3) if full]
-        return facts(saved(pictures), [RoundSpan(1, START, START + 1000 * end)], [player("Ann", agent)])[0]["players"][0]
+        (row,) = facts(saved(pictures), [RoundSpan(1, START, START + 1000 * end)], [player("Ann", agent)])
+        return row["players"][0]
 
     def test_reynas_two_healing_abilities_share_their_charges(self):
         found = self.one("reyna", [(1, 2, 2)] * 3 + [(1, 1, 1)] * 5)
@@ -365,7 +386,8 @@ class AbilityUseTests(unittest.TestCase):
 
     def test_a_player_whose_card_first_passes_for_dead_was_not_watched_before(self):
         covered = self.later("sova", {0: (DEAD, False), **{at: ((1, 2, 0), False) for at in range(1, 8)}}, 8)
-        self.assertEqual(self.unseen(covered["abilities"]["ability2"]["not_seen"]), [(0, 1, NOT_READ), (0, 8, GONE_BEFORE)])
+        self.assertEqual(
+            self.unseen(covered["abilities"]["ability2"]["not_seen"]), [(0, 1, NOT_READ), (0, 8, GONE_BEFORE)])
         self.assertIsNone(covered["died_ms"])
         looks = {at: (DEAD, False) for at in range(20, 24)} | {at: ((1, 1, 1), False) for at in range(24, 30)}
         revived = self.later("sova", looks, 30, full=(1, 1, 1))

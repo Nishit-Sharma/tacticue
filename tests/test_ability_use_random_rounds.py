@@ -101,8 +101,8 @@ class RandomRoundTests(unittest.TestCase):
             self.assertFalse(at(true.alive, found["died_ms"] - START), "alive when they are said to have died")
         ultimate = found["ultimate"]
         self.assertLessEqual(len(ultimate["used_ms"]), len(true.ultimates))
-        for used in ultimate["used_ms"]:
-            self.assertTrue(any(START + ms <= used for ms in true.ultimates))
+        for since, used in zip(ultimate["used_since_ms"], ultimate["used_ms"], strict=True):
+            self.assertTrue(any(since < START + ms <= used for ms in true.ultimates))
         if ultimate["ready_at_start"] is not None:
             self.assertEqual(ultimate["ready_at_start"], true.ready[0][1], "ready at the start")
         if ultimate["ready_at_death"] is not None:
