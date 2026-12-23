@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import random
 import shutil
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 from sqlalchemy import select
@@ -15,6 +17,7 @@ from tests.parts import TARGET, PartCase, first_kill, round_, save_rounds
 from tests.scoreboard_video import app
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import Artifact, SourcePublication, StageRun
+from wayfinder.review import result_file
 from wayfinder.store import WayfinderStore
 
 
@@ -32,35 +35,111 @@ class EventNameTests(unittest.TestCase):
                     self.assertEqual((report["meta_window_id"], report["meta_window_name"]), (window, name))
 
 
+def map_part(game_id, name, **more):
+    """A map at its own place, the next one a minute later."""
+
+    return unfinished.MapPart(game_id, name, f"from 0:0{game_id}:02 to 0:0{game_id}:34", **more)
+
+
+def saved_analysis(maps, **more):
+    """An analysis with these maps, each with whether it has kills, or the words that say why not."""
+
+    return {"baselines": {str(part.game_id): {} for part, _kills in maps}, "unknowns": [], "machine_read_rounds": [
+        {"context": {"map_game_id": str(part.game_id), "official_map": part.official_map}, "start_ms": 60_000 * part.game_id + 2_000,
+         "end_ms": 60_000 * part.game_id + 34_000, "observations": [{}] if kills is True else []} for part, kills in maps], **more}
+
+
+def in_report(maps, *, older=False, **more):
+    said = [(part.game_id, f"{part.official_map}: {why}") for part, why in maps if isinstance(why, str)]
+    return unfinished.published(saved_analysis(maps, **more), said, older=older)
+
+
+UNREADABLE = "no kills were read, because the video could not be read to the end, or the app failed while reading it. Run it again. If"
+NO_NAMES = "no kills were read, because that needs the names of the players, which the app cannot read yet."
+
+
 class KeptResultTests(unittest.TestCase):
     """What a run says that stopped while the report kept an earlier result, for each thing that result can lack."""
 
+    START = "The report kept the earlier result, because it has more of this recording. "
+
+    @staticmethod
+    def error(read, *missing):
+        return f"{unfinished.stopped(read, missing)['text']} {unfinished.KEPT}"
+
     def test_it_says_what_is_left_to_do(self):
-        place = "from 0:01:02 to 0:01:34"
-        bind, lotus = unfinished.MapPart(2, "Bind", place), unfinished.MapPart(3, "Lotus", place, reason=unfinished.DISK)
-        read = [unfinished.MapPart(1, "Ascent", place)]
-        error = lambda *missing: f"{unfinished.stopped(read, missing)['text']} {unfinished.KEPT}"
-        report = lambda *ids, **more: {"baselines": dict.fromkeys(map(str, ids), {}), "machine_read_rounds": [
-            {"context": {"map_game_id": str(game_id), "official_map": ("Ascent", "Bind", "Lotus")[game_id - 1]}} for game_id in ids], **more}
-        start = "The report kept the earlier result, because it has more of this recording. "
-        at_bind = f"This run stopped at Bind ({place}), because the video could not be read."
-        for said, args, more in (
-            (f"{at_bind} Nothing is left to do, because the report has Bind.", (error(bind), report(1, 2)), {}),
-            (f"{at_bind} Nothing is left to do, because the report has Bind. Run the recording again only to have this newer "
-             "version of the app read it.", (error(bind), report(1, 2)), {"older": True}),
-            (f"{at_bind} This run stopped at Lotus ({place}), because the disk is full. Nothing is left to do, because the report "
-             "has Bind and Lotus.", (error(bind, lotus), report(1, 2, 3)), {}),
-            (f"{at_bind} This run stopped at Lotus ({place}), because the disk is full. The report still lacks Lotus ({place}). Free "
-             "some disk space and run the recording again to read it.",
-             (error(bind, lotus), report(1, 2, stopped=unfinished.stopped(read, [lotus]))), {}),
-            (f"{at_bind} The report still lacks the kills of Bind. Run the recording again to read them.", (error(bind), report(1, 2), [2]), {}),
-            (f"{at_bind} Run the recording again.", (error(bind), report(1)), {}),
-            (at_bind, (error(bind), {}), {}),
-            (f"This run did not read the kills of Bind ({place}), because the video could not be read. Nothing is left to do, because "
-             "the report has Bind.", (error(bind._replace(rounds_shown=True)), report(1, 2)), {}),
+        ascent, bind, lotus = map_part(1, "Ascent"), map_part(2, "Bind"), map_part(3, "Lotus", reason=unfinished.DISK)
+        other = map_part(4, "Bind")
+        whole, stopped = [(ascent, True), (bind, True)], lambda *missing: unfinished.stopped([ascent], missing)
+        at_bind = f"This run stopped at Bind ({bind.place}), because the video could not be read."
+        at_lotus = f"{at_bind} This run stopped at Lotus ({lotus.place}), because the disk is full."
+        nothing = "Nothing is left to do, because the report has"
+        lacks_kills = "The report still lacks the kills of Bind. Run the recording again to read them."
+        one, two = self.error([ascent], bind), self.error([ascent], bind, lotus)
+        for said, args in (
+            (f"{at_bind} {nothing} Bind.", (one, in_report(whole))),
+            (f"{at_bind} {nothing} Bind. Run the recording again only to have this newer version of the app read it.",
+             (one, in_report(whole, older=True))),
+            (f"{at_lotus} {nothing} Bind and Lotus.", (two, in_report([*whole, (lotus, True)]))),
+            (f"{at_lotus} The report still lacks Lotus ({lotus.place}). Free some disk space and run the recording again to read it.",
+             (two, in_report(whole, stopped=stopped(lotus)))),
+            (f"{at_bind} {lacks_kills}", (one, in_report(whole), {2})),
+            (f"{at_bind} {lacks_kills}", (one, in_report([(ascent, True), (bind, UNREADABLE)]))),
+            (f"{at_bind} The report has Bind, but no kills of Bind. Another run may not find them either.",
+             (one, in_report([(ascent, True), (bind, NO_NAMES)]))),
+            (f"{at_bind} Run the recording again.", (one, in_report([(ascent, True)]))),
+            # The other map with this name does not count for it, and a map whose name has changed since is still that map.
+            (f"{at_bind} Run the recording again.", (one, in_report([(ascent, True), (other, True)]))),
+            (f"{at_bind} {nothing} Haven.", (one, in_report([(ascent, True), (map_part(2, "Haven"), True)]))),
+            (f"{at_bind} {nothing} Bind ({bind.place}).", (one, in_report([*whole, (other, True)]))),
+            (at_bind, (one, None)),
+            (f"This run did not read the kills of Bind ({bind.place}), because the video could not be read. {nothing} Bind.",
+             (self.error([ascent], bind._replace(rounds_shown=True)), in_report(whole))),
         ):
             with self.subTest(said):
-                self.assertEqual(unfinished.kept(*args, **more), start + said)
+                self.assertEqual(unfinished.kept(*args), self.START + said)
+        self.assertEqual(unfinished.kept(one, None, lost=unfinished.GONE), f"{at_bind} {unfinished.GONE}")
+
+    def test_no_sentence_says_more_than_the_published_result_after_any_history(self):
+        """Runs that read a map, find it without kills or stop at it, one after another, by the app's own rules."""
+
+        said = Counter()
+        for seed in range(3_000):
+            rng = random.Random(seed)
+            parts = [map_part(place, rng.choice(("Ascent", "Bind"))) for place in range(1, rng.randint(1, 3) + 1)]
+            nameless = {part.game_id for part in parts if rng.random() < .15}
+            published, report, stops, saved = {}, None, [], set()
+            for _run in range(4):
+                saved = set() if rng.random() < .3 else saved  # Another reader or a lost clip: nothing is used again.
+                ends = {part: "read" if part.game_id in saved else rng.choice(("read", "read", "no kills", "not read")) for part in parts}
+                read = [part for part, end in ends.items() if end == "read"]
+                saved |= {part.game_id for part in read}
+                missing = [part._replace(rounds_shown=end == "no kills", reason=rng.choice((unfinished.VIDEO, unfinished.DISK)))
+                           for part, end in ends.items() if end != "read"]
+                maps = [(part, NO_NAMES if part.game_id in nameless else end == "read" or UNREADABLE)
+                        for part, end in ends.items() if end != "not read"]
+                new = saved_analysis(maps, **({"stopped": unfinished.stopped(read, missing)} if missing and read else {}))
+                if missing and not read and any(not part.rounds_shown for part in missing):
+                    continue  # Nothing was read, so this run is an error.
+                if missing and unfinished.has_less({**new, "stopped": unfinished.stopped(read, missing)}, published):
+                    text = unfinished.kept(self.error(read, *missing), report)
+                    lacks = [part.official_map for part, why in shown if why is not True]
+                    if "Nothing is left to do" in text:
+                        said["nothing left"] += 1
+                        self.assertFalse(lacks, (seed, text))
+                        self.assertFalse(published.get("stopped"), (seed, text))
+                    else:
+                        said["something left"] += 1
+                    continue
+                published, shown = new, maps
+                report = in_report(maps, **({"stopped": new["stopped"]} if "stopped" in new else {}))
+                stops += [(new["stopped"], missing)] if "stopped" in new else []
+                for stop, its_missing in stops:
+                    if "read the rest" in unfinished.now(stop, report, later=True)["text"]:
+                        said["read the rest"] += 1
+                        whole = {part.game_id for part, why in shown if why is not UNREADABLE}
+                        self.assertLessEqual({part.game_id for part in its_missing}, whole, seed)
+        self.assertGreater(min(said[kind] for kind in ("nothing left", "something left", "read the rest")), 100, said)
 
 
 class ReasonTests(unittest.TestCase):
@@ -71,7 +150,7 @@ class ReasonTests(unittest.TestCase):
         self.assertEqual(saved["text"], f"Ascent was read to its end. Bind ({place}) was not read, because the app failed while reading. "
                          "Run the recording again; Ascent is not read a second time. If it fails at the same map again, the window "
                          "where the app was started shows the error.")
-        now = unfinished.now(saved, {"baselines": {"1": {}, "2": {}}}, later=True)["text"]
+        now = unfinished.now(saved, in_report([(read, True), (failed, True)]), later=True)["text"]
         self.assertTrue(now.endswith("because the app failed while reading. A later run of this recording read the rest, and the "
                                      "report has it."), now)
 
@@ -158,16 +237,18 @@ class AbsentMapTests(PartCase):
                     self.assertEqual(service.recent_batches(1)["items"][0].get("notes", []), noted)
                     self.assertEqual(service.batch(self.batch)["sources"][0]["absent"], noted)
 
-    def test_an_old_batch_does_not_name_a_map_that_the_report_has_by_now(self):
-        self.save(self.UNREAD[1])
-        with self.built.store.session() as session:
-            first = self.published(session)
-        self.save("Nothing is missing.")
-        with self.built.store.session() as session:
-            session.scalars(select(StageRun).where(StageRun.stage_key == "source:0")).one().output_artifact_id = first
-        service = self.built.service()
-        self.assertNotIn("notes", service.recent_batches(1)["items"][0])
-        self.assertEqual(service.batch(self.batch)["sources"][0]["absent"], [])
+    def test_an_old_batch_says_what_the_report_says_now_about_that_part(self):
+        for now, noted in (("Nothing is missing.", []), (self.ELSEWHERE[0], [self.ELSEWHERE[0]])):
+            with self.subTest(now):
+                self.save(self.UNREAD[1])
+                with self.built.store.session() as session:
+                    first = self.published(session)
+                self.save(now)
+                with self.built.store.session() as session:
+                    session.scalars(select(StageRun).where(StageRun.stage_key == "source:0")).one().output_artifact_id = first
+                service = self.built.service()
+                self.assertEqual(service.recent_batches(1)["items"][0].get("notes", []), noted)
+                self.assertEqual(service.batch(self.batch)["sources"][0]["absent"], noted)
 
 
 class MovedFolderTests(unittest.TestCase):
@@ -218,6 +299,11 @@ class MovedFolderTests(unittest.TestCase):
         report = built.dossier()
         self.assertEqual(report["machine_read_rounds"]["rounds"], [], "a file with another content is not trusted, wherever it is")
         self.assertNotIn("results_missing", report)
+        with built.store.session() as session:
+            publication = session.scalars(select(SourcePublication)).one()
+            session.get(Artifact, publication.result_artifact_id).relative_path = f"../{path.name}"
+            self.assertIsNone(result_file(session, publication), "a path never leaves the folder")
+            session.rollback()
 
     def test_results_that_are_gone_are_named_in_one_sentence(self):
         built = self.moved(keep=True)
@@ -228,7 +314,8 @@ class MovedFolderTests(unittest.TestCase):
             with self.subTest(gone.name):
                 gone.rename(away)
                 report = built.dossier()
-                self.assertEqual((report["results_missing"], report["unknowns"][0]), (said("map.mp4"),) * 2)
+                self.assertEqual(report["results_missing"], said("map.mp4"))
+                self.assertNotIn(report["results_missing"], report["unknowns"], "the page shows it once, on top")
                 self.assertFalse([text for text in report["unknowns"] if "is incomplete" in text], report["unknowns"])
                 source, = built.service().batch(self.batch)["sources"]
                 listed = self.listed(built)

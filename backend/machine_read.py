@@ -105,9 +105,12 @@ def machine_read_report(
     read_again: list[dict[str, Any]] = []
     # Maps without an official match are a group of their own. Nothing counts them together with official ones.
     unmatched: list[RoundFact] = []
+    shown_of: dict[str, set[int]] = defaultdict(set)
     recorded_twice: dict[frozenset[str], set[str]] = defaultdict(set)
     for source in recordings:
         recording = source.name
+        # The maps of each recording that stand in the report, but not those that a stopped run left without kills.
+        lacking_kills = {row["map_game_id"] for row in (source.analysis.get("stopped") or {}).get("missing", ())}
         records = {str(row["map_game_id"]): row for row in source.analysis.get("official_record", ())}
         for game_id, teams in source.teams_of.items():
             game, rows = games[game_id], source.by_game.get(game_id, [])
@@ -159,6 +162,8 @@ def machine_read_report(
                 kinds_known="notices" in source.analysis,
                 record=played, unplaced=source.unplaced(read[0]["context"]["official_map"]))
             rounds.extend(shown)
+            if shown and game_id not in lacking_kills:
+                shown_of[recording].add(game_id)
             if game.metadata_json.get(NOT_READ_YET):
                 unknowns.append(f"{label}: {READ_NEXT}")
             (unmatched if teams["unknown"] else facts).extend(known)
@@ -172,11 +177,21 @@ def machine_read_report(
             unknowns.append(source.named(row, names, several))
     unread, elsewhere = zip(*(unfinished.not_in_report(source.analysis) for source in recordings)) if recordings else ((), ())
     not_read = [_with_its_map(source, row, names, several) for source, texts in zip(recordings, unread) for row in source.said
-                if row.text == (source.analysis.get("stopped") or {}).get("text") or row.text in texts]
+                if row.text == (source.analysis.get("stopped") or {}).get("text")
+                or row.text in texts and not (several and unfinished.only_starts(row.text))]
+    # What the counts lack. A map that one recording lacks can stand in the report from another one of the same match.
+    whole = {source.name: {_map_key(games[game_id]) for game_id in shown_of[source.name]} - {None} for source in recordings}
+    every_map = True
+    for source, texts in zip(recordings, unread):
+        others = set().union(*(keys for name, keys in whole.items() if name != source.name))
+        missing = [session.get(MapGame, row["map_game_id"]) for row in (source.analysis.get("stopped") or {}).get("missing", ())]
+        if any(_map_key(game) not in others for game in missing) or any(
+                not (several and unfinished.only_starts(text)) for text in texts):
+            every_map = False
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns)), "read_again": read_again}
     if rounds:
         once = one_per_round(facts)
-        part["claims"] = round_claims(once, every_map=not not_read, other_event=any(elsewhere))
+        part["claims"] = round_claims(once, every_map=every_map, other_event=any(elsewhere))
     if facts:
         # As the notices say it: the team's full name where the match is known.
         shown_as = next(row["target_team"] for row in rounds if row["map_game_id"] == facts[0].map_game_id)
@@ -184,7 +199,7 @@ def machine_read_report(
     if unmatched:
         part["unknown_match"] = {
             "text": NOT_KNOWN, "map_game_ids": list(dict.fromkeys(fact.map_game_id for fact in unmatched)),
-            "claims": round_claims(one_per_round(unmatched), every_map=not not_read)}
+            "claims": round_claims(one_per_round(unmatched), every_map=every_map)}
         part["unknowns"] += [
             f"{' and '.join(sorted(names))} show the same two teams, and their matches are not known. If they show the same map, "
             "its rounds are in this report more than once." for names in recorded_twice.values() if len(names) > 1]

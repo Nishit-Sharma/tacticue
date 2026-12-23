@@ -14,16 +14,17 @@ from unittest import mock
 
 from sqlalchemy import func, select, update
 
-from backend import workflow
+from backend import unfinished, workflow
 from tests.scoreboard_video import KILL_ROWS, MAP_STEP, layout_file, maps_board, recognize
 from tests.test_machine_read_report import correct
 from tests.test_official_several_maps import NAMES, STARTS, recap, recording
 from tests.test_official_workflow import second_recording
-from wayfinder.domain import Artifact, MapGame, SourcePublication, StageRun
+from wayfinder.domain import Artifact, MapGame, Source, SourcePublication, StageRun
 from wayfinder.extraction import killfeed, vision
 from wayfinder.extraction.killfeed import _UnreadableOCR
 from wayfinder.extraction.scoreboard import _SHEET
 from wayfinder.store import WayfinderStore
+from wayfinder.unknown_match import NOT_READ_YET
 
 KEPT = "The report kept the earlier result, because it has more of this recording."
 # Rows of a result that only say in which order it was made.
@@ -290,10 +291,62 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
                 self.assertEqual(said(), text)
                 session.execute(update(SourcePublication).values(**kept))
         self.assertEqual(said(), now)
+        service = self.built.service()
+        before = service.recent_batches(9)
+        # The page asks every few seconds, so nothing that was read once is read again.
+        with mock.patch.object(workflow, "_published_analysis", side_effect=AssertionError("read again")):
+            self.assertEqual(service.recent_batches(9), before)
         with self.built.store.session() as session:
             path = self.built.artifacts.root / session.get(Artifact, self.published()).relative_path
         path.write_bytes(path.read_bytes() + b" ")
         self.assertEqual(said(), text, "a damaged result proves nothing")
+        listed = lambda: next(row["notes"] for row in service.recent_batches(9)["items"] if row["id"] == first["id"])
+        self.assertEqual(listed(), [text], "a file that changes is noticed while the app runs")
+
+    def test_a_kept_result_without_kills_never_leaves_nothing_to_do(self):
+        with mock.patch.object(vision, "visit_selective", side_effect=vision.ContractError("cut off")):
+            self.assertIsNone(self.built.run()["sources"][0]["stopped"])
+        for how in ("start", "clip"):
+            with self.subTest(how), self.stop_at(how, 0):
+                self.assertTrue(self.built.run()["sources"][0]["error"].endswith(
+                    " The report still lacks the kills of Ascent and the kills of Bind. Run the recording again to read them."))
+        self.assertEqual(self.built.run()["status"], "completed")
+        self.assertEqual([len(row["kills"]) for row in self.built.dossier()["machine_read_rounds"]["rounds"]], [1] * 4)
+
+    def test_a_kept_result_is_described_only_as_far_as_the_app_knows_it(self):
+        self.start_from("whole")
+        with self.stop_at("start", 1):
+            batch = self.built.run()["id"]
+        service = self.built.service()
+
+        def ends(words):
+            row, listed = service.batch(batch)["sources"][0], service.recent_batches(1)["items"][0]
+            self.assertTrue(row["error"].endswith(words), row["error"])
+            self.assertEqual(listed["notes"], [row["error"]])
+            return row.get("report_has")
+
+        self.assertEqual(ends(" Nothing is left to do, because the report has Bind."), ["Ascent", "Bind"])
+        with self.built.store.session() as session:
+            bind = session.scalars(select(MapGame).where(MapGame.ordinal == 2)).one()
+            source, saved = bind.series.segment.source, bind.metadata_json
+            bind.metadata_json = {**saved, NOT_READ_YET: True}
+        ends(" The report still lacks the kills of Bind. Run the recording again to read them.")
+        with self.built.store.session() as session:
+            session.get(MapGame, bind.id).metadata_json = saved
+            # Another file was at the same place later. Nothing says which of the two this run was about.
+            session.add(Source(kind=source.kind, locator="/elsewhere.mp4", content_sha256="ab" * 32, metadata_json={
+                "locators": [{"kind": source.kind, "locator": source.locator}]}))
+        self.assertIsNone(ends(" because text recognition stopped."))
+        with self.built.store.session() as session:
+            session.delete(session.scalars(select(Source).where(Source.content_sha256 == "ab" * 32)).one())
+            path = self.built.artifacts.root / session.get(Artifact, self.published()).relative_path
+        content = path.read_bytes()
+        path.write_bytes(content + b" ")
+        ends(f"stopped. {unfinished.UNREADABLE}")
+        path.unlink()
+        ends(f"stopped. {unfinished.GONE}")
+        path.write_bytes(content)
+        ends(" Nothing is left to do, because the report has Bind.")
 
     def test_a_video_that_cannot_be_read_takes_no_kills_from_an_earlier_result(self):
         read = vision.visit_selective
@@ -362,6 +415,26 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
         said, = report["machine_read_rounds"]["maps_not_read"]
         self.assertRegex(said, r"Bind \(in second\.mp4 from 0:01:\d\d to 0:01:\d\d\) was not read, because")
         self.assertIn(said, report["emergency_brief"]["unknowns"])
+        over_all = lambda: [row["text"] for row in self.built.dossier()["machine_read_rounds"]["claims"] if row["official_map"] is None]
+        self.assertTrue(over_all())
+        self.assertNotIn("Not every map", " ".join(over_all()), "Bind stands in the report from the other recording")
+        # The recording of one map often shows the start of the next one, which has a recording of its own.
+        text = "Ascent: Another map starts in this recording, from 0:01:02 to 0:01:20. It was not read."
+        with self.built.store.session() as session:
+            second = session.scalars(select(SourcePublication).order_by(SourcePublication.id.desc())).first()
+            artifact = session.get(Artifact, second.result_artifact_id)
+            result = json.loads(self.built.artifacts.resolve(artifact).read_bytes())
+            result["analysis"].pop("stopped")
+            result["analysis"]["unknowns"] = [text]
+            result["analysis"]["notices"] = {}
+            saved = self.built.artifacts.put_bytes(json.dumps(result).encode(), "application/json")
+        new = self.built.store.register_artifact(saved).id
+        with self.built.store.session() as session:
+            session.get(SourcePublication, second.id).result_artifact_id = new
+        part = self.built.dossier()["machine_read_rounds"]
+        self.assertNotIn("Not every map", " ".join(over_all()))
+        self.assertNotIn("maps_not_read", part)
+        self.assertTrue([row for row in part["unknowns"] if "Another map starts in this recording" in row], part["unknowns"])
 
     def test_a_map_is_read_again_when_one_of_its_clips_is_gone(self):
         with self.stop_at("start", 1):
