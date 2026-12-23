@@ -170,6 +170,9 @@ class RoundNoticeTests(unittest.TestCase):
             self.assertTrue(report["findings"]["others"])
             for finding in (*report["findings"]["highlights"], *report["findings"]["others"]):
                 finding["left_out"] = sorted((place, bool(row["reason"])) for row in finding["left_out"] for place in row["rounds"])
+            report["findings"]["unanswered"] = sorted(
+                (kind, sorted(place for row in item["left_out"] for place in row["rounds"]))
+                for item in report["findings"]["unanswered"] for kind in item["kinds"])
         self.assertEqual(plain(changed), plain(part))
         for row in changed["rounds"]:
             self.assertIn({"kind": "a_newer_kind", "line": None, "text": row["unknowns"][0]}, row["notices"])
