@@ -55,7 +55,8 @@ TAKEN_BACK = {
 ACTS_AFTER_DEATH = "clove"
 # The ring of these ultimates stays full until they are over, at most this long after they were used.
 RUNS_MS = {"phoenix": 15_000, "clove": 5_000}
-# Devour and Dismiss take from one pool, so a charge that goes says only that one of the two was used.
+# Devour and Dismiss take from one pool, so a charge that goes says only that one of the two was used. During Empress
+# both take none, so charges that stay say nothing either.
 SHARED = {("reyna", "ability1"), ("reyna", "ability2")}
 
 
@@ -96,10 +97,12 @@ def facts(readings: Mapping[str, Any], rounds: Iterable[Any], players: Sequence[
 
     named = {(player.side, player.agent): player.name for player in players if player.sure}
     live = [row for row in readings["readings"] if row["phase"] == LIVE]
+    shown = Counter((card["agent"], number, count or 0) for one in live for card in one["cards"] if card["alive"]
+                    for number, count in enumerate(card["charges"]))
     stock: Counter[tuple[str, int]] = Counter()
-    for card in (card for one in live for card in one["cards"] if card["alive"]):
-        for number, count in enumerate(card["charges"]):
-            stock[card["agent"], number] = max(stock[card["agent"], number], count or 0)
+    for (agent, number, count), pictures in shown.items():
+        if pictures > 1:  # one picture can be misread, and would silence the whole map
+            stock[agent, number] = max(stock[agent, number], count)
     return [_round_facts(row, live, readings["not_read"], named, stock) for row in rounds]
 
 
@@ -231,10 +234,9 @@ class _Player:
             unseen += [_unseen(since, until, NO_CHARGE_SHOWN) for since, until in self.lives]
         if self.agent == ACTS_AFTER_DEATH and self.died_ms is not None:
             unseen.append(_unseen(self.died_ms, self.end_ms, AFTER_DEATH))
-        uses = self._uses(steps, number, slot)
         if (self.agent, slot) in SHARED:
-            unseen += [_unseen(use["since_ms"], use["last_ms"], SHARED_CHARGE) for use in uses]
-            uses = []
+            unseen += [_unseen(since, until, SHARED_CHARGE) for since, until in self.lives]
+        uses = [] if (self.agent, slot) in SHARED else self._uses(steps, number, slot)
         return {
             "state": USED if uses else NOT_SEEN if unseen else NOT_USED,
             "uses": uses,
@@ -279,7 +281,7 @@ class _Player:
 
         clear = [(look.at_ms, look.card["ultimate_ready"], _whole(look.card)) for look in self.looks]
         clear = [(at, int(ready), whole) for at, ready, whole in clear if ready is not None]
-        steps, doubtful, (_, full) = _steps(clear)
+        steps, doubtful, (full_ms, full) = _steps(clear)
         unseen = [_unseen(a, self.end_ms if b is None else b, UNCLEAR) for a, b in doubtful]
         living = {look.at_ms for look in self.looks if look.card["alive"]}
         last_ms, last = _steps([one for one in clear if one[0] in living])[2]
@@ -298,10 +300,11 @@ class _Player:
                 used_since.append(max(filled, step.since_ms - runs))
             else:
                 dies = any(a <= step.since_ms < b <= step.at_ms for a, b in self.lives)
-                unseen.append(_unseen(step.since_ms, step.at_ms, BEFORE_DEATH if dies else UNCLEAR))
-        # Phoenix uses it alive and Clove only after death.
-        if runs and full and (self.died_ms is None) != (self.agent == ACTS_AFTER_DEATH):
-            unseen.append(_unseen(max(filled, self.end_ms - runs), self.end_ms, MAYBE_RUNNING))
+                unseen.append(_unseen(max(filled, step.since_ms - runs), step.at_ms, BEFORE_DEATH if dies else UNCLEAR))
+        # Phoenix uses it alive and Clove only after death, and may be back when the round ends.
+        died = self.died_ms is not None or len(self.lives) > 1
+        if runs and full and (died if self.agent == ACTS_AFTER_DEATH else self.died_ms is None):
+            unseen.append(_unseen(max(filled, full_ms - runs), self.end_ms, MAYBE_RUNNING))
         at_start = None
         if clear:
             first_ms, first, _ = clear[0]

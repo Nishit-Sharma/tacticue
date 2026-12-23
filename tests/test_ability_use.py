@@ -265,7 +265,7 @@ class AbilityUseTests(unittest.TestCase):
         self.assertEqual(found["ultimate"]["used_ms"], [START + 7000])
         hidden = self.one("clove", [(1, 1, 2)] * 5 + [DEAD] * 5, ready=[True] * 10, end=12)
         self.assertEqual(self.unseen(hidden["ultimate"]["not_seen"]),
-                         [(7, 12, MAYBE_RUNNING), (9, 12, NOT_READ)])
+                         [(4, 12, MAYBE_RUNNING), (9, 12, NOT_READ)])
         self.assertEqual(self.one("sova", [(1, 1, 2)] * 5 + [DEAD] * 5, end=12)["ultimate"]["not_seen"], [])
 
     def test_a_player_who_is_down_uses_nothing(self):
@@ -310,14 +310,14 @@ class AbilityUseTests(unittest.TestCase):
         soon = self.one("phoenix", looks, ready=[False] * 4 + [True] * 6)["ultimate"]
         self.assertEqual(soon["used_since_ms"], [START + 3_000])
         held = {agent: self.one(agent, looks, ready=[True] * 40)["ultimate"] for agent in ("phoenix", "sova", "clove")}
-        self.assertEqual(self.unseen(held["phoenix"]["not_seen"]), [(25, 40, MAYBE_RUNNING)])
+        self.assertEqual(self.unseen(held["phoenix"]["not_seen"]), [(24, 40, MAYBE_RUNNING)])
         self.assertEqual((held["sova"]["not_seen"], held["clove"]["not_seen"]), ([], []))
         late = self.one("phoenix", looks, ready=[False] * 37 + [True] * 3)["ultimate"]
         self.assertEqual(self.unseen(late["not_seen"]), [(36, 40, MAYBE_RUNNING)])
         died = self.one("phoenix", looks[:30] + [DEAD] * 10, ready=[True] * 40)["ultimate"]
         self.assertEqual((died["not_seen"], died["ready_at_death"]), ([], True))
         clove = self.one("clove", looks[:30] + [DEAD] * 10, ready=[True] * 40)["ultimate"]
-        self.assertEqual(self.unseen(clove["not_seen"]), [(35, 40, MAYBE_RUNNING)])
+        self.assertEqual(self.unseen(clove["not_seen"]), [(34, 40, MAYBE_RUNNING)])
 
     def test_an_ultimate_that_goes_with_the_player_was_not_seen(self):
         looks = [(1, 2, 1)] * 5 + [DEAD] * 5
@@ -373,7 +373,7 @@ class AbilityUseTests(unittest.TestCase):
         self.assertEqual(self.states(found), [NOT_USED, NOT_SEEN, NOT_SEEN])
         for slot in ("ability1", "ability2"):
             self.assertEqual(found["abilities"][slot]["uses"], [])
-            self.assertEqual(self.unseen(found["abilities"][slot]["not_seen"]), [(2, 3, SHARED_CHARGE)])
+            self.assertEqual(self.unseen(found["abilities"][slot]["not_seen"]), [(0, 8, SHARED_CHARGE)])
             self.assertEqual(self.last(found, slot), (1, 7))
 
     def test_an_ultimate_first_seen_late_says_nothing_about_the_start(self):
