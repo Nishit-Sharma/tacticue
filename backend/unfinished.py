@@ -231,11 +231,23 @@ def left_out(analyses: Iterable[Mapping[str, Any] | None]) -> set[int]:
 _COPY = " Until then, the report shows an earlier saved copy."
 
 
-def results_missing(names: Sequence[str], *, copy_shown: bool = False) -> str:
-    """What to say about recordings whose saved results are not where the app keeps them."""
+def results_missing(names: Sequence[str], *, copy_shown: bool = False, can_run: bool = False) -> str:
+    """What to say about recordings whose saved results are not where the app keeps them. can_run: all of them can be read again."""
 
     return (f"The saved results of {_listed(names)} are missing from the app's data folder. They show again once the missing files are back."
+            + f" Running {'the recording' if len(names) == 1 else 'these recordings'} again can also bring them back." * can_run
             + _COPY * copy_shown)
+
+
+# What a run says when the facts that a recording was first saved with are gone and are not the ones it has now.
+FACTS_GONE = ("The facts that this recording was first saved with are missing from the app's data folder, and the app cannot make "
+              "them again. Put the missing files back, or the reviewed file as it was when the recording was first added. "
+              "Nothing was changed.")
+
+
+# The same when a person's corrections need files that did not come out the same, such as clips from another version of ffmpeg.
+CORRECTED_GONE = ("Files that the corrections of this recording were made on are missing from the app's data folder, and this run "
+                  "could not make the same ones again. The corrections are still saved. Put the missing files back.")
 
 
 def result_damaged(name: str, *, copy_shown: bool = False) -> str:

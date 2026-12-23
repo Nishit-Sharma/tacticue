@@ -1,10 +1,15 @@
 from __future__ import annotations
 
+import ctypes
+import errno
 import hashlib
 import io
 import os
+import stat
+import sys
 import tempfile
 import threading
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO, Optional
@@ -18,6 +23,10 @@ class ArtifactReference:
     media_type: Optional[str] = None
 
 
+class OtherContentError(ValueError):
+    """A file does not hold the content it was expected to hold."""
+
+
 class ArtifactStore:
     def __init__(self, root: Path | str):
         self.root = Path(root).expanduser().resolve()
@@ -26,9 +35,17 @@ class ArtifactStore:
     def put_bytes(self, data: bytes, media_type: Optional[str] = None) -> ArtifactReference:
         return self._put_stream(io.BytesIO(data), media_type)
 
-    def put_file(self, source: Path | str, media_type: Optional[str] = None) -> ArtifactReference:
+    def put_file(self, source: Path | str, media_type: Optional[str] = None, *,
+                 expected: Optional[str] = None) -> ArtifactReference:
+        """Save this file. With the SHA-256 it is expected to have, a file with another one is refused and not kept.
+
+        On macOS the saved file shares the space of the source until one of them changes, where the disk can do that.
+        """
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        # Opening it first refuses a folder, which could be cloned too.
         with Path(source).open("rb") as stream:
-            return self._put_stream(stream, media_type)
+            return self._put_clone(source, media_type, expected) or self._put_stream(stream, media_type, expected=expected)
 
     def resolve(self, reference: ArtifactReference) -> Path:
         path = (self.root / reference.relative_path).resolve()
@@ -45,7 +62,35 @@ class ArtifactStore:
             return self._put_stream(io.BytesIO(data), media_type, anew=True)
         return reference
 
-    def _put_stream(self, stream: BinaryIO, media_type: Optional[str], *, anew: bool = False) -> ArtifactReference:
+    def _put_clone(self, source: Path | str, media_type: Optional[str], expected: Optional[str]) -> ArtifactReference | None:
+        """Save a clone of this file, or return None where none can be made."""
+
+        # Files that only the system may change, or whose content is still in iCloud, are copied.
+        if getattr(os.stat(source), "st_flags", 0) & _SYSTEM_FLAGS:
+            return None
+        clone: Path | None = self.root / f"tmp{uuid.uuid4().hex}"
+        try:
+            if _clone_file(source, clone):
+                clone = None  # Nothing was made, and what is at that name is not ours.
+                return None
+            try:
+                _make_own(clone)
+            except OSError:
+                return None
+            # The source can change meanwhile, so only the clone says what is saved.
+            with clone.open("rb") as stream:
+                sha256, size = hashlib.file_digest(stream, "sha256").hexdigest(), stream.tell()
+            reference = self._move_in(clone, sha256, size, media_type, expected=expected)
+            clone = None
+            return reference
+        finally:
+            if clone is not None:
+                _discard(clone)
+
+    def _put_stream(self, stream: BinaryIO, media_type: Optional[str], *, anew: bool = False,
+                    expected: Optional[str] = None) -> ArtifactReference:
+        # A person can have removed the folder while the app runs.
+        self.root.mkdir(parents=True, exist_ok=True)
         digest = hashlib.sha256()
         size = 0
         temp_path: Path | None = None
@@ -57,19 +102,60 @@ class ArtifactStore:
                     temporary.write(chunk)
                     size += len(chunk)
 
-            sha256 = digest.hexdigest()
-            relative = Path(sha256[:2]) / sha256[2:4] / sha256
-            destination = self.root / relative
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            if destination.exists() and not anew:
-                temp_path.unlink()
-            else:
-                os.replace(temp_path, destination)
+            reference = self._move_in(temp_path, digest.hexdigest(), size, media_type, anew=anew, expected=expected)
             temp_path = None
-            return ArtifactReference(sha256, relative.as_posix(), size, media_type)
+            return reference
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
+
+    def _move_in(self, temp_path: Path, sha256: str, size: int, media_type: Optional[str], *, anew: bool = False,
+                 expected: Optional[str] = None) -> ArtifactReference:
+        if expected not in (None, sha256):
+            raise OtherContentError("the file does not have the expected content")
+        relative = Path(sha256[:2]) / sha256[2:4] / sha256
+        destination = self.root / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists() and not anew:
+            temp_path.unlink()
+        else:
+            os.replace(temp_path, destination)
+        return ArtifactReference(sha256, relative.as_posix(), size, media_type)
+
+
+# The upper half of a file's flags on macOS: locked by the system, or only a placeholder for a file in iCloud.
+_SYSTEM_FLAGS = 0xFFFF0000
+
+
+def _clone_file(source: Path | str, target: Path) -> int:
+    """Make target a clone of source, which takes no space of its own. Return 0, or the error number when nothing was made."""
+
+    if sys.platform != "darwin":
+        return errno.ENOTSUP
+    try:
+        clonefile = ctypes.CDLL(None, use_errno=True).clonefile
+    except (AttributeError, OSError):
+        return errno.ENOTSUP
+    clonefile.argtypes, clonefile.restype = (ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint32), ctypes.c_int
+    return 0 if clonefile(os.fsencode(source), os.fsencode(target), 0) == 0 else ctypes.get_errno() or errno.EIO
+
+
+def _make_own(clone: Path) -> None:
+    """Give a clone what a copy has: not locked, for this user only, and the time of now. Its source can be locked or read-only."""
+
+    flags = getattr(os.stat(clone), "st_flags", 0)
+    if locked := flags & (stat.UF_IMMUTABLE | stat.UF_APPEND):
+        os.chflags(clone, flags & ~locked)
+    os.chmod(clone, 0o600)
+    os.utime(clone)
+
+
+def _discard(clone: Path) -> None:
+    try:
+        clone.unlink(missing_ok=True)
+    except PermissionError:  # Stopped before the lock of its source was taken off.
+        _make_own(clone)
+        clone.unlink()
 
 
 def file_sha256(path: Path | str) -> str:
