@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from backend.workflow import LocalWorkflowService
-from tests.generated import made_once
+from tests.generated import decoded_once, made_once
 from tests.test_end_to_end import _reviewed_manifest, _sample, _signal
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.extraction import killfeed
@@ -147,6 +147,7 @@ def analyzed(*, rows, failed=(), reviewed_ms=10_500, recognize=None, patches=())
         layout_path.write_text(json.dumps(layouts))
         store = WayfinderStore(root / "wayfinder.sqlite3")
         with (
+            decoded_once(),
             mock.patch.object(killfeed, "_apple_vision_ocr", recognize or text_reader(pairs)),
             mock.patch("wayfinder.extraction.vision._layout_path", return_value=layout_path),
             mock.patch("backend.workflow._layout_path", return_value=layout_path),

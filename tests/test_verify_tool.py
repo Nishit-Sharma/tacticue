@@ -20,7 +20,7 @@ GOOD = "import unittest\nclass A(unittest.TestCase):\n    def test_1(self): pass
 FAILING = GOOD.replace("pass", "self.fail('a real fault')")
 
 
-def verify(files, *arguments):
+def verify(files, *arguments, noted_from=None):
     """Run the backend tests of a small repository that holds these test files."""
 
     with tempfile.TemporaryDirectory() as name:
@@ -30,6 +30,10 @@ def verify(files, *arguments):
             (root / path).write_text(text, encoding="utf-8")
         (root / "tools").mkdir(exist_ok=True)
         shutil.copy(VERIFY, root / "tools" / "verify.py")
+        if noted_from is not None:
+            text = VERIFY.read_text(encoding="utf-8")
+            assert text.count("NOTED_FROM_SECONDS = 5\n") == 1
+            (root / "tools" / "verify.py").write_text(text.replace("NOTED_FROM_SECONDS = 5\n", f"NOTED_FROM_SECONDS = {noted_from}\n"))
         done = subprocess.run(
             [sys.executable, "tools/verify.py", "--only", "python_tests", *arguments],
             cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, check=False,
@@ -139,6 +143,14 @@ class VerifyToolTest(unittest.TestCase):
         code, output = verify(skipped, "--fail-on-new-skips")
         self.assertNotEqual(0, code, output)
         self.assertIn("FAILED tests.test_b.A.test_1 was skipped: no tesseract", output)
+
+    def test_a_slow_test_without_a_noted_time_is_named(self):
+        slow = GOOD.replace("pass", "import time; time.sleep(0.3)")
+        files = {"tests/test_b.py": slow, "tests/test_c.py": slow, "tools/test_seconds.json": '{"tests.test_c.A.test_1": 1}'}
+        code, output = verify(files, noted_from=0.2)
+        self.assertEqual(0, code, output)
+        self.assertEqual(["tests.test_b.A.test_1"], list(report(output)["slow_without_noted_seconds"]))
+        self.assertIn("NOTE   tests.test_b.A.test_1 took 0.", output)
 
     def test_the_parts_together_run_every_test_once(self):
         many = "import unittest\n" + "".join(

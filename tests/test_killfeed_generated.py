@@ -208,8 +208,15 @@ def said(match, unknowns, kill):
 
 
 class GeneratedKillfeedTests(unittest.TestCase):
+    # Two tests, so that they can run at the same time.
     def test_every_kill_is_reported_once_at_its_time_or_named(self):
-        for seed in SEEDS:
+        self.check(SEEDS[::2])
+
+    def test_every_kill_of_the_other_seeds_is_reported_once_at_its_time_or_named(self):
+        self.check(SEEDS[1::2])
+
+    def check(self, seeds):
+        for seed in seeds:
             match = generate(seed)
             wrong = problems(match)
             if wrong:

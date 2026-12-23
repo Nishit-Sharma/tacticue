@@ -281,8 +281,10 @@ the base does not. Run some of the checks with `--only`, for example
 `python tools/verify.py --only python_tests --jobs 8`.
 
 The backend tests are shared out over five Macs by the times in `tools/test_seconds.json`.
-A test that is not in that file still runs; it counts as one second. The file is only worth
-renewing when one Mac takes much longer than the others: each report lists the seconds.
+A test that is not in that file still runs; it counts as one second. Each report lists the seconds,
+and names every test that took more than 5 seconds and is not in the file: add those.
+The test processes of one run share the recordings that the tests draw, and what the app decoded
+from them (`tests/generated.py`), so the first test that uses a recording takes longer than the others.
 Python, FFmpeg and Tesseract come from a cache that the run on main saves
 (`.github/mac-tools.sh`). A pull request that changes only Markdown files does not run
 the backend tests. So that no test can depend on one, the other runs delete them first.

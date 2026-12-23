@@ -649,8 +649,15 @@ def run(rng, log, steps=6):
 
 
 class PublicationSequenceTests(unittest.TestCase):
+    # Three tests, so that they can run at the same time.
     def test_random_histories_keep_every_correction_and_report_only_verified_maps(self):
-        check_seeds(run, [*range(6), 12, 30, 260, 532])
+        check_seeds(run, range(4))
+
+    def test_more_random_histories_keep_every_correction_and_report_only_verified_maps(self):
+        check_seeds(run, (4, 5, 12))
+
+    def test_histories_that_once_failed_keep_every_correction_and_report_only_verified_maps(self):
+        check_seeds(run, (30, 260, 532))
 
     def test_a_kill_accepted_after_returning_to_an_earlier_analysis_stays_in_the_report(self):
         """Two analyses read the same kill, so the database has it twice."""
