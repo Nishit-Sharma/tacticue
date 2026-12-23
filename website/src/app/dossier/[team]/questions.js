@@ -2,63 +2,94 @@
 
 import React from "react";
 import { ClipToggle, ClipVideo } from "./clip";
-import { changeToKeep, killText, placeOfCheck, questions, roundNow } from "./correction-state";
+import {
+  changeBack, changeToKeep, differenceIn, inRounds, killText, otherRecordings, placeOfCheck, questions, roundId, roundNow,
+} from "./correction-state";
 import { ChangeButton, killWithTeams, RoundForm, useCorrections } from "./corrections";
 import { clipStartSeconds, clock } from "./page-state";
 import { RoundLink } from "./round-link";
 
-/** One round at a time that a count leaves out, with its clip beside the question. */
+/** One round at a time that is not in every count, with its clip beside the question. */
 export function Questions({ kills: Kills }) {
-  const { part, rounds } = useCorrections();
+  const { part, rounds, drafts } = useCorrections();
   const open = questions(part);
   const [passed, setPassed] = React.useState(() => new Set());
   const [current, setCurrent] = React.useState(() => open[0]?.id ?? null);
+  // What was asked last, so that a form with unsaved text stays when somebody else answers first.
+  const [asked, setAsked] = React.useState(() => open[0]?.ask ?? []);
+  const [last, setLast] = React.useState(null);
   const headingRef = React.useRef(null);
   const waiting = open.filter((row) => !passed.has(row.id));
-  // The round stays until it is answered or skipped, also when somebody else answers it first.
   const question = open.find((row) => row.id === current);
   const round = rounds.get(current);
-  if (!open.length && !round) return null;
+  if (!open.length && !round && !last) return null;
 
+  const focusHeading = () => window.requestAnimationFrame(() => headingRef.current?.focus());
+  function show(row) {
+    setCurrent(row?.id ?? null);
+    setAsked(row?.ask ?? []);
+    focusHeading();
+  }
   function goOn(from, now = open) {
     const done = new Set(passed).add(from);
-    const at = now.findIndex((row) => row.id === from);
-    const next = [...now.slice(at + 1), ...now.slice(0, Math.max(at, 0))].find((row) => !done.has(row.id));
     setPassed(done);
-    setCurrent(next?.id ?? null);
-    window.requestAnimationFrame(() => headingRef.current?.focus());
+    show(now.find((row) => !done.has(row.id)));
   }
-  function answered(newPart) {
+  function answered(newPart, what) {
+    if (what) setLast({ round, key: what.key, change: changeBack(round, what.key, what.change) });
     if (!newPart) return;
     const now = questions(newPart);
     const still = now.find((row) => row.id === current);
+    // What was typed for this round and is not saved keeps it here.
+    if (drafts.ofRound(round)) return;
     // An answer can lead to the next question about the same round.
-    if (still && still.ask.join() !== question?.ask.join()) {
-      window.requestAnimationFrame(() => headingRef.current?.focus());
-      return;
-    }
-    goOn(current, now);
+    if (still && still.ask.join() !== asked.join()) show(still);
+    else goOn(current, now);
+  }
+  function tookBack(newPart) {
+    const id = roundId(last.round);
+    setLast(null);
+    setPassed((before) => new Set([...before].filter((row) => row !== id)));
+    if (drafts.ofRound(round ?? last.round) || !newPart) return;
+    show(questions(newPart).find((row) => row.id === id) ?? { id: null });
   }
 
   const heading = (text) => <h3 id="questions-heading" ref={headingRef} tabIndex={-1}>{text}</h3>;
+  const lastRound = last && rounds.get(roundId(last.round));
+  const lastAnswer = lastRound ? (
+    <div className="status-line">
+      <span className="muted">You answered round {lastRound.round_number} on {lastRound.map_label}.</span>
+      <ChangeButton round={lastRound} name={last.key} change={last.change} label={`for round ${lastRound.round_number} on ${lastRound.map_label}`} onSaved={tookBack}>Take that back</ChangeButton>
+    </div>
+  ) : null;
   if (!round) {
     return (
       <section className="question" aria-labelledby="questions-heading">
-        {heading("You have seen every open question")}
-        <p className="muted">{open.length} {open.length === 1 ? "round is" : "rounds are"} still left out of a count.</p>
-        <button type="button" className="secondary-button" onClick={() => { setPassed(new Set()); setCurrent(open[0].id); window.requestAnimationFrame(() => headingRef.current?.focus()); }}>Look at them again</button>
+        {heading(open.length ? "You have seen every open question" : "No open questions")}
+        {lastAnswer}
+        {open.length ? (
+          <>
+            <p className="muted">{inRounds(open.length)} {open.length === 1 ? "is" : "are"} still not in every count.</p>
+            <button type="button" className="secondary-button" onClick={() => { setPassed(new Set()); show(open[0]); }}>Look at them again</button>
+          </>
+        ) : null}
       </section>
     );
   }
-  const ask = question?.ask ?? [];
+  const ask = question?.ask ?? asked;
   const fields = ask.filter((name) => name !== "kills");
   const others = waiting.filter((row) => row.id !== current).length;
+  const differences = question ? (round.official?.differences ?? []).filter((text) => ask.includes(differenceIn(text))) : [];
+  const twins = question && !differences.length ? otherRecordings(round, part) : [];
   return (
     <section className="question" aria-labelledby="questions-heading">
       <div>
-        <div className="section-label">The app is unsure{others ? `, ${others} more after this` : ""}</div>
+        <div className="section-label">Help the app: {inRounds(others + 1)}</div>
         {heading(`Round ${round.round_number} on ${round.map_label}`)}
-        <p>{question ? <>Left out of a count: {question.reasons.join("; ")}.</> : "This round is no longer left out."} <RoundLink row={round}>Open the round</RoundLink></p>
+        <p>{question ? <>Not in every count: {question.reasons.join("; ")}.</> : "This round is in every count now, or somebody has answered this."} <RoundLink row={round}>Open the round</RoundLink></p>
+        {differences.map((text) => <p key={text}>{text}.</p>)}
+        {twins.map((other) => <p key={other.map_game_id}>In {other.recording}: {roundNow(other)}.</p>)}
+        {lastAnswer}
       </div>
       <div className="question-grid">
         <div className="stack">
@@ -66,11 +97,11 @@ export function Questions({ kills: Kills }) {
           <p className="muted">The clip shows a part of the round. The round is in {round.recording} from {clock(round.live_start_ms ?? round.start_ms)} to {clock(round.resolution_ms ?? round.end_ms)}.</p>
         </div>
         <div className="stack">
-          {fields.length || !question ? <RoundForm key={current} round={round} ask={question ? fields : undefined} onSaved={answered} /> : null}
+          {fields.length ? <RoundForm key={current} round={round} ask={fields} onSaved={answered} /> : null}
           {ask.includes("kills") ? (
             <div className="stack">
               <strong>Are these all the kills of the round, and is each one right?</strong>
-              <Kills round={round} onSaved={answered} />
+              <Kills key={current} round={round} onSaved={answered} />
             </div>
           ) : null}
           <div className="form-actions"><button type="button" className="secondary-button" onClick={() => goOn(current)}>{others ? "Skip this round" : "Skip"}</button></div>

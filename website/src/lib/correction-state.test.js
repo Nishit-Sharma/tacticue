@@ -2,8 +2,9 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  changeToKeep, countTables, countText, hasNewerReader, isAddedKill, killChanges, knownPlayers, leftOutRounds, placeOfCheck, questions,
-  refusalText, savedText, sendCorrection, timeFromText, timeProblem,
+  allFirstKills, changeBack, changeToKeep, countTables, countText, isAddedKill, killChange, killChanges, killFields, killNow, knownPlayers,
+  leftOutRounds, mapsToReadAgain, mayMissKills, onlyThisChange, placeOfCheck, questions, refusalText, withoutNewKinds,
+  savedText, sendCorrection, timeFromText, timeProblem,
 } from "../app/dossier/[team]/correction-state.js";
 import { POST as correct } from "../app/api/workflow/readings/corrections/route.js";
 import { POST as readAgain } from "../app/api/workflow/readings/newer-reader/route.js";
@@ -20,7 +21,7 @@ const claim = (more = {}) => {
   return { count: made.rounds.length, out_of: made.rounds.length + made.against.length, ...made };
 };
 
-test("a left-out round is asked about once, for what is not known, in the order of the map", () => {
+test("a round that is not counted is asked about once, for what is not known, and what completes most counts comes first", () => {
   const part = {
     rounds: [round(1, { winner: null }), round(2, { side: null }), round(3), round(4), round(5), round(6, { key: undefined })],
     claims: [
@@ -31,12 +32,12 @@ test("a left-out round is asked about once, for what is not known, in the order 
     ],
   };
   assert.deepEqual(questions(part).map((row) => [row.round_number, row.ask, row.reasons.length]), [
-    [1, ["winner", "kills"], 2], [2, ["side"], 1], [3, ["kills"], 1], [4, ["winner", "side"], 1],
+    [2, ["side"], 1], [1, ["winner", "kills"], 2], [3, ["kills"], 1], [4, ["winner", "side"], 1],
   ]);
   // Without a clip, a key or the round itself, nobody can answer. It is still named among the rounds left out.
   assert.deepEqual(leftOutRounds(part).map((row) => row.round_number).sort(), [1, 2, 3, 4, 5, 6, 9]);
-  assert.match(savedText(part, "1:1"), /still left out of a count: its winner is unknown; a kill line/);
-  assert.equal(savedText({ ...part, claims: [] }, "1:1"), "Saved. Round 1 on Ascent is in every count.");
+  assert.match(savedText(part, "1:1"), /still not in every count: its winner is unknown; a kill line/);
+  assert.equal(savedText({ ...part, claims: [claim({ rounds: [ref(1)] })] }, "1:1"), "Saved. Round 1 on Ascent is in every count.");
 });
 
 test("a cell never says more than the sentence behind it", () => {
@@ -50,6 +51,102 @@ test("a cell never says more than the sentence behind it", () => {
   assert.equal(countText(claim({ left_out: many, text: "it is unknown" })), "Unknown");
   const [table] = countTables([claim(), claim({ kind: "first_kills", player: "Juno" }), claim({ kind: "first_kills", player: "juno", side: "defense" }), claim({ kind: "first_kills" })]);
   assert.deepEqual(table.players.map((row) => [row.player, Boolean(row.attack), Boolean(row.defense)]), [["Juno", true, true]]);
+});
+
+test("the first kills of all players are ours, and the rest are the other team's", () => {
+  const four = [1, 2, 3, 4].map((number) => ref(number));
+  const own = (player, mine) => claim({ kind: "first_kills", player, rounds: four.filter((row) => mine.includes(row.round_number)), against: four.filter((row) => !mine.includes(row.round_number)) });
+  const [table] = countTables([own("Juno", [1]), own("Oslo", [3, 4])]);
+  const all = allFirstKills(table, "attack");
+  assert.deepEqual([all.rounds, all.against].map((list) => list.map((row) => row.round_number)), [[1, 3, 4], [2]]);
+  assert.equal(all.player, null);
+});
+
+test("maps with one name are never mixed into one list of round numbers", () => {
+  const second = { map_game_id: "2" };
+  assert.equal(countText(claim({ rounds: [ref(1)], against: [ref(1, second)], text: "" })), "Won 1 round, lost 1 round");
+  assert.equal(countText(claim({ official_map: null, rounds: [ref(1)], against: [ref(1, second)], text: "" })), "Won 1 round, lost 1 round");
+  assert.equal(countText(claim({ official_map: null, kind: "first_kills", player: "Juno", rounds: [ref(1), ref(2, second)], text: "" })), "Ascent 1, Ascent 2");
+});
+
+test("only what two sources disagree about is asked, and not what a person has answered", () => {
+  const ask = (more, others = [], kinds = ["rounds_won", "first_kills"]) => questions({
+    rounds: [round(1, more), ...others], claims: kinds.map((kind) => claim({ kind, left_out: [ref(1, { reason: "they disagree" })] })),
+  })[0]?.ask;
+  const differs = (...differences) => ({ official: { differences } });
+  assert.deepEqual(ask(differs("The app read KOI as the winner, but in the official record Fnatic won")), ["winner"]);
+  assert.deepEqual(ask(differs("The app read the score KOI 1, Fnatic 0 after this round, but in the official record it is KOI 0, Fnatic 1")), ["winner"]);
+  assert.deepEqual(ask(differs("A person puts Fnatic on attack, but in the official record they were on defense")), ["side"]);
+  assert.deepEqual(ask(differs("Juno: the app counted 1 kill, the official record 2")), ["kills"]);
+  assert.deepEqual(ask({}), ["winner", "side", "kills"]);
+  assert.deepEqual(ask({ read: { winner: "opponent" } }), ["side", "kills"]);
+  assert.equal(ask({ reviewed: true }), undefined);
+  assert.deepEqual(ask({ reviewed: true, winner: null }), ["winner"]);
+  // Another recording of the map, which no count names.
+  const other = round(1, { map_game_id: "2", side: "defense" });
+  assert.deepEqual(ask({}, [other]), ["side"]);
+  const part = { rounds: [round(1), other], claims: [claim({ left_out: [ref(1, { reason: "two recordings of it disagree" })] })] };
+  assert.match(savedText(part, "2:1"), /use another recording of round 1 on Ascent. It is still not in every count: two recordings/);
+});
+
+test("a team follows the player's name until it is chosen by hand, and typing a name again changes nothing", () => {
+  const players = [{ name: "Juno", team: "target_team" }, { name: "Vesper", team: "opponent" }, { name: "Quill", team: null }];
+  const before = { killer: "Juno", victim: "Quill", killer_role: "target_team", victim_role: null };
+  const change = (typed, from = before) => killChange(from, killFields(from, typed, players));
+  assert.deepEqual(change({ killer: " vesper " }), { killer: "vesper", killer_role: "opponent" });
+  assert.deepEqual(change({ killer: "Vesper", killer_role: "target_team" }), { killer: "Vesper" });
+  assert.deepEqual(change({ killer: "Nobody" }), { killer: "Nobody" });
+  assert.deepEqual(change({ killer: "Juno " }), {});
+  assert.deepEqual(change({}), {});
+  const none = { killer: null, victim: null, killer_role: null, victim_role: null };
+  assert.deepEqual(change({ killer: "Vesper", victim: "New" }, none), { killer: "Vesper", victim: "New", killer_role: "opponent", victim_role: "target_team" });
+});
+
+test("a change that somebody else mixed into is noticed", () => {
+  const before = round(1, { read: {}, kills: [kill(), kill({ key: "kill:5000:Pike", id: "l" })] });
+  const winner = { ...before, winner: "opponent", read: { winner: "target_team" } };
+  const own = (after, key = before.key, change = { winner: "opponent" }, from = before) => onlyThisChange(from, after, key, change);
+  assert.equal(own(winner), true);
+  assert.equal(own({ ...winner, side: "defense" }), false);
+  assert.equal(own({ ...winner, winner: "target_team" }), false);
+  assert.equal(own({ ...winner, kills: [kill({ killer: "Dune" }), before.kills[1]] }), false);
+  assert.equal(own({ ...winner, reviewed: true }), false);
+  assert.equal(own(winner, before.key, { winner: "opponent" }, { ...before, reviewed: true }), true);
+  const named = (killer) => ({ ...before, kills: [kill({ killer, corrected: true }), before.kills[1]] });
+  assert.equal(own(named("Oslo"), kill().key, { killer: "Oslo" }), true);
+  assert.equal(own(named("Dune"), kill().key, { killer: "Oslo" }), false);
+  assert.equal(own({ ...before, kills: [before.kills[1]], rejected_kills: [{ key: kill().key }] }, kill().key, { rejected: true }), true);
+  assert.equal(own(before, kill().key, null, named("Oslo")), true);
+  assert.equal(own(before, before.key, null, winner), true);
+  assert.equal(own(undefined), false);
+});
+
+test("taking an answer back brings back what was there, also an earlier correction", () => {
+  const fresh = round(1, { read: {} });
+  assert.deepEqual(changeBack(fresh, "round:1", { winner: "opponent", side: "attack" }), { winner: null, side: null });
+  assert.deepEqual(changeBack(round(1, { read: { winner: "opponent" } }), "round:1", { winner: "opponent" }), { winner: "target_team" });
+  assert.deepEqual(changeBack(fresh, "round:1", { complete: true }), { complete: null });
+  assert.equal(changeBack(fresh, kill().key, { rejected: true }), null);
+  const corrected = round(1, { read: {}, kills: [kill({ corrected: true, read: {} })] });
+  assert.deepEqual(changeBack(corrected, kill().key, { killer: "Dune" }), { killer: "Juno" });
+  assert.deepEqual(changeBack(corrected, kill().key, { rejected: true }), { rejected: null });
+});
+
+test("a form says what the report has now, also when its kill is gone", () => {
+  const now = (more) => killNow(round(1, more), kill().key, (row) => row.killer);
+  assert.equal(now({}), "Juno");
+  assert.equal(now({ kills: [], rejected_kills: [{ key: kill().key }] }), "this kill did not happen");
+  assert.equal(now({ kills: [] }), "this kill is not in the round");
+});
+
+test("what only a newer app knows is left out and counted, and a badge about kills is about kills", () => {
+  const known = { claims: [claim()], findings: { rounds: [], highlights: [], others: [{ unit: "rounds" }] } };
+  assert.equal(withoutNewKinds(known).part, known);
+  const { part, left } = withoutNewKinds({ claims: [claim(), { kind: "plants" }], findings: { highlights: [{ unit: "plants" }], others: [{ unit: "deaths" }] } });
+  assert.deepEqual([left, part.claims.length, part.findings.highlights.length, part.findings.others.length], [2, 1, 0, 1]);
+  assert.equal(withoutNewKinds({ rounds: [] }).left, 0);
+  assert.equal(mayMissKills({ notices: [{ line: "Winner unknown", text: "x" }] }), false);
+  assert.equal(mayMissKills({ notices: [{ line: null, text: "A kill may be missing." }] }), true);
 });
 
 test("a time is read as it is written in the report, and only inside the round", () => {
@@ -82,11 +179,14 @@ test("a correction to check is kept only where that settles it", () => {
   assert.equal(placeOfCheck(part, { map_game_id: "2", key: "round:1" }).round, null);
 });
 
-test("a newer reader is offered for the map that the notice names", () => {
+test("a newer reader is offered for the maps that the report lists, and before that for the one a notice names", () => {
+  const has = (part, label) => mapsToReadAgain({ rounds: [round(1, { map_label: label })], ...part }).length === 1;
   const part = { unknowns: ["Ascent: a person corrected this map, so it keeps its readings. A newer version of the reader exists."] };
-  assert.equal(hasNewerReader(part, "Ascent"), true);
-  assert.equal(hasNewerReader(part, "Asc"), false);
-  assert.equal(hasNewerReader({ unknowns: ["Ascent: no kills were read."] }, "Ascent"), false);
+  assert.equal(has(part, "Ascent"), true);
+  assert.equal(has(part, "Asc"), false);
+  assert.equal(has({ unknowns: ["Ascent: no kills were read."] }, "Ascent"), false);
+  assert.equal(has({ ...part, read_again: [] }, "Ascent"), false);
+  assert.deepEqual(mapsToReadAgain({ read_again: [{ map_game_id: "7", map_label: "Bind" }] }), [{ map_game_id: "7", map_label: "Bind" }]);
 });
 
 test("a refusal names the teams and drops the advice that the page already followed", () => {

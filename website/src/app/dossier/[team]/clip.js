@@ -9,7 +9,10 @@ import { useCorrections } from "./corrections";
 export function ClipVideo({ sha, start, label, autoPlay = false }) {
   const [failed, setFailed] = React.useState(false);
   return failed ? (
-    <div role="alert" className="alert" data-tone="error">This clip could not be played. Check that the local analyzer is running, then close the clip and play it again.</div>
+    <div role="alert" className="alert stack" data-tone="error">
+      <div>This clip could not be played. Check that the app is running, then load it again.</div>
+      <div className="form-actions"><button type="button" className="secondary-button" onClick={() => setFailed(false)}>Load the clip again</button></div>
+    </div>
   ) : (
     <video
       src={`${evidenceArtifactHref(sha)}${start ? `#t=${start}` : ""}`}

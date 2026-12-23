@@ -15,7 +15,7 @@ function Finding({ finding, rounds, highlight }) {
   const refs = (list) => list.map((index) => rounds[index]);
   const groups = [
     [finding.unit === "deaths" ? "Rounds with one of them" : "For it", refs(finding.rounds)], ["Against it", refs(finding.against)],
-    ...finding.left_out.map((row) => [`Left out, ${row.reason}`, refs(row.rounds)]),
+    ...finding.left_out.map((row) => [`Not counted, ${row.reason}`, refs(row.rounds)]),
   ].filter(([, list]) => list.length);
   const toConfirm = refs(finding.to_confirm);
   return (
@@ -37,7 +37,7 @@ function Finding({ finding, rounds, highlight }) {
       {groups.length ? (
         <details onToggle={(event) => setOpen(event.currentTarget.open)}>
           <summary>{finding.count} of {finding.out_of} {finding.unit}, on {finding.maps} {finding.maps === 1 ? "map" : "maps"}<span className="sr-only">: show the rounds behind “{finding.sentence}”</span></summary>
-          {open ? <div className="detail-body stack">{groups.map(([title, list]) => <section key={title}><h5>{title}: {list.length} {list.length === 1 ? "round" : "rounds"}</h5><RoundRefs rows={list} withMap link={RoundLink} /></section>)}</div> : null}
+          {open ? <div className="detail-body stack">{groups.map(([title, list]) => <section key={title}><h4>{title}: {list.length} {list.length === 1 ? "round" : "rounds"}</h4><RoundRefs rows={list} withMap link={RoundLink} /></section>)}</div> : null}
         </details>
       ) : null}
     </li>
@@ -56,7 +56,7 @@ function Group({ title, list, rounds }) {
 
 /** What stands out in these rounds, and everything else behind one click. */
 export function Findings({ findings }) {
-  if (!findings) return null;
+  if (!findings || !(findings.highlights.length || findings.others.length || findings.why_none)) return null;
   const groups = new Map();
   for (const row of findings.others) {
     const title = row.official_map ?? (row.side ? `All maps, ${row.side}` : "All maps");
@@ -64,17 +64,18 @@ export function Findings({ findings }) {
   }
   return (
     <section className="stack" aria-labelledby="findings-heading">
-      <h3 id="findings-heading">What stands out</h3>
+      <h3 id="findings-heading">{findings.highlights.length ? "What stands out" : "Findings"}</h3>
       {findings.highlights.length ? (
         <ul className="finding-list">{findings.highlights.map((row) => <Finding key={row.id} finding={row} rounds={findings.rounds} highlight />)}</ul>
-      ) : <div className="empty-state">{findings.why_none}</div>}
+      ) : <p className="muted">{findings.why_none}</p>}
+      {(findings.unanswered ?? []).filter((row) => row.text).map((row) => <p key={row.text} className="muted">{row.text}</p>)}
       {findings.others.length ? (
         <details className="claim">
-          <summary><strong>Everything else</strong> <span className="muted">{findings.others.length} {findings.others.length === 1 ? "finding" : "findings"} that do not stand out</span></summary>
+          <summary><strong>{findings.highlights.length ? "Everything else" : "All findings"}</strong> <span className="muted">{findings.others.length} that {findings.others.length === 1 ? "does" : "do"} not stand out</span></summary>
           <div className="detail-body stack">{[...groups].map(([title, list]) => <Group key={title} title={title} list={list} rounds={findings.rounds} />)}</div>
         </details>
       ) : null}
-      {findings.rule ? <details className="small-print"><summary>What “stands out” means</summary><p className="muted">{findings.rule}</p></details> : null}
+      {findings.highlights.length && findings.rule ? <details className="small-print"><summary>What “stands out” means</summary><p className="muted">{findings.rule}</p></details> : null}
     </section>
   );
 }

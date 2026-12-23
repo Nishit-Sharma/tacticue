@@ -4,6 +4,8 @@ const SIDES = ["attack", "defense"];
 const KILL_FIELDS = ["killer", "victim", "killer_role", "victim_role"];
 // With more rounds than this, a cell gives their number. The list behind it has every one.
 const NAMED_AT_MOST = 4;
+const KNOWN_COUNTS = ["rounds_won", "first_kills"];
+const KNOWN_UNITS = ["rounds", "deaths"];
 const NEWER_READER = "A newer version of the reader exists.";
 
 function rows(value) {
@@ -40,37 +42,72 @@ export function leftOutRounds(part) {
     for (const row of claim.left_out) {
       const id = roundId(row);
       if (!found.has(id)) {
-        found.set(id, { id, map_game_id: row.map_game_id, official_map: row.official_map, round_number: row.round_number,
+        found.set(id, { cells: new Set(), id, map_game_id: row.map_game_id, official_map: row.official_map, round_number: row.round_number,
           clip: clips.get(id) ?? null, round: shown.get(id) ?? null, reasons: [], kinds: new Set() });
       }
       const one = found.get(id);
       one.kinds.add(claim.kind);
+      one.cells.add(`${claim.kind}:${claim.official_map}:${claim.side}`);
       if (!one.reasons.includes(row.reason)) one.reasons.push(row.reason);
     }
   }
-  return [...found.values()].map(({ kinds, ...one }) => ({ ...one, ask: one.round ? whatToAsk(one.round, kinds) : [] }));
+  return [...found.values()].map(({ kinds, cells, ...one }) => ({ ...one, counts: cells.size, ask: one.round ? whatToAsk(one.round, kinds, part) : [] }));
 }
 
-// What is empty is asked for. When nothing is empty, the sources disagree, and only a person can say which is right.
-function whatToAsk(round, kinds) {
+// What is empty is asked for. When nothing is empty, two sources disagree, and only what they disagree about is asked.
+function whatToAsk(round, kinds, part) {
   const empty = ["winner", "side"].filter((name) => round[name] === null && (name === "side" || kinds.has("rounds_won")));
-  const disputed = kinds.has("rounds_won") && !empty.length ? ["winner", "side"] : empty;
-  return [...disputed, ...(kinds.has("first_kills") && round.side !== null ? ["kills"] : [])];
+  if (empty.length) return [...empty, ...(kinds.has("first_kills") && round.side !== null && !round.reviewed ? ["kills"] : [])];
+  const differs = whatDiffers(round, part);
+  // What a person has said already did not settle it, so asking for it again would not either.
+  const disputed = !kinds.has("rounds_won") ? [] : (differs.length ? differs : ["winner", "side"])
+    .filter((name) => name !== "kills" && !round.reviewed && !(name in (round.read ?? {})));
+  const kills = kinds.has("first_kills") && !round.reviewed && (!kinds.has("rounds_won") || !differs.length || differs.includes("kills"));
+  return [...disputed, ...(kills ? ["kills"] : [])];
 }
 
-/** The rounds to ask a person about: those with a clip to look at and a key that a correction can name. */
+/** What the official record or another recording of the same map says differently: winner, side or kills. */
+function whatDiffers(round, part) {
+  const found = new Set((round.official?.differences ?? []).map(differenceIn));
+  for (const other of otherRecordings(round, part)) {
+    for (const name of ["winner", "side"]) if (other[name] && round[name] && other[name] !== round[name]) found.add(name);
+  }
+  return ["winner", "side", "kills"].filter((name) => found.has(name));
+}
+
+/** What a sentence about the official record is about. A wrong winner makes the score wrong too. */
+export function differenceIn(text) {
+  if (/ (as the winner|won|this round), but in /.test(text)) return "winner";
+  return / on (attack|defense)$/.test(text) ? "side" : "kills";
+}
+
+/** The same round as another recording of the map shows it. Maps with one name in one recording are different maps. */
+export function otherRecordings(round, part) {
+  return rows(part?.rounds).filter((row) => row.map_game_id !== round.map_game_id && row.official_map === round.official_map &&
+    row.round_number === round.round_number && leftOutAsOne(round, row, part));
+}
+
+// A count has each round once, so of two recordings of one map only one is in it.
+function leftOutAsOne(round, other, part) {
+  const counted = new Set(rows(part?.claims).flatMap((claim) => [...claim.rounds, ...claim.against, ...claim.left_out].map(roundId)));
+  return counted.size > 0 && counted.has(roundId(round)) !== counted.has(roundId(other));
+}
+
+/** The rounds to ask a person about: those with a clip to look at and a key that a correction can name. The answers that
+ * complete the most counts are asked for first. */
 export function questions(part) {
   const place = new Map(rows(part?.rounds).map((round, index) => [roundId(round), index]));
   return leftOutRounds(part).filter((row) => row.clip && row.round?.key && row.ask.length)
-    .sort((a, b) => place.get(a.id) - place.get(b.id));
+    .sort((a, b) => b.counts / b.ask.length - a.counts / a.ask.length || place.get(a.id) - place.get(b.id));
 }
 
 /** The counts as one table for all maps and one for each map. */
 export function countTables(claims) {
   const tables = new Map();
   for (const claim of rows(claims)) {
-    if (!tables.has(claim.official_map)) tables.set(claim.official_map, { map: claim.official_map, won: {}, known: {}, players: [] });
+    if (!tables.has(claim.official_map)) tables.set(claim.official_map, { map: claim.official_map, won: {}, known: {}, players: [], games: new Set() });
     const table = tables.get(claim.official_map);
+    for (const row of [...claim.rounds, ...claim.against, ...claim.left_out]) table.games.add(row.map_game_id);
     if (claim.kind === "rounds_won") {
       table.won[claim.side] = claim;
       continue;
@@ -85,25 +122,50 @@ export function countTables(claims) {
   return [...tables.values()];
 }
 
+/** Whether these rounds are from several maps that a round number, with or without the map's name, cannot tell apart. */
+function areMixed(claim) {
+  const all = [...claim.rounds, ...claim.against, ...claim.left_out];
+  if (claim.official_map !== null) return new Set(all.map((row) => row.map_game_id)).size > 1;
+  return new Set(all.map((row) => `${row.official_map} ${row.round_number}`)).size < all.length;
+}
+
 /** What a cell says about a count. With few rounds they are named, because "1 of 1" would sound like more than it is. */
 export function countText(claim) {
   if (!claim.out_of) return "Unknown";
   const [, figure, share] = claim.text.match(/\b(\d+ of \d+) rounds\b[^(.]*(\(\d+%\))?/) ?? [];
   if (figure === `${claim.count} of ${claim.out_of}`) return share ? `${figure} ${share}` : figure;
-  if (claim.kind === "first_kills") return namedRounds(claim.rounds, claim.official_map === null);
-  const several = claim.official_map === null;
-  return [["Won", claim.rounds], ["lost", claim.against]].filter(([, list]) => list.length)
-    .map(([word, list]) => `${word} ${lower(namedRounds(list, several))}`).join(", ").replace(/^lost/, "Lost");
+  const name = (list) => (areMixed(claim) ? inRounds(list.length) : namedRounds(list, claim.official_map === null));
+  if (claim.kind === "first_kills") return name(claim.rounds);
+  return [["won", claim.rounds], ["lost", claim.against]].filter(([, list]) => list.length)
+    .map(([word, list]) => `${word} ${name(list).replace(/^Round/, "round")}`).join(", ").replace(/^./, (letter) => letter.toUpperCase());
 }
 
-function lower(text) {
-  return text.replace(/^Round/, "round");
+export function inRounds(count) {
+  return `${count} ${count === 1 ? "round" : "rounds"}`;
 }
 
 export function namedRounds(list, withMap) {
-  if (list.length > NAMED_AT_MOST) return `${list.length} rounds`;
+  if (list.length > NAMED_AT_MOST) return inRounds(list.length);
   if (!withMap) return `${list.length === 1 ? "Round" : "Rounds"} ${list.map((row) => row.round_number).join(", ")}`;
   return list.map((row) => `${row.official_map} ${row.round_number}`).join(", ");
+}
+
+/** Every round whose first kill is known, by the team that had it, from the counts of all players on one side. */
+export function allFirstKills(table, side) {
+  const claim = table.known[side];
+  const known = [...claim.rounds, ...claim.against];
+  const ours = new Set(table.players.flatMap((row) => row[side]?.rounds ?? []).map(roundId));
+  return { ...claim, player: null, rounds: known.filter((row) => ours.has(roundId(row))), against: known.filter((row) => !ours.has(roundId(row))) };
+}
+
+/** The part without the counts and findings that only a newer app knows, and how many those are. */
+export function withoutNewKinds(part) {
+  const claims = part.claims?.filter((row) => KNOWN_COUNTS.includes(row.kind));
+  const keep = (list) => list.filter((row) => KNOWN_UNITS.includes(row.unit));
+  const findings = part.findings && { ...part.findings, highlights: keep(part.findings.highlights), others: keep(part.findings.others) };
+  const left = rows(part.claims).length - rows(claims).length + (part.findings
+    ? part.findings.highlights.length + part.findings.others.length - findings.highlights.length - findings.others.length : 0);
+  return left ? { part: { ...part, claims, findings }, left } : { part, left };
 }
 
 export function mostlyUnknown(claim) {
@@ -196,9 +258,75 @@ export function changeToKeep(item, place) {
   return { complete: true };
 }
 
-/** The maps that a person corrected and that an older reader read. The report says so in one of its notices. */
-export function hasNewerReader(part, mapLabel) {
-  return rows(part?.unknowns).some((text) => text.startsWith(`${mapLabel}: `) && text.endsWith(NEWER_READER));
+/** The maps that can be read again with a newer reader. Reports before the field for it say so only in a notice. */
+export function mapsToReadAgain(part) {
+  if (part?.read_again) return part.read_again;
+  const maps = new Map(rows(part?.rounds).map((round) => [round.map_game_id, round.map_label]));
+  return [...maps].filter(([, label]) => rows(part.unknowns).some((text) => text.startsWith(`${label}: `) && text.endsWith(NEWER_READER)))
+    .map(([map_game_id, map_label]) => ({ map_game_id, map_label }));
+}
+
+/** Whether a notice of this round is about its kills. */
+export function mayMissKills(round) {
+  return rows(round.notices).some((row) => /\bkill/i.test(row.line ?? row.text));
+}
+
+/** What a form for a kill holds: what was read or saved, with what was typed over it. A team follows its player's name
+ * until somebody chooses it by hand. */
+export function killFields(before, typed, players) {
+  const teamOf = (name) => players.find((row) => row.name.toLowerCase() === String(name ?? "").trim().toLowerCase())?.team ?? null;
+  const isNew = KILL_FIELDS.every((name) => before[name] === null);
+  const isTyped = (name) => typed[name] !== undefined && typed[name].trim() !== (before[name] ?? "");
+  const fields = { killer: typed.killer ?? before.killer, victim: typed.victim ?? before.victim };
+  for (const name of ["killer", "victim"]) {
+    fields[`${name}_role`] = typed[`${name}_role`] ?? (isTyped(name) ? teamOf(typed[name]) : null) ?? before[`${name}_role`];
+  }
+  for (const [name, other] of [["killer_role", "victim_role"], ["victim_role", "killer_role"]]) {
+    if (isNew && !fields[name] && fields[other]) fields[name] = fields[other] === "target_team" ? "opponent" : "target_team";
+  }
+  return fields;
+}
+
+/** Only what differs from what the report says now. Typing a name again is no correction. */
+export function killChange(before, fields) {
+  return Object.fromEntries(KILL_FIELDS.map((name) => [name, (fields[name] ?? "").trim()]).filter(([name, value]) => value !== (before[name] ?? "")));
+}
+
+/** The change that takes a change back, to what the round said before it. */
+export function changeBack(round, key, change) {
+  if (change === null) return null;
+  if (key === round.key) {
+    return Object.fromEntries(Object.keys(change).map((name) => [name, name === "complete" ? (round.reviewed || null) : name in (round.read ?? {}) ? round[name] : null]));
+  }
+  const kill = round.kills.find((row) => row.key === key);
+  if (!kill?.corrected) return null;
+  const now = killValues(kill);
+  return Object.fromEntries(Object.keys(change).map((name) => [name, name === "rejected" ? null : now[name]]));
+}
+
+/** Whether nothing but this change happened to the round. If not, somebody else changed it too, and nobody here saw that. */
+export function onlyThisChange(before, after, key, change) {
+  if (!before || !after) return false;
+  const others = (round) => JSON.stringify([
+    ...["winner", "side"].filter((name) => key !== round.key || (change && !(name in change))).map((name) => round[name]),
+    ...["kills", "rejected_kills"].map((name) => round[name].filter((kill) => kill.key !== key))]);
+  if (others(before) !== others(after)) return false;
+  // A change can end a confirmation, but only a person can give one.
+  if (after.reviewed && !before.reviewed && !(key === after.key && change?.complete)) return false;
+  if (key === after.key) {
+    return change ? ["winner", "side"].every((name) => !change[name] || after[name] === change[name]) : !Object.keys(after.read).length && !after.reviewed;
+  }
+  const kill = after.kills.find((row) => row.key === key);
+  if (!change) return !kill?.corrected && !after.rejected_kills.some((row) => row.key === key);
+  if (change.rejected) return !kill;
+  return Boolean(kill) && KILL_FIELDS.every((name) => !change[name] || killValues(kill)[name] === change[name]);
+}
+
+/** What the report says now about the kill that a form was opened for. */
+export function killNow(round, key, words) {
+  const kill = round.kills.find((row) => row.key === key);
+  if (kill) return words(kill);
+  return rows(round.rejected_kills).some((row) => row.key === key) ? "this kill did not happen" : "this kill is not in the round";
 }
 
 /** What a round says now, in one line. */
@@ -210,13 +338,19 @@ export function roundNow(round) {
   ].join(", ");
 }
 
-/** What to say after a correction was saved: whether the round counts now, or why it is still left out. */
+/** What to say after a correction was saved: whether the round counts now, or why it does not. */
 export function savedText(part, id) {
   const round = roundsById(part).get(id);
   if (!round) return "Saved.";
   const where = `Round ${round.round_number} on ${round.map_label}`;
-  const left = leftOutRounds(part).find((row) => row.id === id);
-  return left ? `Saved. ${where} is still left out of a count: ${left.reasons.join("; ")}.` : `Saved. ${where} is in every count.`;
+  const left = leftOutRounds(part);
+  const own = left.find((row) => row.id === id);
+  if (own) return `Saved. ${where} is still not in every count: ${own.reasons.join("; ")}.`;
+  if (rows(part.claims).some((claim) => [...claim.rounds, ...claim.against].some((row) => roundId(row) === id))) return `Saved. ${where} is in every count.`;
+  const [other] = otherRecordings(round, part);
+  if (!other) return "Saved.";
+  const reasons = left.find((row) => row.id === roundId(other))?.reasons;
+  return `Saved. The counts use another recording of round ${round.round_number} on ${round.official_map}.${reasons ? ` It is still not in every count: ${reasons.join("; ")}.` : ""}`;
 }
 
 /** The app's refusal in the words of this page: it has loaded the report again by itself, and it knows the teams. */

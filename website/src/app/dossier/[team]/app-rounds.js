@@ -3,8 +3,10 @@
 import Link from "next/link";
 import React from "react";
 import { ClipToggle } from "./clip";
-import { hasNewerReader, killText, roundId } from "./correction-state";
-import { ChangeButton, CorrectionsProvider, KillCorrection, KillForm, RoundCorrection, RoundForm, useCorrections } from "./corrections";
+import { killText, mapsToReadAgain, mayMissKills, roundId, withoutNewKinds } from "./correction-state";
+import {
+  ChangeButton, CorrectionsProvider, draftId, KillCorrection, KillForm, RoundCorrection, RoundForm, useCorrections, useDraft,
+} from "./corrections";
 import { Counts } from "./counts";
 import { Findings } from "./findings";
 import {
@@ -21,53 +23,78 @@ function Notices({ values, title = "Unknown" }) {
   return values.length ? <div className="alert" data-tone="warning"><strong>{title}</strong><ul className="plain-list">{values.map((text) => <li key={text}>{text}</li>)}</ul></div> : null;
 }
 
-function KillRow({ kill, round, canCorrect, onSaved }) {
-  const [editing, setEditing] = React.useState(false);
-  const rowRef = React.useRef(null);
+function KillRow({ kill, round, canCorrect, isGone, setHeld, onSaved }) {
+  const [typed] = useDraft(draftId(round, kill.key));
+  const isTyped = Object.keys(typed).length > 0;
+  const [editing, setEditing] = React.useState(isTyped);
+  // A form that comes back with its text does not take the focus.
+  const [pressed, setPressed] = React.useState(false);
   const editRef = React.useRef(null);
   const text = killText(kill);
   const team = (role) => <span className="muted">({role ? round[role] : "team unknown"})</span>;
-  function close(part) {
+  function edit(open) {
+    setEditing(open);
+    setPressed(open);
+    setHeld(kill, open || isTyped);
+  }
+  function close(part, what) {
     setEditing(false);
-    window.requestAnimationFrame(() => (editRef.current ?? rowRef.current)?.focus());
-    if (part) onSaved?.(part);
+    setHeld(kill, false);
+    window.requestAnimationFrame(() => editRef.current?.focus());
+    if (part) onSaved(part, what);
   }
   return (
-    <li ref={rowRef} className="kill-row" tabIndex={-1}>
+    <li className="kill-row">
       <span className="mono muted">{clock(kill.timestamp_ms)}</span>
-      <span><strong>{kill.killer || "Unknown player"}</strong> {team(kill.killer_team)} killed <strong>{kill.victim || "an unknown player"}</strong> {team(kill.victim_team)}</span>
+      {isGone ? <span className="muted">The report no longer has the kill you were correcting: {text}.</span> : (
+        <span><strong>{kill.killer || "Unknown player"}</strong> {team(kill.killer_team)} killed <strong>{kill.victim || "an unknown player"}</strong> {team(kill.victim_team)}</span>
+      )}
       <ClipToggle sha={kill.evidence_ids[0]} start={clipStartSeconds(kill)} name={text} label={`${text} at ${clock(kill.timestamp_ms)}`} />
       {canCorrect ? (
-        <button ref={editRef} type="button" className="secondary-button kill-edit" aria-expanded={editing} onClick={() => setEditing(!editing)}>
-          Correct<span className="sr-only"> {text}</span>
+        <button ref={editRef} type="button" className="secondary-button kill-edit" aria-expanded={editing} onClick={() => edit(!editing)}>
+          Correct<span className="sr-only"> {text}</span>{isTyped && !editing ? <span className="muted"> (not saved)</span> : null}
         </button>
       ) : null}
-      {kill.corrected ? <div className="full-row"><KillCorrection kill={kill} round={round} onSaved={close} /></div> : null}
-      {editing ? <div className="full-row"><KillForm round={round} kill={kill} onSaved={close} onCancel={() => close()} /></div> : null}
+      {kill.corrected && !isGone ? <div className="full-row"><KillCorrection kill={kill} round={round} onSaved={close} /></div> : null}
+      {editing ? <div className="full-row"><KillForm round={round} kill={kill} autoFocus={pressed} onSaved={close} onCancel={() => close()} /></div> : null}
     </li>
   );
 }
 
 /** The kills of a round with everything a person can say about them. */
 function RoundKills({ round, onSaved }) {
-  const [adding, setAdding] = React.useState(false);
+  const { drafts } = useCorrections();
+  const [typed] = useDraft(draftId(round, "new"));
+  const isTyped = Object.keys(typed).length > 0;
+  const [adding, setAdding] = React.useState(isTyped);
+  const [pressed, setPressed] = React.useState(false);
+  // The kills with an open form. Their rows stay when somebody else takes the kill out of the round.
+  const [held, setHeldKills] = React.useState(() => new Map());
+  const setHeld = (kill, on) => setHeldKills((before) => {
+    const next = new Map(before);
+    if (on) next.set(kill.id, kill);
+    else next.delete(kill.id);
+    return next;
+  });
+  const shown = new Set(round.kills.map((kill) => kill.id));
+  const kills = [...round.kills, ...[...held.values()].filter((kill) => !shown.has(kill.id))].sort((a, b) => a.timestamp_ms - b.timestamp_ms);
   const addRef = React.useRef(null);
   const canCorrect = Boolean(round.key);
-  function close(part) {
+  function close(part, what) {
     setAdding(false);
-    window.requestAnimationFrame(() => addRef.current?.focus());
-    if (part) onSaved?.(part);
+    saved(part, what);
   }
-  // The button is gone after it was used, so the focus stays in the round.
-  const saved = (part) => {
+  // The button that was used can be gone, so the focus stays in the round.
+  function saved(part, what) {
     window.requestAnimationFrame(() => addRef.current?.focus());
-    if (part) onSaved?.(part);
-  };
+    if (part) onSaved?.(part, what);
+  }
+  const unsaved = () => (drafts.ofRound(round) ? "Something you typed for this round is not saved. Save it or cancel it first." : null);
   return (
     <div className="stack">
-      {round.kills.length ? (
+      {kills.length ? (
         <ol className="kill-list" aria-label={`Kills in round ${round.round_number}`}>
-          {round.kills.map((kill) => <KillRow key={kill.id} kill={kill} round={round} canCorrect={canCorrect} onSaved={onSaved} />)}
+          {kills.map((kill) => <KillRow key={kill.id} kill={kill} round={round} canCorrect={canCorrect} isGone={!shown.has(kill.id)} setHeld={setHeld} onSaved={(part, what) => onSaved?.(part, what)} />)}
         </ol>
       ) : <div className="empty-state">{round.reviewed ? "A person confirmed that this round has no kills." : "The app read no kills in this round. There may have been some."}</div>}
       {list(round.rejected_kills).length ? (
@@ -83,11 +110,12 @@ function RoundKills({ round, onSaved }) {
       ) : null}
       {canCorrect ? (
         <div className="form-actions">
-          {round.reviewed ? null : <ChangeButton round={round} name={round.key} change={{ complete: true }} label={`Round ${round.round_number}.`} onSaved={saved}>This round is right and no kill is missing</ChangeButton>}
-          <button ref={addRef} type="button" className="secondary-button" aria-expanded={adding} onClick={() => setAdding(!adding)}>Add a missed kill<span className="sr-only"> to round {round.round_number}</span></button>
+          {round.reviewed ? null : <ChangeButton round={round} name={round.key} change={{ complete: true }} refuse={unsaved} label={`in round ${round.round_number}, no kill is missing`} onSaved={saved}>Everything here is right</ChangeButton>}
+          <button ref={addRef} type="button" className="secondary-button" aria-expanded={adding} onClick={() => { setAdding(!adding); setPressed(!adding); }}>Add a missed kill<span className="sr-only"> to round {round.round_number}</span>{isTyped && !adding ? <span className="muted"> (not saved)</span> : null}</button>
+          {round.reviewed ? null : <span className="muted">“Right” also means that no kill is missing.</span>}
         </div>
       ) : null}
-      {adding ? <KillForm round={round} onSaved={close} onCancel={() => close()} /> : null}
+      {adding ? <KillForm round={round} autoFocus={pressed} onSaved={close} onCancel={() => close()} /> : null}
     </div>
   );
 }
@@ -95,17 +123,18 @@ function RoundKills({ round, onSaved }) {
 function RoundBadges({ round }) {
   return (
     <span className="status-line">
-      {round.official?.differences.length && !round.corrected ? <span className="status-badge" data-status="failed">Differs</span> : null}
+      {round.official?.differences.length ? <span className="status-badge" data-status="failed">Differs</span> : null}
       {round.reviewed ? <span className="status-badge" data-status="ready">Confirmed</span> : round.corrected ? <span className="status-badge">Corrected</span> : null}
-      {isPartlyRead(round) ? <span className="status-badge" data-status="unknown">Partly read</span> : null}
+      {isPartlyRead(round) ? <span className="status-badge" data-status="unknown">{mayMissKills(round) ? "Some kills may be missing" : "Partly read"}</span> : null}
     </span>
   );
 }
 
 function AppRoundCard({ round }) {
-  const { clips } = useCorrections();
-  const [open, setOpen] = React.useState(false);
-  const [editing, setEditing] = React.useState(false);
+  const { clips, setPlaying } = useCorrections();
+  const [typed] = useDraft(draftId(round, round.key));
+  const isTyped = Object.keys(typed).length > 0;
+  const [editing, setEditing] = React.useState(isTyped);
   const editRef = React.useRef(null);
   const clip = clips.get(roundId(round));
   function close() {
@@ -113,7 +142,7 @@ function AppRoundCard({ round }) {
     window.requestAnimationFrame(() => editRef.current?.focus());
   }
   return (
-    <details id={roundAnchorId(round)} className="round-card app-round" onToggle={(event) => { if (event.target === event.currentTarget) setOpen(event.currentTarget.open); }}>
+    <details id={roundAnchorId(round)} className="round-card app-round" onToggle={(event) => { if (!event.currentTarget.open && event.currentTarget.querySelector("video")) setPlaying(null); }}>
       <summary>
         <span className="status-line">
           <strong>Round {round.round_number}</strong>
@@ -124,14 +153,14 @@ function AppRoundCard({ round }) {
         <span className="muted">{killCountText(round.kills)}</span>
         <RoundBadges round={round} />
       </summary>
-      {open ? (
+      {/* Always in the page, so that the browser finds and prints the text of a closed round. */}
         <div className="detail-body stack">
           <p className="muted">{round.side ? `${round.target_team} on ${round.side}. ` : "Side unknown. "}{roundTimesText(round)}</p>
           {round.key ? <RoundCorrection round={round} onSaved={close} /> : null}
           {round.official?.differences.length ? (
-            <div className="alert" data-tone={round.corrected ? undefined : "warning"}>
+            <div className="alert" data-tone="warning">
               <strong>{round.corrected
-                ? "What the app had read differs from the official record. A person has corrected this round since."
+                ? "This round still differs from the official record. What a person said is counted."
                 : "This round differs from the official record. Nothing was changed."}</strong>
               <ul className="plain-list">{round.official.differences.map((text) => <li key={text}>{text}.</li>)}</ul>
             </div>
@@ -142,14 +171,13 @@ function AppRoundCard({ round }) {
               <li className="kill-row">
                 <span className="kill-wide">{clip ? "A clip of this round" : "This round has no clip of its own"}</span>
                 {clip ? <ClipToggle sha={clip} name={`round ${round.round_number}`} label={`round ${round.round_number} on ${round.map_label}`} /> : null}
-                {round.key ? <button ref={editRef} type="button" className="secondary-button kill-edit" aria-expanded={editing} onClick={() => setEditing(!editing)}>Correct winner or side<span className="sr-only"> of round {round.round_number}</span></button> : null}
+                {round.key ? <button ref={editRef} type="button" className="secondary-button kill-edit" aria-expanded={editing} onClick={() => setEditing(!editing)}>Correct winner or side<span className="sr-only"> of round {round.round_number}</span>{isTyped && !editing ? <span className="muted"> (not saved)</span> : null}</button> : null}
                 {editing ? <div className="full-row"><RoundForm round={round} onSaved={close} onCancel={close} /></div> : null}
               </li>
             </ul>
           ) : null}
           <RoundKills round={round} />
         </div>
-      ) : null}
     </details>
   );
 }
@@ -177,7 +205,7 @@ function MissingOnMap({ rounds }) {
 }
 
 /** Reads the recording of a corrected map again, after saying what that means. */
-function ReadAgain({ round }) {
+function ReadAgain({ map }) {
   const [state, setState] = React.useState({ step: "ask", message: "" });
   const busy = React.useRef(false);
   const statusRef = React.useRef(null);
@@ -187,7 +215,7 @@ function ReadAgain({ round }) {
     setState({ step: "starting", message: "" });
     try {
       const response = await fetch("/api/workflow/readings/newer-reader", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ map_game_id: Number(round.map_game_id) }),
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ map_game_id: Number(map.map_game_id) }),
       });
       const payload = await response.json();
       if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "The recording is not being read again. Try again.");
@@ -205,8 +233,8 @@ function ReadAgain({ round }) {
   return (
     <div className="alert stack">
       <div>
-        <strong>A newer version of the reader exists for {round.map_label}.</strong>
-        <div>It reads the whole recording {round.recording} again, which can take a while. Your corrections stay. Any that no longer fit are listed here to check.</div>
+        <strong>A newer version of the reader exists for {map.map_label}.</strong>
+        <div>It reads the whole recording again, which can take a while. Your corrections stay. Any that no longer fit are listed here to check.</div>
       </div>
       {state.message ? <div role="alert" className="alert" data-tone="error">{state.message}</div> : null}
       <div className="form-actions"><button type="button" className="secondary-button" aria-disabled={state.step === "starting"} onClick={start}>{state.step === "starting" ? "Starting…" : "Read again with the newest reader"}</button></div>
@@ -221,7 +249,9 @@ function CorrectedBy() {
 }
 
 /** The part of a report about the rounds that the app read itself: counts, open questions, and every round. */
-export function AppRounds({ part, reload }) {
+export function AppRounds({ part: whole, reload }) {
+  const { part, left } = React.useMemo(() => withoutNewKinds(whole), [whole]);
+  const again = mapsToReadAgain(part);
   const maps = roundsByMap(part.rounds).map((rounds) => ({ rounds, noKills: noKillsReason(part, rounds) }));
   const countsRef = React.useRef(null);
   const headingRef = React.useRef(null);
@@ -235,11 +265,13 @@ export function AppRounds({ part, reload }) {
           {part.rounds.length ? (
             <div className="alert" data-tone="warning">The app read these rounds from the recording. Nobody has checked them, except where it says so. Watch the clip before you rely on a kill. Only this part of the report counts them.</div>
           ) : null}
+          {left ? <div className="alert" data-tone="warning">{left === 1 ? "One count or finding is" : `${left} counts or findings are`} from a newer version of the app and not shown here. Update this app to see {left === 1 ? "it" : "them"}.</div> : null}
           <Counts claims={part.claims} team={part.rounds[0]?.target_team} headingRef={countsRef} />
           <Questions kills={RoundKills} />
           <CorrectionsToCheck elsewhere={() => countsRef.current ?? headingRef.current} />
           <Findings findings={part.findings} />
           <Notices values={notices} />
+          {again.filter((map) => !maps.some(({ rounds: [first] }) => first.map_game_id === map.map_game_id)).map((map) => <ReadAgain key={map.map_game_id} map={map} />)}
           {maps.map(({ rounds, noKills }) => {
             const [first] = rounds;
             const kills = rounds.reduce((total, round) => total + round.kills.length, 0);
@@ -257,7 +289,7 @@ export function AppRounds({ part, reload }) {
                     <div>{official.teams.join(" vs ")}, {official.event}, {official.date}</div>
                   </div>
                 ) : null}
-                {hasNewerReader(part, first.map_label) ? <ReadAgain round={first} /> : null}
+                {again.filter((map) => map.map_game_id === first.map_game_id).map((map) => <ReadAgain key={map.map_game_id} map={map} />)}
                 <MissingOnMap rounds={rounds} />
                 <div className="app-round-list">
                   {rounds.map((round) => <AppRoundCard key={round.round_number} round={round} />)}

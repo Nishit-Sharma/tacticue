@@ -2,24 +2,24 @@
 
 import React from "react";
 import { RoundRefs } from "./clip";
-import { countTables, countText, mostlyUnknown, SIDES } from "./correction-state";
+import { allFirstKills, countTables, countText, inRounds, mostlyUnknown, SIDES } from "./correction-state";
 import { RoundLink } from "./round-link";
 
 const SIDE_WORDS = { attack: "attack", defense: "defense" };
 
-function Lists({ claim, only, withMap }) {
-  const groups = only === "left_out" ? [["Left out", claim.left_out]] : claim.kind === "rounds_won"
+function Lists({ claim, only, withMap, team }) {
+  const groups = only === "left_out" ? [["Not counted", claim.left_out]] : claim.kind === "rounds_won"
     ? [["Won", claim.rounds], ["Lost", claim.against]]
-    : [[claim.player ? `First kill by ${claim.player}` : null, claim.rounds], [claim.player ? "First kill by somebody else" : "First kill by the other team", claim.against]];
+    : [[`First kill by ${claim.player ?? team}`, claim.rounds], [claim.player ? "First kill by somebody else" : "First kill by the other team", claim.against]];
   return groups.filter(([, rows]) => rows.length).map(([title, rows]) => (
     <section key={title}>
-      <h5>{title}: {rows.length} {rows.length === 1 ? "round" : "rounds"}</h5>
+      <h4>{title}: {inRounds(rows.length)}</h4>
       <RoundRefs rows={rows} withMap={withMap} link={RoundLink} />
     </section>
   ));
 }
 
-function CountRow({ title, cells, open, setOpen, panelId, withMap, note }) {
+function CountRow({ title, cells, open, setOpen, panelId, withMap, team, note }) {
   const shown = cells.find((cell) => cell && open?.id === cell.id);
   return (
     <>
@@ -36,7 +36,7 @@ function CountRow({ title, cells, open, setOpen, panelId, withMap, note }) {
           <td colSpan={3} id={panelId}>
             <div className="stack">
               <p>{shown.claim.text}</p>
-              <Lists claim={shown.claim} only={open.only} withMap={withMap} />
+              <Lists claim={shown.claim} only={open.only} withMap={withMap} team={team} />
             </div>
           </td>
         </tr>
@@ -60,18 +60,18 @@ function CountCell({ cell, open, setOpen, panelId, title, side }) {
   return (
     <div className="count-cell">
       {claim.out_of ? button("count", text, about) : <span className="muted">{text}</span>}
-      {leftOut && claim.left_out.length ? button("left_out", `${claim.left_out.length} left out`, about) : null}
+      {leftOut && claim.left_out.length ? button("left_out", `${claim.left_out.length} not counted`, about) : null}
       {leftOut && mostlyUnknown(claim) ? <span className="count-warning">Most rounds are unknown</span> : null}
     </div>
   );
 }
 
 /** Rounds won and first kills for one map, or for all of them, by side. */
-function CountTable({ table }) {
+function CountTable({ table, team }) {
   const [open, setOpen] = React.useState(null);
   const panelId = React.useId();
   const row = (kind, claims, options) => SIDES.map((side) => (claims[side] ? { claim: claims[side], id: `${kind}:${side}`, ...options(claims[side]) } : null));
-  const shared = { open, setOpen, panelId, withMap: table.map === null };
+  const shared = { open, setOpen, panelId, team, withMap: table.map === null || table.games.size > 1 };
   return (
     <table className="count-table">
       <caption className="sr-only">Rounds won and first kills {table.map === null ? "on all maps" : `on ${table.map}`}</caption>
@@ -80,10 +80,10 @@ function CountTable({ table }) {
         <CountRow title="Rounds won" cells={row("won", table.won, (claim) => ({ text: countText(claim), leftOut: true }))} {...shared} />
       </tbody>
       <tbody>
-        <CountRow title="First kills" cells={row("known", table.known, (claim) => ({ text: claim.out_of ? `${claim.out_of} known` : "Unknown", leftOut: true, claim: { ...claim, ...(claim.player === null ? {} : allKnown(claim)) } }))} {...shared} />
+        <CountRow title="First kills" cells={row("known", table.known, (claim) => ({ text: claim.out_of ? `Known in ${inRounds(claim.out_of)}` : "Unknown", leftOut: true, claim: allKnown(table, claim.side) }))} {...shared} />
         {table.players.map((player) => (
           <CountRow key={player.player} title={player.player} cells={row(`player:${player.player}`, player, (claim) => ({ text: countText(claim), leftOut: false }))} {...shared}
-            note={(side) => (table.known[side]?.out_of ? "None" : table.known[side] ? "Unknown" : "Not read")} />
+            note={(side) => (table.known[side]?.out_of ? (table.known[side].left_out.length ? "None known" : "None") : table.known[side] ? "Unknown" : "Not read")} />
         ))}
       </tbody>
     </table>
@@ -91,11 +91,11 @@ function CountTable({ table }) {
 }
 
 // The cell above the players stands for every known round, whoever had the first kill in it.
-function allKnown(claim) {
-  return {
-    player: null, all: true,
-    text: `The first kill is known in ${claim.out_of} ${claim.out_of === 1 ? "round" : "rounds"} on ${claim.side}.${claim.left_out.length ? ` ${claim.left_out.length} ${claim.left_out.length === 1 ? "round is" : "rounds are"} left out.` : ""}`,
-  };
+function allKnown(table, side) {
+  const claim = allFirstKills(table, side);
+  if (!claim.out_of) return claim;
+  const missing = claim.left_out.length;
+  return { ...claim, text: `The first kill is known in ${inRounds(claim.out_of)} on ${side}.${missing ? ` ${missing} ${missing === 1 ? "round is" : "rounds are"} not counted.` : ""}` };
 }
 
 export function Counts({ claims, team, headingRef }) {
@@ -108,11 +108,11 @@ export function Counts({ claims, team, headingRef }) {
         <h3 id="counts-heading" ref={headingRef} tabIndex={-1}>What {team} did, {first.map === null ? "all maps" : first.map}</h3>
         <p className="muted">Tap a count to see its rounds and clips.</p>
       </div>
-      <CountTable table={first} />
+      <CountTable table={first} team={team} />
       {others.map((table) => (
         <details key={table.map} className="claim">
           <summary><strong>{table.map}</strong></summary>
-          <div className="detail-body"><CountTable table={table} /></div>
+          <div className="detail-body"><CountTable table={table} team={team} /></div>
         </details>
       ))}
     </section>

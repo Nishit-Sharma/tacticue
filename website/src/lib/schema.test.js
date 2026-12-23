@@ -121,7 +121,7 @@ test("the rounds the app read are optional, and a damaged one is refused", () =>
   const read = (rounds, unknowns = []) => isDossier({ ...base, machine_read_rounds: { rounds, unknowns } });
   assert.equal(isDossier(base), true);
   assert.equal(read([]), true);
-  assert.equal(read([round, { ...round, winner: "opponent", side: "defense", kills: [] }], ["No layout"]), true);
+  assert.equal(read([round, { ...round, round_number: 2, winner: "opponent", side: "defense", kills: [] }], ["No layout"]), true);
   for (const damage of [
     { map_game_id: 1 }, { round_number: "1" }, { kills: null }, { unknowns: null }, { winner: "Fnatic" }, { side: "left" },
     { score_after: [1, 0] }, { score_after: { target_team: 1 } }, { start_ms: null }, { resolution_ms: "9" },
@@ -132,7 +132,7 @@ test("the rounds the app read are optional, and a damaged one is refused", () =>
   // The notices with their kinds are optional, but none may be missing or say something else than its round.
   const row = { kind: "after_end_not_shown", line: "Scoreboard gone right after the round", text: "Gone" };
   const known = { ...round, unknowns: ["Gone", "New"], notices: [row, { kind: null, line: null, text: "New" }], partly_read: true };
-  assert.equal(read([known, { ...round, notices: [], partly_read: false }]), true);
+  assert.equal(read([known, { ...round, round_number: 2, notices: [], partly_read: false }]), true);
   for (const damage of [
     { map_label: null }, { notices: [row] }, { notices: null }, { notices: [row, { ...row, text: "Other" }] }, { unknowns: ["Gone"] },
     { notices: [row, { kind: 1, line: null, text: "New" }] }, { notices: [row, { kind: null, text: "New" }] }, { partly_read: undefined },

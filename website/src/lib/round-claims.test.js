@@ -8,7 +8,7 @@ test("a damaged count from the rounds is refused, and a report without counts st
     target_team: "Fnatic", meta_window_id: "stage-1", partial: true,
     emergency_brief: { strengths: [], weaknesses: [], tells: [], ranked_counterplay: [], unknowns: [] },
     map_playbooks: [], pattern_library: { claims: [], unknowns: [] }, round_explorer: { rounds: [], unknowns: [] },
-    veto_trends: [], unknowns: [], machine_read_rounds: { rounds: [], unknowns: [], ...(claims ? { claims } : {}) },
+    veto_trends: [], unknowns: [], machine_read_rounds: { rounds: [listed(13), listed(14)], unknowns: [], ...(claims ? { claims } : {}) },
   });
   const round = { map_game_id: "1", official_map: "Ascent", round_number: 13, clip: "a".repeat(64) };
   const claim = {
@@ -25,6 +25,11 @@ test("a damaged count from the rounds is refused, and a report without counts st
 });
 
 const sha = "a".repeat(64);
+const listed = (round_number, more = {}) => ({
+  map_game_id: "1", official_map: "Ascent", map_label: "Ascent", recording: "map.mp4", target_team: "Harbor Foxes", opponent: "River City", round_number,
+  side: "attack", winner: null, score_before: null, score_after: null, start_ms: 0, live_start_ms: null, resolution_ms: null, end_ms: 9000, reviewed: false,
+  kills: [], unknowns: [], ...more,
+});
 const reportWith = (part) => ({
   target_team: "Harbor Foxes", meta_window_id: "stage-1", partial: true,
   emergency_brief: { strengths: [], weaknesses: [], tells: [], ranked_counterplay: [], unknowns: [] },
@@ -62,16 +67,44 @@ test("a damaged finding is refused", () => {
     reviewed_only: "nothing", count: 1, out_of: 2, unit: "rounds", maps: 1, reviewed: 0, agrees: 0, rounds: [0], against: [1], to_confirm: [0],
     left_out: [{ reason: "its side is unknown", rounds: [2] }],
   };
-  const read = (damage, all = {}) => isDossier(reportWith({ findings: {
-    rounds: [round(1), round(2), round(3, null)], highlights: [{ ...finding, ...damage }], others: [], why_none: null, rule: "", counted: 2, maps: 1, compared: 1, ...all } }));
+  const read = (damage, all = {}) => isDossier(reportWith({ rounds: [listed(1), listed(2), listed(3)], findings: {
+    rounds: [round(1), round(2), round(3)], highlights: [{ ...finding, ...damage }], others: [], why_none: null, rule: "", counted: 2, maps: 1, compared: 1, ...all } }));
   assert.equal(read({}), true);
+  // A newer app can count in another unit. The page leaves that finding out.
+  assert.equal(read({ unit: "plants", count: 9 }), true);
   // A death can be in both lists, so their length says nothing about the count.
   assert.equal(read({ unit: "deaths", count: 5, out_of: 9, against: [0, 1] }), true);
   for (const damage of [
-    { count: 3 }, { rounds: [7] }, { rounds: [2] }, { rounds: [-1] }, { sureness: "" }, { checked: "" }, { label: "" }, { reviewed: 3 }, { agrees: 3 },
-    { to_confirm: null }, { side: "left" }, { unit: "kills" }, { unit: "deaths", count: 10, out_of: 9 }, { left_out: [{ reason: "", rounds: [2] }] },
+    { count: 3 }, { rounds: [7] }, { rounds: [-1] }, { against: [0] }, { count: 2, rounds: [0, 0], out_of: 3 }, { unit: "" },  { sureness: "" }, { checked: "" }, { label: "" }, { reviewed: 3 }, { agrees: 3 },
+    { to_confirm: null }, { side: "left" }, { unit: "deaths", count: 10, out_of: 9 }, { left_out: [{ reason: "", rounds: [2] }] },
   ]) assert.equal(read(damage), false, JSON.stringify(damage));
+  assert.equal(read({}, { rounds: [round(1), round(2), round(3, null)], others: [{ ...finding, id: "b", rounds: [2] }] }), false, "a round without a clip");
+  assert.equal(read({}, { rounds: [round(1), round(2), round(9)] }), false, "a round that is not there");
+  assert.equal(read({}, { rounds: [round(1), round(1), round(3)] }), false, "a round twice");
   assert.equal(read({}, { others: [finding] }), false, "the same finding twice");
+  const unanswered = { kinds: ["trade"], text: "No round answers this.", left_out: [{ reason: "no kill was read", rounds: [2] }] };
+  assert.equal(read({}, { unanswered: [unanswered, { ...unanswered, text: "", left_out: [] }] }), true);
+  for (const damage of [{ text: null }, { left_out: null }, { left_out: [{ reason: "x", rounds: [9] }] }]) assert.equal(read({}, { unanswered: [{ ...unanswered, ...damage }] }), false, JSON.stringify(damage));
   assert.equal(read({}, { highlights: [], why_none: null }), false, "no highlight and no reason");
   assert.equal(read({}, { highlights: [], why_none: "Luck could explain them." }), true);
+});
+
+test("a report that contradicts itself is refused, and one from a newer app opens", () => {
+  const ref = (round_number, more = {}) => ({ map_game_id: "1", official_map: "Ascent", round_number, clip: sha, ...more });
+  const claim = { kind: "rounds_won", player: null, official_map: "Ascent", side: "attack", maps: 1, count: 1, out_of: 2, text: "Won.", rounds: [ref(1)], against: [ref(2)], left_out: [ref(3, { reason: "its winner is unknown" })] };
+  const read = (damage, rounds = [listed(1), listed(2), listed(3)], unknowns = []) => isDossier(reportWith({ rounds, unknowns, claims: [{ ...claim, ...damage }] }));
+  assert.equal(read({}), true);
+  assert.equal(read({ text: "On Ascent, they won 1 of 2 rounds on attack." }), true);
+  const gone = { left_out: [ref(9, { clip: null, reason: "it has no clip" })] };
+  assert.equal(read(gone, undefined, ["Ascent round 9 is not shown, because the clip of a kill in it is missing."]), true);
+  for (const damage of [gone, { against: [ref(1)] }, { against: [ref(8)] }, { left_out: [ref(1, { reason: "x" })] }, { text: "On Ascent, they won 2 of 2 rounds on attack." }]) {
+    assert.equal(read(damage), false, JSON.stringify(damage));
+  }
+  const kill = { id: "k", timestamp_ms: 1, clip_start_ms: 0, killer: null, victim: null, killer_team: null, victim_team: null, evidence_ids: [sha] };
+  assert.equal(read({}, [listed(1, { kills: [kill, { ...kill, id: "l" }] }), listed(2), listed(3)]), true);
+  assert.equal(read({}, [listed(1, { kills: [kill, kill] }), listed(2), listed(3)]), false, "a kill twice");
+  assert.equal(read({}, [listed(1), listed(2), listed(3), listed(3)]), false, "a round twice");
+  assert.equal(read({}, [listed(1, { end_ms: -1 }), listed(2), listed(3)]), false, "an end before the start");
+  assert.equal(isDossier(reportWith({ claims: [{ kind: "plants", anything: 1 }], read_again: [{ map_game_id: "1", map_label: "Ascent" }] })), true);
+  assert.equal(isDossier(reportWith({ read_again: [{ map_game_id: "1" }] })), false);
 });

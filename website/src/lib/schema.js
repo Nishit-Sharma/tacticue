@@ -184,18 +184,39 @@ const isRoundRef = (value) => (
 // Only a round that a coach can look at is counted.
 const isCountedRound = (value) => isRoundRef(value) && value.clip !== null;
 
+const roundId = (value) => `${value.map_game_id}:${value.round_number}`;
+const areDifferent = (ids) => new Set(ids).size === ids.length;
+
 function isClaim(value) {
+  if (!isRecord(value) || !isFilled(value.kind)) return false;
+  // A newer app can count more. The page leaves that out and says so.
+  if (!["rounds_won", "first_kills"].includes(value.kind)) return true;
   return (
-    isRecord(value) &&
-    ["rounds_won", "first_kills"].includes(value.kind) &&
     (value.kind === "rounds_won" ? value.player === null : orNull(isFilled)(value.player)) &&
     orNull(isFilled)(value.official_map) && isSide(value.side) && value.side !== null && isFilled(value.text) &&
     ["maps", "count", "out_of"].every((name) => isCount(value[name])) &&
     Array.isArray(value.rounds) && value.rounds.every(isCountedRound) &&
     Array.isArray(value.against) && value.against.every(isCountedRound) &&
     value.count === value.rounds.length && value.out_of === value.rounds.length + value.against.length &&
-    Array.isArray(value.left_out) && value.left_out.every((row) => isRoundRef(row) && isFilled(row.reason))
+    Array.isArray(value.left_out) && value.left_out.every((row) => isRoundRef(row) && isFilled(row.reason)) &&
+    // A round is won or lost or left out, never two of these.
+    areDifferent([...value.rounds, ...value.against, ...value.left_out].map(roundId)) &&
+    saysItsNumbers(value)
   );
+}
+
+function saysItsNumbers({ text, count, out_of }) {
+  const said = text.match(/\b(\d+) of (\d+) rounds\b/);
+  return !said || (Number(said[1]) === count && Number(said[2]) === out_of);
+}
+
+/** Every round that a count or finding names is in the list, or a notice says why it is not shown. */
+function namesShownRounds(part) {
+  const shown = new Set(part.rounds.map(roundId));
+  const known = (row) => shown.has(roundId(row)) || (row.clip === null &&
+    part.unknowns.some((text) => isText(text) && text.includes(` round ${row.round_number} is not shown`)));
+  return (part.claims ?? []).every((claim) => !Array.isArray(claim.rounds) || [claim.rounds, claim.against, claim.left_out].every(
+    (list) => !Array.isArray(list) || list.every((row) => isRecord(row) && known(row)))) && (part.findings?.rounds ?? []).every(known);
 }
 
 function isCorrectionToCheck(value) {
@@ -206,25 +227,34 @@ function isFindings(value) {
   if (!isRecord(value) || !Array.isArray(value.rounds) || !value.rounds.every((row) => (
     isRoundRef(row) && typeof row.reviewed === "boolean" && orNull((agrees) => typeof agrees === "boolean")(row.agrees)
   ))) return false;
-  const areRounds = (list, usable = () => true) => Array.isArray(list) &&
+  if (!areDifferent(value.rounds.map(roundId))) return false;
+  const areRounds = (list, usable = () => true) => Array.isArray(list) && areDifferent(list) &&
     list.every((index) => isCount(index) && index < value.rounds.length && usable(value.rounds[index]));
+  const isLeftOut = (list) => Array.isArray(list) && list.every((row) => isRecord(row) && isFilled(row.reason) && areRounds(row.rounds));
   const hasClip = (row) => row.clip !== null;
-  const isFinding = (row) => (
-    isRecord(row) && isFilled(row.id) && isFilled(row.sentence) && isFilled(row.sureness) &&
+  const isKnown = (row) => ["rounds", "deaths"].includes(row.unit);
+  const isFinding = (row) => isRecord(row) && isFilled(row.unit) && (
+    // A newer app can count in other units. The page leaves that out and says so.
+    !isKnown(row) || isKnownFinding(row));
+  const isKnownFinding = (row) => (
+    isFilled(row.id) && isFilled(row.sentence) && isFilled(row.sureness) &&
     ["comparison", "checked", "label"].every((name) => isText(row[name])) &&
     ["suggestion", "official_map", "player"].every((name) => orNull(isText)(row[name])) && isSide(row.side) &&
-    ["rounds", "deaths"].includes(row.unit) &&
     ["count", "out_of", "maps", "reviewed", "agrees"].every((name) => isCount(row[name])) && row.count <= row.out_of &&
     areRounds(row.rounds, hasClip) && areRounds(row.against, hasClip) && areRounds(row.to_confirm) &&
-    (row.unit === "deaths" || (row.count === row.rounds.length && row.out_of === row.rounds.length + row.against.length)) &&
+    (row.unit === "deaths" || (row.count === row.rounds.length && row.out_of === row.rounds.length + row.against.length &&
+      areDifferent([...row.rounds, ...row.against]))) &&
     [row.reviewed, row.agrees].every((number) => number <= new Set([...row.rounds, ...row.against]).size) &&
-    Array.isArray(row.left_out) && row.left_out.every((left) => isRecord(left) && isFilled(left.reason) && areRounds(left.rounds))
+    isLeftOut(row.left_out)
   );
   return (
     ["highlights", "others"].every((name) => Array.isArray(value[name]) && value[name].every(isFinding)) &&
     // A highlight says what a person checked. The page has no words of its own for that.
-    value.highlights.every((row) => isFilled(row.checked) && isFilled(row.label)) &&
-    new Set([...value.highlights, ...value.others].map((row) => row.id)).size === value.highlights.length + value.others.length &&
+    value.highlights.every((row) => !isKnown(row) || (isFilled(row.checked) && isFilled(row.label))) &&
+    (value.unanswered === undefined || (Array.isArray(value.unanswered) && value.unanswered.every((row) => (
+      isRecord(row) && isText(row.text) && isLeftOut(row.left_out)
+    )))) &&
+    areDifferent([...value.highlights, ...value.others].filter(isKnown).map((row) => row.id)) &&
     (value.highlights.length > 0 || isFilled(value.why_none)) && isText(value.rule)
   );
 }
@@ -234,6 +264,9 @@ function isMachineReadPart(value) {
     (value.claims === undefined || (Array.isArray(value.claims) && value.claims.every(isClaim))) &&
     (value.corrections_to_check === undefined || (Array.isArray(value.corrections_to_check) && value.corrections_to_check.every(isCorrectionToCheck))) &&
     (value.findings === undefined || isFindings(value.findings)) &&
+    (value.read_again === undefined || (Array.isArray(value.read_again) && value.read_again.every((row) => (
+      isRecord(row) && isFilled(row.map_game_id) && isFilled(row.map_label)
+    )))) &&
     (value.official_record === undefined || (Array.isArray(value.official_record) && value.official_record.every(isOfficialRecord))) && Array.isArray(value.rounds) && value.rounds.every((round) => (
     isRecord(round) &&
     hasCorrectionState(round) &&
@@ -244,15 +277,15 @@ function isMachineReadPart(value) {
     isScore(round.score_before) &&
     isScore(round.score_after) &&
     Number.isFinite(round.start_ms) &&
-    Number.isFinite(round.end_ms) &&
+    Number.isFinite(round.end_ms) && round.start_ms <= round.end_ms &&
     orNull(Number.isFinite)(round.live_start_ms) &&
     orNull(Number.isFinite)(round.resolution_ms) &&
     Array.isArray(round.unknowns) &&
     (round.notices === undefined || hasEveryNotice(round)) &&
     (round.official == null || (isRecord(round.official) && Array.isArray(round.official.differences) && round.official.differences.every(isText))) &&
     Array.isArray(round.kills) &&
-    round.kills.every(isMachineReadKill)
-  ));
+    round.kills.every(isMachineReadKill) && areDifferent(round.kills.map((kill) => kill.id))
+  )) && areDifferent(value.rounds.map(roundId)) && namesShownRounds(value);
 }
 
 function isMachineReadKill(value) {

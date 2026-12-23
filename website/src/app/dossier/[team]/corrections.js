@@ -2,14 +2,68 @@
 
 import React from "react";
 import {
-  clipsByRound, isAddedKill, killChanges, killText, killValues, knownPlayers, refusalText, roundId, roundNow, roundsById, savedText,
-  sendCorrection, teamName, timeFromText, timeProblem,
+  clipsByRound, isAddedKill, killChange, killChanges, killFields, killNow, killText, killValues, knownPlayers, onlyThisChange, refusalText,
+  roundId, roundNow, roundsById, savedText, sendCorrection, teamName, timeFromText, timeProblem,
 } from "./correction-state";
 import { clock } from "./page-state";
 
 const Corrections = React.createContext(null);
 const NAME_KEY = "tacticue-corrected-by";
 const SLOW_MS = 4000;
+const SLOW_TEXT = "Still saving. Cutting a clip can take some seconds.";
+const NOTHING = {};
+const LEAVE_TEXT = "Something you typed is not saved yet. Leave this page and lose it?";
+
+/** What was typed into the forms and is not saved. It outlives a form that is closed, and two forms about one thing share it. */
+function createDrafts() {
+  const typed = new Map();
+  const listeners = new Set();
+  return {
+    subscribe(listener) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    get: (id) => typed.get(id) ?? NOTHING,
+    set(id, next) {
+      if (Object.keys(next).length) typed.set(id, next);
+      else typed.delete(id);
+      listeners.forEach((listener) => listener());
+    },
+    any: () => typed.size > 0,
+    ofRound: (round) => [...typed.keys()].some((id) => id.startsWith(`${roundId(round)}/`)),
+  };
+}
+
+export function draftId(round, key) {
+  return `${roundId(round)}/${key}`;
+}
+
+export function useDraft(id) {
+  const { drafts } = useCorrections();
+  const typed = React.useSyncExternalStore(drafts.subscribe, () => drafts.get(id), () => NOTHING);
+  return [typed, (next) => drafts.set(id, typeof next === "function" ? next(drafts.get(id)) : next)];
+}
+
+/** Asks before a page with unsaved text is left, by a link on it or by closing it. */
+function useLeaveWarning(drafts) {
+  React.useEffect(() => {
+    const closing = (event) => { if (drafts.any()) event.preventDefault(); };
+    const following = (event) => {
+      const link = event.target.closest?.("a[href]");
+      if (!link || link.target || !drafts.any() || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+      if (link.origin !== window.location.origin || link.pathname === window.location.pathname || window.confirm(LEAVE_TEXT)) return;
+      event.preventDefault();
+      event.stopPropagation();
+    };
+    window.addEventListener("beforeunload", closing);
+    // Before the page's own router sees the click.
+    window.addEventListener("click", following, true);
+    return () => {
+      window.removeEventListener("beforeunload", closing);
+      window.removeEventListener("click", following, true);
+    };
+  }, [drafts]);
+}
 
 export function useCorrections() {
   return React.useContext(Corrections);
@@ -72,11 +126,13 @@ export function CorrectionsProvider({ part, reload, children }) {
   const [name, setName] = React.useState("");
   const [asking, setAsking] = React.useState(false);
   const answer = React.useRef(null);
+  const [drafts] = React.useState(createDrafts);
+  useLeaveWarning(drafts);
   React.useEffect(() => setName(savedName()), []);
 
   const say = React.useCallback((text) => setSaid((before) => ({ text, turn: before.turn + 1 })), []);
   React.useEffect(() => {
-    if (!said.text) return undefined;
+    if (!said.text || said.text === SLOW_TEXT) return undefined;
     const timer = window.setTimeout(() => say(""), 8_000);
     return () => window.clearTimeout(timer);
   }, [said, say]);
@@ -93,18 +149,20 @@ export function CorrectionsProvider({ part, reload, children }) {
   React.useEffect(() => { shownPart.current = part; }, [part]);
   const correctNow = React.useCallback(async ({ round, key, change, saw }, author) => {
     let seen = saw;
+    const before = roundsById(shownPart.current).get(roundId(round));
     // What the page shows now is never an older state.
-    if (roundsById(shownPart.current).get(roundId(round))?.state !== seen) while (ownChanges.current.has(seen)) seen = ownChanges.current.get(seen);
+    if (before?.state !== seen) while (ownChanges.current.has(seen)) seen = ownChanges.current.get(seen);
     const result = await sendCorrection({ round, key, change, author, saw: seen });
     let now = null;
     try {
       now = (await reload()).machine_read_rounds;
     } catch { /* The page keeps what it showed, and the words below say so. */ }
     if (result.saved) {
-      const state = now && roundsById(now).get(roundId(round))?.state;
+      const after = now && roundsById(now).get(roundId(round));
+      const state = after?.state;
       // An undo can bring an earlier state back, and that one is then the newest again.
       if (state) ownChanges.current.delete(state);
-      if (state && state !== seen) ownChanges.current.set(seen, state);
+      if (state && state !== seen && onlyThisChange(before, after, key, change)) ownChanges.current.set(seen, state);
       const text = now ? savedText(now, roundId(round)) : "Saved, but the report could not be loaded again. Reload the page to see it.";
       say(text);
       return { saved: true, part: now };
@@ -120,8 +178,8 @@ export function CorrectionsProvider({ part, reload, children }) {
   }, [name, askName, correctNow]);
 
   const value = React.useMemo(() => ({
-    part, rounds: roundsById(part), clips: clipsByRound(part), playing, setPlaying, correct, say, name, askName,
-  }), [part, playing, correct, say, name, askName]);
+    part, rounds: roundsById(part), clips: clipsByRound(part), playing, setPlaying, correct, say, name, askName, drafts,
+  }), [part, playing, correct, say, name, askName, drafts]);
   return (
     <Corrections.Provider value={value}>
       {children}
@@ -138,16 +196,17 @@ export function CorrectionsProvider({ part, reload, children }) {
 
 /** Save from one form or button: once at a time, with the reason when it does not work. */
 export function useSave() {
-  const { correct } = useCorrections();
+  const { correct, say } = useCorrections();
   const [saving, setSaving] = React.useState(false);
   const [slow, setSlow] = React.useState(false);
   const [problem, setProblem] = React.useState(null);
   const busy = React.useRef(false);
   React.useEffect(() => {
     if (!saving) return undefined;
-    const timer = window.setTimeout(() => setSlow(true), SLOW_MS);
+    // Also in the one place that a screen reader listens to from the start.
+    const timer = window.setTimeout(() => { setSlow(true); say(SLOW_TEXT); }, SLOW_MS);
     return () => { window.clearTimeout(timer); setSlow(false); };
-  }, [saving]);
+  }, [saving, say]);
   async function save(what, done) {
     if (busy.current) return;
     busy.current = true;
@@ -157,9 +216,10 @@ export function useSave() {
       const result = await correct(what);
       if (result.cancelled) return;
       if (result.saved) {
-        done?.(result.part);
+        done?.(result.part, what);
         return;
       }
+      say("");
       const now = result.part && roundsById(result.part).get(roundId(what.round));
       setProblem({ message: result.message, changed: Boolean(now) && now.state !== what.round.state });
     } finally {
@@ -175,7 +235,7 @@ export function SaveState({ state, now, typed = true }) {
   const { saving, slow, problem } = state;
   return (
     <>
-      {saving && slow ? <p role="status" className="muted">Still saving. Cutting a clip can take some seconds.</p> : null}
+      {saving && slow ? <p className="muted">{SLOW_TEXT}</p> : null}
       {problem ? (
         <div role="alert" className="alert" data-tone="error">
           <strong>{problem.message}</strong>
@@ -204,25 +264,31 @@ export function Choice({ legend, options, value, onChange, hint }) {
 /** The winner and the side of a round. With `ask`, only those are asked, and nothing is chosen beforehand. */
 export function RoundForm({ round, ask, onSaved, onCancel }) {
   const state = useSave();
-  const [typed, setTyped] = React.useState({});
+  const [typed, setTyped] = useDraft(draftId(round, round.key));
   const formRef = React.useRef(null);
   const fields = ask ?? ["winner", "side"];
   const shown = (name) => typed[name] ?? (ask ? null : round[name]);
   const read = (name, words) => (ask && round[name] !== null ? `The report says: ${words(round[name])}.` : null);
   function choose(name, value) {
-    setTyped((before) => ({ ...before, [name]: value }));
+    setTyped((before) => {
+      const { [name]: _before, ...others } = before;
+      // Back at what the report says is no change. Where it was asked, it is an answer.
+      return !ask && value === round[name] ? others : { ...before, [name]: value };
+    });
     if (!state.problem?.changed) state.setProblem(null);
   }
   function submit(event) {
     event.preventDefault();
-    if (!Object.keys(typed).length) {
+    // Somebody else can have saved the same in the meantime.
+    const change = ask ? typed : Object.fromEntries(Object.entries(typed).filter(([name, value]) => value !== round[name]));
+    if (!Object.keys(change).length) {
       state.setProblem({ message: ask ? "Choose an answer first." : "Nothing was changed yet." });
       formRef.current.querySelector("input:checked, input")?.focus();
       return;
     }
-    state.save({ round, key: round.key, change: typed, saw: round.state }, (part) => {
-      setTyped({});
-      onSaved?.(part);
+    state.save({ round, key: round.key, change, saw: round.state }, (part, what) => {
+      setTyped(NOTHING);
+      onSaved?.(part, what);
     });
   }
   return (
@@ -239,7 +305,7 @@ export function RoundForm({ round, ask, onSaved, onCancel }) {
       <SaveState state={state} now={roundNow(round)} />
       <div className="form-actions">
         <button type="submit" className="primary-button" aria-disabled={state.saving}>{state.saving ? "Saving…" : "Save"}</button>
-        {onCancel ? <button type="button" className="secondary-button" onClick={onCancel}>Cancel</button> : null}
+        {onCancel ? <button type="button" className="secondary-button" onClick={() => { setTyped(NOTHING); onCancel(); }}>Cancel</button> : null}
       </div>
     </form>
   );
@@ -248,32 +314,27 @@ export function RoundForm({ round, ask, onSaved, onCancel }) {
 const TEAMS = ["target_team", "opponent"];
 
 /** The names and teams of one kill. Without a kill, it adds one that the app missed. */
-export function KillForm({ round, kill, onSaved, onCancel }) {
+export function KillForm({ round, kill, autoFocus = true, onSaved, onCancel }) {
   const { part } = useCorrections();
   const state = useSave();
   const id = React.useId();
   const formRef = React.useRef(null);
-  const [typed, setTyped] = React.useState({});
-  const [time, setTime] = React.useState("");
+  const [typed, setTyped] = useDraft(draftId(round, kill?.key ?? "new"));
+  const { time = "" } = typed;
   const [wrong, setWrong] = React.useState(null);
   const players = React.useMemo(() => knownPlayers(part, round.map_game_id), [part, round.map_game_id]);
   const before = kill ? killValues(kill) : { killer: null, victim: null, killer_role: null, victim_role: null };
-  const shown = (name) => typed[name] ?? before[name] ?? "";
-  React.useEffect(() => { formRef.current.querySelector("input")?.focus({ preventScroll: false }); }, []);
+  const fields = killFields(before, typed, players);
+  const shown = (name) => fields[name] ?? "";
+  const oneTeam = fields.killer_role && fields.killer_role === fields.victim_role;
+  const saved = (now, what) => { setTyped(NOTHING); onSaved?.(now, what); };
+  React.useEffect(() => { if (autoFocus) formRef.current.querySelector("input")?.focus(); }, [autoFocus]);
 
   function choose(name, value) {
     setWrong(null);
     setTyped((all) => {
-      const next = { ...all, [name]: value };
-      const [person, other] = name.startsWith("killer") ? ["killer", "victim"] : ["victim", "killer"];
-      const now = (field) => next[field] ?? before[field];
-      if (name === person) {
-        const team = players.find((row) => row.name.toLowerCase() === value.trim().toLowerCase())?.team;
-        // The other team can still be chosen by hand, for a kill of a teammate.
-        if (team && !now(`${person}_role`)) next[`${person}_role`] = team;
-      }
-      if (now(`${person}_role`) && !now(`${other}_role`)) next[`${other}_role`] = TEAMS.find((team) => team !== now(`${person}_role`));
-      return next;
+      const { [name]: _before, ...others } = all;
+      return value === (name === "time" ? "" : before[name] ?? "") ? others : { ...all, [name]: value };
     });
   }
   function refuse(name, message) {
@@ -283,7 +344,7 @@ export function KillForm({ round, kill, onSaved, onCancel }) {
   function submit(event) {
     event.preventDefault();
     if (state.saving) return;
-    const values = Object.fromEntries(Object.entries(typed).map(([name, value]) => [name, value.trim()]));
+    const values = killChange(before, fields);
     let key = kill?.key;
     if (!kill) {
       const ms = timeFromText(time);
@@ -294,8 +355,8 @@ export function KillForm({ round, kill, onSaved, onCancel }) {
     for (const [name, words] of [["killer", "Enter who got the kill."], ["victim", "Enter who was killed."], ["killer_role", "Choose the team of the killer."], ["victim_role", "Choose the team of the player who was killed."]]) {
       if (kill ? values[name] === "" : !values[name]) return refuse(name, words);
     }
-    if (!Object.keys(values).length) return refuse("killer", "Nothing was changed yet.");
-    state.save({ round, key, change: values, saw: round.state }, onSaved);
+    if (!Object.keys(values).length) return refuse("killer", kill && Object.keys(typed).length ? "The report already says this." : "Nothing was changed yet.");
+    state.save({ round, key, change: values, saw: round.state }, saved);
   }
   const field = (name, label) => (
     <label className="field" htmlFor={`${id}-${name}`}>
@@ -321,7 +382,7 @@ export function KillForm({ round, kill, onSaved, onCancel }) {
       {kill ? null : (
         <label className="field" htmlFor={`${id}-time`}>
           <span className="field-label">Time in the recording</span>
-          <input id={`${id}-time`} name="time" className="input" value={time} autoComplete="off" placeholder={clock(round.live_start_ms ?? round.start_ms)} onChange={(event) => { setTime(event.target.value); setWrong(null); }}
+          <input id={`${id}-time`} name="time" className="input" value={time} autoComplete="off" placeholder={clock(round.live_start_ms ?? round.start_ms)} onChange={(event) => choose("time", event.target.value)}
             aria-invalid={wrong?.name === "time"} aria-describedby={`${id}-time-help${wrong?.name === "time" ? ` ${id}-wrong` : ""}`} />
           <small id={`${id}-time-help`}>From {clock(round.start_ms)} to {clock(round.end_ms)}. Two kills in one second? Add tenths, such as {clock(round.start_ms)}.5.</small>
         </label>
@@ -330,13 +391,14 @@ export function KillForm({ round, kill, onSaved, onCancel }) {
         {field("killer", "Killer")}{team("killer_role", "Team of the killer")}
         {field("victim", "Killed player")}{team("victim_role", "Team of the killed player")}
       </div>
+      {oneTeam ? <p className="muted">Both players are on {round[fields.killer_role]} now. Is that right?</p> : null}
       {wrong ? <div id={`${id}-wrong`} role="alert" className="alert" data-tone="error">{wrong.message}</div> : null}
       {round.reviewed ? <p className="muted">A person confirmed this round. After a change, it has to be confirmed again.</p> : null}
-      <SaveState state={state} now={kill ? killWithTeams(kill, round) : roundNow(round)} />
+      <SaveState state={state} now={kill ? killNow(round, kill.key, (row) => killWithTeams(row, round)) : roundNow(round)} />
       <div className="form-actions">
         <button type="submit" className="primary-button" aria-disabled={state.saving}>{state.saving ? "Saving…" : kill ? "Save" : "Add this kill"}</button>
-        {kill ? <button type="button" className="secondary-button" data-tone="danger" aria-disabled={state.saving} onClick={() => state.save({ round, key: kill.key, change: { rejected: true }, saw: round.state }, onSaved)}>This kill did not happen</button> : null}
-        <button type="button" className="secondary-button" onClick={onCancel}>Cancel</button>
+        {kill ? <button type="button" className="secondary-button" data-tone="danger" aria-disabled={state.saving} onClick={() => state.save({ round, key: kill.key, change: { rejected: true }, saw: round.state }, saved)}>This kill did not happen</button> : null}
+        <button type="button" className="secondary-button" onClick={() => { setTyped(NOTHING); onCancel(); }}>Cancel</button>
       </div>
     </form>
   );
@@ -347,11 +409,16 @@ export function killWithTeams(kill, round) {
 }
 
 /** One button that saves one change right away. It can be undone in the same place. */
-export function ChangeButton({ round, name, change, children, label, saw, onSaved, tone, primary }) {
+export function ChangeButton({ round, name, change, children, label, saw, onSaved, tone, primary, refuse }) {
   const state = useSave();
+  function press() {
+    const message = refuse?.();
+    if (message) state.setProblem({ message });
+    else state.save({ round, key: name, change, saw: saw ?? round.state }, onSaved);
+  }
   return (
     <>
-      <button type="button" className={primary ? "primary-button" : "secondary-button"} data-tone={tone} aria-disabled={state.saving} onClick={() => state.save({ round, key: name, change, saw: saw ?? round.state }, onSaved)}>
+      <button type="button" className={primary ? "primary-button" : "secondary-button"} data-tone={tone} aria-disabled={state.saving} onClick={press}>
         {state.saving ? "Saving…" : children}{label ? <span className="sr-only"> {label}</span> : null}
       </button>
       {state.problem || state.slow ? <div className="full-row"><SaveState state={state} now={roundNow(round)} typed={false} /></div> : null}
