@@ -10,10 +10,12 @@ import {
 import { Counts } from "./counts";
 import { Findings } from "./findings";
 import {
-  clipStartSeconds, clock, isPartlyRead, killCountText, mapGroups, missingLines, noKillsReason, roundTimesText, scoreText, winnerText,
+  clipStartSeconds, clock, isPartlyRead, killCountText, mapGroups, missingLines, noKillsReason, recordingNotes, roundTimesText, scoreText, winnerText,
 } from "./page-state";
 import { CorrectionsToCheck, Questions } from "./questions";
 import { roundAnchorId, RoundLink } from "./round-link";
+import { PlantMark, Spike } from "./spike";
+import { unknownPlantsText } from "@/lib/spike-facts";
 
 function list(value) {
   return Array.isArray(value) ? value : [];
@@ -132,7 +134,7 @@ function RoundBadges({ round }) {
   );
 }
 
-function AppRoundCard({ round }) {
+function AppRoundCard({ round, isSpikeSaidForMap }) {
   const { clips, setPlaying } = useCorrections();
   const [typed] = useDraft(draftId(round, round.key));
   const isTyped = Object.keys(typed).length > 0;
@@ -151,13 +153,14 @@ function AppRoundCard({ round }) {
           <span className="status-badge">{round.side || "Side unknown"}</span>
         </span>
         <span>{winnerText(round)}</span>
-        <span className="app-round-score">{scoreText(round)}</span>
+        <span className="app-round-score">{scoreText(round)}<PlantMark round={round} /></span>
         <span className="muted">{killCountText(round.kills)}</span>
         <RoundBadges round={round} />
       </summary>
       {/* Always in the page, so that the browser finds and prints the text of a closed round. */}
         <div className="detail-body stack">
           <p className="muted">{round.side ? `${round.target_team} on ${round.side}. ` : "Side unknown. "}{roundTimesText(round)}</p>
+          <Spike round={round} isSaidForMap={isSpikeSaidForMap} />
           {round.key ? <RoundCorrection round={round} onSaved={close} /> : null}
           {round.official?.differences.length ? (
             <div className="alert" data-tone="warning">
@@ -263,6 +266,7 @@ export function AppRounds({ part: whole, reload }) {
   const showMap = ({ rounds, noKills }) => {
     const [first] = rounds;
     const kills = rounds.reduce((total, round) => total + round.kills.length, 0);
+    const unknownPlants = unknownPlantsText(rounds);
     const official = list(part.official_record).find((row) => row.map_game_id === first.map_game_id);
     return (
       <article key={first.map_game_id} className="stack">
@@ -278,9 +282,10 @@ export function AppRounds({ part: whole, reload }) {
           </div>
         ) : null}
         {again.filter((map) => map.map_game_id === first.map_game_id).map((map) => <ReadAgain key={map.map_game_id} map={map} />)}
+        {unknownPlants ? <p className="muted">{unknownPlants}</p> : null}
         <MissingOnMap rounds={rounds} />
         <div className="app-round-list">
-          {rounds.map((round) => <AppRoundCard key={round.round_number} round={round} />)}
+          {rounds.map((round) => <AppRoundCard key={round.round_number} round={round} isSpikeSaidForMap={Boolean(unknownPlants)} />)}
         </div>
       </article>
     );
@@ -298,7 +303,7 @@ export function AppRounds({ part: whole, reload }) {
           <Questions kills={RoundKills} />
           <CorrectionsToCheck elsewhere={() => countsRef.current ?? headingRef.current} />
           <Findings findings={part.findings} />
-          <Notices values={notices} />
+          <Notices values={[...new Set([...notices, ...recordingNotes(part)])]} />
           {again.filter((map) => !maps.some(({ rounds: [first] }) => first.map_game_id === map.map_game_id)).map((map) => <ReadAgain key={map.map_game_id} map={map} />)}
           {maps.slice(0, matched.length).map(showMap)}
           {unmatched.length ? (

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPartlyRead, isPlainClick, killCountText, mapGroups, missingLines, noKillsReason,
+  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPartlyRead, isPlainClick, killCountText, mapGroups, missingLines, noKillsReason, recordingNotes,
   followRoundLink, patternState, placeAfterMove, reportState, resultState, roundIdFromHash, roundsByMap, roundTimesText, scoreText, winnerText,
 } from "../app/dossier/[team]/page-state.js";
 
@@ -94,6 +94,15 @@ test("a map without any kills shows its own reason, and only when the reason can
   const second = [appRound({ map_game_id: "2", map_label: label })];
   assert.equal(noKillsReason(part([...ascent, ...second], [elsewhere]), second), elsewhere);
   assert.equal(noKillsReason(part([...ascent, ...second], [elsewhere]), ascent), null);
+});
+
+test("what was not read from a recording is said once, by name only beside another recording", () => {
+  const text = "The Spike was not read from this recording yet. Run the recording again to add it.";
+  const notes = (screen_readings, rounds = [appRound(), appRound({ round_number: 5 })]) => recordingNotes({ rounds, screen_readings });
+  for (const none of [undefined, null, []]) assert.deepEqual(notes(none), []);
+  assert.deepEqual(notes([{ recording: "map.mp4", text }]), [text]);
+  assert.deepEqual(notes([{ recording: "map.mp4", text }], [appRound(), appRound({ recording: "two.mp4" })]), [`map.mp4: ${text}`]);
+  assert.deepEqual(notes([{ recording: "map.mp4", text }, { recording: "two.mp4", text }]), [`map.mp4: ${text}`, `two.mp4: ${text}`]);
 });
 
 const notice = (kind, line, text) => ({ kind, line, text });

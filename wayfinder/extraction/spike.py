@@ -607,6 +607,8 @@ class SpikeFacts:
     planter: Fact
     ending: Fact
     disagreement: Disagreement | None = None
+    # What the Round's own clock showed at a plant that was seen. A cut or a pause makes it differ from the time since the start.
+    left_ms: int | None = None
 
 
 # Whether the Spike was planted, by how a round ended and whether the attackers won it.
@@ -760,7 +762,8 @@ class _RoundReadings:
             nothing = Fact(why=planted.why)
             return SpikeFacts(self.number, planted, nothing, nothing, nothing, ending, disagreement)
         return SpikeFacts(
-            self.number, planted, plant, self.site(letters), self.planter(plant, players), ending, disagreement)
+            self.number, planted, plant, self.site(letters), self.planter(plant, players), ending, disagreement,
+            self.left_ms(seen) if seen and not (disagreement and disagreement.about == "planted") else None)
 
     def planted(self) -> Fact:
         spikes = [row for row in self.played if row.clock == SPIKE]
@@ -845,6 +848,16 @@ class _RoundReadings:
         if first.time_ms - gone.time_ms <= _NEXT_MS or self._bar_filled_up(gone, first, bars):
             return Fact(gone.time_ms, first.time_ms)
         return None
+
+    def left_ms(self, plant: Fact) -> int | None:
+        """What the Round's own clock showed at a plant that was seen."""
+
+        last = next(row for row in reversed(self.played) if row.clock not in (None, SPIKE) and row.time_ms < plant.picture_ms)
+        # After a cut or a pause, only the last pictures have the clock that counts, and one of them alone can be misread.
+        # Without the bar that filled up as the clock went, the recording can leave out the plant itself.
+        if not self._own_clock(last) or not any(row.doing == PLANTING and _ends_at(row, plant.value) for row in self.played):
+            return None
+        return max(0, round(_runs_out_ms([last]) - plant.value))
 
     def _bar_filled_up(self, gone: SpikeReading, first: SpikeReading, bars: Sequence[SpikeReading]) -> bool:
         """Whether the bar of a plant was full when the clock went, and nothing is missing from there to the Spike."""

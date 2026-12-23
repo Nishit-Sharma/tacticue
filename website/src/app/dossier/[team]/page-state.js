@@ -127,6 +127,13 @@ export function noKillsReason(part, rounds) {
   return rows(part.unknowns).find((text) => text.startsWith(`${rounds[0].map_label}: no kills were read`)) ?? null;
 }
 
+// What could not be read from a whole recording, such as its Spike. The name is needed only beside another recording.
+export function recordingNotes(part) {
+  const notes = rows(part.screen_readings).filter((row) => row?.text);
+  const names = new Set([...rows(part.rounds), ...notes].map((row) => row.recording));
+  return [...new Set(notes.map((row) => (names.size > 1 ? `${row.recording}: ${row.text}` : row.text)))];
+}
+
 // Reports of older analyses do not know what kind their notices are.
 export function isPartlyRead(round) {
   return round.partly_read ?? round.unknowns.length > 0;
