@@ -300,6 +300,7 @@ function isMachineReadPart(value) {
     orAbsent(isFilled)(round.side_from) &&
     orAbsent(orNull(isFilled))(round.first_said) &&
     (round.can_be_first === undefined || (Array.isArray(round.can_be_first) && round.can_be_first.every(isFilled))) &&
+    orAbsent((asks) => typeof asks === "boolean")(round.asks_first) &&
     (round.clip_starts === undefined || (isRecord(round.clip_starts) && Object.values(round.clip_starts).every(isCount))) &&
     (round.notices === undefined || hasEveryNotice(round)) &&
     (round.official == null || (isRecord(round.official) && Array.isArray(round.official.differences) && round.official.differences.every(isText))) &&

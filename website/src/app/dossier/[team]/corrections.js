@@ -355,7 +355,8 @@ export function KillForm({ round, kill, isGone = false, autoFocus = true, onSave
   }
   function takeMoment() {
     const { sha, video } = usedClip.current ?? {};
-    const ms = video?.isConnected ? momentInClip(round, sha, video.currentTime) : null;
+    // Without a picture on screen, nobody has seen this moment. Then readyState is below 2.
+    const ms = video?.isConnected && video.readyState >= 2 ? momentInClip(round, sha, video.currentTime) : null;
     if (ms === null) return refuse("time", "Play a clip of this round and pause it at the kill first.");
     video.pause();
     choose("time", timeText(ms));

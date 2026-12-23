@@ -269,7 +269,7 @@ test("which kill came first is asked last, alone, and not again after I can't te
   const early = kill();
   const late = kill({ key: "kill:4000:Juno", id: "l", timestamp_ms: 4000 });
   const round = { key: "round:4500", map_game_id: "1", official_map: "Ascent", round_number: 1, winner: "opponent", side: "attack", reviewed: true, read: {},
-    kills: [early, late], rejected_kills: [], can_be_first: [early.key, late.key], first_said: null };
+    kills: [early, late], rejected_kills: [], can_be_first: [early.key, late.key], asks_first: true, first_said: null };
   const left = { map_game_id: "1", official_map: "Ascent", round_number: 1, clip: sha, reason: "late" };
   const part = (more, kinds = ["first_kills"]) => ({ rounds: [{ ...round, ...more }], claims: kinds.map((kind) => (
     { kind, official_map: "Ascent", side: "attack", rounds: [], against: [], left_out: [left] })) });
@@ -277,7 +277,7 @@ test("which kill came first is asked last, alone, and not again after I can't te
   assert.deepEqual(asked({}), [["first"]]);
   assert.deepEqual(asked({ reviewed: false }), [["first"]]);
   assert.deepEqual(asked({ side: null }), [["side"]]);
-  assert.deepEqual(asked({ can_be_first: [], reviewed: false }), [["kills"]]);
+  assert.deepEqual(asked({ asks_first: false, reviewed: false }), [["kills"]]);
   assert.deepEqual(firstKillChoices(round), [early, late]);
   const cannotTell = new Set([orderId(round)]);
   assert.deepEqual(questions(part({}), cannotTell), []);
@@ -285,7 +285,7 @@ test("which kill came first is asked last, alone, and not again after I can't te
   assert.equal(questions(part({ can_be_first: [early.key] }), cannotTell).length, 1);
   assert.equal(questions(part({ side: null }), cannotTell).length, 1);
 
-  const said = { ...round, first_said: late.key, can_be_first: [] };
+  const said = { ...round, first_said: late.key, asks_first: false };
   assert.equal(onlyThisChange(round, said, round.key, { first: late.key }), true);
   assert.equal(onlyThisChange(round, said, round.key, { first: early.key }), false);
   assert.equal(onlyThisChange(round, said, round.key, { complete: true }), false, "somebody else said it");

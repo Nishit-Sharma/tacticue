@@ -13,6 +13,7 @@ from wayfinder import round_facts as facts
 from wayfinder.extraction.killfeed_onset import LOOK_BACK_MS
 from wayfinder.extraction.vision import moment_text
 from wayfinder.notices import NoticeKind
+from wayfinder.round_corrections import changes_for
 from wayfinder.round_facts import one_per_round
 
 LATE = (("kill_time_late", "these times can be up to 5 seconds late."),)
@@ -28,7 +29,7 @@ class FirstKillSaidTests(FactCase):
 
     def asked(self, *kills, said=(), **changes):
         fact, = read(row(kills=kills, **changes), said=said)
-        return fact, [key.split(":")[2] for key in fact.can_be_first]
+        return fact, [key.split(":")[2] for key in fact.can_be_first if fact.asks_first]
 
     def test_it_is_asked_only_where_an_answer_settles_it(self):
         three, unread = (self.early, self.second, self.third), notice(NoticeKind.ROW_UNREAD)
@@ -38,10 +39,12 @@ class FirstKillSaidTests(FactCase):
                 ("all three are late, and one is too far away", [late(30, 33, 50)], CONFIRMED, ["v", "B"]),
                 ("a kill line could not be read either", [late(33), unread], {}, []),
                 ("a person says that no kill is missing", [late(33), unread], CONFIRMED, ["v", "B"]),
+                ("exactly as late as a time can be", [late(35)], {**CONFIRMED, "kills": (self.early, kill(35, "w", "B"))}, ["v", "B"]),
+                ("a tenth of a second more", [late(35.1)], {**CONFIRMED, "kills": (self.early, kill(35.1, "w", "B"))}, []),
                 ("only the last one is late", [late(50)], CONFIRMED, []),
                 ("no time is late", [], CONFIRMED, [])):
             with self.subTest(name):
-                self.assertEqual(self.asked(*three, said=said, **changes)[1], expected)
+                self.assertEqual(self.asked(*changes.pop("kills", three), said=said, **changes)[1], expected)
         nameless = [kill(30, None, "v"), kill(33, None, "B")]
         self.assertEqual(self.asked(*nameless, said=[late(33)], **CONFIRMED)[1], [])
 
@@ -141,10 +144,10 @@ class SavedAnswerTests(ReportCase):
         self.show()
         before = self.part()
         keys = [kill["key"] for kill in self.round()["kills"]]
-        self.assertEqual((self.round()["can_be_first"], self.round()["first_said"]), (keys, None))
+        self.assertEqual((self.round()["can_be_first"], self.round()["asks_first"], self.round()["first_said"]), (keys, True, None))
         self.assertEqual(self.first_kills(), {TARGET[0]: [2]})
         self.answer(0)
-        self.assertEqual((self.round()["can_be_first"], self.round()["first_said"], self.round()["corrected"]), ([], keys[0], True))
+        self.assertEqual((self.round()["asks_first"], self.round()["first_said"], self.round()["corrected"]), (False, keys[0], True))
         self.assertEqual(self.first_kills(), {TARGET[0]: [1, 2]})
         self.answer(1)
         self.assertEqual(self.first_kills(), {TARGET[0]: [2]})
@@ -156,7 +159,7 @@ class SavedAnswerTests(ReportCase):
         self.assertEqual((self.round()["winner"], self.round()["first_said"]), ("opponent", keys[1]))
         self.say(self.round()["key"], {"complete": True})
         self.say(self.round()["key"], {"first": None})
-        self.assertEqual((self.round()["reviewed"], self.round()["can_be_first"]), (True, keys))
+        self.assertEqual((self.round()["reviewed"], self.round()["asks_first"]), (True, True))
         self.answer(0)
         self.assertEqual((self.round()["reviewed"], self.round()["first_said"]), (True, keys[0]))
         self.say(self.round()["key"], None)
@@ -173,6 +176,10 @@ class SavedAnswerTests(ReportCase):
             with self.subTest(value), self.assertRaisesRegex(ValueError, "Say which kill"):
                 self.say(key, {"first": value})
         self.assertEqual(self.saved(), [])
+        # With exact times only the first one that was read can be it, as the page has it.
+        self.show(kills, ())
+        with self.assertRaisesRegex(ValueError, "cannot have been the first one"):
+            self.say(key, {"first": self.round()["kills"][1]["key"]})
 
     def test_a_page_answers_only_for_the_round_that_it_shows(self):
         self.show()
@@ -214,6 +221,70 @@ class SavedAnswerTests(ReportCase):
                 self.say(found["key"], {"winner": "opponent"})
                 self.say(found["key"], {"first": None})
                 self.assertNotIn("corrections_to_check", self.part())
+
+    def test_what_is_not_used_is_named_when_a_person_caused_it(self):
+        for name, change in (("another killer", {"killer": TARGET[4]}), ("rejected", {"rejected": True})):
+            for confirmed in (False, True):
+                with self.subTest(name, confirmed=confirmed):
+                    self.setUp()
+                    self.show()
+                    self.answer(1, **({"complete": True} if confirmed else {}))
+                    self.say(self.round()["kills"][0]["key"], change)
+                    item, = self.part()["corrections_to_check"]
+                    self.assertIn("which kill came first, is no longer used, because the round now shows", item["text"])
+                    self.assertEqual(("no kill is missing" in item["text"], "about" in item), (confirmed, not confirmed))
+
+    def test_a_lost_confirmation_and_an_answer_that_the_times_contradict_are_one_line(self):
+        self.show()
+        self.answer(1, complete=True)
+        self.show(notices=())
+        self.say(self.round()["key"], {"winner": "opponent"})
+        item, = self.part()["corrections_to_check"]
+        self.assertIn("no kill is missing, and which kill came first, is no longer used", item["text"])
+        self.assertEqual(self.part()["unknowns"].count(f"Ascent: {item['text']}"), 1)
+
+    def test_after_any_steps_everything_that_is_not_used_is_named_once(self):
+        check_seeds(self.random_steps, range(12))
+
+    def random_steps(self, rng, log):
+        def reading():
+            moved = [(at + rng.choice((0, 0, .4, .9)), *names) for at, *names in self.kills]
+            if rng.random() < .3:
+                moved[rng.randrange(3)] = (rng.choice((3.5, 5)), OPPONENT[3], TARGET[3])
+            self.show(tuple(sorted(moved)), rng.choice((LATE, LATE, ())))
+
+        self.setUp()
+        self.show()
+        for _step in range(8):
+            shown = self.round()
+            one = rng.choice(shown["kills"])["key"] if shown["kills"] else None
+            kind = rng.choice(("answer", "answer", "confirm", "confirm", "both", "kill", "reject", "undo", "read", "read", "winner"))
+            log(f"{kind} {one}")
+            if kind == "read":
+                reading()
+                continue
+            key, change = {"answer": (shown["key"], {"first": rng.choice(shown["can_be_first"] or [one])}),
+                           "confirm": (shown["key"], {"complete": True}),
+                           "both": (shown["key"], {"complete": True, "first": rng.choice(shown["can_be_first"] or [one])}),
+                           "kill": (one, {"killer": rng.choice(TARGET)}), "reject": (one, {"rejected": True}),
+                           "winner": (shown["key"], {"winner": rng.choice(("target_team", "opponent"))}),
+                           "undo": (rng.choice((shown["key"], one)), None)}[kind]
+            if key is None or change is not None and None in change.values():
+                continue
+            try:
+                self.say(key, change)
+            except ValueError as error:
+                log(f"refused: {error}")
+            with self.built.store.session() as session:
+                saved = changes_for(session, self.game)
+            part, shown = self.part(), self.round()
+            texts = [row["text"] for row in part.get("corrections_to_check", ()) if row["key"] == shown["key"]]
+            said = saved.get(shown["key"], {})
+            assert len(texts) <= 1, texts
+            named = " ".join(texts)
+            assert all(f"Ascent: {text}" in part["unknowns"] for text in texts)
+            assert ("which kill came first" in named) == (bool(said.get("first")) and not shown["first_said"]), (named, said)
+            assert ("no kill is missing" in named) == (bool(said.get("complete")) and not shown["reviewed"]), (named, said)
 
     def test_the_answer_goes_along_when_the_other_team_is_the_scouted_one(self):
         self.show()

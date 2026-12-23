@@ -120,6 +120,35 @@ pageTest("the moment is taken by keyboard, saved, undone and refused like a type
   assert.deepEqual(page.errors, []);
 });
 
+pageTest("a clip that has not loaded yet shows no moment", async () => {
+  await scene({ scene: "as read" });
+  const page = await open();
+  let load;
+  const held = new Promise((resolve) => { load = resolve; });
+  await page.route("**/evidence/**", async (route) => { await held; await route.continue(); });
+  const card = await openRound(page, 1);
+  await card.getByRole("button", { name: /^Add a missed kill/ }).click();
+  await card.getByRole("button", { name: /^Play clip/ }).nth(1).click();
+  const video = card.locator("video");
+  await video.waitFor();
+  // Somebody presses play, and there is no picture yet.
+  await video.evaluate((clip) => new Promise((resolve) => {
+    clip.addEventListener("play", () => setTimeout(resolve), { once: true });
+    clip.pause();
+    clip.play().catch(() => {});
+  }));
+  const use = card.getByRole("button", { name: "Use this moment" });
+  const time = card.getByLabel("Time in the recording");
+  await use.click();
+  assert.match(await card.getByRole("alert").textContent(), /Play a clip of this round and pause it/);
+  assert.equal(await time.inputValue(), "");
+  load();
+  await page.waitForFunction(() => document.querySelector(".app-round video").readyState >= 2);
+  await use.click();
+  assert.match(await time.inputValue(), /^0:00:\d\d\.\d{3}$/);
+  assert.deepEqual(page.errors, []);
+});
+
 pageTest("there is no such button where the report does not know the place of a clip", async () => {
   await scene({ scene: "as read" });
   const page = await open({ change: (part) => { delete part.rounds[0].clip_starts; part.rounds[1].clip_starts = {}; } });

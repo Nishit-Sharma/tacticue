@@ -62,7 +62,7 @@ export function leftOutRounds(part) {
 // What is empty is asked for. When nothing is empty, two sources disagree, and only what they disagree about is asked.
 function whatToAsk(round, kinds, part) {
   // Only the order of the kills is open, and no other answer about them can settle that.
-  const order = kinds.has("first_kills") && rows(round.can_be_first).length > 0;
+  const order = kinds.has("first_kills") && Boolean(round.asks_first);
   const empty = ["winner", "side"].filter((name) => round[name] === null && (name === "side" || kinds.has("rounds_won")));
   if (empty.length) return [...empty, ...(kinds.has("first_kills") && round.side !== null && !round.reviewed && !order ? ["kills"] : [])];
   const differs = whatDiffers(round, part);

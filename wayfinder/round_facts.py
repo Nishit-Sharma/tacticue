@@ -139,8 +139,9 @@ class RoundFact:
     first_said: str | None = None
     # A person called a kill the first one that cannot have been it, by the times that are read now. It is not used.
     first_in_doubt: bool = False
-    # The keys of the kills that can have been first, when only a person can say which one was.
+    # The keys of the kills that can have been first, and whether only a person can say which one was.
     can_be_first: tuple[str, ...] = ()
+    asks_first: bool = False
 
     @property
     def first_kill(self) -> Kill | None:
@@ -255,11 +256,10 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
     # Whoever says which kill came first settles the order of that one. A kill that is missing before it stays missing.
     why_not = lambda first: not complete and refused or _first_kill_unknown(
         kills, *(earliest(missing) if first else (until, why)), row["resolution_ms"], first)
-    can_be_first: tuple[str, ...] = ()
+    asks_first = False
     if reason := why_not(first_said):
         unknown["first_kill"] = reason
-        if first_said is None and reason in (LATE_TIME, LATE_CONFIRMED) and not all(map(why_not, possible)):
-            can_be_first = tuple(kill.key for kill in possible)
+        asks_first = first_said is None and reason in (LATE_TIME, LATE_CONFIRMED) and not all(map(why_not, possible))
     if compared and not exact and (complete or same):
         notes["first_kill"] = (f"A person {'confirmed' if complete else 'corrected'} the kills of round {number}. They differ "
                                "from the official record, and the person's are counted.")
@@ -275,7 +275,7 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         side_not_believed=row["side"] if refused == DIFFERS and side is None and row["side"] in SIDES else None,
         by_person=frozenset(said_by_person) | ({"kills"} if corrected or complete else set()) | ({"first_kill"} if first_said else set()),
         side_from=side_from, first_said=first_said and first_said.id, first_in_doubt=called_first is not first_said,
-        can_be_first=can_be_first,
+        can_be_first=tuple(kill.key for kill in possible), asks_first=asks_first,
     )
 
 
