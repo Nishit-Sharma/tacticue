@@ -25,7 +25,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
+from functools import cached_property
 from pathlib import Path
 from typing import Iterable, Mapping, Sequence
 
@@ -60,7 +62,9 @@ SAME_ICON = 7.0
 # On a true list, a player looked like one and the same other agent in up to 8 % of their moments; a wrong
 # agent showed in 32 % or more, even the closest lookalike.
 DOUBT_SHARE = 0.15
+WINDOW_EDGE = 12  # pixels of the view kept around the map; more of them changed no place
 MAX_GAP_MS = 1500
+READ_THREADS = 3
 MAX_SPEED = 25.0  # minimap pixels a second; running is about 20
 
 
@@ -104,6 +108,11 @@ class Pictures:
 
     def plan(self, name: str) -> np.ndarray:
         return self.load("maps", name, "plan")
+
+    def callouts(self, name: str) -> dict[str, list]:
+        """The named areas of a map: their point on the plan, height and Chinese name as [u, v, height, Chinese]."""
+        pin = self.pins["callouts"]
+        return json.loads(pinned_bytes(self.folder / pin["file"], pin["sha256"]))[name]
 
 
 def pinned_bytes(path: Path, sha256: str, missing: str = "{name} is missing; run tools/positions.py fetch") -> bytes:
@@ -252,10 +261,21 @@ class Ground:
     """What the reader needs to know about one fitted map: its walls and where a player can be."""
 
     def __init__(self, plan: np.ndarray, fit: MapFit) -> None:
-        self.fit = fit
+        self.fit, self._plan = fit, plan
         self.walls = cv2.GaussianBlur(_laid(_walls(plan), fit, cv2.INTER_AREA), (0, 0), 1)
         floor = cv2.resize((plan[..., 3] > 80).astype(np.uint8), (1024, 1024), interpolation=cv2.INTER_NEAREST)
         self.area = cv2.dilate(_laid(floor, fit, cv2.INTER_NEAREST), np.ones((7, 7), np.uint8)) > 0
+
+    @cached_property
+    def window(self) -> tuple[slice, slice, Ground]:
+        """The part of the view that holds the map, and this ground as seen in that part alone."""
+        rows, columns = np.where(self.area)
+        if not len(rows):
+            return slice(None), slice(None), self
+        # The network works in steps of 8 pixels, so the part starts on one of them.
+        top, left = (max(0, int(low.min()) - WINDOW_EDGE) // 8 * 8 for low in (rows, columns))
+        part = Ground(self._plan, replace(self.fit, left=self.fit.left - left, top=self.fit.top - top))
+        return slice(top, int(rows.max()) + WINDOW_EDGE), slice(left, int(columns.max()) + WINDOW_EDGE), part
 
 
 def minimap_share(view: np.ndarray, ground: Ground) -> float:
@@ -476,6 +496,34 @@ class Reader:
             return _all_unknown(players, NO_MINIMAP, share)
         icons, likeness = self.matcher(view)
         return match_icons(icons, likeness, self.agents, players, ground, share)
+
+    def read_many(
+        self, views: Sequence[np.ndarray], players: Sequence[Sequence[Player]], ground: Ground
+    ) -> list[Reading]:
+        """The same as `read` for pictures of live play, about twice as fast for eight at once.
+
+        `players` has one list for each picture.
+        """
+        for listed in players:
+            check_players(listed, self.agents)
+        rows, columns, part = ground.window
+
+        def placed(share: float, listed: Sequence[Player], answer) -> Reading:
+            if answer is None:
+                return _all_unknown(listed, NO_MINIMAP, share)
+            reading = match_icons(*answer, self.agents, listed, part, share)
+            left, top = columns.start or 0, rows.start or 0
+            return replace(
+                reading,
+                places=tuple(p if p.x is None else replace(p, x=p.x + left, y=p.y + top) for p in reading.places),
+                strangers=tuple(replace(s, x=s.x + left, y=s.y + top) for s in reading.strangers),
+            )
+
+        with ThreadPoolExecutor(READ_THREADS) as pool:
+            shares = list(pool.map(lambda view: minimap_share(view, ground) if ground.fit.sure else 0.0, views))
+            shown = [index for index, share in enumerate(shares) if share >= MIN_SHARE]
+            answers = dict(zip(shown, self.matcher.many([views[index][rows, columns] for index in shown]))) if shown else {}
+            return list(pool.map(placed, shares, players, map(answers.get, range(len(views)))))
 
 
 # Over time -------------------------------------------------------------------------------------

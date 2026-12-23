@@ -1726,5 +1726,10 @@
    "vyse",
    "waylay"
   ]
+ },
+ "callouts": {
+  "source": "valorant-api.com",
+  "file": "callouts.json",
+  "sha256": "9ebf719e42f319adc7d019fb6268c89ba4dd97da55d4dfd20b8a7e85aa1eabb2"
  }
 }

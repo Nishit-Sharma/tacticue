@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Fetch the pictures, make the training minimaps and train the network behind wayfinder/positions.py.
 
-    tools/positions.py fetch CACHE            Riot's pictures into CACHE, each checked against its pinned hash
+    tools/positions.py fetch CACHE            Riot's pictures and the named areas into CACHE, each checked against its pinned hash
     tools/positions.py pin CACHE VERSION      the same from another catalog version, and rewrite the pins
     tools/positions.py train CACHE OUT        train on made-up minimaps only, print the hash to pin
     tools/positions.py check CACHE NETWORK    score a network on made-up minimaps, new agents included (--new: not pinned yet)
 
-Riot's pictures and the trained network stay in CACHE, outside the repository. The network is not
+Riot's pictures, the named areas and the trained network stay in CACHE, outside the repository. The names of
+the areas and their points come from the community site valorant-api.com. The network is not
 reproducible to the byte, so a new one needs a new pin and a new test.
 """
 from __future__ import annotations
@@ -33,6 +34,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from wayfinder.positions import MANIFEST, PositionsUnavailable
 
 CATALOG = "https://valorant.dyn.riotcdn.net/x/content-catalog/PublicContentCatalog-release-{}.zip"
+CALLOUTS = "https://valorant-api.com/v1/maps?language={}"
 MAX_SECONDS = 120  # for one download; the largest piece is under 2 MB
 
 
@@ -170,6 +172,40 @@ def fetch(cache: Path, version: str, rows: dict | None) -> dict:
             raise
     print(f"{len(jobs)} pictures fetched, catalog {version}, in {cache / version}")
     return rows
+
+
+def fetch_callouts(cache: Path, version: str, maps: list[dict], pin: dict | None) -> dict:
+    """The named areas of the pinned maps as map -> name -> [u, v, height, Chinese name], one file in the cache."""
+    path = cache / version / "callouts.json"
+    if pin and path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == pin["sha256"]:
+        return pin
+    english, chinese = (json.loads(_curl(CALLOUTS.format(language)))["data"] for language in ("en-US", "zh-CN"))
+    wanted, found = {row["id"] for row in maps}, {}
+    translated = {row["uuid"]: row["callouts"] or [] for row in chinese}
+    for row in english:
+        name = _agent_id(row["displayName"])
+        if name not in wanted or not row["callouts"]:
+            continue
+        there = {tuple(c["location"].values()): f"{c['superRegionName']} {c['regionName']}" for c in translated[row["uuid"]]}
+        found[name] = {
+            f"{c['superRegionName']} {c['regionName']}": [
+                round(c["location"]["y"] * row["xMultiplier"] + row["xScalarToAdd"], 5),
+                round(c["location"]["x"] * row["yMultiplier"] + row["yScalarToAdd"], 5),
+                round(c["location"]["z"]),
+                there.get(tuple(c["location"].values()), ""),
+            ]
+            for c in row["callouts"]
+        }
+    if missing := wanted - set(found):
+        raise PositionsUnavailable(f"no named areas for {', '.join(sorted(missing))}")
+    data = json.dumps(found, ensure_ascii=False, sort_keys=True, indent=0).encode()
+    got = hashlib.sha256(data).hexdigest()
+    if pin and got != pin["sha256"]:
+        raise PositionsUnavailable(f"the named areas have changed: hash {got} is not the pinned {pin['sha256']}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    print(f"the named areas of {len(found)} maps fetched from valorant-api.com")
+    return {"source": "valorant-api.com", "file": path.name, "sha256": got}
 
 
 class _Batches:
@@ -399,10 +435,12 @@ def run(options: argparse.Namespace) -> None:
     if options.command == "fetch":
         pins = json.loads(MANIFEST.read_text())
         fetch(options.cache, pins["catalog_version"], {key: pins[key] for key in ("agents", "maps", "abilities")})
+        fetch_callouts(options.cache, pins["catalog_version"], pins["maps"], pins["callouts"])
     elif options.command == "pin":
         pins = json.loads(MANIFEST.read_text()) if MANIFEST.is_file() else {"schema_version": "1.0"}
         cuts = {row["id"]: row["cut"] for row in pins.get("agents", []) if "cut" in row}
         pins.update(catalog_version=options.version, **fetch(options.cache, options.version, None))
+        pins["callouts"] = fetch_callouts(options.cache, options.version, pins["maps"], None)
         for row in pins["agents"]:
             if row["id"] in cuts:
                 row["cut"] = cuts[row["id"]]

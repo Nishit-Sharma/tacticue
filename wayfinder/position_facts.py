@@ -16,7 +16,7 @@ from typing import Iterable, Mapping, Sequence
 
 import numpy as np
 
-from wayfinder.map_areas import MapAreas
+from wayfinder.map_areas import NOWHERE, MapAreas
 from wayfinder.positions import (
     KILLS_DISAGREE, LIST_DISAGREES, MAX_SPEED, NO_MINIMAP, NOT_LIVE, NOT_SEEN, SEEN, SIDES, Reading, fill_gaps, roster_doubts,
 )
@@ -25,7 +25,7 @@ READER, VERSION = "positions", 1
 STEP_MS = 500
 ATTACKER, DEFENDER = SIDES
 
-NOT_SHOWN, COVERED, UNCLEAR, NOT_READ = "not_shown", "covered", "unclear", "not_read"
+NOT_SHOWN, COVERED, UNCLEAR, NOT_READ, TEXT_FAILED = "not_shown", "covered", "unclear", "not_read", "text_failed"
 
 UNITS = 1000  # places are kept in thousandths of the plan, about a third of a pixel of the 1080p minimap
 STRAIGHT = 2  # a kept line may be this many thousandths off the places it stands for
@@ -253,10 +253,11 @@ class RoundPlay:
     plant_ms: int | None = None
 
 
-def facts(readings: Mapping, rounds: Sequence[RoundPlay], players: Mapping[str, str], areas: MapAreas) -> list[dict]:
-    """The facts of each round. `players` gives the team of each name; `areas` the names of this map."""
+def facts(readings: Mapping, rounds: Sequence[RoundPlay], players: Mapping[str, str], areas: MapAreas | None) -> list[dict]:
+    """The facts of each round. `players` gives the team of each name; `areas` the names of this map, or None without them."""
+    not_read = [row for row in readings["not_read"] if row["why"] != TEXT_FAILED]  # that is about names, not places
     stretches = [stretch_of(row) for row in readings["readings"] if row["phase"] == "live"]
-    return [_round_facts(row, _of_round(row, stretches, players), readings["not_read"], players, areas) for row in rounds]
+    return [_round_facts(row, _of_round(row, stretches, players), not_read, players, areas) for row in rounds]
 
 
 def _of_round(row: RoundPlay, stretches: Iterable[Stretch], players: Mapping[str, str]) -> Stretch | None:
@@ -300,7 +301,7 @@ def _round_facts(row, stretch, not_read, players, areas) -> dict:
         if found is None:
             return {"area": None, "either": None, "part": None, "why": why(name, since, until)}
         (u, v), seen_ms = found
-        named = areas.name(u, v)
+        named = areas.name(u, v) if areas else NOWHERE
         return {
             "area": named.area or None, "either": list(named.either) or None, "part": named.part or None, "u": round(u, 3), "v": round(v, 3), "seen_ms": seen_ms,
         }
@@ -343,6 +344,9 @@ def _sites(row, stretch, died, why, areas) -> dict:
     """Which site an attacker entered first, and which one two attackers entered within five seconds of each other."""
     unknown = {"site": None, "why": NOT_READ, "who": None}
     if stretch is None or row.live_start_ms is None or row.end_ms is None:
+        return {"first_site": unknown, "commitment": unknown}
+    if areas is None:
+        unknown = {"site": None, "why": UNCLEAR, "who": None}
         return {"first_site": unknown, "commitment": unknown}
     entries = site_entries(stretch, areas)
     unseen = [
