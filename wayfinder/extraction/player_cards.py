@@ -13,8 +13,10 @@ there. Riot's icons are not part of the repository, see `tools/positions.py fetc
 from __future__ import annotations
 
 import re
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, replace
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -24,8 +26,11 @@ import numpy as np
 from ..positions import MANIFEST, Pictures
 from .contract import Frame
 from .decode import DecodePlan, visit_selective
-from .killfeed import OCRBox, RosterPlayer, _apple_vision_ocr, _UnreadableOCR, resolve_roster_player
+from .killfeed import (
+    OCRBox, RosterPlayer, _apple_vision_ocr, _UnreadableOCR, prove_text_recognition, resolve_roster_player,
+)
 from .layouts import frame_pixel_array
+from .observations import TeamRole
 
 # Raise this when the same picture is read differently. It is in the key of the saved readings of the cards only.
 VERSION = 1
@@ -39,8 +44,8 @@ LIVE = "live"
 # Why a stretch has no reading. After TEXT_FAILED the same recording has to be read again.
 NOT_SHOWN, NOT_READ, TEXT_FAILED = "not_shown", "not_read", "text_failed"
 # Doubts: this event's cards have no places here, and what can be wrong with a list of players.
-NO_PLACES, OTHER_AGENT, TWO_AGENTS, NOT_SEEN, NOT_LISTED = (
-    "cannot_be_read_here", "other_agent", "two_agents", "not_seen", "not_listed")
+NO_PLACES, OTHER_AGENT, TWO_AGENTS, NOT_SEEN, NOT_LISTED, OTHER_SIDE, FEW_PICTURES = (
+    "cannot_be_read_here", "other_agent", "two_agents", "not_seen", "not_listed", "other_side", "few_pictures")
 
 # The outer strips of the picture, at their size in a 1080p picture. Everything is measured there.
 _STRIP, _TOP = 340, 540
@@ -96,6 +101,10 @@ BULLETS = ("chamber", 1)  # The one ability with more than three.
 
 # A player's agent counts from this many pictures on, when this share of them agrees.
 MIN_PICTURES, MIN_SHARE = 5, 0.9
+# Without a list, a text read that often and less like the name than this is another name.
+MIN_SAME_NAME = 0.6
+# Of 255, how far the ultimate's icon and the name stand out. On 350 labelled cards never under 122 and 76.
+MIN_CONTRAST, MIN_NAME_CONTRAST = 110, 55
 
 
 @dataclass(frozen=True)
@@ -454,7 +463,7 @@ def decide_players(
     names = {row.player: row.agent for row in listed} or dict.fromkeys(spelled.values())
     votes: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
     spellings: dict[str, Counter[str]] = defaultdict(Counter)
-    strangers: Counter[tuple[str, str, str]] = Counter()
+    strangers: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     for (side, text), agents in seen.items():
         match = resolve_roster_player(text, listed)
         player = match.player if match else spelled.get((side, text))
@@ -463,7 +472,7 @@ def decide_players(
                 votes[player][side, agent] += count
                 spellings[player][text] += count
             else:
-                strangers[side, text, agent] += count
+                strangers[side, agent][text] += count
     players, doubts = [], []
     for name, listed_agent in names.items():
         found = votes[name].most_common()
@@ -472,16 +481,31 @@ def decide_players(
         sure = count >= MIN_PICTURES and count >= MIN_SHARE * total
         if not found:
             doubts.append({"what": NOT_SEEN, "player": name, "listed": listed_agent})
-        elif total >= MIN_PICTURES and not sure:
+        elif total < MIN_PICTURES:
+            doubts.append({"what": FEW_PICTURES, "player": name, "listed": listed_agent,
+                           "seen": [[*key, n] for key, n in found]})
+        elif not sure:
             doubts.append({"what": TWO_AGENTS, "player": name, "seen": [[*key, n] for key, n in found]})
         elif sure and listed_agent and _plain(listed_agent) != _plain(agent):
             doubts.append(
                 {"what": OTHER_AGENT, "player": name, "listed": listed_agent, "seen": agent, "pictures": count})
         players.append(MapPlayer(name, agent if sure else None, side if sure else None, sure, count, total - count,
                                  tuple(spellings[name].most_common())))
-    for (side, text, agent), count in sorted(strangers.items()):
-        if count >= MIN_PICTURES:
+    for (side, agent), texts in sorted(strangers.items()):
+        count = sum(texts.values())
+        if count >= MIN_PICTURES:  # One player, however the name was read.
+            text = texts.most_common(1)[0][0]
             doubts.append({"what": NOT_LISTED, "name": text, "side": side, "seen": agent, "pictures": count})
+    # A team stays on its side, so a name read on the other one is somebody else's.
+    roles = {row.player: row.team_role for row in listed if row.team_role != TeamRole.UNKNOWN}
+    placed = {player.name: (player.side == LEFT) == (roles[player.name] == TeamRole.TARGET)
+              for player in players if player.sure and player.name in roles}
+    ways = Counter(placed.values())
+    for at, player in enumerate(players):
+        way = placed.get(player.name)
+        if way is not None and ways[way] <= ways[not way]:
+            doubts.append({"what": OTHER_SIDE, "player": player.name, "side": player.side, "seen": player.agent})
+            players[at] = replace(player, agent=None, side=None, sure=False)
     # Nobody plays an agent that a teammate has.
     taken = Counter((player.side, player.agent) for player in players if player.sure)
     for key, count in taken.items():
@@ -494,7 +518,7 @@ def decide_players(
 
 
 def _names_read(seen: Mapping[tuple[str, str], Counter[str]]) -> dict[tuple[str, str], str]:
-    """Which player each text means. Teammates never share an agent, so other texts with it are misread letters."""
+    """Which player each text means. Teammates never share an agent, so similar or rare texts with it are misread."""
 
     texts: dict[tuple[str, str], Counter[str]] = defaultdict(Counter)
     for (side, text), agents in seen.items():
@@ -504,7 +528,10 @@ def _names_read(seen: Mapping[tuple[str, str], Counter[str]]) -> dict[tuple[str,
         team = sorted((row for key, row in texts.items() if key[0] == side), key=lambda row: -sum(row.values()))
         for row in team[:5]:
             if sum(row.values()) >= MIN_PICTURES:
-                found.update({(side, text): row.most_common(1)[0][0] for text in row})
+                name = row.most_common(1)[0][0]
+                for text, count in row.items():
+                    like = SequenceMatcher(None, text.casefold(), name.casefold()).ratio()
+                    found[side, text] = text if count >= MIN_PICTURES and like < MIN_SAME_NAME else name
     return found
 
 

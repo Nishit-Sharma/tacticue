@@ -7,13 +7,15 @@ from unittest import mock
 
 import cv2
 import numpy as np
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from wayfinder.extraction import player_cards
 from wayfinder.extraction.contract import Frame
-from wayfinder.extraction.killfeed import OCRBox, RosterPlayer, _UnreadableOCR
+from wayfinder.extraction.killfeed import OCRBox, RosterPlayer, TextRecognitionUnavailable, _UnreadableOCR
 from wayfinder.extraction.player_cards import (
-    LEFT, NO_PLACES, NOT_LISTED, NOT_READ, NOT_SEEN, NOT_SHOWN, OTHER_AGENT, RIGHT, SLOTS, STYLES, TEXT_FAILED,
-    TWO_AGENTS, ULTIMATE, CardReader, CardTrack, Icons, decide_players, read_cards,
+    FEW_PICTURES, LEFT, NO_PLACES, NOT_LISTED, NOT_READ, NOT_SEEN, NOT_SHOWN, OTHER_AGENT, OTHER_SIDE, RIGHT, SLOTS,
+    STYLES, TEXT_FAILED, TWO_AGENTS, ULTIMATE, Card, CardReader, CardTrack, Icons, decide_players, read_cards,
 )
 
 AGENTS = ("ash", "birch", "cedar", "elm", "fir", "gum", "chamber", "astra")
@@ -204,7 +206,101 @@ def _seen(*rows):
             for side, name, agent, many in rows for _ in range(many)]
 
 
+NAMES = ("flyuh", "Ilyuh", "jkuro", "jkura", "Boaster", "B0astor", "s0m", "sorn", "zekken", "zekk", "nataNk", "kaajak",
+         "Erv", "TenZ", "Derke", "Derrek", "Klaus", "Mazino")
+PLAYED = ("ash", "birch", "cedar", "elm", "fir", "gum", "kayo")
+MISREAD = {"l": "I", "I": "l", "o": "0", "0": "o", "u": "v", "h": "n", "a": "e", "r": "t"}
+
+
+@st.composite
+def maps(choose):
+    """Who plays what, a list with players missing, replaced or with another agent, and readings partly misread."""
+
+    names = choose(st.lists(st.sampled_from(NAMES), min_size=12, max_size=12, unique=True))
+    playing, absent = names[:10], names[10:]
+    truth = {}
+    for side, team in ((LEFT, playing[:5]), (RIGHT, playing[5:])):
+        truth.update({name: (side, agent) for name, agent in zip(team, choose(st.permutations(PLAYED)))})
+    listed, home = [], {}
+    for name, (side, agent) in truth.items():
+        kind = choose(st.sampled_from(["right"] * 7 + ["missing", "replaced", "other agent"]))
+        if kind == "missing" or kind == "replaced" and not absent:
+            continue
+        name = absent.pop() if kind == "replaced" else name
+        agent = choose(st.sampled_from(PLAYED)) if kind == "other agent" else agent
+        home[name] = side
+        listed.append(RosterPlayer(name, "target_team" if side == LEFT else "opponent", agent))
+    rows = []
+    for name, (side, agent) in truth.items():
+        wrong = choose(st.lists(st.tuples(st.integers(0, 11), st.integers(0, 6), st.sampled_from(PLAYED)), max_size=2))
+        for picture in range(choose(st.integers(0, 12))):
+            text, shown = name, agent
+            for at, letter, other in wrong:
+                if at == picture:
+                    letter %= len(text)
+                    text = text[:letter] + MISREAD.get(text[letter], text[letter]) + text[letter + 1 :]
+                    shown = other if len(wrong) == 2 else shown
+            rows.append((side, text, shown, 1))
+    return truth, home, listed, rows
+
+
 class Players(unittest.TestCase):
+    @settings(max_examples=150, deadline=None, derandomize=True)
+    @given(maps())
+    def test_sure_means_right_or_a_doubt_says_otherwise(self, made) -> None:
+        truth, home, listed, rows = made
+        players, doubts = decide_players(_seen(*rows), listed)
+        doubted = {name for row in doubts for name in (row.get("player"), *row.get("players", ()))}
+        for player in players if listed else ():
+            if not player.sure:
+                self.assertIn(player.name, doubted)  # no player is unknown without a word
+            elif player.name in truth:
+                self.assertTrue((player.side, player.agent) == truth[player.name] or player.name in doubted, player)
+            else:  # Listed, but someone else plays.
+                self.assertTrue(player.side == home[player.name] or player.name in doubted, player)
+
+    def test_a_name_read_on_the_other_teams_side_is_somebody_else(self) -> None:
+        listed = [RosterPlayer("Boaster", "target_team", "Ash"), RosterPlayer("kaajak", "target_team", "Fir"),
+                  RosterPlayer("flyuh", "target_team", "KAY/O"), RosterPlayer("nataNk", "opponent", "Elm")]
+        seen = _seen((LEFT, "Boaster", "ash", 9), (LEFT, "kaajak", "fir", 9), (RIGHT, "nataNk", "elm", 9),
+                     (RIGHT, "Ilyuh", "kayo", 9))
+        players, doubts = decide_players(seen, listed)
+        self.assertEqual([row.sure for row in players], [True, True, False, True])
+        self.assertEqual((players[2].agent, players[2].side), (None, None))
+        self.assertEqual(doubts, ({"what": OTHER_SIDE, "player": "flyuh", "side": RIGHT, "seen": "kayo"},))
+        # Without teams in the list nothing says which side is wrong.
+        players, doubts = decide_players(seen, [replace(row, team_role="unknown") for row in listed])
+        self.assertEqual(([row.sure for row in players], doubts), ([True] * 4, ()))
+
+    def test_sides_that_are_split_evenly_leave_nobody_sure(self) -> None:
+        listed = [RosterPlayer("Boaster", "target_team", "Ash"), RosterPlayer("flyuh", "target_team", "KAY/O")]
+        players, doubts = decide_players(_seen((LEFT, "Boaster", "ash", 9), (RIGHT, "flyuh", "kayo", 9)), listed)
+        self.assertEqual([(row.agent, row.side, row.sure) for row in players], [(None, None, False)] * 2)
+        self.assertEqual([(row["what"], row["player"]) for row in doubts],
+                         [(OTHER_SIDE, "Boaster"), (OTHER_SIDE, "flyuh")])
+
+    def test_a_swap_seen_in_a_few_pictures_is_a_doubt(self) -> None:
+        listed = [RosterPlayer("nataNk", "target_team", "Ash"), RosterPlayer("flyuh", "target_team", "KAY/O")]
+        players, doubts = decide_players(_seen((LEFT, "nataNk", "kayo", 4), (LEFT, "flyuh", "ash", 1)), listed)
+        self.assertFalse(any(row.sure for row in players))
+        self.assertEqual(doubts, (
+            {"what": FEW_PICTURES, "player": "nataNk", "listed": "Ash", "seen": [[LEFT, "kayo", 4]]},
+            {"what": FEW_PICTURES, "player": "flyuh", "listed": "KAY/O", "seen": [[LEFT, "ash", 1]]}))
+
+    def test_a_stranger_read_in_several_spellings_is_one(self) -> None:
+        listed = [RosterPlayer("Boaster", "target_team", "Elm")]
+        _, doubts = decide_players(
+            _seen((LEFT, "Boaster", "elm", 9), (LEFT, "SpiritZ1", "ash", 4), (LEFT, "Sp1ritZ1", "ash", 3)), listed)
+        self.assertEqual(doubts, (
+            {"what": NOT_LISTED, "name": "SpiritZ1", "side": LEFT, "seen": "ash", "pictures": 7},))
+
+    def test_without_a_list_two_unlike_names_with_one_agent_are_a_doubt(self) -> None:
+        players, doubts = decide_players(_seen((LEFT, "Boaster", "ash", 9), (LEFT, "kaajak", "ash", 8)))
+        self.assertEqual([(row.name, row.sure) for row in players], [("Boaster", False), ("kaajak", False)])
+        self.assertEqual(doubts, ({"what": TWO_AGENTS, "players": ["Boaster", "kaajak"], "seen": "ash"},))
+        players, doubts = decide_players(_seen((LEFT, "Boaster", "ash", 9), (LEFT, "BOASTER", "ash", 8)))
+        self.assertEqual(([(row.name, row.sure) for row in players], doubts), ([("Boaster", True)], ()))
+
     def test_two_teammates_listed_with_each_others_agent(self) -> None:
         listed = [RosterPlayer("nataNk", "target_team", "Ash"), RosterPlayer("flyuh", "target_team", "KAY/O")]
         players, doubts = decide_players(_seen((LEFT, "nataNk", "kayo", 9), (LEFT, "Ilyuh", "ash", 9)), listed)
