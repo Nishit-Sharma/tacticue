@@ -148,7 +148,7 @@ sys.stdin.read()
 class TroubledDecoderTests(unittest.TestCase):
     """What a caller gets from an ffmpeg that is loud, silent, slow or does not end. No hardware decoder is used."""
 
-    def outcome(self, hardware, software="sys.exit('no software')", survives_kill=False, limit_s=1.0):
+    def outcome(self, hardware, software="sys.exit('no software')", survives_kill=False, limit_s=1.0, start_ms=0, check=True):
         """The times of the pictures that were given, and how the decode ended: its stats, or the text of its error.
 
         The hardware and the software decoder each run their own steps. After 20 s the caller counts as waiting forever."""
@@ -174,16 +174,17 @@ class TroubledDecoderTests(unittest.TestCase):
 
         def look(frame):
             # The clock of the recording counts 16 to a millisecond.
-            self.assertEqual(int.from_bytes(frame.pixels[:8], "big") // 16, frame.timestamp_ms, "another picture was given")
+            if check:
+                self.assertEqual(int.from_bytes(frame.pixels[:8], "big") // 16, frame.timestamp_ms, "another picture was given")
             seen.append(frame.timestamp_ms)
 
         def call():
             try:
                 result[0] = visit_selective(
-                    source, DecodePlan.requested(timestamps_ms=range(0, (SECONDS - 1) * 1_000, 1_000)), look,
+                    source, DecodePlan.requested(timestamps_ms=range(start_ms, (SECONDS - 1) * 1_000, 1_000)), look,
                     backend="videotoolbox")[0]
             except Exception as error:
-                result[0] = str(error)
+                result[0], self.error = str(error), error
 
         with (mock.patch.object(decode, "_videotoolbox_gate", return_value=(True, None)),
               mock.patch.object(decode.subprocess, "Popen", start),
@@ -192,6 +193,8 @@ class TroubledDecoderTests(unittest.TestCase):
             caller.start()
             caller.join(20)
         self.assertEqual(seen, sorted(set(seen)))
+        if not survives_kill:
+            self.assertNotIn(None, [process.poll() for process in self.processes])
         return seen, result[0]
 
     def assert_software_took_over(self, outcome, moment, reason):
@@ -204,7 +207,11 @@ class TroubledDecoderTests(unittest.TestCase):
 
     def test_a_picture_the_hardware_lost_is_read_in_software_with_all_after_it(self):
         for report in ("[h264 @ 0x1] hardware accelerator failed to decode picture",
-                       "[vist#0:0/mpeg4 @ 0x1] Error submitting packet to decoder: Unknown error occurred"):
+                       "[vist#0:0/h264 @ 0x1] Error submitting packet to decoder: Unknown error occurred",
+                       "[vist#0:0/vp9 @ 0x1] Error submitting EOF to decoder: Unknown error occurred",
+                       "[vist#0:0/vp9 @ 0x1] Decoding error: Unknown error occurred",
+                       "[av1 @ 0x1] HW accel end frame fail.",
+                       "Error while decoding stream #0:0: Unknown error occurred"):
             with self.subTest(report):
                 self.assert_software_took_over(self.outcome(
                     f"for _ in range(3): picture()\nlose({report!r})\nwhile wanted: picture()", ALL, limit_s=60),
@@ -241,9 +248,11 @@ class TroubledDecoderTests(unittest.TestCase):
         self.assertIsNone(self.processes[0].poll())
 
     def test_software_that_stops_answering_too_ends_in_an_error_that_names_the_moment(self):
-        seen, result = self.outcome("picture()\nsys.exit(1)", "for _ in range(4): picture()\nwhile True: pass")
+        # Software begins with the one picture that the hardware gave, which is not given again.
+        seen, result = self.outcome("picture()\nsys.exit(1)", "for _ in range(5): picture()\nwhile True: pass")
         self.assertEqual(len(seen), 5)
         self.assertIn("stopped answering at 0:05 of the recording", result)
+        self.assertEqual(self.error.__cause__.backend, "ffmpeg-videotoolbox-corevideo, in software from 0:01")
         self.assertNotIn(None, [process.poll() for process in self.processes])
 
     def test_software_that_fails_too_gives_its_first_errors(self):
@@ -258,15 +267,28 @@ class TroubledDecoderTests(unittest.TestCase):
         _seen, result = self.outcome("while len(wanted) > 1: picture()", ALL, limit_s=60)
         self.assertIn("at 0:28 of the recording: some pictures", result)
 
+    def test_pictures_that_were_wrong_before_the_hardware_failed_end_in_an_error(self):
+        # The fourth one goes missing without a report, so the ones after it are given in the wrong places.
+        for then in ("sys.exit(1)", "time.sleep(600)"):
+            with self.subTest(then):
+                seen, result = self.outcome(
+                    f"for _ in range(3): picture()\nwanted.pop(0)\nfor _ in range(5): picture()\n{then}", ALL, check=False)
+                self.assertEqual(seen, [second * 1_001 for second in range(8)])
+                self.assertIn("at 0:07 of the recording: some pictures", result)
+
     def test_software_gives_the_same_bytes_as_the_hardware_path(self):
         # The hardware gives NV12 in the range of the recording. Here ffmpeg makes that from the decoded planes.
         real = subprocess.Popen
-        for name, color in (("limited", ()), ("full", ("-vf", "scale=out_range=pc,format=yuvj420p", "-color_range", "pc"))):
+        full = ("-vf", "scale=out_range=pc,format=yuvj420p", "-color_range", "pc")
+        for name, color, turn in (("limited", (), 0), ("full", full, 0), ("on its side", (), 90), ("upside down", (), 180)):
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 source, planes = f"{directory}/{name}.mp4", "yuvj420p" if color else "yuv420p"
                 subprocess.run(("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=10:duration=2",
-                                "-pix_fmt", planes, *color, "-c:v", "libx264", source), check=True)
-                raw = subprocess.run(("ffmpeg", "-v", "error", "-i", source, "-f", "rawvideo", "-pix_fmt", planes, "-"),
+                                "-pix_fmt", planes, *color, "-c:v", "libx264", f"{directory}/made.mp4"), check=True)
+                # Players turn the picture. The hardware gives it as it is stored.
+                subprocess.run(("ffmpeg", "-v", "error", "-display_rotation", str(turn), "-i", f"{directory}/made.mp4",
+                                "-c", "copy", source), check=True)
+                raw = subprocess.run(("ffmpeg", "-v", "error", "-noautorotate", "-i", source, "-f", "rawvideo", "-pix_fmt", planes, "-"),
                                      check=True, capture_output=True).stdout
                 luma, size, nv12 = 320 * 180, 320 * 180 * 3 // 2, bytearray(raw)
                 for start in range(0, len(raw), size):
@@ -337,8 +359,8 @@ class TroubledDecoderTests(unittest.TestCase):
         self.assertEqual(len(seen), SECONDS - 1)
         self.assertIn("at 0:00 of the recording: some pictures", failed)
 
-    def decoder(self, steps, lead_s=0.0):
-        decoder = decode._PartDecoder((sys.executable, "-c", steps), 1, 1, lead_s, False)
+    def decoder(self, steps, lead_s=0.0, hardware=False):
+        decoder = decode._PartDecoder((sys.executable, "-c", steps), 1, 1, lead_s, hardware)
         self.addCleanup(decoder.stop)
         return decoder
 
@@ -348,6 +370,37 @@ class TroubledDecoderTests(unittest.TestCase):
             self.assertEqual(bytes(self.decoder(late, lead_s=10).frame(0)), b"p")
             with self.assertRaisesRegex(ContractError, "stopped answering at 62:05 of the recording"):
                 self.decoder(late).frame(3_725_000)
+
+    def test_the_recording_is_asked_how_long_that_way_is(self):
+        # The first picture is 3 s after its key picture, which a limit of 0.1 s alone would not allow for.
+        seen, stats = self.outcome("time.sleep(1)\n" + ALL, limit_s=0.1, start_ms=3_000)
+        self.assertNotIsInstance(stats, str, stats)
+        self.assertEqual((len(seen), stats.backend), (SECONDS - 4, "ffmpeg-videotoolbox-corevideo"))
+
+    def test_a_report_that_is_written_in_two_pieces_is_found(self):
+        decoder = self.decoder("import time; time.sleep(600)", hardware=True)
+        os.write(decoder._errors.fileno(), b"[h264 @ 0x1] hardware acceler")
+        self.assertFalse(decoder._lost_a_picture())
+        os.write(decoder._errors.fileno(), b"ator failed to decode picture")
+        self.assertTrue(decoder._lost_a_picture())
+        decoder.stop()
+        self.assertTrue(decoder._errors.closed)
+
+    def test_both_threads_may_look_for_a_report_at_the_same_time(self):
+        decoder, real, looks = self.decoder("import time; time.sleep(600)", hardware=True), os.fstat, []
+
+        def meanwhile(number):
+            size = real(number)
+            looks.append(number)
+            if len(looks) == 1:
+                os.write(number, b"a harmless line" * 10)
+                self.assertFalse(decoder._lost_a_picture())
+            return size
+
+        os.write(decoder._errors.fileno(), b"a harmless line")
+        with mock.patch.object(decode.os, "fstat", meanwhile):
+            self.assertFalse(decoder._lost_a_picture())
+        self.assertEqual(len(looks), 2)
 
     def test_a_picture_that_comes_during_the_last_look_is_given(self):
         def arrives():

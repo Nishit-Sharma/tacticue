@@ -45,7 +45,11 @@ _END_S = 10
 # The first errors name the cause. A damaged recording can give megabytes of them.
 _ERROR_BYTES = 2_000
 # How ffmpeg reports a picture that the hardware did not decode. It goes on with the next one and leaves this one out.
-_LOST_PICTURE = (b"hardware accelerator failed", b"Error submitting packet to decoder")
+# The words depend on its version, the codec, and whether it was still reading or already emptying the decoder.
+_LOST_PICTURE = (
+    b"hardware accelerator failed", b"HW accel", b"Error submitting packet to decoder", b"Error submitting EOF to decoder",
+    b"Decoding error", b"Error while decoding stream",
+)
 # Codecs hold back at most 16 pictures to reorder them. A picture further out of place means that the clock was reset.
 _MAX_REORDER = 32
 # OpenCV gives a picture's time as a rounded fraction of a millisecond.
@@ -62,8 +66,16 @@ class _VisitorError(Exception):
     pass
 
 
+class DecodeStopped(ContractError):
+    """No decoder could read on. `backend` says how the pictures up to there were read."""
+
+    def __init__(self, reason: str, backend: str):
+        super().__init__(reason)
+        self.backend = backend
+
+
 class _HardwareFailed(ContractError):
-    """The pictures handed over so far are right, and software can read the others."""
+    """Software can read the pictures that were not handed over yet."""
 
 
 @dataclass(frozen=True)
@@ -659,10 +671,12 @@ class _PartDecoder:
     def _lost_a_picture(self) -> bool:
         """Whether ffmpeg has reported a picture that the hardware did not decode. It does so before it gives a later one."""
 
+        # Read first, because the other thread may look at the same time and move it on.
+        searched = self._searched
         size = os.fstat(self._errors.fileno()).st_size
-        if not self._hardware or size == self._searched:
+        if not self._hardware or size == searched:
             return False
-        start = max(0, self._searched - max(map(len, _LOST_PICTURE)))
+        start = max(0, searched - max(map(len, _LOST_PICTURE)))
         self._searched = size
         reported = os.pread(self._errors.fileno(), size - start, start)
         return any(words in reported for words in _LOST_PICTURE)
@@ -690,7 +704,8 @@ def _visit_videotoolbox(
 ) -> tuple[DecodeStats, float]:
     """Use VideoToolbox-backed Core Video frames, then one explicit host download.
 
-    When the hardware fails, ffmpeg's software decoder reads every picture that was not handed over yet.
+    When the hardware fails, ffmpeg's software decoder reads every picture that was not handed over yet. It also reads the
+    last one that was: a lost picture that nobody reported makes all later ones of its part move up, so that one differs.
     """
 
     started = time.perf_counter()
@@ -721,6 +736,8 @@ def _visit_videotoolbox(
     # Why software is used, and from when. The backend is saved with what is read from the pictures.
     fallback_reason: str | None = None
     backend = "ffmpeg-videotoolbox-corevideo"
+    # What the hardware gave for the picture that software reads first, to compare the two.
+    given: memoryview | None = None
 
     def start(group: tuple[int, ...]) -> _PartDecoder:
         # Pictures are chosen by their stored time, and only the first of two that share one.
@@ -730,8 +747,10 @@ def _visit_videotoolbox(
         hardware = fallback_reason is None
         if hardware:
             options, download = ("-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"), "hwdownload,"
-        else:  # The hardware leaves full-range colors as they are. The software path would first squeeze them.
-            options, download = (), "scale=in_range=pc:out_range=pc," if full_range else ""
+        else:
+            # The hardware gives a picture as it is stored. Software would turn it as a player does, and squeeze full-range
+            # colors.
+            options, download = ("-noautorotate",), "scale=in_range=pc:out_range=pc," if full_range else ""
         command = (
             ffmpeg,
             "-v",
@@ -772,11 +791,17 @@ def _visit_videotoolbox(
                 except _HardwareFailed as error:
                     fallback_reason = str(error)
                     backend += f", in software from {_clock(shown_ms)}"
-                    waiting.extendleft(reversed([group[place:], *(later for later, _decoder in list(running)[1:])]))
+                    given = pixels if place else None
+                    waiting.extendleft(reversed([group[max(0, place - 1):], *(later for later, _decoder in list(running)[1:])]))
                     for _group, failed in running:
                         failed.stop()
                     running.clear()
                     break
+                if given is not None:
+                    if given != pixels:
+                        raise ContractError(f"at {_clock(shown_ms)} of the recording: {_UNREAD_PICTURES}")
+                    given = None
+                    continue
                 frame = Frame(
                     source_id=source_id or str(source),
                     timestamp_ms=shown_ms,
@@ -794,6 +819,8 @@ def _visit_videotoolbox(
                 seeks += int(group[0] > 0)
                 decoder.stop()
                 running.popleft()
+    except ContractError as error:
+        raise DecodeStopped(str(error), backend) from error
     finally:
         for _group, decoder in running:
             decoder.stop()

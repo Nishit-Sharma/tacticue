@@ -26,7 +26,7 @@ from .ability_release import load_promoted_ability_release, validate_ability_run
 from .broadcast_signals import BroadcastState
 from .contract import CONTRACT_VERSION, ContractError, CoverageState, Frame
 from .champions_killfeed import ChampionsKillfeedReader
-from .decode import DecodePlan, visit_selective
+from .decode import DecodePlan, DecodeStopped, visit_selective
 from .killfeed import (
     KILLFEED_ROW_LIFE_MS,
     KILLFEED_RULE_VERSION,
@@ -654,15 +654,20 @@ def extract_candidate(
     backends: dict[str, None] = {}
     try:
         def visit(timestamps_ms, visitor):
-            stats, _fps = visit_selective(source_path, DecodePlan.requested(timestamps_ms=timestamps_ms), visitor, source_id=source_sha256)
+            try:
+                stats, _fps = visit_selective(source_path, DecodePlan.requested(timestamps_ms=timestamps_ms), visitor, source_id=source_sha256)
+            except DecodeStopped as error:
+                backends[error.backend] = None
+                raise
             backends[stats.backend] = None
 
         visit(requested, accumulator.observe)
         accumulator.trace_kill_onsets(visit)
         return replace(accumulator.finish(), backends=tuple(backends))
     except (ContractError, OSError, RuntimeError, ValueError) as error:
-        return unavailable(source_sha256, provenance_value, requested[0],
-                           f"selective vision decode failed closed: {error}", official_map, _VIDEO_UNREADABLE)
+        return replace(unavailable(source_sha256, provenance_value, requested[0],
+                                   f"selective vision decode failed closed: {error}", official_map, _VIDEO_UNREADABLE),
+                       backends=tuple(backends))
 
 
 class UnnamedRows:
