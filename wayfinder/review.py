@@ -240,6 +240,14 @@ class ReviewService:
             _validate_values(correction_kind, target, replacement_json,
                 effective_replacement(corrections, target_type=target_type, target_id=target_id),
                 session=session, game=game, artifacts=self.artifacts)
+
+        def validate(session: Any) -> None:
+            try:
+                validate_locked(session)
+            except (AttributeError, KeyError, TypeError) as error:
+                # A list where a word belongs, for example. The checks above expect the right kind of value.
+                raise ValueError("A value of this correction is of the wrong kind for its field.") from error
+
         return self.store.apply_correction(
             correction_kind=correction_kind,
             map_game_id=map_game_id,
@@ -251,7 +259,7 @@ class ReviewService:
             stale_stage_keys=downstream_stages_for_correction(correction_kind),
             review_item_key=review_item_key,
             supersedes_id=supersedes_id,
-            validate=validate_locked,
+            validate=validate,
         )
 
     def corrections(self, map_game_id: int) -> list[dict[str, Any]]:
@@ -1301,6 +1309,8 @@ def _validate_values(
         for field in ("output_json", "value_json"):
             if field in replacement and not isinstance(replacement[field], Mapping):
                 raise ValueError(f"{field} must be an object")
+            if any(not isinstance(replacement.get(field, {}).get(name), str | None) for name in ("kind", "label")):
+                raise ValueError(f"the kind and label in {field} must be text")
     elif correction_kind == "interval":
         start = replacement.get("start_ms", effective.get("start_ms", target.start_ms))
         end = replacement.get("end_ms", effective.get("end_ms", target.end_ms))

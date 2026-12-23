@@ -1,6 +1,7 @@
 """What a person corrects in rounds that the app read: it is shown, stays after a new analysis, and is never lost in silence."""
 from __future__ import annotations
 
+import json
 import random
 import unittest
 from collections import Counter
@@ -14,6 +15,7 @@ from tests.parts import OPPONENT, TARGET, PartCase, first_kill, round_, save_rou
 from tests.scoreboard_video import app
 from tests.test_reader_version_maps import OTHER_READER, TwoMaps
 from tests.test_reading_moments import Recording, kill, row
+from tests.test_official_workflow import setup
 from tests.test_review_list import _main
 from wayfinder.domain import GroundTruthCorrection, StageRun
 from wayfinder.extraction.clips import ClipRefused
@@ -291,6 +293,102 @@ class RefusedTests(ReportCase):
             for headers, status in (({"host": "example.org"}, 403), ({"content-type": "text/plain"}, 415)):
                 self.assertEqual(client.post("/workflow/readings/corrections", content="{}", headers=headers).status_code, status)
 
+    def test_a_page_can_take_back_a_rejected_kill_and_correct_later_rounds(self):
+        self.start(round_(1, kills=((3, ACE, THEIRS), (6, SECOND, OPPONENT[1]))), round_(2, kills=first_kill(ACE)))
+        before, key, later = self.part(), self.key(1, 0), self.key(2, 0)
+        say = lambda key, change, number: self.built.service().correct_reading(
+            map_game_id=self.game, key=key, change=change, author="Ana", reason="Seen.", saw=self.round(number)["state"], from_page=True)
+        say(key, {"rejected": True}, 1)
+        say(later, {"killer": THIRD}, 2)
+        say(later, None, 2)
+        say(key, None, 1)
+        self.assertEqual(self.part(), before)
+
+    def test_a_name_that_no_page_can_show_is_refused(self):
+        self.start(round_(1, kills=first_kill(ACE)))
+        for name in ("\ud800", "A\x00", "A\nB"):
+            with self.subTest(repr(name)), self.assertRaisesRegex(ValueError, "name"):
+                self.say(self.key(1, 0), {"killer": name})
+
+    def test_a_second_kill_of_one_victim_in_a_round_is_named(self):
+        self.start(round_(1, kills=first_kill(ACE)))
+        self.say("kill:5500:", {"killer": THIRD, "victim": THEIRS, **US})
+        self.assertIn("the same kill", self.part()["corrections_to_check"][0]["text"])
+
+        # Saved once more, both are right. Another one that a new analysis reads is named again.
+        self.say("kill:5500:", {"killer": THIRD})
+        self.assertNotIn("corrections_to_check", self.part())
+        self.start(round_(1, kills=(*first_kill(ACE), (7.5, SECOND, OPPONENT[3]))))
+        self.assertEqual(len(self.part()["corrections_to_check"]), 1)
+
+    def test_taking_back_what_nobody_said_saves_nothing(self):
+        self.start(round_(1, kills=first_kill(ACE)))
+        own, kill = self.key(1), self.key(1, 0)
+        for key, change in ((own, None), (own, {"winner": None}), (kill, {"killer": None}), (kill, {"rejected": None}),
+                            ("kill:5500:", {"killer": None})):
+            with self.subTest(key=key, change=change):
+                self.assertEqual(self.say(key, change), {"id": None})
+        self.say(own, {"winner": "opponent"})
+        self.assertEqual(self.say(own, {"side": None}), {"id": None})
+        with self.assertRaises(ValueError):
+            self.say(own, {"color": None})
+        self.assertEqual(len(self.saved()), 1)
+
+    def test_no_request_is_answered_with_a_server_error(self):
+        self.start(round_(1, kills=first_kill(ACE)))
+        kill, main = self.key(1, 0), _main()
+        good = {"map_game_id": self.game, "key": kill, "change": {"killer": SECOND}, "author": "Ana", "reason": "Seen."}
+        old = {"correction_kind": "map_revision", "map_game_id": self.game, "target_id": self.game,
+               "replacement": {"official_map": "Bind"}, "author": "Ana", "reason": "Seen."}
+        half, deep = "\ud800", []
+        for _ in range(50):
+            deep = [deep]
+        with mock.patch.object(main, "workflow", self.built.service()), TestClient(
+                main.app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+            for path, body, changes in (
+                    ("readings", good, ({"map_game_id": 2**70}, {"map_game_id": str(2**70)}, {"author": half}, {"reason": half},
+                                        {"key": half}, {"saw": half}, {"change": {"killer": half}}, {"change": {half: 1}},
+                                        {"change": {"killer": deep}}, {"change": {"killer": float("nan")}}, {"author": "A" * 201},
+                                        {"reason": "A" * 4_001}, {"key": "kill:\u0663\u0660\u0660\u0660:"})),
+                    ("review", old, ({"map_game_id": 2**70}, {"target_id": str(2**70)}, {"supersedes_id": 2**70}, {"reason": half},
+                                     {"author": half}, {"replacement": {"official_map": half}}, {"replacement": {"official_map": deep}}))):
+                for change in changes:
+                    with self.subTest(path, change=ascii(change)[:60]):
+                        answer = client.post(f"/workflow/{path}/corrections", content=json.dumps({**body, **change}),
+                                             headers={"content-type": "application/json"})
+                        self.assertIn(answer.status_code, (400, 422), answer.text)
+            self.assertEqual(client.get("/workflow/review", params={"map_game_id": 2**70}).status_code, 422)
+        self.assertEqual(self.saved(), [])
+
+    def test_a_reading_that_now_says_what_the_person_said_asks_nothing(self):
+        self.start(round_(1, kills=first_kill(ACE)))
+        self.say(self.key(1, 0), {"killer": SECOND})
+        self.start(round_(1, kills=first_kill(SECOND)))
+        self.assertNotIn("corrections_to_check", self.part())
+
+    def test_a_confirmation_lapses_when_only_the_team_of_a_kill_is_read_differently(self):
+        self.start(round_(1, kills=first_kill(ACE)))
+        self.say(self.key(1, 0), {"killer_role": "target_team"})
+        self.say(self.key(1), {"complete": True})
+        self.say(self.key(1, 0), {"killer_role": "opponent"})
+        self.assertFalse(self.round()["reviewed"])
+
+    def test_a_change_made_on_readings_that_were_replaced_meanwhile_is_worked_out_again(self):
+        self.start(round_(1, kills=first_kill(ACE)))
+        kill, real, later = self.key(1, 0), self.built.store.apply_correction, [round_(1, kills=((3.4, SECOND, THEIRS),))]
+
+        def slower(**values):
+            if later:
+                self.start(later.pop())
+            return real(**values)
+
+        with mock.patch.object(self.built.store, "apply_correction", slower):
+            try:
+                self.say(kill, {"killer": THIRD})
+            except ValueError:
+                return  # Refused is fine too: the person looks again.
+        self.assertEqual(next(iter(self.saved()[0].values()))["read"]["killer"], SECOND)
+
     def test_a_change_saved_in_between_is_not_overwritten(self):
         self.start(round_(1, kills=first_kill(ACE)))
         own, kill = self.key(1), self.key(1, 0)
@@ -306,6 +404,67 @@ class RefusedTests(ReportCase):
             service.correct_reading(map_game_id=self.game, key=own, change={"winner": "opponent"}, author="Ana", reason="Seen.")
         self.assertEqual((self.round()["winner"], self.round()["side"]), ("opponent", "defense"))
         self.assertEqual(self.key(1, 0), kill)
+
+
+class OfficialRecordTests(PartCase):
+    """The recording and its official record agree, apart from what a test changes."""
+
+    def analyzed(self, **options):
+        self.built = built = self.enterContext(setup(**options))
+        batch = built.run()
+        self.assertEqual(batch["status"], "completed", batch["error"])
+        built.window = batch["meta_window_id"]
+        return built
+
+    def change(self, key, change):
+        row = self.part()["rounds"][0]
+        return self.built.service().correct_reading(
+            map_game_id=int(row["map_game_id"]), key=key, change=change, author="Ana", reason="Seen.", from_page=True, saw=row["state"])
+
+    def test_the_record_is_held_against_what_the_person_said(self):
+        pairs = list(zip(TARGET, OPPONENT))
+        self.analyzed(kills=[[(TARGET[2], OPPONENT[0])], [pairs[1]]])
+        first = lambda: self.part()["rounds"][0]
+        read = first()
+        self.assertEqual(len(read["official"]["differences"]), 2)
+        self.assertTrue(all("the app counted" in text for text in read["official"]["differences"]), read["official"])
+        whole = lambda: self.part()["official_record"][0]["text"]
+        self.assertIn("Round 1 differs", whole())
+        kill = read["kills"][0]["key"]
+        self.change(kill, {"killer": TARGET[3]})
+        said = " ".join(first()["official"]["differences"])
+        self.assertIn("with the corrections it is 1 kill", said)
+        self.assertNotIn("the app counted", said)
+        self.change(kill, {"killer": TARGET[2]})
+        self.assertEqual(first()["official"]["differences"], [])
+        self.assertEqual(first()["kills"][0]["read"]["killer"], TARGET[0])
+        self.assertIn("2 of", whole())
+        self.assertNotIn("differs", whole())
+        winner, own = read["winner"], read["key"]
+        self.change(own, {"winner": "opponent" if winner == "target_team" else "target_team"})
+        self.assertTrue(first()["official"]["differences"][0].startswith("A person says that "), first()["official"])
+        self.change(own, None)
+        self.change(kill, None)
+        self.assertEqual(first(), read)
+
+    def test_a_confirmed_round_counts_with_the_winner_shown_also_without_its_match(self):
+        built = self.analyzed()
+        saved = built.root / "official" / "matches" / f"{built.digest}.json"
+        value = json.loads(saved.read_text())
+        value["record"]["rounds"][0]["winner"] = 1 - value["record"]["rounds"][0]["winner"]
+        saved.write_text(json.dumps(value))
+        built.run()
+        row = self.part()["rounds"][0]
+        self.assertTrue(row["official"]["differences"])
+        counted = lambda: [each["round_number"] for name in ("rounds", "against") for each in self.claim("rounds_won")[name]]
+        won = lambda: 1 in [each["round_number"] for each in self.claim("rounds_won")["rounds"]]
+        self.assertNotEqual(won(), row["winner"] == "target_team")
+        self.change(row["key"], {"complete": True})
+        self.assertEqual(won(), row["winner"] == "target_team")
+        saved.unlink()
+        self.assertIn(1, counted())
+        self.assertEqual(won(), row["winner"] == "target_team")
+        self.assertTrue(self.part()["rounds"][0]["reviewed"])
 
 
 class SavedReportTests(TwoMaps):
@@ -339,6 +498,29 @@ class SavedReportTests(TwoMaps):
 
 
 class NewerReaderTests(TwoMaps):
+    def test_a_moved_recording_is_read_from_the_copy_of_the_app(self):
+        kill = next(row for row in self.report()["machine_read_rounds"]["rounds"] if row["map_game_id"] == str(self.ascent))["kills"][0]
+        service = self.built.service()
+        service.correct_reading(map_game_id=self.ascent, key=kill["key"], change={"killer": THIRD}, author="Ana", reason="Seen.")
+        moved = self.built.source.with_name("moved.mp4")
+        for name, place in (("moved", lambda: None), ("another file in its place", lambda: self.built.source.write_bytes(b"other"))):
+            with self.subTest(name), self.version(2, OTHER_READER):
+                self.built.source.replace(moved)
+                try:
+                    place()
+                    batch = service.read_again(self.ascent)
+                    service.run_batch(batch["id"])
+                    source, = service.batch(batch["id"])["sources"]
+                finally:
+                    moved.replace(self.built.source)
+                self.assertEqual((source["status"], source["error"], source["source"]), ("completed", None, str(self.built.source)))
+                self.assertNotIn("kept_maps", self.published()[1])
+        gone = mock.patch.object(type(service), "_source_artifact_path", return_value=self.built.root / "gone")
+        self.built.source.replace(moved)
+        with gone, self.assertRaises(ValueError) as refused:
+            service.read_again(self.ascent)
+        self.assertRegex(str(refused.exception), r"^The recording is no longer where it was[^/]*\.$")
+
     def test_a_corrected_map_is_read_again_only_when_a_person_asks_and_keeps_its_corrections(self):
         service = self.built.service()
         own = lambda: next(row for row in self.report()["machine_read_rounds"]["rounds"]

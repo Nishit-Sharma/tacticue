@@ -17,6 +17,7 @@ from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
 from sqlalchemy import select
 
 from .domain import GroundTruthCorrection, MapGame, SourcePublication
+from .extraction.killfeed_onset import LOOK_BACK_MS
 from .extraction.vision import clock_text
 from .reading_moments import SAME_KILL_MS, Moment, Unclear, find, kills_of, moment, newcomers, surroundings
 from .review import _published_analysis
@@ -29,7 +30,7 @@ ROLES = (TARGET, OPPONENT)
 _ROUND_FIELDS = ("winner", "side", "complete")
 _KILL_VALUES = ("killer", "victim", "killer_role", "victim_role")
 _FIELDS = {"round": _ROUND_FIELDS, "kill": (*_KILL_VALUES, "rejected")}
-_NAME_LENGTH = 64
+_NAME_LENGTH, _AUTHOR_LENGTH, _REASON_LENGTH = 64, 200, 4_000
 Row = Mapping[str, Any]
 Changes = Mapping[str, Mapping[str, Any]]
 
@@ -103,6 +104,10 @@ def corrected(rows: Sequence[Row], changes: Changes, *, target_key: str, opponen
             if kill is None and change.get("read"):
                 doubtful[key] = (f"The app no longer reads the kill at {clock_text(ms)}, so only your correction says it. "
                                  "Check it again.")
+            elif kill is None and not change.get("rejected") and (twice := _maybe_the_same(place[id(row)], change)):
+                doubtful[key] = (f"You added a kill at {clock_text(ms)}, and the report has another one at "
+                                 f"{clock_text(twice['timestamp_ms'])} that can be the same kill. If both are right, save your "
+                                 "correction once more.")
             elif kill is not None and _another(kill, change, rows):
                 doubtful[key] = (f"Your correction at {clock_text(ms)} is on the kill at {clock_text(kill['timestamp_ms'])} "
                                  "now, but the app reads other names there than before. Check it again.")
@@ -113,23 +118,43 @@ def corrected(rows: Sequence[Row], changes: Changes, *, target_key: str, opponen
         copy = place[id(row)]
         if _same(changes[key]["shown"], _shown(copy, target_key)) and not _doubted(copy):
             copy["person"] = {**copy.get("person", {}), "complete": True}
+            # Whoever says that the round is right also says this of the winner and the side shown.
+            copy["confirmed"] = {"winner": _winner(copy), "side": copy["side"]}
         else:
             lost[key] = (f"Your correction at {clock_text(moment(key).ms)}, that the round is right and no kill is missing, is "
                          "no longer used, because the round now shows something else. Check it again.")
     return Corrected(result, lost, doubtful)
 
 
+def _maybe_the_same(row: Row, change: Row) -> Row | None:
+    """Another kill of this round that can be the one a person added: with the same victim, as few players are brought back,
+    or read now within a few seconds and not when the person looked. Who saves it again (sure) has seen the ones of then."""
+
+    victim, ms = (change.get("victim") or "").casefold(), change["around"]["ms"]
+    before = [(at, (name or "").casefold()) for at, name in change["around"]["others"]]
+    for kill in kills_of(row):
+        name, at = (_values(kill)["victim"] or "").casefold(), kill["timestamp_ms"]
+        known = any(name == other and abs(at - when) <= SAME_KILL_MS for when, other in before)
+        if "correction_id" not in kill and (
+                victim and name == victim and not (known and change.get("sure")) or abs(at - ms) <= LOOK_BACK_MS and not known):
+            return kill
+    return None
+
+
 def _another(kill: Row, change: Row, rows: Sequence[Row]) -> bool:
     """Whether the kill that a correction was found for can be another one, whose victim got the same name."""
 
-    before, now = (change.get("read") or {}).get("killer"), _values(kill)["killer"]
-    return bool(before and now and before.casefold() != now.casefold()) or newcomers(kill, rows, change["around"])
+    values, plain = _values(kill), lambda name: (name or "").casefold()
+    if all(plain(change[name]) == plain(values[name]) for name in _KILL_VALUES if name in change) and not change.get("rejected"):
+        return False  # The app reads it as the person said, so there is nothing to ask.
+    before, now = plain((change.get("read") or {}).get("killer")), plain(values["killer"])
+    return bool(before and now and before != now) or newcomers(kill, rows, change["around"])
 
 
 def state_of(row: Row) -> str:
     """Names what is shown for a round, with its corrections. A page sends it back to say what the person saw."""
 
-    seen = [row["winner"], row["side"], row.get("correction_id"), bool((row.get("person") or {}).get("complete")),
+    seen = [_winner(row), row["side"], row.get("correction_id"), bool((row.get("person") or {}).get("complete")),
             [[kill["timestamp_ms"], *_values(kill).values(), kill.get("correction_id")] for kill in kills_of(row)],
             [kill["correction_id"] for kill in row.get("rejected_kills", ())]]
     return hashlib.sha256(json.dumps(seen).encode()).hexdigest()[:16]
@@ -191,8 +216,14 @@ def _values(kill: Row) -> dict[str, Any]:
     return {name: value.get(name) for name in _KILL_VALUES}
 
 
+def _winner(row: Row) -> str | None:
+    """The one that a report shows. Where the app read none, it is from the official record."""
+
+    return row["winner"] or (row.get("official") or {}).get("winner")
+
+
 def _shown(row: Row, target_key: str) -> dict[str, Any]:
-    winner = row["winner"]
+    winner = _winner(row)
     return {"winner": winner and (TARGET if winner.casefold() == target_key.casefold() else OPPONENT), "side": row["side"],
             "kills": [[kill["timestamp_ms"], *_values(kill).values()] for kill in kills_of(row)]}
 
@@ -219,6 +250,11 @@ def correct_reading(
     author, reason, named = author.strip(), reason.strip(), moment(key)
     if not author or not reason:
         raise ValueError("Say who you are and why you change this.")
+    if len(author) > _AUTHOR_LENGTH or len(reason) > _REASON_LENGTH:
+        raise ValueError(f"Your name can have {_AUTHOR_LENGTH} characters and the reason {_REASON_LENGTH:,}.")
+    if not author.isprintable() or any("\ud800" <= sign <= "\udfff" or sign == "\0" for sign in reason):
+        raise ValueError("Your name or the reason has a character that cannot be shown.")
+    change = None if change is None else _checked(named, change)
     for _attempt in range(5):
         with store.session() as session:
             game = session.get(MapGame, map_game_id)
@@ -232,9 +268,11 @@ def correct_reading(
             lay = lambda all_changes: corrected(rows, all_changes, target_key=target_key, opponent_key=opponent_key)
             if from_page:
                 _refuse_unseen(lay(changes).rows, changes, named, key, saw, bool((change or {}).get("complete")), session)
-            if change is None:
-                if key not in changes:
+            if change is None or not any(value is not None for value in change.values()):
+                # Taking back what nobody said leaves everything as it is.
+                if not (set(changes.get(key, ())) & set(_FIELDS[named.kind] if change is None else change)):
                     return None
+            if change is None:
                 saved = None
             else:
                 clip_of = lambda row: cut_clip(game, named.ms, row["start_ms"], row["end_ms"])
@@ -280,8 +318,8 @@ def _refuse_unseen(rows: Sequence[Row], changes: Changes, named: Moment, key: st
                    session: Any) -> None:
     """Refuse a change by somebody whose page did not show what is there now."""
 
-    row = next((row for row in rows if round_key(row) == key or any(
-        kill_key(kill) == key for kill in (*kills_of(row), *row.get("rejected_kills", ())))), None) or next(
+    row = next((row for row in rows if key in (
+        round_key(row), *map(kill_key, kills_of(row)), *(kill["key"] for kill in row.get("rejected_kills", ())))), None) or next(
         (row for row in rows if row["start_ms"] <= named.ms < row["end_ms"]), None)
     # A correction that has no round anymore is shown by itself, with its id.
     shown = {state_of(row)} if row else set()
@@ -318,6 +356,8 @@ def _checked(named: Moment, change: Mapping[str, Any]) -> dict[str, Any]:
             raise ValueError("The side must be attack or defense.")
         if name in ("killer", "victim") and not (isinstance(value, str) and 0 < len(value.strip()) <= _NAME_LENGTH):
             raise ValueError(f"A player's name must have 1 to {_NAME_LENGTH} characters.")
+        if name in ("killer", "victim") and not value.strip().isprintable():
+            raise ValueError("A player's name can only have letters, digits and signs that can be shown.")
         if name in ("complete", "rejected") and value is not True:
             raise ValueError("This can only be said or taken back.")
     return {name: value.strip() if name in ("killer", "victim") and value else value for name, value in change.items()}
@@ -327,7 +367,7 @@ def _to_save(rows: Sequence[Row], changes: Changes, key: str, named: Moment, cha
              lay: Callable[[Changes], Corrected], target_key: str, clip_of: Callable[[Row], str]) -> dict[str, Any] | None:
     """What to save for this key: the new values over the ones a person gave before, with what finds them again."""
 
-    change, before = _checked(named, change), changes.get(key, {})
+    before = changes.get(key, {})
     values = {name: before[name] for name in _FIELDS[named.kind] if name in before}
     if set(change) & {"killer", "victim"} and "rejected" not in change:
         values.pop("rejected", None)
@@ -358,7 +398,8 @@ def _to_save(rows: Sequence[Row], changes: Changes, key: str, named: Moment, cha
     elif before and not values.get("rejected"):
         # The app does not read it anymore, so from now on this kill is the person's own.
         kept["around"] = surroundings(key, rows, row)
-        saved = {**{name: value for name, value in kept.pop("read", {}).items() if name in _KILL_VALUES}, **kept, **values}
+        saved = {**{name: value for name, value in kept.pop("read", {}).items() if name in _KILL_VALUES}, **kept, **values,
+                 "sure": True}
     elif before:
         saved = {**kept, **values}
     else:

@@ -20,7 +20,7 @@ SAME_KILL_MS = 1_500
 SAME_END_MS = 20_000
 # Two ways to lay one reading over another are about as good when they differ by less than this.
 _DOUBT = 1.75
-_KEY = re.compile(r"(?:(round):(\d{1,12})|(kill):(\d{1,12}):(.*))", re.DOTALL)
+_KEY = re.compile(r"(?:(round):([0-9]{1,12})|(kill):([0-9]{1,12}):(.*))", re.DOTALL)
 Row = Mapping[str, Any]
 
 

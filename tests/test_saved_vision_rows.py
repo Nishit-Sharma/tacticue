@@ -232,6 +232,25 @@ class SavedVisionRowTests(unittest.TestCase):
                 self.assertIn("its report keeps the analysis they were made on", refused["sources"][0]["error"])
                 self.assertEqual(saved_rows(service), saved)
 
+    def test_a_correction_with_a_value_of_the_wrong_kind_is_refused_and_saves_nothing(self):
+        with self.saved(older=False) as (service, _batch, _dossier, game_id, _before), tempfile.TemporaryDirectory() as directory:
+            with service.store.session() as session:
+                round_id = session.scalar(select(Round.id).where(Round.map_game_id == game_id).order_by(Round.number))
+                facts = {"observation": session.scalar(select(Observation.id)), "detection": session.scalar(select(Detection.id))}
+            with browser(service, directory) as client:
+                for kind, target_id, replacement in (
+                        ("side", round_id, {"side": []}), ("round_observations", round_id, {"observations": 1}),
+                        ("round_observations", round_id, {"observations": [{"evidence_ids": 3}]}),
+                        ("observation", facts["observation"], {"decision": {}}),
+                        ("observation", facts["observation"], {"decision": "edit", "value_json": {"kind": []}}),
+                        ("detection", facts["detection"], {"decision": "edit", "output_json": {"label": {}}})):
+                    with self.subTest(kind=kind, replacement=replacement):
+                        answer = client.post("/workflow/review/corrections", json={
+                            "correction_kind": kind, "map_game_id": game_id, "target_id": target_id, "replacement": replacement,
+                            "reason": "Seen", "author": "analyst"})
+                        self.assertEqual(answer.status_code, 400, answer.text)
+            self.assertEqual(service.store.corrections_for_map_game(game_id), [])
+
     def test_a_round_correction_from_a_page_with_a_replaced_result_is_refused(self):
         with self.saved(older=False) as (service, batch, _dossier, game_id, _before), tempfile.TemporaryDirectory() as directory:
             with service.store.session() as session:

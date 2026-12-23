@@ -646,7 +646,8 @@ def check_rounds(rows: Iterable[Mapping[str, Any]], record: Mapping[str, Any], t
     """Compare the Rounds of one map with the official record.
 
     Every Round gets what differs, and the winner and score where the app read none. Its own readings stay as they are.
-    A map without a single kill says why itself, so its kills are not compared.
+    A map without a single kill says why itself, so its kills are not compared. A Round that a person corrected is compared
+    as they left it, and what still differs is said of the person where it is theirs.
     """
 
     rows = list(rows)
@@ -656,6 +657,9 @@ def check_rounds(rows: Iterable[Mapping[str, Any]], record: Mapping[str, Any], t
     checked, numbers = [], {"agreed": [], "differ": [], "filled": [], "partly_read": []}
     for row in rows:
         number, taken = row["number"], {"winner": None, "score_before": None, "score_after": None}
+        person = row.get("person") or {}
+        kills_by_person = bool(row.get("rejected_kills") or person.get("complete")) or any(
+            item.get("person") for item in row["observations"])
         unread: list[str] = []
         if not 1 <= number <= len(rounds):
             differences = [f"The official record has only {len(rounds)} rounds"]
@@ -666,8 +670,10 @@ def check_rounds(rows: Iterable[Mapping[str, Any]], record: Mapping[str, Any], t
             if row["winner"] is None:
                 taken["winner"] = winner
             elif row["winner"].casefold() != winner.casefold():
-                differences.append(f"The app read {name_of.get(row['winner'], row['winner'])} as the winner, but in the official "
-                                   f"record {name_of[winner]} won")
+                read = name_of.get(row["winner"], row["winner"])
+                differences.append(f"A person says that {read} won, but in the official record {name_of[winner]} won"
+                                   if "winner" in person else
+                                   f"The app read {read} as the winner, but in the official record {name_of[winner]} won")
             for field, finished in (("score_before", number - 1), ("score_after", number)):
                 read, score = row[field], scores[finished]
                 if read is None:
@@ -681,7 +687,8 @@ def check_rounds(rows: Iterable[Mapping[str, Any]], record: Mapping[str, Any], t
                                        f"record it is {_named_score(score, keys, target_key, name_of)}")
             if kills_read:
                 hidden = any(gap["code"] in _HIDDEN_PLAY for gap in row["critical_ambiguities"])
-                different, unread = _kill_differences(row["observations"], official, hidden=hidden)
+                different, unread = _kill_differences(row["observations"], official, hidden=hidden,
+                                                      by_person=kills_by_person)
                 differences += different
         kind = "differ" if differences else "filled" if taken["winner"] else "partly_read" if unread else "agreed"
         numbers[kind].append(number)
@@ -706,7 +713,8 @@ def _side_difference(row: Mapping[str, Any], official: Mapping[str, Any], keys: 
     side = dict(zip(keys, official["sides"])).get(target_key)
     if side is None or row["side"] in (None, side):
         return []
-    return [f"The app read {name_of[target_key]} on {row['side']}, but in the official record they were on {side}"]
+    says = "A person puts" if "side" in (row.get("person") or {}) else "The app read"
+    return [f"{says} {name_of[target_key]} on {row['side']}, but in the official record they were on {side}"]
 
 
 def _kills(observations: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
@@ -714,7 +722,7 @@ def _kills(observations: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]
 
 
 def _kill_differences(observations: Iterable[Mapping[str, Any]], official: Mapping[str, Any], *,
-                      hidden: bool) -> tuple[list[str], list[str]]:
+                      hidden: bool, by_person: bool = False) -> tuple[list[str], list[str]]:
     """What differs, and what the app could not have read because play was hidden."""
 
     kills = _kills(observations)
@@ -726,7 +734,8 @@ def _kill_differences(observations: Iterable[Mapping[str, Any]], official: Mappi
         rows += [(name, field, read[player], recorded.get(player, 0)) for player, name in sorted(names.items())]
     if hidden and all(read <= recorded for _name, _field, read, recorded in rows):
         return [], [f"{name}: {_count(recorded - read, field)}" for name, field, read, recorded in rows if read < recorded]
-    return [f"{name}: the app counted {_count(read, field)}, the official record {recorded}"
+    counted = "with the corrections it is" if by_person else "the app counted"
+    return [f"{name}: {counted} {_count(read, field)}, the official record {recorded}"
             for name, field, read, recorded in rows if read != recorded], []
 
 

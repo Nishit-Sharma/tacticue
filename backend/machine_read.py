@@ -17,6 +17,7 @@ from wayfinder.corrections import effective_replacement
 from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, SourceEvidence, SourcePublication
 from wayfinder.extraction.vision import NO_KILLS, NOT_LOOKED_AT, clock_text
 from wayfinder.notices import NoticeKind, line_of
+from wayfinder.official_match import check_rounds
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
@@ -119,7 +120,16 @@ def machine_read_report(
                 unknowns.append(f"{label}: the rounds the app read are not shown, because a person changed which "
                                 "teams play on this map.")
                 continue
-            if record := records.get(str(game_id)):
+            read, record = rows, records.get(str(game_id))
+            played = None if teams["corrected"] else _official_map(context, game, record)
+            rows = laid.rows
+            if changes and played:
+                # A person's version is held against the record, not what the app had read.
+                target_key = next((team for team in played["team_keys"] if team.casefold() == teams["key"]), teams["key"])
+                compared, summary = check_rounds(rows, played, target_key, kills_read=record["kills_compared"], name_of=dict(
+                    zip(played["team_keys"], played["teams"])))
+                rows, record = compared, {**record, **summary, "kills_compared": record["kills_compared"]}
+            if record:
                 if teams["corrected"]:
                     unknowns.append(f"{label}: the comparison with the official record is not shown, because a person "
                                     "corrected this map.")
@@ -130,10 +140,9 @@ def machine_read_report(
                         "complete": len(record["agreed"]) == record["rounds"], "text": _agreement(record),
                     })
             shown, gaps, known = _map_rounds(
-                session, game, rows, laid.rows, own, teams, label, recording, intact,
+                session, game, read, rows, [state_of(row) for row in laid.rows], own, teams, label, recording, intact,
                 kinds_known="notices" in source.analysis,
-                record=None if teams["corrected"] else _official_map(context, game, record),
-                unplaced=source.unplaced(rows[0]["context"]["official_map"]))
+                record=played, unplaced=source.unplaced(read[0]["context"]["official_map"]))
             rounds.extend(shown)
             facts.extend(known)
             unknowns.extend(gaps)
@@ -399,11 +408,12 @@ def team_keys(session: Any, context: RecordedContext, game: MapGame) -> tuple[st
 
 
 def _map_rounds(
-    session: Any, game: MapGame, read: list[Mapping[str, Any]], rows: list[Mapping[str, Any]], said: list[_Said],
-    teams: Mapping[str, Any], label: str, recording: str, intact: Callable[[set[str]], set[str]], *, kinds_known: bool,
+    session: Any, game: MapGame, read: list[Mapping[str, Any]], rows: list[Mapping[str, Any]], states: list[str],
+    said: list[_Said], teams: Mapping[str, Any], label: str, recording: str, intact: Callable[[set[str]], set[str]], *, kinds_known: bool,
     record: Mapping[str, Any] | None, unplaced: Sequence[_Said],
 ) -> tuple[list[dict[str, Any]], list[str], list[RoundFact]]:
-    """read are the Rounds as the app saved them, and rows the same ones with a person's corrections."""
+    """read are the Rounds as the app saved them, and rows the same ones with a person's corrections. states name what a
+    person sees of each."""
 
     # The winners that the app read prove which team has which number, and a person's would turn that around.
     scores = name_scores(read, teams["key"])
@@ -422,7 +432,7 @@ def _map_rounds(
     withheld: set[int] = set()
     # When the killfeed of the whole map was not looked at, a round that says "may be missing" sounds as if the rest was.
     unread = any(row.body.startswith(NOT_LOOKED_AT) for row in said)
-    for row, found, (before, after) in zip(rows, kills, scores):
+    for row, found, (before, after), state in zip(rows, kills, scores, states):
         number, person = row["number"], row.get("person") or {}
         official = None if teams["corrected"] else row.get("official")
         filled = official and "winner" not in person and official["winner"]
@@ -488,7 +498,7 @@ def _map_rounds(
             "read": {name: _role(value, teams["key"]) if name == "winner" else value
                      for name, value in person.items() if name != "complete"},
             "rejected_kills": row.get("rejected_kills", []),
-            "state": state_of(row),
+            "state": state,
             "kills": found,
             "unknowns": list(notices),
             # Older analyses did not save the kinds, so their report stays as it was.

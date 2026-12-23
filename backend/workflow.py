@@ -289,11 +289,12 @@ class LocalWorkflowService:
 
     def submit_batch(
         self, *, sources: Iterable[str], target_team: str, meta_window_id: str, match_known: bool = False,
-        lost: Mapping[int, str] | None = None, newer_reader: bool = False,
+        lost: Mapping[int, str] | None = None, newer_reader: bool = False, recording: str | None = None,
     ) -> dict[str, Any]:
         """lost names, for a source, the matches that a person's choice took away. Its report says so.
 
-        With newer_reader, a map whose rounds a person corrected is read again too. The corrections stay."""
+        With newer_reader, a map whose rounds a person corrected is read again too. The corrections stay. recording is the
+        hash of the one source that the app already has, so its own copy is read when the file has moved."""
 
         rows = [str(source).strip() for source in sources if str(source).strip()]
         if not rows:
@@ -334,7 +335,8 @@ class LocalWorkflowService:
                 stage_key=f"source:{index}",
                 idempotency_key=f"{job_key}:source:{index}:{_digest(source)}",
                 input_json={**common, "source": source, "index": index, **({"lost": lost[index]} if lost and index in lost else {}),
-                            **({"newer_reader": True} if newer_reader else {})},
+                            **({"newer_reader": True} if newer_reader else {}),
+                            **({"recording": recording} if recording else {})},
             )
         return self.batch(batch_id)
 
@@ -503,11 +505,31 @@ class LocalWorkflowService:
                 self._searched.pop((batch_id, index), None)
         return problems
 
+    def _readable_source(self, inputs: Mapping[str, Any]) -> str:
+        """Where to read a source: the place that was submitted, or the app's own copy of a recording that has left it."""
+
+        source, sha256 = str(inputs["source"]), inputs.get("recording")
+        if not sha256 or source.startswith(("http://", "https://")):
+            return source
+        try:
+            copy = self._source_artifact_path(sha256)
+            if not copy.is_file():
+                copy = None
+        except ValueError:
+            copy = None
+        # Another file can have taken its place.
+        if Path(source).is_file() and (copy is None or Path(source).stat().st_size == copy.stat().st_size):
+            return source
+        if copy is None:
+            raise ValueError("The recording is no longer where it was, and the app has no copy of it. "
+                             "Add it again from its new place.")
+        return str(copy)
+
     def _find_match(self, batch_id: str, index: int) -> ArtifactReference:
         inputs = self._source_inputs(batch_id, index)
         raw_source, team = str(inputs["source"]), str(inputs["target_team"])
         job_key = self._source_job_key(batch_id, index)
-        source = self.ingestor.ingest(raw_source, target_team_hint=team, job_key=job_key)
+        source = self.ingestor.ingest(self._readable_source(inputs), target_team_hint=team, job_key=job_key)
         sha256, result = source.content_sha256, _nothing_found(None)
         reviewed = not raw_source.startswith(("http://", "https://")) and (
             str(Path(raw_source).expanduser().resolve()) in self.reviewed_companions or load_companion(raw_source, sha256))
@@ -1008,7 +1030,7 @@ class LocalWorkflowService:
                     if (match := source["official_match"]) and match.get("unused"):
                         raise ContractError(f"{match['refused']}. {match['reason'].rstrip('.')}. Its report was not changed.")
                     result = self.ingestor.ingest(
-                        raw_source,
+                        self._readable_source(self._source_inputs(batch_id, index)),
                         target_team_hint=batch["target_team"],
                         job_key=source_job_key,
                     )
@@ -1472,8 +1494,10 @@ class LocalWorkflowService:
                 raise ValueError("A person corrected the map or a team here, and that correction belongs to the older readings. "
                                  "This map cannot be read again.")
             source, team = game.series.segment.source.locator, game.series.target_team
+            recording = game.series.segment.source.content_sha256
             window = str(game.metadata_json.get("meta_window_id", ""))
-        return self.submit_batch(sources=[source], target_team=team, meta_window_id=window, newer_reader=True)
+        self._readable_source({"source": source, "recording": recording})
+        return self.submit_batch(sources=[source], target_team=team, meta_window_id=window, newer_reader=True, recording=recording)
 
     def persist_vision_result(
         self, map_game_id: int, result: VisionExtractionResult
