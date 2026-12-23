@@ -748,7 +748,7 @@ class Abilities(MadeUpReadings):
     def test_what_was_left_at_a_death_and_no_time_of_the_death_itself(self):
         entry = self.one("breach", [(1, 2, 1)] * 3 + [(1, 2, 0)] * 3 + [None] + [DEAD] * 3, ready=[True] * 10)
         self.assertEqual(entry["left"], [{
-            "at_ms": 105_000, "why": "before_death", "charges": {"Aftershock": 1, "Flashpoint": 2, "Fault Line": 0}}])
+            "at_ms": 105_000, "charges": {"Aftershock": 1, "Flashpoint": 2, "Fault Line": 0}}])
         self.assertEqual(entry["ultimate"]["ready_at_death"], True)
         self.assertNotIn("not_seen", entry)
         self.assertNotIn("ultimate", self.one("breach", [(1, 2, 1)] * 5 + [DEAD] * 3))
@@ -761,26 +761,49 @@ class Abilities(MadeUpReadings):
         # Who lives has nothing left at a death.
         self.assertNotIn("left", self.one("breach", [(1, 2, 1)] * 5))
 
+    def test_a_player_who_came_back_has_no_time_of_the_first_death(self):
+        """The first life has a single clear picture, so no row of it says that it ended with a death."""
+
+        entry = self.one("sova", [(1, 2, 1)] + [None] * 3 + [DEAD] * 3 + [(1, 2, 1)] * 5)
+        self.assertNotIn("104000", json.dumps(entry))
+        self.assertIn({"since_ms": 100_000, "why": "unclear"}, [
+            {name: value for name, value in row.items() if name != "abilities"} for row in entry["not_seen"]])
+
     def test_only_three_ultimates_have_a_proven_time_of_use(self):
         for agent, proven in (("sova", False), ("raze", False), ("phoenix", True), ("kayo", True)):
             with self.subTest(agent):
                 entry = self.one(agent, [(1, 1, 1)] * 24, ready=[True] * 18)["ultimate"]
                 self.assertEqual((entry["ready_ms"], entry["ready_at_start"]), (100_000, True))
                 use, = entry["uses"]
-                self.assertEqual((use["at_ms"], use["time_proven"]), (118_000, proven))
+                self.assertEqual((use["at_ms"], use.get("time_proven")), (118_000, True if proven else None))
                 # The ring of Phoenix stays full while he is back at the start.
                 self.assertEqual(use["since_ms"], 102_000 if agent == "phoenix" else 117_000)
         clove = self.one("clove", [(1, 1, 1)] * 3 + [DEAD] * 4 + [(1, 1, 1)] * 5, ready=[True] * 6)["ultimate"]
         self.assertEqual([use["time_proven"] for use in clove["uses"]], [True])
 
+    def test_whether_an_ultimate_was_ready_at_the_start_is_yes_no_or_not_known(self):
+        full, late = [(1, 2, 1)] * 6, [None] * 2 + [(1, 2, 1)] * 5
+        hidden = replace(self.round(6), live_start_ms=None)
+        for title, looks, rounds, ready, expected in (
+            ("ready", full, (), [True] * 6, {"ready_ms": 100_000, "ready_at_start": True}),
+            ("filled in play", full, (), [False] * 3 + [True] * 3, {"ready_ms": 103_000, "ready_at_start": False}),
+            ("the start was not shown", full, (hidden,), [True] * 6, {"ready_ms": 100_000}),
+            ("filled after a start that was not shown", full, (hidden,), [False] * 3 + [True] * 3, {"ready_ms": 103_000}),
+            ("the first clear picture is late", late, (), [None] * 2 + [True] * 5, {"ready_ms": 102_000}),
+        ):
+            with self.subTest(title):
+                self.assertEqual(self.one("sova", looks, *rounds, ready=ready)["ultimate"], {"ability": "Hunter's Fury", **expected})
+
     def test_every_reason_reaches_the_report(self):
         full = [(1, 2, 1)] * 6
         whys = lambda agent, looks, **more: {
-            row["why"] for entry in [self.one(agent, looks, **more)] for row in (*entry.get("left", ()), *entry.get("not_seen", ()))}
+            row["why"] for row in self.one(agent, looks, **more).get("not_seen", ())}
         self.assertEqual(whys("sova", full), set())
         self.assertIn("gone_before", whys("sova", [(0, 2, 1)] * 6))
         self.assertIn("no_charge_shown", whys("viper", full))
-        self.assertIn("before_death", whys("sova", full + [DEAD] * 3))
+        # `left` already says it for the abilities that it has.
+        self.assertEqual(whys("sova", full + [DEAD] * 3), set())
+        self.assertIn("before_death", whys("viper", full + [DEAD] * 3))
         self.assertIn("after_death", whys("clove", full + [DEAD] * 3))
         self.assertIn("maybe_running", whys("phoenix", full, ready=[True] * 6))
         self.assertIn("unclear", whys("sova", full[:2] + [None] * 5 + full[:2]))
@@ -812,7 +835,21 @@ class Abilities(MadeUpReadings):
         self.assertEqual(agents([*zed[:7], [("sova", (1, 2, 1), False), ("jett", (1, 1, 1), False)]] + zed[:1]), ["sova"])
         team = [[(agent, (1, 1, 1), False) for agent in ("sova", "omen", "sage", "raze", "jett")]]
         looks = [*team * 2, *[[*team[0], ("skye", (1, 1, 1), False)]] * 8]
-        self.assertEqual(agents(looks, names=("Ann", "Bob", "Cid", "Dan", "Eve")), ["jett", "omen", "raze", "sage", "sova"])
+        for names in (("Ann", "Bob", "Cid", "Dan", "Eve"), ("Ann", "Bob", "Cid", "Dan", None)):  # or one player is not sure
+            with self.subTest(names=names):
+                self.assertEqual(agents(looks, names=names), ["jett", "omen", "raze", "sage", "sova"])
+        # A list with a sixth player of one side leaves no place for a card without one either.
+        names = ("Ann", "Bob", "Cid", "Dan", "Eve", "Fay")
+        found = agents([[*team[0], ("skye", (1, 1, 1), False), ("breach", (1, 1, 1), False), ("yoru", (1, 1, 1), False)]] * 8, names=names,
+                       listed=tuple(RosterPlayer(name, TeamRole.TARGET, None) for name in names))
+        self.assertEqual(found, ["jett", "omen", "raze", "sage", "skye", "sova"])
+
+    def test_a_player_without_a_name_who_was_hidden_for_a_round_has_an_entry_that_says_so(self):
+        both = [("sova", (1, 2, 1), False), ("omen", (2, 1, 2), False)]
+        first, second = self.watch([both] * 6 + [both[:1]] * 5, self.round(5), self.round(5, number=2, start=106_000), names=("Zed", None))
+        self.assertEqual([(row["name"], row["agent"]) for row in second["abilities"]], [(None, "omen"), ("Zed", "sova")])
+        self.assertNotIn("not_seen", first["abilities"][0])
+        self.assertEqual(second["abilities"][0]["not_seen"], [{"since_ms": 106_000, "until_ms": 111_000, "why": "not_shown"}])
 
     def test_a_start_or_an_end_that_was_not_shown_is_not_taken_for_nothing_happened(self):
         looks = [(1, 2, 1)] * 6
@@ -832,10 +869,16 @@ class Abilities(MadeUpReadings):
         looks = [(1, 2, 1)] * 5 + [(0, 0, 0)] * 3
         self.assertNotIn("uses", self.one("sova", looks, replace(self.round(5), end_ms=112_000)))
 
-    def test_another_map_of_the_recording_changes_nothing(self):
-        looks = [(1, 2, 1)] * 5
-        other = [{"at_ms": 900_000 + 1_000 * at, "phase": "live", "cards": [card("sova", (1, 3, 1))]} for at in range(5)]
-        self.assertEqual(self.one("sova", looks, more=other), self.one("sova", looks))
+    def test_a_charge_that_only_another_map_shows_is_not_taken_for_not_used(self):
+        """How many charges an agent can have does not depend on the map. What was used there stays there."""
+
+        looks = [(1, 1, 1)] * 5
+        other = [{"at_ms": 900_000 + 1_000 * at, "phase": "live", "cards": [card("sova", (1, 2 if at < 5 else 0, 1), ready=at < 5)]}
+                 for at in range(10)]
+        alone = self.one("sova", looks)
+        self.assertEqual(alone, {"name": "Zed", "team": "target_team", "agent": "sova"})
+        self.assertEqual(self.one("sova", looks, more=other), {
+            **alone, "not_seen": [{"abilities": ["Shock Bolt"], "since_ms": 100_000, "until_ms": 100_000, "why": "gone_before"}]})
 
     def test_a_corrected_round_turns_the_facts_without_reading(self):
         looks = [[("sova", (1, 2, 1), False)]] * 3 + [[("sova", (1, 1, 1), False)]] * 7

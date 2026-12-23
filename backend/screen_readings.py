@@ -563,20 +563,22 @@ def _ability_facts(path: Path, sha256: str, rounds: tuple[OfficialRound, ...], p
     """What the players of one map used in each round, by the side of the screen. Copy it before changing it."""
 
     saved = _load(path, sha256)
-    # Another map of the recording can have the same agent with other charges.
     here = [row for row in saved["readings"] if rounds[0].start_ms <= row["at_ms"] <= rounds[-1].end_ms]
     spans = [_span(row, here) for row in rounds]
-    seen = Counter((card["side"], card["agent"]) for one in here for card in one["cards"])
-    full = {side for side, count in Counter(row.side for row in players if row.sure).items() if count == 5}
-    # A card without a player can be a misread one, and a team has no sixth agent.
-    real = lambda one: one["player"] is not None or (
-        one["side"] not in full and seen[one["side"], one["agent"]] >= player_cards.MIN_PICTURES)
-    found = {}
-    for row, span, facts in zip(rounds, spans, ability_use.facts({**saved, "readings": here}, spans, players), strict=True):
-        found[row.number] = [
-            _abilities_of(one, None if row.live_start_ms is not None else span.live_start_ms,
-                          None if row.resolution_ms is not None else span.end_ms) for one in facts["players"] if real(one)]
-    return found
+    named = {(row.side, row.agent) for row in players if row.sure}
+    seen = Counter((card["side"], card["agent"]) for one in here for card in one["cards"] if card["agent"])
+    # A card without a player can be a misread one, so a team gets no more of them than it lacks players, the most often seen first.
+    unnamed = [player_cards.MapPlayer(None, agent, side, True, count, 0) for side in (player_cards.LEFT, player_cards.RIGHT)
+               for (_, agent), count in [row for row in seen.most_common() if row[0][0] == side and row[0] not in named
+                                         and row[1] >= player_cards.MIN_PICTURES][:max(0, 5 - sum(key[0] == side for key in named))]]
+    known = named | {(row.side, row.agent) for row in unnamed}
+    # All maps of the recording count for how many charges an agent can have. The uses come from the time of each round only.
+    facts = ability_use.facts(saved, spans, (*players, *unnamed))
+    return {row.number: [
+        _abilities_of(one, None if row.live_start_ms is not None else span.live_start_ms,
+                      None if row.resolution_ms is not None else span.end_ms)
+        for one in found["players"] if (one["side"], one["agent"]) in known]
+        for row, span, found in zip(rounds, spans, facts, strict=True)}
 
 
 def _span(row: OfficialRound, readings: Iterable[Mapping[str, Any]]) -> ability_use.RoundSpan:
@@ -594,16 +596,17 @@ def _abilities_of(found: Mapping[str, Any], shown_from: int | None, shown_until:
     """One player in one round. shown_from and shown_until are set where the start or the end of the round was not shown.
 
     An ability in none of `uses`, `left` and `not_seen` was not used. `left` has what a player who died still had in the last
-    clear picture before it. What they used after that, nobody saw, so its rows have a `why` like those of `not_seen`.
+    clear picture before it. What they used between that picture and the death, nobody saw, and no row of `not_seen` repeats it.
     A row of `not_seen` without `abilities` is about all four, and one without a time begins or ends with something that has
     no exact time here, such as a death: the cards show it late, and the kills of the round have its time.
-    An ultimate without `ready_ms` was never seen ready, so not at a death either."""
+    An ultimate without `ready_ms` was never seen ready, so not at a death either. With it, no `ready_at_start` means that
+    nobody knows. A use of it without `time_proven` says only that it was gone by `at_ms`."""
 
     agent, slots, ultimate = found["agent"], found["abilities"], found["ultimate"]
     names = ABILITIES[agent]
     unseen: dict[tuple[int | None, int | None, str], list[str]] = {}
     everything = [(slot, one["not_seen"]) for slot, one in (*slots.items(), (player_cards.ULTIMATE, ultimate))]
-    deaths = {found["died_ms"], *(row["until_ms"] for _, rows in everything for row in rows if row["why"] == ability_use.BEFORE_DEATH)}
+    deaths = {found["died_ms"], *found["deaths_ms"]}
     for slot, rows in everything:
         for row in rows:
             since, until = (None if at in deaths else at for at in (row["since_ms"], row["until_ms"]))
@@ -625,18 +628,20 @@ def _abilities_of(found: Mapping[str, Any], shown_from: int | None, shown_until:
             about = unseen.get((at, None, ability_use.BEFORE_DEATH), [])
             if names[slot] in about:
                 about.remove(names[slot])
-    ready = {"ready_ms": ultimate["ready_ms"], "ready_at_start": shown_from is None and ultimate["ready_at_start"] or None,
-             "uses": [{"since_ms": since, "at_ms": at, "time_proven": agent in _ULTIMATE_TIME_PROVEN}
-                      for since, at in zip(ultimate["used_since_ms"], ultimate["used_ms"], strict=True)],
-             "ready_at_death": None if ultimate["ready_ms"] is None else ultimate["ready_at_death"]}
-    ready = {name: value for name, value in ready.items() if value not in (None, [])}
+    ready = {}
+    if ultimate["ready_ms"] is not None:
+        ready = {"ready_ms": ultimate["ready_ms"], "ready_at_start": ultimate["ready_at_start"] if shown_from is None else None,
+                 "uses": [{"since_ms": since, "at_ms": at, **({"time_proven": True} if agent in _ULTIMATE_TIME_PROVEN else {})}
+                          for since, at in zip(ultimate["used_since_ms"], ultimate["used_ms"], strict=True)],
+                 "ready_at_death": ultimate["ready_at_death"]}
+        ready = {name: value for name, value in ready.items() if value not in (None, [])}
     not_seen = [{**({"abilities": about} if len(about) < len(names) else {}),
                  **{name: at for name, at in (("since_ms", since), ("until_ms", until)) if at is not None}, "why": why}
                 for (since, until, why), about in sorted(unseen.items(), key=lambda row: (row[0][0] or 0, row[0][1] or 0, row[0][2])) if about]
     return {"name": found["player"], "side": found["side"], "agent": agent,
             **({"uses": sorted(uses, key=lambda use: use["at_ms"])} if uses else {}),
             **({"ultimate": {"ability": names[player_cards.ULTIMATE], **ready}} if ready else {}),
-            **({"left": [{"at_ms": at, "why": ability_use.BEFORE_DEATH, "charges": left[at]} for at in sorted(left)]} if left else {}),
+            **({"left": [{"at_ms": at, "charges": left[at]} for at in sorted(left)]} if left else {}),
             **({"not_seen": not_seen} if not_seen else {})}
 
 
