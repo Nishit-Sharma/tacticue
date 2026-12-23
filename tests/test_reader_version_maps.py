@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from backend import workflow
 from tests.scoreboard_video import KILL_ROWS, maps_board, recognize
 from tests.test_machine_read_report import correct
-from tests.test_official_several_maps import STARTS, recap, recording
+from tests.test_official_several_maps import STARTS, add, choose, recap, recording
 from wayfinder import reader_version, scoreboard_rounds
 from wayfinder.domain import (
     Detection, GroundTruthCorrection, MapGame, Observation, RawSample, Round, SourcePublication, StageRun,
@@ -133,6 +133,22 @@ class CorrectedMapTests(TwoMaps):
                     rows = self.rows() if run == "first" else rows
                     self.assertEqual(self.rows(), rows)
 
+    def test_a_kept_map_keeps_its_notices_and_its_official_record(self):
+        def saved():
+            analysis, game_id = self.published()[1], str(self.ascent)
+            return ([row for row in analysis["machine_read_rounds"] if row["context"]["map_game_id"] == game_id],
+                    [row for row in analysis["official_record"] if row["map_game_id"] == game_id],
+                    {text: row for text, row in analysis["notices"].items()
+                     if row.get("map_game_id") == game_id and NEWER_EXISTS not in text})
+
+        self.correct_ascent()
+        before = saved()
+        self.assertTrue(all(before), before)
+        with self.version(2, OTHER_READER):
+            for _run in range(2):
+                self.assertIsNone(self.analyze()["error"])
+                self.assertEqual(saved(), before)
+
     def test_a_corrected_map_with_an_unknown_old_hash_is_kept_too(self):
         self.publish(reader_version=None)
         self.correct_ascent()
@@ -184,12 +200,17 @@ class CorrectedMapTests(TwoMaps):
             "another start": lambda first, second: (replace(first, start_ms=first.start_ms + 12_000), second),
             "joined with the next": lambda first, second: (replace(first, end_ms=second.end_ms),),
             "another map of the match": lambda first, second: (replace(first, ordinal=3), second),
+            # The kept map ends where it did, so the next one would share its last seconds.
+            "the next one begins too early": lambda first, second: (
+                replace(first, end_ms=first.end_ms - 6_000), replace(second, start_ms=first.end_ms - 5_000)),
         }.items():
             with self.subTest(name=name), self.version(2, OTHER_READER), found(change):
                 source = self.analyze()
+                reason = ("finds another map in a part of it" if "too early" in name else
+                          "does not find it as the same map in the same part of the recording")
                 self.assertEqual((source["status"], source["error"]), ("failed", (
                     "Ascent: the result of the earlier run was kept, because a person corrected this map, and the newer version "
-                    "of the reader does not find it as the same map in the same part of the recording")))
+                    f"of the reader {reason}")))
                 self.assertEqual((self.readings(self.ascent), self.readings(self.bind), self.published(), self.rows(),
                                   self.report()), before)
         with self.version(2, OTHER_READER), found(lambda first, second: (
@@ -245,6 +266,19 @@ class OlderAppTests(TwoMaps):
         before, state = self.published(), (self.readings(self.ascent), self.readings(self.bind), self.rows())
         self.assert_refused(self.built.run(), before)
         self.assertEqual((self.readings(self.ascent), self.readings(self.bind), self.rows()), state)
+
+    def test_an_older_app_that_picks_another_match_leaves_a_newer_result_alone(self):
+        twin = add(self.built, STARTS[0], (0, 0))
+        shutil.rmtree(self.built.root / "official" / "answers")
+        listed = self.built.run()
+        self.assertEqual(listed["status"], "completed", listed["error"])
+        with self.version(2, OTHER_READER):
+            self.assertIsNone(self.analyze()["error"])
+        before, saved = (self.published(), self.rows()), self.built.saved.read_bytes()
+        with self.assertRaisesRegex(ValueError, UPDATE):
+            choose(self.built, listed, 0, twin, 1)
+        self.assertEqual((self.published(), self.rows()), before)
+        self.assertEqual(self.built.saved.read_bytes(), saved)
 
     def test_a_newer_result_counts_even_when_nothing_else_in_it_can_be_read(self):
         def damage(_path, content):

@@ -187,6 +187,7 @@ _KEPT_FOR_CORRECTION = ("a person corrected this map, so it keeps the readings t
                         "A newer version of the reader exists.")
 _CORRECTED_MAP_LOST = ("{} a person corrected this map, and the newer version of the reader does not find it as the same map in "
                        "the same part of the recording")
+_CORRECTED_MAP_SHARED = "{} a person corrected this map, and the newer version of the reader finds another map in a part of it"
 # A map that a newer reader finds may start or end this much earlier or later. That is less than any round lasts.
 _SAME_MAP_MS = 10_000
 _NEWER_READER = ("A newer version of the app has read this recording, so its result was kept. "
@@ -406,13 +407,21 @@ class LocalWorkflowService:
 
     def _refuse_lost_maps(self, keep: Collection[int], candidates: Iterable[Any]) -> None:
         """Stop when a newer reader no longer finds each map to keep where the older one found it, as the same map."""
+        others, kept = list(candidates), []
         with self.store.session() as session:
             for game in session.scalars(select(MapGame).where(MapGame.id.in_(keep))):
                 saved = game.series.segment
-                if not any((row.series_key, row.ordinal or 1) == (game.series.external_id, game.ordinal)
-                           and max(abs(row.start_ms - saved.start_ms), abs(row.end_ms - saved.end_ms)) <= _SAME_MAP_MS
-                           for row in candidates):
+                same = next((row for row in others
+                             if (row.series_key, row.ordinal or 1) == (game.series.external_id, game.ordinal)
+                             and max(abs(row.start_ms - saved.start_ms), abs(row.end_ms - saved.end_ms)) <= _SAME_MAP_MS), None)
+                if same is None:
                     raise RuntimeError(_CORRECTED_MAP_LOST.format(_KEPT.format(game.official_map)))
+                others.remove(same)
+                kept.append((game.official_map, saved.start_ms, saved.end_ms))
+        # A kept map stays where the older reader found it, so a newly read one must not share a part of it.
+        for official_map, start_ms, end_ms in kept:
+            if any(row.start_ms < end_ms and start_ms < row.end_ms for row in others):
+                raise RuntimeError(_CORRECTED_MAP_SHARED.format(_KEPT.format(official_map)))
 
     @staticmethod
     def _published(session: Any, source_id: int, target_team: str, meta_window_id: str) -> Mapping[str, Any]:

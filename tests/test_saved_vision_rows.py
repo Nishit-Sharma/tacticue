@@ -12,10 +12,10 @@ from unittest import mock
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
-from backend.workflow import LocalWorkflowService
+from backend.workflow import LocalWorkflowService, _empty_stretches
 from tests.killfeed_video import analyzed
 from wayfinder import reader_version
-from wayfinder.domain import Detection, Observation, RawSample, Round, StageRun
+from wayfinder.domain import Detection, Observation, RawSample, Round, StageRun, StateInterval
 from wayfinder.extraction.vision import load_production_vision_adapters
 from wayfinder.review import ReviewService
 
@@ -113,6 +113,15 @@ class SavedVisionRowTests(unittest.TestCase):
         sizes += [len(json.dumps(value["vision_provenance"])) for value in observations]
         self.assertGreater(len(sizes), 2_000)
         self.assertLess(max(sizes), 2_500)
+
+    def test_a_stretch_ends_with_its_round_and_with_its_layout(self):
+        intervals = [StateInterval(id=number, start_ms=start, end_ms=start + 1_000, round_id=number,
+                                   broadcast_state="live_observer_feed") for number, start in ((1, 0), (2, 1_000))]
+        coverage = [{"timestamp_ms": time, "end_ms": time + 1, "lane": "killfeed", "coverage": "visible", "reason": "sampled",
+                     "layout_id": "second" if time >= 1_500 else "first"} for time in range(0, 2_000, 100)]
+        found = [(owner.id, row["timestamp_ms"], row["end_ms"], row["layout_id"])
+                 for owner, row in _empty_stretches(coverage, set(), intervals)]
+        self.assertEqual(found, [(1, 0, 901, "first"), (2, 1_000, 1_401, "first"), (2, 1_500, 1_901, "second")])
 
     def test_neighbouring_samples_where_nothing_was_found_are_one_row(self):
         step = 500
