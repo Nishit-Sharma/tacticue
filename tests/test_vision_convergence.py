@@ -1,10 +1,11 @@
 import json
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 
 from wayfinder.artifacts import file_sha256
-from wayfinder.extraction import AnnotationRow
+from wayfinder.extraction.ability_corpus import AnnotationRow
 from wayfinder.extraction.layouts import Crop
 from wayfinder.extraction.observations import IdentityBinding, TeamRole
 from wayfinder.extraction.vision import (
@@ -85,7 +86,7 @@ def _runtime_contract():
 
 
 def _parity_evidence(checkpoint_sha, coreml_sha, runtime):
-    from wayfinder.vision_release import ability_runtime_contract_sha256
+    from wayfinder.extraction.ability_release import ability_runtime_contract_sha256
 
     return {
         "status": "passed",
@@ -150,7 +151,7 @@ def _promoted_bundle(root):
         ),
     )
     corpus.write_text(
-        "".join(json.dumps(row.to_dict(), sort_keys=True) + "\n" for row in rows),
+        "".join(json.dumps(asdict(row), sort_keys=True) + "\n" for row in rows),
         encoding="utf-8",
     )
     corpus_sha = file_sha256(corpus)

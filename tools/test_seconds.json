@@ -158,5 +158,5 @@
   "tests.test_text_recognition.TextRecognitionWorkflowTests.test_a_video_is_refused_when_text_is_never_readable": 2,
   "tests.test_text_recognition.TextRecognitionWorkflowTests.test_frames_that_could_not_be_read_are_named_in_the_coach_report": 6,
   "tests.test_verify_tool.VerifyToolTest.test_a_test_that_hangs_fails_and_is_named": 6,
-  "tests.test_vision_release_fixes.RealVODReviewDecisionTests.test_reviewed_companion_and_decision_apply_to_real_item_and_recompute": 5
+  "tests.test_vision_release_fixes.ReviewDecisionTests.test_an_accepted_vision_fact_is_resolved_and_recomputes_the_report": 5
 }

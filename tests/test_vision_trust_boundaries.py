@@ -9,7 +9,7 @@ from wayfinder.extraction.layouts import (
     crop_region,
 )
 from wayfinder.extraction.vision import load_production_vision_adapters
-from wayfinder.vision_release import (
+from wayfinder.extraction.ability_release import (
     load_promoted_ability_release,
     validate_ability_runtime_contract,
 )

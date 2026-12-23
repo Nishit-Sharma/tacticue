@@ -11,10 +11,6 @@ from typing import Any, Callable, Iterable, Mapping
 from ..artifacts import file_sha256, is_sha256, resolve_hashed_cache_file
 from ..maps import UnknownMapRevision
 from ..rounds import MapGameState
-from ..vision_release import (
-    load_promoted_ability_release,
-    validate_ability_runtime_contract,
-)
 from .abilities import (
     AbilityReading,
     AbilityRuleSet,
@@ -25,6 +21,7 @@ from .abilities import (
     read_ability_slots,
     reduce_ability_timeline,
 )
+from .ability_release import load_promoted_ability_release, validate_ability_runtime_contract
 from .broadcast_signals import BroadcastState
 from .contract import CONTRACT_VERSION, ContractError, CoverageState, Frame
 from .champions_killfeed import ChampionsKillfeedReader
