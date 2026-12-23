@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import subprocess
+import threading
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -25,8 +26,9 @@ LONGEST_MS = 15_000
 STAGE_KEY = "opened_clip"
 # Somebody waits for it, so the video tool gets less time than in a run.
 _TIMEOUT_S = 30
-# So many are cut at a time. The same stretch always waits in the same line, so it is cut once.
-_LINES = 2
+_AT_A_TIME = 2
+# The same stretch always waits in the same line, so it is cut once. Others hardly ever share it.
+_LINES = 64
 
 
 class NoClip(ValueError):
@@ -43,6 +45,7 @@ class OpenedClips:
         self._runner = JobRunner(store, artifacts)
         # Reading a whole recording takes seconds. Each one is read once, and again only when its file changed.
         self._recordings: dict[Path, VerifiedFile] = {}
+        self._cutting = threading.Semaphore(_AT_A_TIME)
 
     def clip(self, source_id: int, start_ms: int, end_ms: int) -> dict[str, Any]:
         """The clip of this stretch, with the time in the recording that its pictures show. Raises NoClip."""
@@ -107,9 +110,10 @@ class OpenedClips:
             raise NoClip("This part is outside the recording.")
         make = lambda: regenerate_clip(spec, recording.path, self._artifacts, verified_source_sha256=spec.source_sha256,
                                        **self._look, timeout_s=_TIMEOUT_S)
-        clip = make()
-        if not self._is_whole(clip):  # The store keeps a file that is there, also a damaged one.
+        with self._cutting:
             clip = make()
+            if not self._is_whole(clip):  # The store keeps a file that is there, also a damaged one.
+                clip = make()
         if recording.sha256() != spec.source_sha256:
             raise NoClip(_CHANGED)
         self._store.register_artifact(clip)
