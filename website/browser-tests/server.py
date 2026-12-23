@@ -86,8 +86,10 @@ def spike_(planted=None, second=None, site=None, planter=None, ending=None, why=
 
     def at(number, start_ms):
         asked = planted is not False
+        # Every invented round is played from its first second on.
         return spike.SpikeFacts(number, fact(planted), fact(second and start_ms + second * 1_000, asked), fact(site, asked),
-                                fact(planter, asked), fact(ending), disagreement)
+                                fact(planter, asked), fact(ending), disagreement,
+                                100_000 - (second - 1) * 1_000 if second and not disagreement else None)
     return at
 
 
@@ -117,6 +119,7 @@ class Scenes:
             source = session.scalars(select(Source)).one()
             source.metadata_json = {name: value for name, value in source.metadata_json.items() if name != "left_out_of"}
         self.state, self.twins = {"delay": 0, "fail": None, "posts": 0}, False
+        self.spikes = {}
 
     def show(self, name: str) -> None:
         self.clear()

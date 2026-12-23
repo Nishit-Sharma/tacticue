@@ -10,7 +10,7 @@ import {
 import { Counts } from "./counts";
 import { Findings } from "./findings";
 import {
-  clipStartSeconds, clock, isPartlyRead, killCountText, mapGroups, missingLines, noKillsReason, roundTimesText, scoreText, winnerText,
+  clipStartSeconds, clock, isPartlyRead, killCountText, mapGroups, missingLines, noKillsReason, recordingNotes, roundTimesText, scoreText, winnerText,
 } from "./page-state";
 import { CorrectionsToCheck, Questions } from "./questions";
 import { roundAnchorId, RoundLink } from "./round-link";
@@ -303,7 +303,7 @@ export function AppRounds({ part: whole, reload }) {
           <Questions kills={RoundKills} />
           <CorrectionsToCheck elsewhere={() => countsRef.current ?? headingRef.current} />
           <Findings findings={part.findings} />
-          <Notices values={notices} />
+          <Notices values={[...notices, ...recordingNotes(part)]} />
           {again.filter((map) => !maps.some(({ rounds: [first] }) => first.map_game_id === map.map_game_id)).map((map) => <ReadAgain key={map.map_game_id} map={map} />)}
           {maps.slice(0, matched.length).map(showMap)}
           {unmatched.length ? (

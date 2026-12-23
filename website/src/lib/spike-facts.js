@@ -24,11 +24,9 @@ function because(reasons) {
   return reasons.length ? `, because ${listed(reasons)}` : "";
 }
 
-/** The time on the round clock at the plant, or null where it cannot be worked out. */
-function timeLeft(round, plantMs) {
-  if (!Number.isFinite(plantMs) || !Number.isFinite(round.live_start_ms)) return null;
-  const left = ROUND_CLOCK_MS - (plantMs - round.live_start_ms);
-  if (left < 0 || left > ROUND_CLOCK_MS) return null;
+/** The time on the round clock at the plant, or null where no picture shows it. */
+function timeLeft(left) {
+  if (!Number.isFinite(left) || left < 0 || left > ROUND_CLOCK_MS) return null;
   const seconds = Math.floor(left / 1000);
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
@@ -55,7 +53,7 @@ function endingText(round) {
 function plantText(round) {
   const { spike } = round;
   const [site, planter, plantMs] = ["site", "planter", "plant_ms"].map((name) => valueOf(spike, name));
-  const left = timeLeft(round, plantMs);
+  const left = timeLeft(spike.left_ms);
   return [
     isPlantDoubted(spike) ? "The pictures show a plant" : "Spike planted", site && ` on ${site}`, planter && ` by ${planter}`,
     plantMs !== null && ` at ${clock(plantMs)}`, left && `, about ${left} left`, ".",

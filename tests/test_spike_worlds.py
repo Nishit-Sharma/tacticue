@@ -75,6 +75,7 @@ class World:
         self.rng = rng = random.Random(number)
         self.rounds, self.trouble = true_rounds(rng), trouble
         self.end_ms = self.rounds[-1].over + 9_000
+        self.clocks_known = 0
         self.away, self.lag_ms, self.unread, self.misread = (0, 0), 0, (0, 0), {}
         row = rng.choice([one for one in self.rounds if one.plant] or self.rounds)
         near = rng.choice((row.over, row.scored, row.plant or row.over)) + rng.randrange(-6_000, 6_000)
@@ -192,20 +193,28 @@ class World:
                 right = said == true or name == "plant_ms" and None not in (said, true) and abs(said - true) <= 1_300
                 if said is not None and not right:
                     wrong.append((fact.number, name, said, true))
+            if fact.left_ms is not None:
+                self.clocks_known += 1
+                true = row.plant and row.live + 100_000 - row.plant
+                if true is None or abs(fact.left_ms - true) > 1_000:
+                    wrong.append((fact.number, "left_ms", fact.left_ms, true))
         return known, wrong
 
 
 class SpikeWorldsTest(unittest.TestCase):
     def test_every_fact_is_right_or_unknown(self):
-        known = 0
+        known = clocks_known = 0
         for number in range(1_300, 1_450):
             trouble = TROUBLES[number % len(TROUBLES)]
             with self.subTest(number=number, trouble=trouble):
-                found, wrong = World(number, trouble).compare()
+                world = World(number, trouble)
+                found, wrong = world.compare()
                 known += found
+                clocks_known += world.clocks_known
                 self.assertEqual([], wrong)
         # Saying nothing would be right as well.
         self.assertGreater(known, 1_500)
+        self.assertGreater(clocks_known, 200)
 
     def test_a_replay_gives_no_wrong_fact(self):
         for trouble, numbers in REPLAYS.items():

@@ -15,7 +15,7 @@ pageTest("a round says what is known about its Spike, and its closed row has a s
   assert.equal(await said(2), "No plant. Time ran out.");
   assert.equal(await said(3), "Spike planted at 0:00:22, about 1:37 left. It was defused. Not known: the site and the planter, because part of the screen was covered.");
   assert.equal(await said(4), "The app could not tell whether the Spike was planted, because the text on screen could not be read.");
-  assert.equal(await said(5), "The pictures show a plant on B by Juno at 0:00:41, about 1:36 left.");
+  assert.equal(await said(5), "The pictures show a plant on B by Juno at 0:00:41.");
   // The notice of the round is the only place that says what disagrees.
   const { unknowns } = (await report()).rounds[4];
   const notice = unknowns.find((text) => text.includes("Check which is right"));
@@ -54,7 +54,7 @@ pageTest("a map says once that most plants are unknown, and its rounds do not re
 pageTest("a report without Spike facts says nothing about it", async () => {
   await scene({ scene: "small" });
   assert.ok((await report()).rounds.every((round) => !("spike" in round)));
-  const page = await open();
+  const page = await open({ change: (part) => { delete part.screen_readings; } });
   assert.doesNotMatch(await page.locator("#app-rounds").textContent(), /Spike|plant/i);
   // The rest of the page is as it is with Spike facts.
   const rest = (place) => place.locator("#app-rounds").evaluate((part) => {
@@ -66,6 +66,7 @@ pageTest("a report without Spike facts says nothing about it", async () => {
   const without = await rest(page);
   await scene({ scene: "spikes" });
   const withFacts = await open({ change: (part) => {
+    delete part.screen_readings;
     const round = part.rounds[4];
     round.unknowns = round.unknowns.filter((text) => !text.includes("Check which is right"));
     round.notices = round.notices.filter((row) => row.kind !== "spike_disagrees");
@@ -92,4 +93,18 @@ pageTest("a closed row with a plant fits a phone, with long names", async () => 
   });
   assert.deepEqual(outside, []);
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+});
+
+pageTest("what was not read from a recording stands once above the maps", async () => {
+  await scene({ scene: "small" });
+  const { screen_readings: notes } = await report();
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].text, /the Spike/);
+  const page = await open();
+  const note = page.locator("#app-rounds").getByText(notes[0].text, { exact: true });
+  assert.equal(await note.count(), 1);
+  assert.ok(await note.evaluate((row) => row.compareDocumentPosition(document.querySelector("#app-rounds article")) & Node.DOCUMENT_POSITION_FOLLOWING));
+  const without = await open({ change: (part) => { delete part.screen_readings; } });
+  assert.equal(await without.getByText(notes[0].text).count(), 0);
+  assert.deepEqual([...page.errors, ...without.errors], []);
 });

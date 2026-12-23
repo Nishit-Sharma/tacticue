@@ -6,14 +6,14 @@ const known = (value) => ({ value, picture_ms: 1, why: null });
 const unknown = (why) => ({ value: null, picture_ms: null, why });
 const nothing = unknown(null);
 const planted = {
-  planted: known(true), plant_ms: known(2_772_400), site: known("A"), planter: known("Boaster"), ending: known("detonation"), disagreement: null,
+  planted: known(true), plant_ms: known(2_772_400), site: known("A"), planter: known("Boaster"), ending: known("detonation"), disagreement: null, left_ms: 72_000,
 };
 const notPlanted = { planted: known(false), plant_ms: nothing, site: nothing, planter: nothing, ending: known("time"), disagreement: null };
 const notKnown = (why, change) => ({
   planted: unknown(why), plant_ms: unknown(why), site: unknown(why), planter: unknown(why), ending: unknown(why), disagreement: null, ...change,
 });
 const round = (spike, change) => ({
-  round_number: 7, target_team: "FNATIC", opponent: "KOI", side: "attack", winner: "target_team", live_start_ms: 2_744_400, official: null, spike, ...change,
+  round_number: 7, target_team: "FNATIC", opponent: "KOI", side: "attack", winner: "target_team", live_start_ms: 2_700_000, official: null, spike, ...change,
 });
 const said = (spike, change) => spikeText(round(spike, change));
 
@@ -35,16 +35,17 @@ test("a team is named as killed only where the winner is certain", () => {
 });
 
 test("the time left is given only inside the round clock, rounded down", () => {
-  const at = (after) => said({ ...planted, plant_ms: known(2_744_400 + after) }).match(/, about (.*) left/)?.[1] ?? null;
-  assert.deepEqual([0, 1, 28_000, 28_001, 99_001, 100_000].map(at), ["1:40", "1:39", "1:12", "1:11", "0:00", "0:00"]);
+  const at = (left_ms) => said({ ...planted, left_ms }).match(/, about (.*) left/)?.[1] ?? null;
+  assert.deepEqual([100_000, 99_999, 72_000, 71_999, 999, 0].map(at), ["1:40", "1:39", "1:12", "1:11", "0:00", "0:00"]);
   assert.deepEqual([-1, 100_001].map(at), [null, null]);
-  assert.equal(said(planted, { live_start_ms: null }), "Spike planted on A by Boaster at 0:46:12. It exploded.");
+  // Without the clock at the plant, nothing is worked out from the start of the round.
+  for (const left_ms of [null, undefined]) assert.equal(said({ ...planted, left_ms }), "Spike planted on A by Boaster at 0:46:12. It exploded.");
 });
 
 test("what is missing is left out, and the reason is said once", () => {
   assert.equal(said({ ...planted, site: unknown("covered") }),
     "Spike planted by Boaster at 0:46:12, about 1:12 left. It exploded. Not known: the site, because part of the screen was covered.");
-  assert.equal(said({ ...planted, plant_ms: unknown("not_shown"), planter: unknown("not_shown"), ending: unknown("not_shown") }),
+  assert.equal(said({ ...planted, plant_ms: unknown("not_shown"), planter: unknown("not_shown"), ending: unknown("not_shown"), left_ms: null }),
     "Spike planted on A. Not known: the time, the planter and how the round ended, because the scoreboard was not on screen.");
   assert.match(said({ ...planted, site: unknown("covered"), planter: unknown("unclear") }),
     /Not known: the site and the planter, because part of the screen was covered and the pictures do not settle it\.$/);
@@ -63,11 +64,11 @@ test("a round where the plant is unknown says why, and still how it ended", () =
 
 test("what the pictures and the list of past rounds disagree about is neither repeated nor sure", () => {
   const about = (name) => ({ about: name, pictures_say: true, pictures_ms: 1, past_says: "time", past_ms: 2 });
-  const doubted = { ...planted, ending: unknown("unclear"), disagreement: about("planted") };
-  assert.equal(said(doubted), "The pictures show a plant on A by Boaster at 0:46:12, about 1:12 left.");
+  const doubted = { ...planted, ending: unknown("unclear"), disagreement: about("planted"), left_ms: null };
+  assert.equal(said(doubted), "The pictures show a plant on A by Boaster at 0:46:12.");
   assert.equal(plantMark(round(doubted)), null);
   assert.equal(said(notKnown("unclear", { disagreement: about("planted") })), null);
-  assert.equal(said({ ...doubted, disagreement: about("ending") }), "Spike planted on A by Boaster at 0:46:12, about 1:12 left.");
+  assert.equal(said({ ...doubted, disagreement: about("ending"), left_ms: 72_000 }), "Spike planted on A by Boaster at 0:46:12, about 1:12 left.");
   assert.equal(said({ ...notPlanted, ending: unknown("unclear"), disagreement: about("ending") }), "No plant.");
 });
 
