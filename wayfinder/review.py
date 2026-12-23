@@ -410,7 +410,9 @@ def report_publication(session: Any, target_team: str, meta_window_id: str) -> t
                    SourcePublication.meta_window_id == meta_window_id))}
     published = set(_published_members(session, games, results))
     missing = {scope[0] for scope, analysis in results.items() if analysis is None}
-    missing.update(game.series.segment.source_id for game in games if game.id not in published)
+    # A result that names the maps it lacks says so itself.
+    named = {row["map_game_id"] for analysis in results.values() for row in ((analysis or {}).get("stopped") or {}).get("missing", ())}
+    missing.update(game.series.segment.source_id for game in games if game.id not in published and game.id not in named)
     return published, list(session.scalars(select(Source).where(Source.id.in_(missing)).order_by(Source.id)))
 
 

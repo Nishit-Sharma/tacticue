@@ -82,7 +82,9 @@ from wayfinder.extraction.vision import (
     load_production_vision_adapters,
     roster,
     stable_digest,
+    provenance,
     validate_provenance,
+    _VIDEO_UNREADABLE,
     _layout_path,
 )
 from wayfinder.game_state import reconstruct_game_state
@@ -148,6 +150,7 @@ from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from backend.machine_read import map_place, opponent_name, saved_notices
 from backend.recompute import recompute_correction, saved_observation
 from backend.report import Report, dossier_map_game_ids
+from backend import unfinished
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
 from wayfinder.stage_input import StageInput
@@ -206,6 +209,13 @@ class _Scoreboard:
             ))
 
 
+class _ResultSummary(NamedTuple):
+    source_id: int
+    # What the result says about maps that it lacks, and why it has no rounds.
+    stopped: str | None
+    no_rounds: str | None
+
+
 class _IncompleteReadings(RuntimeError):
     """Scoreboard readings with frames whose text could not be read. This run may use them, but none may reuse them."""
 
@@ -246,7 +256,7 @@ class LocalWorkflowService:
         self.ingestor = Ingestor(store=store, artifacts=artifacts)
         self._evidence_clip_cache: dict[str, EvidenceClip] = {}
         self._evidence_files: dict[str, VerifiedFile] = {}
-        self._result_sources: dict[int | None, int] = {}
+        self._result_summaries: dict[int, _ResultSummary] = {}
         self._shown: tuple[Any, dict[tuple[str, str], set[int]]] = None, {}
         self.recorded_context = recorded_context or default_recorded_context(
             Path(__file__).resolve().parents[1], official.matches if official else None
@@ -406,9 +416,14 @@ class LocalWorkflowService:
         return publication and _published_analysis(session, publication) or {}
 
     def _refuse_publication(self, session: Any, source_id: int, target_team: str, meta_window_id: str,
-                            baselines: Mapping[int, Mapping[str, int]]) -> None:
+                            baselines: Mapping[int, Mapping[str, int]], analysis: Mapping[str, Any]) -> None:
         """Runs in the step that publishes, so nothing can change between this look and the new result."""
         self._refuse_newer_result(session, source_id, target_team, meta_window_id)
+        if not analysis.get("stopped"):
+            # Every map was read, so the next run reads them all again.
+            session.execute(delete(StageRun).where(StageRun.stage_key == "map_reading", StageRun.map_game_id.in_(baselines)))
+        elif unfinished.has_less(analysis, self._published(session, source_id, target_team, meta_window_id)):
+            raise ValueError(f"{analysis['stopped']['text']} {unfinished.KEPT}")
         _refuse_changed_corrected_baseline(session, baselines)
         for game_id in baselines:
             game = session.get(MapGame, game_id)
@@ -885,7 +900,7 @@ class LocalWorkflowService:
                    if isinstance(payload := self._artifact_json(artifact_id, verify=True), dict)
                    and isinstance(payload.get("analysis"), dict)]
         games = self._map_games([{"source_id": row["source_id"], "signal_manifest_artifact_id": row["analysis"].get(
-            "manifest_artifact_id")} for row in sources], target_team=target_team, meta_window_id=meta_window_id)
+            "manifest_artifact_id"), "stopped": row["analysis"].get("stopped")} for row in sources], target_team=target_team, meta_window_id=meta_window_id)
         if not games:
             return
         ids = sorted(row["id"] for row in games)
@@ -1055,7 +1070,8 @@ class LocalWorkflowService:
                         raise RuntimeError("saved source result is unavailable or altered")
                     analyzed_sources.append(payload)
                     publications.append((payload["source_id"], result.artifact.id, {
-                        int(game_id): stages for game_id, stages in payload["analysis"].get("baselines", {}).items()}))
+                        int(game_id): stages for game_id, stages in payload["analysis"].get("baselines", {}).items()},
+                        payload["analysis"]))
                     outcomes.append({"index": index, "artifact_id": result.artifact.id})
                 except Exception as error:  # One bad VOD must not stop a bulk batch.
                     outcomes.append({"index": index, "error": str(error)})
@@ -1066,6 +1082,7 @@ class LocalWorkflowService:
                     "signal_manifest_artifact_id": source.get("analysis", {}).get(
                         "manifest_artifact_id"
                     ),
+                    "stopped": source["analysis"].get("stopped"),
                 }
                 for source in analyzed_sources
             ]
@@ -1127,7 +1144,7 @@ class LocalWorkflowService:
                                 artifact.media_type,
                             ),
                         )
-            baselines = {game_id: stages for _, _, source_baselines in publications
+            baselines = {game_id: stages for _, _, source_baselines, _ in publications
                          for game_id, stages in source_baselines.items()}
             if map_game_ids:
                 latest = {row.map_game_id: row for row in self.store.report_corrections(map_game_ids)}
@@ -1144,13 +1161,13 @@ class LocalWorkflowService:
                     )
                 self._refresh_corrected_report(batch, map_game_ids, baselines)
             superseded = []
-            for source_id, artifact_id, source_baselines in publications:
+            for source_id, artifact_id, source_baselines, analysis in publications:
                 try:
                     self.store.set_source_publication(
                         source_id, batch["target_team"], batch["meta_window_id"], "complete", artifact_id,
                         str(self.artifacts.root),
-                        validate=lambda session, source=source_id, value=source_baselines: self._refuse_publication(
-                            session, source, batch["target_team"], batch["meta_window_id"], value))
+                        validate=lambda session, source=source_id, value=source_baselines, new=analysis: self._refuse_publication(
+                            session, source, batch["target_team"], batch["meta_window_id"], value, new))
                 except ValueError as error:
                     superseded.append(str(error))
             if superseded:
@@ -1203,7 +1220,8 @@ class LocalWorkflowService:
             for run in source_runs
         ]
         terminal = sum(row["status"] in {"completed", "failed"} for row in sources)
-        status = _batch_status(batch_run.status, [row["status"] for row in sources], bool(searches))
+        status = _batch_status(batch_run.status, [row["status"] for row in sources], bool(searches),
+                               any(row["stopped"] for row in sources))
         team, window = self._batch_scope(batch_run.input_json, (row["official_match"] for row in sources))
         return {
             "id": batch_id,
@@ -1266,14 +1284,18 @@ class LocalWorkflowService:
                 searches = sorted((part for part in parts[row.job_key] if part.stage_key.startswith("official_match:")),
                                   key=lambda part: int(part.stage_key.split(":", 1)[1]))
                 team, window = self._batch_scope(inputs, map(self._official_match, searches))
-                own = {self._result_source_id(part.output_artifact_id) for part in recordings
-                       if part.status == "completed" and part.output_artifact_id} - {None}
+                results = [result for part in recordings if part.status == "completed" and part.output_artifact_id
+                           and (result := self._result_summary(part.output_artifact_id))]
+                stopped, no_rounds = ([text for result in results if (text := getattr(result, name))] for name in ("stopped", "no_rounds"))
                 listed = {
-                    **item, "readable": True, "status": _batch_status(row.status, states, bool(searches)),
+                    **item, "readable": True, "status": _batch_status(row.status, states, bool(searches), bool(stopped)),
                     "target_team": team, "target_team_name": team_name(team),
                     "meta_window_id": window, "meta_window_name": window_name(window),
-                    "recordings": {"total": len(states), "done": states.count("completed"), "failed": states.count("failed")},
-                    "has_dossier": self._links_to_dossier(own, team_name(team) or team, window),
+                    "recordings": {"total": len(states), "done": states.count("completed"), "failed": states.count("failed"),
+                                   **({"partly_read": len(stopped)} if stopped else {}),
+                                   **({"no_rounds": len(no_rounds)} if no_rounds else {})},
+                    **({"notes": notes} if (notes := list(dict.fromkeys([*stopped, *no_rounds]))) else {}),
+                    "has_dossier": self._links_to_dossier({result.source_id for result in results}, team_name(team) or team, window),
                 }
                 json.dumps(listed, ensure_ascii=False).encode()  # Half a character in a name cannot be sent.
                 items.append(listed)
@@ -1281,16 +1303,19 @@ class LocalWorkflowService:
                 items.append({**item, "readable": False})
         return {"items": items, "total": total}
 
-    def _result_source_id(self, artifact_id: int | None) -> int | None:
-        """The recording that a saved result is about. A result never changes, so it is opened once."""
+    def _result_summary(self, artifact_id: int) -> "_ResultSummary | None":
+        """What the list of batches needs of a saved result. A result never changes, so it is opened once."""
 
-        if artifact_id not in self._result_sources:
+        if artifact_id not in self._result_summaries:
             result = self._artifact_json(artifact_id)
             source_id = result.get("source_id") if isinstance(result, dict) else None
             if type(source_id) is not int:
                 return None
-            self._result_sources[artifact_id] = source_id
-        return self._result_sources[artifact_id]
+            analysis = result["analysis"] if isinstance(result.get("analysis"), dict) else None
+            self._result_summaries[artifact_id] = _ResultSummary(
+                source_id, ((analysis or {}).get("stopped") or {}).get("text"),
+                None if analysis is None else unfinished.why_no_rounds(analysis))
+        return self._result_summaries[artifact_id]
 
     def _shown_sources(self, target_team: str, meta_window_id: str) -> set[int]:
         """The recordings with a map in the report that dossier() opens. Only dossier() decides what that is.
@@ -2084,9 +2109,16 @@ class LocalWorkflowService:
         baselines: dict[int, dict[str, int]] = {}
         named = Counter(candidate.official_map for candidate in index_result.index.selected_map_games)
         kill_backends: list[str] = []
+        read: list[unfinished.MapPart] = []
+        missing: list[unfinished.MapPart] = []
+        reason, stop = unfinished.VIDEO, None
+        several = len(index_result.index.selected_map_games) > 1
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
             said: list[Notice] = []
+            part = unfinished.MapPart(game_id, candidate.official_map or "Unknown", map_place(
+                [row.to_dict() for row in state.machine_read_rounds]
+                or [{"start_ms": candidate.start_ms, "end_ms": candidate.end_ms}]))
             if game_id in keep:
                 kept = _kept_map(published, game_id, {key[2]: value for key, value in contexts.items()
                                                       if value.map_game_id == str(game_id)})
@@ -2101,23 +2133,59 @@ class LocalWorkflowService:
                 notices.update({**kept.notices, notice: {"map_game_id": str(game_id), "place": place, "kind": notice.kind.value,
                                                          "round_number": None, "body": notice.body}})
                 vision_unknowns.extend([*kept.notices, notice])
+                read.append(part)
                 continue
-            candidate_observations, baselines[game_id], unread = self._extract_candidate_vision(
-                candidate=candidate,
-                game_state=state,
-                game_id=game_id,
-                contexts={**contexts, **machine_contexts},
-                source_path=source_path,
-                source_sha256=source_sha256,
-                readable_end_ms=readable_end_ms,
-                target_team=target_team,
-                meta_window_id=meta_window_id,
-                replacement=replacements.get(game_id),
-                layout_path=scoreboard.layout_path,
-                backends=kill_backends,
-            )
+            reading_key = lambda: self._map_reading_key(
+                game_id, candidate, state, source_sha256=source_sha256, target_team=target_team,
+                meta_window_id=meta_window_id, layout_path=scoreboard.layout_path)
+            # Another run can have read this map before it stopped at a later one.
+            saved = self._saved_map_reading(game_id, reading_key()) if (
+                state.machine_read_rounds and game_id not in replacements) else None
+            if saved is not None:
+                rows, gaps, unread, baselines[game_id], backends = saved
+            elif stop is not None:
+                # What stopped an earlier map would stop this one too.
+                missing.append(part)
+                continue
+            else:
+                backends = []
+                try:
+                    candidate_observations, stages, unread = self._extract_candidate_vision(
+                        candidate=candidate,
+                        game_state=state,
+                        game_id=game_id,
+                        contexts={**contexts, **machine_contexts},
+                        source_path=source_path,
+                        source_sha256=source_sha256,
+                        readable_end_ms=readable_end_ms,
+                        target_team=target_team,
+                        meta_window_id=meta_window_id,
+                        replacement=replacements.get(game_id),
+                        layout_path=scoreboard.layout_path,
+                        backends=backends,
+                    )
+                    if state.machine_read_rounds:
+                        rows, gaps = self._machine_read_result(candidate, state, machine_contexts, candidate_observations)
+                        if any(_VIDEO_UNREADABLE in row for row in unread):
+                            missing.append(part._replace(rounds_shown=True))
+                        else:
+                            if several and unfinished.text_recognition_failed(unread):
+                                # It can have stopped for good within this map, and then the rest of the map was not read.
+                                self._prove_text_recognition()
+                            self._save_map_reading(game_id, reading_key(), (rows, gaps, unread, stages, backends))
+                    baselines[game_id] = stages
+                except Exception as error:
+                    if (reviewed_override is not None or not scoreboard.seen or not (read or published)
+                            or self._keeps_its_error(error, game_id, source_path, source_sha256)):
+                        raise
+                    logger.warning("the reading of source %s stopped at map %s: %s", source_id, game_id, error)
+                    reason, stop = unfinished.reason_of(error), error
+                    missing.append(part)
+                    continue
+            if state.machine_read_rounds and not (missing and missing[-1].game_id == game_id):
+                read.append(part)
+            kill_backends.extend(backends)
             if state.machine_read_rounds:
-                rows, gaps = self._machine_read_result(candidate, state, machine_contexts, candidate_observations)
                 rows, record = self._check_rounds(source_sha256, candidate, rows, target_team)
                 machine_read_rounds.extend(rows)
                 official_record.extend(record)
@@ -2139,10 +2207,27 @@ class LocalWorkflowService:
             notices.update({text: {"map_game_id": str(game_id), "place": place, "kind": text.kind.value,
                                    "round_number": text.round_number, "body": text.body} for text in said})
             vision_unknowns.extend(said)
+        stopped = unfinished.stopped(read, missing, reason) if missing else None
+        not_read = unfinished.left_out([{"stopped": stopped}])
+        if stopped:
+            if unfinished.has_less({"baselines": baselines, "machine_read_rounds": machine_read_rounds, "stopped": stopped}, published):
+                raise RuntimeError(f"{stopped['text']} {unfinished.KEPT}")
+            if not read:
+                if not_read:
+                    raise stop
+                # Every map says itself that its kills are missing.
+                stopped = None
+            else:
+                notices[stopped["text"]] = {"place": stopped["missing"][0]["place"]}
+                vision_unknowns.append(stopped["text"])
+                official_maps = [row for row in official_maps if row in {
+                    shown.official_map for shown in (*read, *missing) if shown.game_id not in not_read}]
         self._remove_games(leftovers, source_sha256)
         game_state_artifact_ids = []
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
+            if game_id in not_read:
+                continue
             canonical_runs = [row for row in self.store.stage_runs_for_job(f"map-game:{game_id}")
                               if row.stage_key == "canonical_game_state" and row.status == "completed"]
             canonical = next((row for row in reversed(canonical_runs) if not row.stale), None)
@@ -2232,6 +2317,7 @@ class LocalWorkflowService:
             ],
             "observations": [row.to_dict() for row in observations],
             "notices": notices,
+            **({"stopped": stopped} if stopped else {}),
             **({"machine_read_rounds": machine_read_rounds, "official_record": official_record}
                if reviewed_override is None else {}),
             "source_manifest_tactical_coverage": tactical_coverage,
@@ -2405,6 +2491,80 @@ class LocalWorkflowService:
         return ("This recording's scoreboard layout is not known yet, so no rounds or kills were read. The app knows the "
                 "scoreboards of most official VCT broadcasts since 2023, and those of the Chinese league since 2025. If this is one "
                 "of them, use the original full picture, without a stream overlay, black bars or cropping, then run it again.")
+
+    def _prove_text_recognition(self) -> None:
+        prove = getattr(self.vision_adapters.get("killfeed_reader"), "prove_text_recognition", None)
+        if prove is not None:
+            prove()
+
+    def _keeps_its_error(self, error: Exception, game_id: int, source_path: Path, source_sha256: str) -> bool:
+        """Whether a map was refused, not interrupted: the recording changed or is gone, or a person's work is on the map."""
+
+        if isinstance(error, TextRecognitionUnavailable):
+            return False
+        try:
+            if file_sha256(source_path) != source_sha256:
+                return True
+        except OSError:
+            return True
+        with self.store.session() as session:
+            return session.scalar(select(GroundTruthCorrection.id).where(
+                GroundTruthCorrection.map_game_id == game_id).limit(1)) is not None
+
+    def _map_reading_key(
+        self, game_id: int, candidate: Any, state: MapGameState, *, source_sha256: str, target_team: str,
+        meta_window_id: str, layout_path: Path | None,
+    ) -> str:
+        """Names everything that the reading of one map depends on."""
+
+        context = self.recorded_context
+        with self.store.session() as session:
+            revision = _rounds_revision(session.get(MapGame, game_id))
+        binding = context.source_binding(source_sha256, candidate.series_key, candidate.ordinal)
+        return _digest(json.dumps([
+            game_id, revision, candidate.to_dict(), state.to_dict(), target_team, meta_window_id,
+            provenance(source_sha256, self.vision_adapters,
+                       layout_path or _layout_path(Path(__file__).resolve().parents[1], source_sha256)),
+            context.map_game_context(candidate.series_key, candidate.ordinal), getattr(binding, "hud_player_order", None),
+        ], sort_keys=True, default=str))
+
+    def _save_map_reading(self, game_id: int, key: str, reading: tuple[Any, ...]) -> None:
+        """Keep one map that was read to its end, until a result with every map of its recording is published."""
+
+        rows, gaps, unread, stages, backends = reading
+        notices = lambda said: [[row.kind.value, *row.__getnewargs__()[1:]] for row in said]
+        self.runner.run_stage(
+            job_key=f"map-game:{game_id}", stage_key="map_reading", idempotency_key=f"map-reading:{key}",
+            map_game_id=game_id, recover_abandoned=True,
+            operation=lambda: self.artifacts.put_bytes(json.dumps(
+                [rows, notices(gaps), notices(unread), stages, backends], sort_keys=True).encode(), "application/json"))
+
+    def _saved_map_reading(self, game_id: int, key: str) -> tuple[Any, ...] | None:
+        """The map as an unfinished run read it, or None when it has to be read again."""
+
+        with self.store.session() as session:
+            run = session.scalar(select(StageRun).where(
+                StageRun.stage_key == "map_reading", StageRun.idempotency_key == f"map-reading:{key}",
+                StageRun.status == "completed"))
+        if run is None:
+            return None
+        if isinstance(reading := self._artifact_json(run.output_artifact_id, verify=True), list):
+            rows, gaps, unread, stages, backends = reading
+            published = self._published_baselines(game_id)
+            named = [self.store.stage_run(stage_id) for stage_id in stages.values()]
+            try:
+                for sha256 in {sha256 for row in rows for sha256 in (
+                        row.get("clip"), *(sha256 for kill in row["observations"] for sha256 in kill["evidence_ids"])) if sha256}:
+                    self.evidence_artifact(sha256)
+            except ValueError:
+                named = [None]
+            if all(row is not None and row.status == "completed" and not row.stale for row in named) and (
+                    not self.store.corrections_for_map_game(game_id)
+                    or {name: published.get(name) for name in stages} == stages):
+                return rows, [Notice(*row) for row in gaps], [Notice(*row) for row in unread], stages, backends
+        with self.store.session() as session:
+            session.execute(delete(StageRun).where(StageRun.id == run.id))
+        return None
 
     def _machine_read_result(
         self,
@@ -3314,6 +3474,8 @@ class LocalWorkflowService:
         result = self._artifact_json(run.output_artifact_id, verify=True) if run.output_artifact_id else None
         source_id = result.get("source_id") if isinstance(result, Mapping) else None
         analysis = result.get("analysis") if isinstance(result, Mapping) else None
+        # Before the rounds of a corrected analysis are taken out below.
+        no_rounds = unfinished.why_no_rounds(analysis) if isinstance(analysis, dict) else None
         if include_result and isinstance(analysis, dict):
             records = analysis.get("source_manifest_tactical_coverage")
             basis = analysis.get("tactical_coverage_basis")
@@ -3397,6 +3559,8 @@ class LocalWorkflowService:
             "stages": stages,
             **({"result": result} if include_result else {}),
             "error": run.error,
+            "stopped": analysis.get("stopped") if isinstance(analysis, dict) else None,
+            "no_rounds": no_rounds,
         }
 
     def _map_games(
@@ -3417,13 +3581,16 @@ class LocalWorkflowService:
         }
         if not scopes:
             return []
+        # A recording can be listed twice, and the second run can have read what the first one could not.
+        whole = {row["source_id"] for row in sources if not row.get("stopped") and row.get("status", "completed") == "completed"}
+        not_read = unfinished.left_out(row for row in sources if row.get("source_id") not in whole)
         with self.store.session() as session:
             games = list(
                 session.scalars(
                     select(MapGame)
                     .join(Series, MapGame.series_id == Series.id)
                     .join(Segment, Series.segment_id == Segment.id)
-                    .where(Segment.source_id.in_({row[0] for row in scopes}))
+                    .where(Segment.source_id.in_({row[0] for row in scopes}), MapGame.id.not_in(not_read))
                     .order_by(MapGame.id)
                 )
             )
@@ -3770,8 +3937,9 @@ def _kept_map(published: Mapping[str, Any], game_id: int, contexts: Mapping[int,
     )
 
 
-def _batch_status(batch: str, sources: Sequence[str], searched: bool) -> str:
-    """The state of a batch, from its own run, those of its recordings, and whether a search for a match began."""
+def _batch_status(batch: str, sources: Sequence[str], searched: bool, stopped: bool) -> str:
+    """The state of a batch, from its own run, those of its recordings, whether a search for a match began, and whether
+    a recording was read only in part."""
 
     if batch == "failed":
         return "failed"
@@ -3779,7 +3947,7 @@ def _batch_status(batch: str, sources: Sequence[str], searched: bool) -> str:
     # The report is made after the last recording, and that can still fail.
     if unread or batch != "completed":
         return "processing" if batch == "running" or searched or not unread else "pending"
-    return "partial" if "failed" in sources else "completed"
+    return "partial" if stopped or "failed" in sources else "completed"
 
 
 def _saved_inputs(saved: bytes | None) -> dict[str, Any] | None:

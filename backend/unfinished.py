@@ -1,0 +1,103 @@
+"""What a run says when it could not read every map of a recording, or saved no rounds at all.
+
+An analysis that lacks something has "stopped": the ids of the maps that were read to their end, the maps that are missing
+and one plain text. Without it, every map was read, and older analyses never have it.
+"""
+from __future__ import annotations
+
+import errno
+import subprocess
+from collections import Counter
+from typing import Any, Iterable, Mapping, NamedTuple, Sequence
+
+from wayfinder.extraction.contract import ContractError
+from wayfinder.extraction.killfeed import TextRecognitionUnavailable
+from wayfinder.notices import NoticeKind
+from wayfinder.reviewed_manifest import NO_COMPANION
+
+KEPT = "The result of the earlier run was kept, because it has more of this recording."
+VIDEO = "the video could not be read"
+DISK = "the disk is full"
+
+
+class MapPart(NamedTuple):
+    game_id: int
+    official_map: str
+    place: str
+    # The rounds of this map are in the result, and only its kills are missing.
+    rounds_shown: bool = False
+
+
+def reason_of(error: BaseException) -> str:
+    """Why a map could not be read, in words that follow "because"."""
+
+    seen: BaseException | None = error
+    while seen is not None:
+        # SQLite gives no number, only its own words.
+        if getattr(seen, "errno", None) in (errno.ENOSPC, errno.EDQUOT) or "disk is full" in str(seen):
+            return DISK
+        seen = seen.__cause__ or seen.__context__
+    if isinstance(error, TextRecognitionUnavailable):
+        return "text recognition stopped"
+    if isinstance(error, subprocess.SubprocessError):
+        return "a clip could not be made"
+    return VIDEO if isinstance(error, ContractError) else "the app failed while reading"
+
+
+def stopped(read: Sequence[MapPart], missing: Sequence[MapPart], reason: str) -> dict[str, Any]:
+    """What an analysis saves about the maps it lacks."""
+
+    names = Counter(row.official_map for row in (*read, *missing))
+    done = _listed([f"{row.official_map} {row.place}" if names[row.official_map] > 1 else row.official_map for row in read])
+    unread, killless = ([f"{row.official_map} ({row.place})" for row in missing if row.rounds_shown == shown] for shown in (False, True))
+    texts = [f"{done} was read to its end." if len(read) == 1 else f"{done} were read to their end."] if read else []
+    if killless:
+        texts.append(f"The kills of {_listed(killless)} were not read, because {VIDEO}.")
+    if unread:
+        texts.append(f"{_listed(unread)} {'was' if len(unread) == 1 else 'were'} not read, because {reason}.")
+    again = "Free some disk space and run the recording again" if reason == DISK else "Run the recording again"
+    texts.append(f"{again}; {done} {'is' if len(read) == 1 else 'are'} not read a second time." if read else f"{again}.")
+    return {"read": [row.game_id for row in read], "text": " ".join(texts),
+            "missing": [{"map_game_id": row.game_id, "official_map": row.official_map, "place": row.place,
+                         "rounds_shown": row.rounds_shown} for row in missing]}
+
+
+def has_less(new: Mapping[str, Any], earlier: Mapping[str, Any]) -> bool:
+    """Whether the earlier analysis has more of any map than the new one."""
+
+    now = _amounts(new)
+    return any(amount > now.get(game_id, 0) for game_id, amount in _amounts(earlier).items())
+
+
+def left_out(analyses: Iterable[Mapping[str, Any] | None]) -> set[int]:
+    """The Map Games that these analyses name as not read at all."""
+
+    return {row["map_game_id"] for analysis in analyses for row in ((analysis or {}).get("stopped") or {}).get("missing", ())
+            if not row["rounds_shown"]}
+
+
+def why_no_rounds(analysis: Mapping[str, Any]) -> str | None:
+    """Why this finished analysis has no round at all, or None when it has one."""
+
+    if analysis.get("rounds") or analysis.get("machine_read_rounds"):
+        return None
+    texts = [text for text in analysis.get("unknowns") or () if isinstance(text, str) and text != NO_COMPANION]
+    return next((text for text in texts if "no rounds" in text.casefold()), next(iter(texts), "The app saved no reason for this."))
+
+
+def _amounts(analysis: Mapping[str, Any]) -> dict[int, int]:
+    """How much an analysis has of each map: 2 with its kills, 1 without."""
+
+    amounts = {int(game_id): 1 for game_id in analysis.get("baselines") or ()}
+    amounts.update({int(row["context"]["map_game_id"]): 2 for name in ("rounds", "machine_read_rounds")
+                    for row in analysis.get(name) or () if row.get("observations")})
+    amounts.update(dict.fromkeys((analysis.get("stopped") or {}).get("read", ()), 2))
+    return amounts
+
+
+def _listed(names: Sequence[str]) -> str:
+    return " and ".join(filter(None, [", ".join(names[:-1]), *names[-1:]]))
+
+
+def text_recognition_failed(notices: Iterable[Any]) -> bool:
+    return any(row.kind is NoticeKind.TEXT_FAILED for row in notices)
