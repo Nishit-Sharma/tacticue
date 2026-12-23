@@ -66,6 +66,35 @@ class Picture:
             cv2.fillPoly(self.pixels, [np.int32([(x - 9, y - 8), (x + 9, y - 8), (x, y + 9)])], YELLOW)
         return self
 
+    def past(self, endings, top, *, filled=True, cell=51, left=690):
+        """The bar of past rounds: one (row, sign, attackers won) for every round."""
+
+        self.pixels[top - 4:top + 2 * cell + 4, left - 140:left + 14 * cell] = (30, 22, 16)
+        for index, (row, name, attackers) in enumerate(endings):
+            x, y, color = left + index * cell, top + row * cell, RED if attackers else (176, 209, 46)
+            if filled:
+                self.pixels[y:y + cell - 1, x:x + cell - 1] = (57, 47, 120) if attackers else (105, 120, 35)
+            self.sign(name, x + cell / 2, y + cell / 2, WHITE if filled else color)
+        return self
+
+    def sign(self, name, x, y, color):
+        def shape(*points):
+            cv2.fillPoly(self.pixels, [np.int32([(round(x + a), round(y + b)) for a, b in points])], color, cv2.LINE_AA)
+
+        x, y = round(x), round(y)
+        if name == "elimination":
+            cv2.circle(self.pixels, (x, y), 7, color, 2, cv2.LINE_AA)
+            for a in (8, -8):
+                cv2.line(self.pixels, (x - a, y - 8), (x + a, y + 8), color, 2, cv2.LINE_AA)
+        elif name == "defuse":
+            for a in (1, -1):
+                shape((a * 1.5, -10), (a * 5, -6), (a * 4, 0), (a * 8, 9), (a * 5, 9), (0, 2), (-a * 2, 0), (a * 2, -4))
+        elif name == "detonation":
+            shape((0, -10), (3, -2), (6, -4), (9, -1), (8, 7), (4, 8), (0, 1), (-4, 8), (-8, 7), (-9, -1), (-6, -4), (-3, -2))
+        elif name == "time":
+            shape((0, -2), (8, 9), (-8, 9))
+            cv2.polylines(self.pixels, [np.int32([(x - 7, y - 9), (x + 7, y - 9), (x, y)])], True, color, 2, cv2.LINE_AA)
+
     def frame(self, time_ms=5_000):
         width = self.height * 16 // 9
         pixels = cv2.resize(self.pixels, (width, self.height), interpolation=cv2.INTER_AREA)
@@ -136,6 +165,31 @@ class SpikeReaderTest(unittest.TestCase):
                 np.testing.assert_allclose(row.spike_at[0], (330, 180), atol=3)
         self.assertEqual((), look(Picture().spike().minimap(planted=None)).spike_at)
 
+    def test_reads_the_newest_sign_of_the_bar_of_past_rounds(self):
+        known = (("elimination", True), ("elimination", False), ("defuse", False), ("detonation", True), ("time", False))
+        for layout, places in ((LEAGUE, {"top": 626}), (CHINA_2026, {"top": 606}),
+                               ("vct-scoreboard-2025-champions", {"top": 661, "filled": False, "cell": 36})):
+            for name, attackers in known:
+                # The round before it was won by the other team in another way.
+                before = (1, "defuse", False) if name != "defuse" else (1, "elimination", True)
+                for row in (0, 1):
+                    endings = (before, (row, name, attackers))
+                    with self.subTest(layout=layout, name=name, attackers=attackers, row=row):
+                        shown = look(Picture().past(endings, **places), "0:09", layout=layout)
+                        self.assertEqual((name, attackers), (shown.past, shown.past_attackers_won))
+
+    def test_an_unclear_or_cut_off_sign_is_no_sign(self):
+        for name, picture in (
+            ("no bar", Picture()), ("a cell without a sign", Picture().past([(0, None, True)], 626)),
+            ("only the edge of a cell", Picture()), ("the whole row in one color", Picture()),
+        ):
+            if name.startswith("only"):
+                picture.pixels[626:676, 530:536] = (57, 47, 120)
+            if name.startswith("the whole"):
+                picture.pixels[600:740, 500:1450] = (57, 47, 120)
+            with self.subTest(name):
+                self.assertIsNone(look(picture, "0:09").past)
+
     def test_a_failed_text_recognition_is_said_and_never_a_value(self):
         def fails(*_):
             raise _UnreadableOCR("no")
@@ -160,6 +214,20 @@ class ReadingTimesTest(unittest.TestCase):
         rows = [board(0, 50), board(1_000), board(2_000, shown=False), HUDSignal(3_000)]
         self.assertEqual((1_000,), spike.times_to_read(rows))
 
+    def test_a_few_pictures_of_every_buy_phase_are_read_for_the_bar_of_past_rounds(self):
+        rows = [board(at * 1_000, 40 - at) for at in range(40)] + [board(at * 1_000, 140 - at) for at in range(41, 60)]
+        times = spike.times_to_read(rows)
+        self.assertEqual(4, len(times))
+        self.assertLess(max(times), 40_000)
+
+    def test_a_clock_that_the_scoreboard_reader_read_is_not_lost(self):
+        joined = spike.join_readings([board(0, 20)], [SpikeReading(0, past="defuse", past_attackers_won=False)])
+        self.assertEqual(("running", 20.0, "defuse"),
+                         (joined.readings[0].clock, joined.readings[0].seconds, joined.readings[0].past))
+        # During play nothing is a bar of past rounds.
+        joined = spike.join_readings([board(0, 90)], [SpikeReading(0, past="defuse", past_attackers_won=False)])
+        self.assertIsNone(joined.readings[0].past)
+
     def test_looks_closer_at_a_plant_its_banner_and_the_end(self):
         rows = [SpikeReading(time_ms, "running", 60.0) for time_ms in range(0, 10_000, 1_000)]
         rows += [SpikeReading(time_ms, "spike") for time_ms in (10_000, 11_000)] + [SpikeReading(12_000, "running", 6.0)]
@@ -182,6 +250,12 @@ class ReadingTimesTest(unittest.TestCase):
         joined = spike.join_readings(rows, [SpikeReading(3_000, "spike"), SpikeReading(5_000, "spike")])
         self.assertEqual(["buy", "live", "live", "live", "after_round", "after_round", "buy", "live"],
                          [row.phase for row in joined.readings])
+        # The next round can come back into view only a few seconds before it starts.
+        short = spike.join_readings(
+            [board(0, 51), board(1_000, 50), board(2_000, 6, (1, 0)), board(20_000, 5, (1, 0))], ())
+        self.assertEqual(["live", "live", "after_round", "buy"], [row.phase for row in short.readings])
+        misread = spike.join_readings([board(0, 50), board(1_000, 40, (0, 7)), board(2_000, 39), board(3_000, 38)], ())
+        self.assertEqual({"live"}, {row.phase for row in misread.readings})
         # A recording can start in the middle of a round.
         late = spike.join_readings([board(0, 30), board(1_000)], [SpikeReading(1_000, "low", 14.5)])
         self.assertEqual(["buy", "live"], [row.phase for row in late.readings])
@@ -231,8 +305,22 @@ class Round:
             spike.replace(row, **(rule(row) or {})) for row in self.readings.readings))
         return self
 
+    def then_shows(self, *signs):
+        """Add a next round with these signs in its buy phase, as (ending, attackers won)."""
+
+        start = self.end_ms + 9_000
+        self.readings = spike.replace(self.readings, readings=self.readings.readings + tuple(
+            SpikeReading(start + at * 1_000, "running", 20.0 - at, past=name, past_attackers_won=attackers, phase="buy")
+            for at, (name, attackers) in enumerate(signs)))
+        self.following = [spike.replace(self.row, number=2, start_ms=start, live_start_ms=start + 20_000,
+                                        live_play_ms=start + 20_000, resolution_ms=None, end_ms=start + 30_000)]
+        return self
+
+    following = ()
+
     def facts(self, **changed):
-        return spike.facts(self.readings, [spike.replace(self.row, **changed)], PLAYERS, target="TIG")[0]
+        rows = [spike.replace(self.row, **changed), *self.following]
+        return spike.facts(self.readings, rows, PLAYERS, target="TIG")[0]
 
 
 class SpikeFactsTest(unittest.TestCase):
@@ -273,9 +361,10 @@ class SpikeFactsTest(unittest.TestCase):
         self.assertIs(False, Round(60, plant_s=30, after="spike").facts(resolution_ms=129_000).planted.value)
 
     def test_the_plant_is_when_the_clock_goes_though_the_spike_is_recognized_later(self):
-        pale = Round(60, plant_s=30, after="spike").change(
-            lambda row: {"clock": None} if 130_000 <= row.time_ms < 130_600 else None).facts()
-        self.assertEqual((130_000, 130_600), (pale.plant_ms.value, pale.plant_ms.picture_ms))
+        for until in (130_600, 131_200):
+            pale = Round(60, plant_s=30, after="spike").change(
+                lambda row: {"clock": None} if 130_000 <= row.time_ms < until else None).facts()
+            self.assertEqual((130_000, until), (pale.plant_ms.value, pale.plant_ms.picture_ms))
 
     def test_the_site_needs_the_spike_and_the_letters_in_several_pictures(self):
         twice = Round(60, plant_s=30, after="spike").change(
@@ -314,6 +403,43 @@ class SpikeFactsTest(unittest.TestCase):
         self.assertEqual("defuse", Round(60, plant_s=30, hidden=[(50, 68)], end_shown=False,
                                          attackers_won=False).facts().ending.value)
         self.assertIsNone(Round(60, plant_s=30, hidden=[(50, 68)], end_shown=False).facts().ending.value)
+
+    def test_the_bar_of_past_rounds_tells_how_a_hidden_end_was(self):
+        def hidden(**changed):
+            return Round(40, hidden=[(30, 48)], end_shown=False, **changed)
+
+        defended, attacked = {"attackers_won": False}, {"attackers_won": True}
+        for sign, round_, expected in (
+            (("elimination", False), hidden(**defended), (False, "elimination")),
+            (("time", False), hidden(**defended), (False, "time")),
+            (("defuse", False), hidden(**defended), (True, "defuse")),
+            (("detonation", True), hidden(**attacked), (True, "detonation")),
+            (("elimination", True), hidden(**attacked), (None, "elimination")),
+            (("defuse", False), hidden(attackers_won=None), (True, "defuse")),
+        ):
+            with self.subTest(sign=sign):
+                facts = round_.then_shows(sign, sign).facts()
+                self.assertEqual(expected, (facts.planted.value, facts.ending.value))
+                self.assertIsNone(facts.plant_ms.value)
+                self.assertGreater(facts.ending.picture_ms, round_.end_ms)
+        for signs in ([("elimination", False)], [("elimination", False), ("defuse", False)], [("detonation", True)] * 2):
+            with self.subTest(signs=signs):
+                self.assertIsNone(hidden(**defended).then_shows(*signs).facts().ending.value)
+
+    def test_nothing_is_said_when_the_bar_of_past_rounds_says_something_else(self):
+        for sign in (("elimination", False), ("time", False)):
+            facts = Round(60, plant_s=30, attackers_won=False, after="stopped", fuse_left=15.0).then_shows(sign, sign).facts()
+            self.assertEqual((None,) * 5, self.values(facts))
+        # Too little time is left to tell a win by elimination from one by time, but nothing was planted.
+        facts = Round(99.4, attackers_won=False).then_shows(("defuse", False), ("defuse", False)).facts()
+        self.assertEqual((None,) * 5, self.values(facts))
+        facts = Round(40).then_shows(("detonation", True), ("detonation", True)).facts()
+        self.assertEqual((None,) * 5, self.values(facts))
+
+    def test_a_plant_in_the_last_moment_of_a_round_is_unclear(self):
+        facts = Round(40, plant_s=39.6, after="spike").change(
+            lambda row: {"clock": None} if 139_600 <= row.time_ms < 140_600 else None).facts()
+        self.assertEqual((None, "unclear"), (facts.planted.value, facts.planted.why))
 
     def test_an_unknown_winner_leaves_only_the_ending_unknown(self):
         facts = Round(60, plant_s=30, after="spike", attackers_won=None).facts()
