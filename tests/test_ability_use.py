@@ -127,6 +127,22 @@ class AbilityUseTests(unittest.TestCase):
         found = self.one("killjoy", [(0, 0, 0)] * 6 + [(0, 0, 1)] * 6)
         self.assertEqual(self.states(found), [NOT_SEEN] * 3)
 
+    def test_a_use_before_the_first_picture_is_not_seen(self):
+        shown = [(at, [card("omen", (2, 1, 1))]) for at in range(1, 8)]
+        later = [(at, [card("omen", (2, 1, 2))]) for at in range(50, 55)]
+        rounds = [RoundSpan(1, START, START + 8000), RoundSpan(2, START + 50_000, START + 55_000)]
+        first, second = (row["players"][0] for row in facts(saved(shown + later), rounds, [player("Ann", "omen")]))
+        self.assertEqual(self.states(first), [NOT_USED, NOT_USED, NOT_SEEN])
+        self.assertEqual(self.unseen(first["abilities"]["ability2"]["not_seen"]), [(0, 1, GONE_BEFORE)])
+        self.assertEqual(self.unseen(first["ultimate"]["not_seen"]), [(0, 1, GONE_BEFORE)])
+        self.assertEqual(self.states(second), [NOT_USED] * 3)
+        self.assertEqual(second["ultimate"]["not_seen"], [])
+
+    def test_the_frame_just_before_the_start_belongs_to_the_round(self):
+        pictures = [(-0.01, [card("sova", (1, 2, 1))])] + [(at, [card("sova", (1, 1, 1))]) for at in range(1, 5)]
+        (row,) = facts(saved(pictures), [RoundSpan(1, START, START + 5000)], [player("Ann", "sova")])
+        self.assertEqual(self.uses(row["players"][0], "ability1"), [(1, 1)])
+
     def test_cards_out_of_sight_for_long_are_not_seen_and_never_not_used(self):
         looks = {at: (1, 2, 1) for at in (0, 1, 2, 7, 8, 9)}
         pictures = [(at, [card("sova", look)]) for at, look in looks.items()]
@@ -206,10 +222,10 @@ class AbilityUseTests(unittest.TestCase):
         self.assertEqual(self.uses(revived, "ability1"), [(13, 1)])
 
     def test_headhunter_shots_close_together_are_one_use(self):
-        counts = [8, 8, 7, 7, 6, 5, 5, 5, 5, 5, 5, 4, 4, 4]
+        counts = [8, 8, 7, 7, 6, *[5] * 7, 4, 4, 4]
         found = self.one("chamber", [(1, count, 1) for count in counts])
-        self.assertEqual(self.uses(found, "ability1"), [(2, 3), (11, 1)])
-        self.assertEqual([use["last_ms"] - START for use in found["abilities"]["ability1"]["uses"]], [5000, 11_000])
+        self.assertEqual(self.uses(found, "ability1"), [(2, 3), (12, 1)])
+        self.assertEqual([use["last_ms"] - START for use in found["abilities"]["ability1"]["uses"]], [5000, 12_000])
         two = self.one("fade", [(2, 1, 1), (2, 1, 1), (1, 1, 1), (1, 1, 1), (0, 1, 1), (0, 1, 1)])
         self.assertEqual(self.uses(two, "grenade"), [(2, 1), (4, 1)])
 

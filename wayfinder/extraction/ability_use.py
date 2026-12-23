@@ -30,7 +30,9 @@ HOLD_MS = 900
 # With clear pictures no further apart than this, a player counts as watched. No charge comes back faster.
 WATCHED_MS = 3_100
 # Shots of the one gun with bullets that are no further apart than this are one use.
-SPELL_MS = 5_000
+SPELL_MS = 6_000
+# The picture taken for a moment can be the frame just before it.
+FRAME_MS = 50
 
 # Used without the loss of a charge: Viper's wall, Skye's healing, Neon's running. A charge that goes is still a use.
 FUEL = {("viper", "ability2"), ("skye", "grenade"), ("neon", "ability2")}
@@ -77,30 +79,34 @@ def facts(readings: Mapping[str, Any], rounds: Iterable[Any], players: Sequence[
 
     named = {(player.side, player.agent): player.name for player in players if player.sure}
     live = [row for row in readings["readings"] if row["phase"] == LIVE]
-    return [_round_facts(row, live, readings["not_read"], named) for row in rounds]
+    stock: Counter[tuple[str, int]] = Counter()
+    for card in (card for one in live for card in one["cards"] if card["alive"]):
+        for number, count in enumerate(card["charges"]):
+            stock[card["agent"], number] = max(stock[card["agent"], number], count or 0)
+    return [_round_facts(row, live, readings["not_read"], named, stock) for row in rounds]
 
 
 def _round_facts(
     row: Any, live: Sequence[Mapping[str, Any]], not_read: Sequence[Mapping[str, Any]],
-    named: Mapping[tuple[str, str], str],
+    named: Mapping[tuple[str, str], str], stock: Mapping[tuple[str, int], int],
 ) -> dict[str, Any]:
     start, end = row.live_start_ms, row.end_ms
     known = start is not None and end is not None and start < end
-    pictures = [one for one in live if start <= one["at_ms"] < end] if known else []
-    taken = [one["at_ms"] for one in pictures]
+    pictures = [one for one in live if start - FRAME_MS <= one["at_ms"] < end] if known else []
+    taken = [max(start, one["at_ms"]) for one in pictures]
     looks: dict[tuple[str, str], list[_Look]] = {key: [] for key in named}
-    for one in pictures:
+    for at_ms, one in zip(taken, pictures):
         times = Counter((card["side"], card["agent"]) for card in one["cards"])
         for card in one["cards"]:
             key = card["side"], card["agent"]
             if card["agent"] and times[key] == 1:
-                looks.setdefault(key, []).append(_Look(one["at_ms"], card))
+                looks.setdefault(key, []).append(_Look(at_ms, card))
     order = {LEFT: 0, RIGHT: 1}
     return {
         "round": row.number,
         "players": [
             {"player": named.get(key), "side": key[0], "agent": key[1],
-             **(_Player(key[1], looks[key], start, end, taken, not_read).facts() if known else _nothing())}
+             **(_Player(key[1], looks[key], start, end, taken, not_read, stock).facts() if known else _nothing())}
             for key in sorted(looks, key=lambda key: (order[key[0]], key[1]))
         ],
     }
@@ -122,9 +128,10 @@ class _Player:
 
     def __init__(
         self, agent: str, looks: Sequence[_Look], start_ms: int, end_ms: int, taken: Sequence[int],
-        not_read: Sequence[Mapping[str, Any]],
+        not_read: Sequence[Mapping[str, Any]], stock: Mapping[tuple[str, int], int],
     ) -> None:
         self.agent, self.looks, self.start_ms, self.end_ms = agent, looks, start_ms, end_ms
+        self.stock = stock  # the most charges any card of the map showed, by agent and ability
         self.taken = taken  # the times of all pictures, also those without this player's card
         self.not_read = [row for row in not_read if row["why"] != TEXT_FAILED]  # that is about names only
         self.lives, self.died_ms = self._lives()
@@ -163,7 +170,7 @@ class _Player:
     def _ability(self, number: int, slot: str) -> dict[str, Any]:
         """The uses of one ability and every stretch in which one could have been missed."""
 
-        steps, unseen, stocked = [], [], False
+        steps, unseen, first = [], [], None
         for since, until in self.lives:
             looks = [look for look in self.looks if since <= look.at_ms < until and look.card["alive"]]
             clear = [(look.at_ms, look.card["charges"][number], _whole(look.card)) for look in looks]
@@ -172,16 +179,17 @@ class _Player:
             while clear and not clear[0][2]:
                 del clear[0]
             if since == self.start_ms and clear:
-                stocked = clear[0][1] > 0
+                first = clear[0]
             found, doubtful = _steps(clear)
             steps += found
             unseen += [_unseen(a, until if b is None else b, UNCLEAR) for a, b in doubtful]
             unseen += self._gaps([one[0] for one in clear], since, until)
         if not self.lives or not self.looks:
             unseen = self._gaps([], self.start_ms, self.end_ms)
-        elif not stocked and not any(row["since_ms"] == self.start_ms for row in unseen):
-            first = steps[0].since_ms if steps else self.lives[-1][1]
-            unseen.append(_unseen(self.start_ms, first, GONE_BEFORE))
+        elif first and not first[1]:
+            unseen.append(_unseen(self.start_ms, steps[0].since_ms if steps else self.lives[0][1], GONE_BEFORE))
+        elif first and self._late(first[0]) and first[1] < self.stock[self.agent, number]:
+            unseen.append(_unseen(self.start_ms, first[0], GONE_BEFORE))
         if (self.agent, slot) in FUEL:
             unseen += [_unseen(since, until, NO_CHARGE_SHOWN) for since, until in self.lives]
         if self.agent == ACTS_AFTER_DEATH and self.died_ms is not None:
@@ -193,6 +201,11 @@ class _Player:
             "back_ms": [step.at_ms for step in steps if step.after > step.before],
             "not_seen": _joined(unseen),
         }
+
+    def _late(self, first_ms: int) -> bool:
+        """Whether something could have been used before the first picture. The cards take a moment to slide in."""
+
+        return first_ms > self.start_ms + FRAME_MS
 
     def _uses(self, steps: Sequence[_Step], number: int, slot: str) -> list[dict[str, Any]]:
         uses: list[dict[str, Any]] = []
@@ -232,6 +245,8 @@ class _Player:
             else:
                 unseen.append(_unseen(step.since_ms, step.at_ms, UNCLEAR))
         at_start = bool(clear[0][1]) if clear else None
+        if clear and not at_start and self._late(clear[0][0]):
+            unseen.append(_unseen(self.start_ms, clear[0][0], GONE_BEFORE))
         return {
             "ready_ms": clear[0][0] if at_start else ready[0] if ready else None,
             "ready_at_start": at_start,
