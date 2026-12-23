@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  confirmation,
   allFirstKills, changeBack, changeToKeep, countTables, countText, isAddedKill, killChange, killChanges, killFields, killNow, knownPlayers,
   leftOutRounds, mapsToReadAgain, onlyThisChange, placeOfCheck, questions, refusalText, whyNothing, withoutNewKinds,
   savedText, sendCorrection, timeFromText, timeProblem,
@@ -242,4 +243,11 @@ test("the two routes pass on what the app says and never call an unknown result 
     assert.match((await (await route(request())).json()).detail, /did not answer in time/);
     asked.mock.restore();
   }
+});
+
+test("whoever confirms a round also says the side that it got from somewhere else", () => {
+  const round = { key: "round:1", side: "attack", side_from: "half" };
+  assert.deepEqual(confirmation(round), { complete: true, side: "attack" });
+  assert.deepEqual(confirmation({ ...round, side_from: undefined }), { complete: true });
+  assert.deepEqual(changeToKeep({ key: round.key, text: "" }, { round }), { complete: true, side: "attack" });
 });

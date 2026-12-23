@@ -66,12 +66,13 @@ class ClaimTests(PartCase):
                    round_(25, "us", "defense", first_kill(ACE)), round_(26, "them", "attack", first_kill(THEIRS)),
                    round_(27, None, "defense", first_kill(ACE)), round_(28, "us", None, first_kill(ACE))]
         save_rounds(self.built, ("Ascent", rounds))
+        # Round 18 has the side of its half. In overtime, nothing says the side of round 28.
         won = self.claim("rounds_won", side="defense")
-        self.assertEqual(self.counted(won), (5, 5, [13, 14, 15, 16, 25], [], [17, 18, 27, 28]))
+        self.assertEqual(self.counted(won), (5, 6, [13, 14, 15, 16, 25], [18], [17, 27, 28]))
         self.assertTrue(all(row["reason"] for row in won["left_out"]))
         first = self.claim("first_kills", side="defense", player=ACE)
-        self.assertEqual(self.counted(first), (6, 7, [13, 14, 15, 16, 25, 27], [17], [18, 28]))
-        self.assertEqual(self.counted(self.claim("rounds_won", side="attack")), (0, 1, [], [26], [18, 28]))
+        self.assertEqual(self.counted(first), (6, 8, [13, 14, 15, 16, 25, 27], [17, 18], [28]))
+        self.assertEqual(self.counted(self.claim("rounds_won", side="attack")), (0, 1, [], [26], [28]))
 
 
 if __name__ == "__main__":
