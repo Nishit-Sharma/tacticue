@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import uuid
 from pathlib import Path
 from typing import Any, Iterable, NamedTuple
@@ -48,9 +49,12 @@ def _without_match(service: Any, report: tuple[str, str] | None) -> list[Job]:
                                .join(MapGame, MapGame.series_id == Series.id).where(
                                    Series.external_id.startswith(SERIES) | MapGame.metadata_json[NOT_READ_YET].as_boolean().is_(True))).all()
         # A batch that a person started names only the place of the recording, and is recovered at the start.
-        waiting = {(row.input_json.get(name), str(row.input_json["target_team"]).casefold()) for name in ("recording", "source")
+        waiting = {(name, str(row.input_json["target_team"]).casefold())
                    for row in session.scalars(select(StageRun).where(
-                       StageRun.stage_key.like("source:%"), StageRun.status.in_(("pending", "running"))))}
+                       StageRun.stage_key.like("source:%"), StageRun.status.in_(("pending", "running"))))
+                   # The saved place of a recording is its real path, and a person can have given a linked one.
+                   for source in [str(row.input_json.get("source"))]
+                   for name in (row.input_json.get("recording"), source, os.path.realpath(source))}
     jobs = dict.fromkeys(Job(sha, locator, team, str(data.get("meta_window_id")), bool(data.get(NOT_READ_YET))) for sha, locator, team, data in rows
                          if not (data.get(NOT_READ_YET) and not waiting.isdisjoint({(sha, team.casefold()), (locator, team.casefold())})))
     return [job for job in jobs if job.window != SCRIM_WINDOW and (
