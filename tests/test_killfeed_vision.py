@@ -228,9 +228,6 @@ class KillfeedVisionTests(unittest.TestCase):
             (("Alpha", 0.30), ("Alpha", 0.80)),
             (("Alpha", 0.30), ("Bravo", 0.50), ("Charlie", 0.80)),
             (("Alpha", 0.30), ("Charlie", 0.60), ("Alpha", 0.80)),
-            # Two teammates: one brings the other back.
-            (("Alpha", 0.56), ("Bravo", 0.80)),
-            (("Alpha", 0.30), ("Bravo", 0.80)),
         ):
             with self.subTest(boxes=boxes):
                 self.assertEqual(self._names_on_one_row(*boxes), [])
@@ -251,6 +248,9 @@ class KillfeedVisionTests(unittest.TestCase):
             [("Charlie", "Alpha")],
         )
 
+    def test_two_teammates_in_a_band_of_both_colors_are_read_once(self):
+        self.assertEqual(self._names_in_one_band(("Alpha", 0.45, 0.09), ("Bravo", 0.78, 0.09)), [("Alpha", "Bravo")])
+
     def _names_in_one_band(self, *boxes):
         """Read one band of color, one and a half rows high, with names at the given (x, y) middles."""
         pixels = np.zeros((240, 480, 3), dtype=np.uint8)
@@ -267,7 +267,7 @@ class KillfeedVisionTests(unittest.TestCase):
         return [(row.killer.player, row.victim.player) for row in sample.rows]
 
     def test_two_teammates_on_a_row_are_no_kill_without_text_positions(self):
-        for victim, rows in (("Bravo", []), ("Charlie", [("Alpha", "Charlie")])):
+        for victim, kills in (("Bravo", 0), ("Charlie", 1)):
             with self.subTest(victim=victim):
                 reader = KillfeedReader(
                     ocr=lambda _pixels, field: OCRRead("Alpha" if field == "killer" else victim, 0.99),
@@ -276,7 +276,9 @@ class KillfeedVisionTests(unittest.TestCase):
                     row_count=1,
                 )
                 sample = reader.read(_frame(1_000), _layout(), ROSTER, round_id="round-1")
-                self.assertEqual([(row.killer.player, row.victim.player) for row in sample.rows], rows)
+                self.assertEqual([(row.killer.player, row.victim.player) for row in sample.rows], [("Alpha", victim)])
+                tracker = KillfeedTracker()
+                self.assertEqual(len((*tracker.observe(sample), *tracker.flush())), kills)
 
     def test_a_name_with_one_or_two_look_alike_letters_wrong_is_read(self):
         roster = tuple(

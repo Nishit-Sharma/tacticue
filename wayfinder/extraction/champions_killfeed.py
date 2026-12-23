@@ -68,15 +68,16 @@ class ChampionsKillfeedReader(KillfeedReader):
         self._inspected = False
         self._outside_rows = False
         sample = super().read(frame, layout, roster, **kwargs)
+        read = sum(not row.teammates for row in sample.rows)
         if sample.coverage != CoverageState.VISIBLE:
             self._last_incomplete = False
         elif self._inspected:
             count = self._cache_key[-1] if self._cache_key else 0
-            self._last_incomplete = (count > 0 and len(sample.rows) < count) or self._outside_rows or (
+            self._last_incomplete = (count > 0 and read < count) or self._outside_rows or (
                 count == 0 and (self._reads is None or bool(self._reads)))
         elif self._roi_ocr is None:
             count = self._cache_key[-1] if self._cache_key else 0
-            self._last_incomplete = count == 0 or len(sample.rows) < count
+            self._last_incomplete = count == 0 or read < count
         # A cached localized row cannot prove that no unlocalized row appeared elsewhere.
         incomplete = self._last_incomplete or (sample.coverage == CoverageState.VISIBLE
             and self._roi_ocr is not None and not self._inspected)

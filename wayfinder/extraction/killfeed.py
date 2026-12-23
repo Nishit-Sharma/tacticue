@@ -21,7 +21,7 @@ from .observations import (
 )
 
 
-KILLFEED_RULE_VERSION = "killfeed-row@1.14"
+KILLFEED_RULE_VERSION = "killfeed-row@1.15"
 # A row stays on screen for 4.8 to 5.0 seconds on both reviewed broadcasts.
 KILLFEED_ROW_LIFE_MS = 5_400
 TRADE_RULE_VERSION = "trade@1.0"
@@ -39,9 +39,19 @@ MIN_RIGHT_LETTERS = 3
 VICTIM_MIN_X = 0.55
 _NAME_OCR = "--psm 7 --oem 3"
 _ADAPTER_ERRORS = (ImportError, OSError, RuntimeError, ValueError)
-# The one agent whose ultimate lets a killed player be revived: the row carries a ring icon.
-_REVIVABLE_AGENT = "kayo"
+# A ring beside the victim says that they may come back. The game counts no death for these agents then:
+# KAY/O, knocked down in his ultimate, can be revived, and Phoenix returns from his.
+_RING_IS_NO_DEATH = frozenset({"kayo", "phoenix"})
+_REVIVER_AGENT = "sage"
 KNOCKDOWN_MIN_RING = 0.85
+# How much lighter than the row the ring must be. A revive row is pale itself, so there its ring stands out less.
+_RING_CONTRAST = 40
+_REVIVE_RING_CONTRAST = 15
+# How much of a row between two teammates shows their color.
+TEAMMATE_MIN_COLOR = 0.3
+# From this score on, a row shows the colors of both teams.
+MIN_BOTH_COLORS = 0.2
+MAY_COME_BACK = "ring:the victim may come back"
 KNOCKDOWN_MISREAD_MS = 1_500
 TEXT_CHECK_WORD = "KILLFEED"
 NO_TEXT_READER = (
@@ -137,6 +147,8 @@ class KillfeedRow:
     evidence: tuple[str, ...]
     first_seen_ms: int | None = None
     knockdown: bool = False
+    # A ring or, between two teammates, any sign of a revive: the victim may be back in the round.
+    comes_back: bool = field(default=False, compare=False)
     image: Any = field(default=None, compare=False, repr=False)
     # Height of the picture's first line inside the killfeed.
     top: int = field(default=0, compare=False)
@@ -151,6 +163,10 @@ class KillfeedRow:
     def key(self) -> tuple[object, ...]:
         pair = (self.killer.player.casefold(), self.victim.player.casefold())
         return (*pair, "knockdown") if self.knockdown else pair
+
+    @property
+    def teammates(self) -> bool:
+        return self.killer.team_role == self.victim.team_role
 
 
 @dataclass(frozen=True)
@@ -176,7 +192,7 @@ class KillfeedReader:
         row_presence: Callable[[Any], float] | None = None,
         icons: Callable[[Any], KillfeedIconRead | None] | None = None,
         row_count: int = 6,
-        min_presence: float = 0.2,
+        min_presence: float = MIN_BOTH_COLORS,
         min_ocr_confidence: float = 0.40,
         match_threshold: float = 0.82,
         match_margin: float = 0.08,
@@ -310,6 +326,7 @@ class KillfeedReader:
                 rows = [self._with_named_image(pixels, row, roi_reads or (), players) for row in rows]
             else:
                 rows = self._read_roi_rows(crops, bounds, roi_reads, players, pixels.shape[0])
+            rows += self._teammate_rows(pixels, bounds, roi_reads or (), players)
         except _UnreadableOCR:
             return self.read(
                 frame, layout, players, round_id=round_id, coverage=CoverageState.UNREADABLE
@@ -397,8 +414,6 @@ class KillfeedReader:
             return None
         killer_read, killer_player, killer_crop = killer
         victim_read, victim_player, victim_crop = victim
-        if killer_player.team_role == victim_player.team_role:
-            return None
         if icon is not None and not _valid_icon(icon):
             return None
         assists = self._assists(icon, roster, killer_player, victim_player)
@@ -422,7 +437,7 @@ class KillfeedReader:
                 icon.confidence if icon else 1.0,
             ),
             tuple(dict.fromkeys(evidence)),
-            knockdown=_is_knockdown(victim_player, pixels),
+            **_ring_meaning(killer_player, victim_player, pixels),
         )
 
     def _read_roi_rows(
@@ -439,7 +454,7 @@ class KillfeedReader:
             matching = tuple(
                 read
                 for read in reads
-                if start <= (read.y + read.height / 2) * roi_height < end
+                if start <= _middle_y(read) * roi_height < end
             )
             named = _killer_and_victim(matching, roster, row_height=1 / self.row_count)
             if named is None:
@@ -447,36 +462,80 @@ class KillfeedReader:
             presence = float(self._presence(pixels))
             if presence < self.min_presence:
                 continue
-            (killer_read, killer_player), (victim_read, victim_player) = named
-            icon = self._icons(
-                pixels[:, int(pixels.shape[1] * 0.35) : max(1, int(pixels.shape[1] * 0.65))]
-            )
-            if icon is not None and not _valid_icon(icon):
-                continue
-            rows.append(
-                KillfeedRow(
-                    killer_player,
-                    victim_player,
-                    icon,
-                    self._assists(icon, roster, killer_player, victim_player),
-                    min(
-                        presence,
-                        killer_read.confidence,
-                        victim_read.confidence,
-                        icon.confidence if icon else 1.0,
-                    ),
-                    (
-                        f"crop-sha256:{_pixel_hash(pixels)}",
-                        f"ocr-raw:killer:{killer_read.text}",
-                        f"ocr-raw:victim:{victim_read.text}",
-                        "ocr-crop:full-roi",
-                    ),
-                    knockdown=_is_knockdown(victim_player, pixels),
-                    image=pixels.copy(),
-                    top=max(0, start - padding),
-                )
-            )
+            row = self._named_row(named, pixels, max(0, start - padding), presence, roster)
+            if row is not None:
+                rows.append(row)
         return rows
+
+    def _teammate_rows(
+        self,
+        pixels: Any,
+        bounds: tuple[tuple[int, int], ...],
+        reads: tuple[OCRBox, ...],
+        roster: tuple[RosterPlayer, ...],
+    ) -> list[KillfeedRow]:
+        """Read the rows between two teammates by their names: in one team color they show no band of two."""
+
+        height, width = pixels.shape[:2]
+        row_height = height / self.row_count
+        lines: list[list[OCRBox]] = []
+        for read in sorted(reads, key=_middle_y):
+            middle = _middle_y(read) * height
+            if any(start <= middle < end for start, end in bounds):
+                continue
+            if lines and middle - _middle_y(lines[-1][0]) * height <= row_height / 2:
+                lines[-1].append(read)
+            else:
+                lines.append([read])
+        rows = []
+        for line in lines:
+            named = _killer_and_victim(line, roster, row_height=1 / self.row_count)
+            if named is None or named[0][1].team_role != named[1][1].team_role:
+                continue
+            (killer_read, _), (victim_read, _) = named
+            middle = (_middle_y(killer_read) + _middle_y(victim_read)) / 2 * height
+            top, end = max(0, round(middle - row_height * 0.42)), round(middle + row_height * 0.42)
+            crop = pixels[top:end]
+            between = crop[:, int(killer_read.x * width) : int((victim_read.x + victim_read.width) * width)]
+            color = max(float(mask.mean()) for masks in _team_color_masks(between) for mask in masks)
+            row = self._named_row(named, crop, top, color, roster) if color >= TEAMMATE_MIN_COLOR else None
+            if row is not None:
+                rows.append(row)
+        return rows
+
+    def _named_row(
+        self,
+        named: tuple[tuple[OCRBox, RosterPlayer], tuple[OCRBox, RosterPlayer]],
+        pixels: Any,
+        top: int,
+        presence: float,
+        roster: tuple[RosterPlayer, ...],
+    ) -> KillfeedRow | None:
+        (killer_read, killer_player), (victim_read, victim_player) = named
+        icon = self._icons(pixels[:, int(pixels.shape[1] * 0.35) : max(1, int(pixels.shape[1] * 0.65))])
+        if icon is not None and not _valid_icon(icon):
+            return None
+        return KillfeedRow(
+            killer_player,
+            victim_player,
+            icon,
+            self._assists(icon, roster, killer_player, victim_player),
+            min(
+                presence,
+                killer_read.confidence,
+                victim_read.confidence,
+                icon.confidence if icon else 1.0,
+            ),
+            (
+                f"crop-sha256:{_pixel_hash(pixels)}",
+                f"ocr-raw:killer:{killer_read.text}",
+                f"ocr-raw:victim:{victim_read.text}",
+                "ocr-crop:full-roi",
+            ),
+            **_ring_meaning(killer_player, victim_player, pixels),
+            image=pixels.copy(),
+            top=top,
+        )
 
     def _with_named_image(
         self,
@@ -573,10 +632,25 @@ class RowSighting:
     # Whether two rows with these names were on screen at once, and this is the lower or the upper one.
     beside: bool = False
     upper: bool = False
+    # Whether any picture of the row showed that the victim may come back, also one from after its kill was made.
+    comes_back: bool = False
+    # Height of the row where it was last seen. A row only ever moves up, so one below that place is another.
+    top: int = 0
 
     @property
     def unclear(self) -> bool:
         return self.follows is not None and self.follows.row.knockdown and not self.row.knockdown
+
+    @property
+    def revive(self) -> bool:
+        """Whether the picture is one of a revive. A row in both team colors is a kill with a misread name."""
+
+        return (
+            self.row.teammates
+            and self.comes_back
+            and self.row.image is not None
+            and _structural_presence(self.row.image) < MIN_BOTH_COLORS
+        )
 
 
 @dataclass
@@ -603,8 +677,11 @@ class KillfeedTracker:
         self._prime = False
         self._last_ms: int | None = None
         self.sightings: dict[str, RowSighting] = {}
-        # Every row with a picture, also the ones that are not kills.
+        # Every row between two opponents with a picture, also the ones that are not kills. A row that names two
+        # teammates is kept apart, as it can be a moment's misread of one of these.
         self.rows_seen: list[RowSighting] = []
+        # Rows that name two players of one team.
+        self.teammate_rows: list[RowSighting] = []
 
     def observe(self, sample: KillfeedSample) -> tuple[DetectedFact, ...]:
         """Track one sample. Whether a row falls inside its round is decided later, by its first frame."""
@@ -674,7 +751,8 @@ class KillfeedTracker:
                     follows = self._start(above, sample, follows, upper=True)
                     emitted.extend(self._finalize(row.key))
             if blocked is not None:
-                blocked.last_ms = sample.timestamp_ms
+                blocked.last_ms, blocked.top = sample.timestamp_ms, row.top
+                blocked.comes_back |= row.comes_back
                 continue
             if active is None:
                 knockdown = self._misread_knockdown(row, keys, sample.timestamp_ms)
@@ -684,6 +762,8 @@ class KillfeedTracker:
                 if active.sighting.unclear and knockdown is None:
                     active.sighting.follows = None
                 active.last_ms = active.sighting.last_ms = sample.timestamp_ms
+                active.sighting.top = row.top
+                active.sighting.comes_back |= row.comes_back
                 active.confidence = min(active.confidence, row.confidence)
                 active.evidence = _bounded_evidence(active.evidence, row.evidence)
         return tuple(emitted)
@@ -720,13 +800,14 @@ class KillfeedTracker:
     def _is_another(earlier: RowSighting | None, timestamp_ms: int, beside: bool) -> bool:
         """Say whether a row must be another one than the earlier row with the same names.
 
-        No row lasts longer than its life, and `beside` means that two are on screen at once.
+        No row lasts longer than its life, and `beside` means that two are on screen at once. A kill that may be a
+        knockdown without its ring is as old as that knockdown.
         """
 
         def expired(row: RowSighting) -> bool:
             return timestamp_ms - row.first_ms > KILLFEED_ROW_LIFE_MS
 
-        if earlier is None or expired(earlier):
+        if earlier is None or expired(earlier.follows if earlier.unclear else earlier):
             return True
         return beside and not (earlier.beside and earlier.follows and not expired(earlier.follows))
 
@@ -739,8 +820,10 @@ class KillfeedTracker:
         **seen: bool,
     ) -> RowSighting:
         read_ms = sample.timestamp_ms
-        sighting = RowSighting(row, sample.round_id, first_ms, read_ms, read_ms, follows, **seen)
-        if row.image is not None:
+        sighting = RowSighting(
+            row, sample.round_id, first_ms, read_ms, read_ms, follows, comes_back=row.comes_back, top=row.top, **seen
+        )
+        if row.image is not None and not row.teammates:
             self.rows_seen.append(sighting)
         return sighting
 
@@ -754,14 +837,32 @@ class KillfeedTracker:
 
         The icon can wash out over a bright background. Two rows for the same pair in one
         frame are a real knockdown followed by a real kill. When the knockdown is read again,
-        the kill that was only an unclear icon is dropped.
+        the kill that was only an unclear icon is dropped. After a longer time it stays, with a sign
+        that the victim may have come back.
         """
 
         twin_key = replace(row, knockdown=not row.knockdown).key
         twin = self._active.get(twin_key)
+        if row.knockdown and twin_key not in keys and row.key not in self._active:
+            kill = twin.sighting if twin else self._blocked.get(twin_key)
+            if kill is not None and timestamp_ms - kill.first_ms <= KILLFEED_ROW_LIFE_MS:
+                kill.comes_back = True
+        if not row.knockdown and row.image is not None and twin_key not in keys:
+            # The ring can stay lost for as long as the row shows. The second look tells whether this is that row.
+            ring = twin.sighting if twin else self._blocked.get(twin_key)
+            shown = ring is not None and (
+                timestamp_ms - ring.first_ms <= KILLFEED_ROW_LIFE_MS
+                or timestamp_ms - ring.last_ms <= KNOCKDOWN_MISREAD_MS
+            )
+            return ring if shown and row.top <= ring.top + len(row.image) / 2 else None
         if twin is None or twin_key in keys:
             return None
         if row.knockdown:
+            if row.image is not None and timestamp_ms - twin.sighting.read_ms > KNOCKDOWN_MISREAD_MS and (
+                row.top < twin.sighting.top - len(row.image) / 2
+            ):
+                # The knockdown shows above that kill, so the kill can be a row of its own that is not read now.
+                return None
             if twin.sighting.unclear or (
                 row.key not in self._active
                 and timestamp_ms - twin.sighting.read_ms <= KNOCKDOWN_MISREAD_MS
@@ -782,7 +883,9 @@ class KillfeedTracker:
 
     def _finalize(self, key: tuple[object, ...]) -> tuple[DetectedFact, ...]:
         active = self._active.pop(key)
-        if active.row.knockdown:
+        if active.row.teammates:
+            self.teammate_rows.append(active.sighting)
+        if active.row.knockdown or active.row.teammates:
             return ()
         assert self._context is not None
         source_id, round_id, layout_id, layout_version = self._context
@@ -974,8 +1077,7 @@ def _killer_and_victim(
     """Return the two players a row names, the killer on the left, or None when it is no clear kill.
 
     With one name unread, a stray name nearby or a name of the next row could take its place. So the
-    victim must stand in the right part of the row, and both names at the same height. A row with two
-    teammates usually shows one bringing the other back, as Sage does.
+    victim must stand in the right part of the row, and both names at the same height.
     """
 
     named: dict[str, list[tuple[OCRBox, RosterPlayer]]] = {}
@@ -992,10 +1094,13 @@ def _killer_and_victim(
     if max(middles(left)) >= min(middles(right)) or min(middles(right)) < VICTIM_MIN_X:
         return None
     killer, victim = (max(matches, key=lambda row: row[0].confidence) for matches in (left, right))
-    heights = [read.y + read.height / 2 for read, _ in (killer, victim)]
-    if abs(heights[0] - heights[1]) > row_height / 2 or killer[1].team_role == victim[1].team_role:
+    if abs(_middle_y(killer[0]) - _middle_y(victim[0])) > row_height / 2:
         return None
     return killer, victim
+
+
+def _middle_y(read: OCRBox) -> float:
+    return read.y + read.height / 2
 
 
 def _box_player(
@@ -1193,13 +1298,21 @@ def _structural_presence(pixels: Any) -> float:
         return 0.0
 
 
-def _is_knockdown(victim: RosterPlayer, pixels: Any) -> bool:
-    if victim.agent is not None and _identity(victim.agent) != _REVIVABLE_AGENT:
-        return False
-    return _ring_strength(pixels) >= KNOCKDOWN_MIN_RING
+def _ring_meaning(killer: RosterPlayer, victim: RosterPlayer, pixels: Any) -> dict[str, bool]:
+    """Say what a ring beside the victim means for the row: no death, or a kill that a person must check."""
+
+    if killer.team_role == victim.team_role:
+        revive = _identity(killer.agent or "") == _REVIVER_AGENT
+        return {
+            "comes_back": revive
+            or _ring_strength(pixels, contrast=_REVIVE_RING_CONTRAST) >= KNOCKDOWN_MIN_RING
+        }
+    ring = _ring_strength(pixels) >= KNOCKDOWN_MIN_RING
+    no_death = _identity(victim.agent or "") in _RING_IS_NO_DEATH
+    return {"knockdown": ring and no_death, "comes_back": ring}
 
 
-def _ring_strength(pixels: Any) -> float:
+def _ring_strength(pixels: Any, *, contrast: int = _RING_CONTRAST) -> float:
     """Return how much of a light circle, as tall as the row, shows in the middle of a row.
 
     Each candidate is scored by the share of its outline that is light and clearly lighter
@@ -1231,7 +1344,7 @@ def _ring_strength(pixels: Any) -> float:
 
             outline = np.maximum.reduce([sample(radius + step) for step in (-1, 0, 1)])
             inside = sample(radius * 0.76)
-            share = ((outline > 150) & (outline - inside > 40)).mean(axis=1).max()
+            share = ((outline > 150) & (outline - inside > contrast)).mean(axis=1).max()
             best = max(best, float(share))
     return best
 

@@ -71,6 +71,8 @@ class _Place:
     top: int
     score: float
     same_row: bool = True
+    # Whether it is the knockdown that the row may be without its ring.
+    knockdown: bool = False
 
 
 @dataclass
@@ -82,6 +84,8 @@ class _Look:
     searched_ms: int
     # Pictures of other rows with this victim that were on screen around the same time.
     others: tuple[_Template, ...] = ()
+    # The one of them that is the knockdown this row may be without its ring.
+    knockdown: _Template | None = None
     # An older row with the same names showed above this one.
     second: bool = False
     # Every frame from here back to the last one compared clearly lacks the row. None if that one may show it.
@@ -104,25 +108,22 @@ class KillfeedLookBack:
         self._live = live
         self._moved: dict[str, str] = {}
         rows_seen = tuple(rows_seen)
-        self._looks = {
-            detection_id: _Look(
-                seen,
-                _Template.of(seen.row),
-                seen.row.top,
-                seen.read_ms,
-                seen.read_ms,
-                tuple(
-                    _Template.of(other.row)
-                    for other in rows_seen
-                    if other.row.key != seen.row.key
-                    and other.row.victim == seen.row.victim
-                    and other.last_ms >= seen.read_ms - 2 * LOOK_BACK_MS
-                    and other.read_ms <= seen.read_ms + LOOK_BACK_MS
-                ),
+        self._looks = {}
+        for detection_id, seen in sightings.items():
+            if seen.row.image is None:
+                continue
+            others = {
+                id(other): _Template.of(other.row)
+                for other in rows_seen
+                if other.row.key != seen.row.key
+                and other.row.victim == seen.row.victim
+                and other.last_ms >= seen.read_ms - 2 * LOOK_BACK_MS
+                and other.read_ms <= seen.read_ms + LOOK_BACK_MS
+            }
+            self._looks[detection_id] = _Look(
+                seen, _Template.of(seen.row), seen.row.top, seen.read_ms, seen.read_ms, tuple(others.values()),
+                others.get(id(seen.follows)) if seen.unclear else None,
             )
-            for detection_id, seen in sightings.items()
-            if seen.row.image is not None
-        }
 
     def run(
         self,
@@ -182,7 +183,8 @@ class KillfeedLookBack:
         for timestamp in sorted(places, reverse=True):
             highest = look.top - look.template.height * _HEIGHT_SLACK
             named = [row for row in places[timestamp] if row.same_row and row.score >= MIN_MATCH]
-            if len(named) == 1 and (look.second or look.sighting.beside):
+            both = [row for row in places[timestamp] if row.score >= MIN_MATCH and (row.same_row or row.knockdown)]
+            if len(both) == 1 and (look.second or look.sighting.beside):
                 # Going back, the older row with the same names outlasts this one.
                 scores[timestamp] = ABSENT
                 continue
@@ -197,7 +199,7 @@ class KillfeedLookBack:
             pick = max if look.sighting.follows and not look.sighting.upper else min
             place = pick(shown, key=lambda row: row.top)
             look.top, scores[timestamp] = place.top, place.score
-            look.second |= any(row.top < place.top - look.template.height / 2 for row in named)
+            look.second |= any(row.top < place.top - look.template.height / 2 for row in both)
         return scores
 
     @staticmethod
@@ -244,7 +246,7 @@ class KillfeedLookBack:
         or appears once the first one has had its time and is gone.
         """
 
-        onsets = {id(look.sighting): look.matched_ms for look in self._looks.values()}
+        looks = {id(look.sighting): look for look in self._looks.values()}
 
         def proven(look: _Look) -> bool:
             follows = look.sighting.follows
@@ -252,20 +254,38 @@ class KillfeedLookBack:
                 return look.absent_ms is not None
             # A knockdown's icon can also turn unclear while its row fades, so its time must be over.
             life_ms = KILLFEED_ROW_LIFE_MS if look.sighting.unclear else MIN_ROW_MS
-            return (
+            if (
                 follows is None
                 or look.sighting.beside
                 # The row above can also be the one that the earlier row itself followed.
                 or look.second
                 and not follows.beside
-                or look.absent_ms is not None
-                and look.matched_ms >= onsets.get(id(follows), follows.first_ms) + life_ms
+            ):
+                return True
+            if follows.unclear:
+                # That row may be a knockdown without its ring, and is then as old as the knockdown.
+                follows = follows.follows
+            return (
+                look.absent_ms is not None
+                and look.matched_ms
+                >= (looks[id(follows)].matched_ms if id(follows) in looks else follows.first_ms) + life_ms
             )
 
+        doubtful = {id(look.sighting) for look in self._looks.values() if not proven(look)}
+        for look in self._looks.values():
+            before = looks.get(id(look.sighting.follows))
+            # The upper of two rows is the knockdown itself, so it says nothing about the row below it.
+            if look.sighting.upper:
+                continue
+            if before and before.sighting.unclear and abs(before.matched_ms - look.matched_ms) <= MAX_DIP_MS:
+                # Both are one row, first read while it could still be the knockdown and then after that one was gone.
+                both = {id(look.sighting), id(before.sighting)}
+                if not both <= doubtful:
+                    doubtful -= both
         return frozenset(
             self._moved.get(detection_id, detection_id)
             for detection_id, look in self._looks.items()
-            if not proven(look)
+            if id(look.sighting) in doubtful
         )
 
     def apply(self, facts: Iterable[DetectedFact]) -> tuple[DetectedFact, ...]:
@@ -311,6 +331,9 @@ def _places(pixels: Any, look: _Look) -> list[_Place]:
     """Find every height that shows the row's victim, best match first."""
 
     template = look.template
+    if template.victim.std() < 1:
+        # A picture without any detail would match everywhere.
+        return []
     heights = _match(pixels, template.victim).max(axis=1)
     places: list[_Place] = []
     while True:
@@ -319,10 +342,12 @@ def _places(pixels: Any, look: _Look) -> list[_Place]:
         if places and score < MIN_MATCH:
             return places
         top = line - template.trim
-        same_row = score < MIN_MATCH or not look.others or _whole_match(
-            pixels, template, top
-        ) >= max(_whole_match(pixels, other, top) for other in look.others)
-        places.append(_Place(top, score, same_row))
+        same_row, knockdown = True, False
+        if score >= MIN_MATCH and look.others:
+            best = max(look.others, key=lambda other: _whole_match(pixels, other, top))
+            same_row = _whole_match(pixels, template, top) >= _whole_match(pixels, best, top)
+            knockdown = not same_row and best is look.knockdown
+        places.append(_Place(top, score, same_row, knockdown))
         heights[max(0, line - template.height // 2) : line + template.height // 2 + 1] = -1.0
 
 

@@ -16,7 +16,7 @@ OTHER = RosterPlayer("Delta", TeamRole.OPPONENT, "Raze")
 KILLER = RosterPlayer("Alpha", TeamRole.TARGET, "Jett")
 
 
-def draw(feed, slot, *, ring, washed=False):
+def draw(feed, slot, *, ring, washed=False, icon=False):
     top = TOP + slot * 40
     row = feed[top : top + 32]
     row[:, : WIDTH // 2] = (80, 80, 210)
@@ -24,6 +24,9 @@ def draw(feed, slot, *, ring, washed=False):
     # A weapon outline and a headshot dot share the middle of an ordinary row.
     cv2.rectangle(row, (170, 12), (215, 18), (235, 235, 235), -1)
     cv2.circle(row, (232, 16), 5, (235, 235, 235), 1)
+    if icon:
+        # Three quarters of a circle, as round as a weapon icon gets.
+        cv2.ellipse(row, (260, 16), (16, 16), 0, 0, 270, (240, 240, 240), 2, cv2.LINE_AA)
     if ring:
         cv2.circle(row, (260, 16), 16, (170, 190, 130) if washed else (240, 240, 240), 2, cv2.LINE_AA)
 
@@ -47,7 +50,7 @@ def count(frames, *, victim=KAYO):
         current[:] = rows
         pixels = np.full((HEIGHT, WIDTH * 2, 3), 40, dtype=np.uint8)
         for slot, kind in enumerate(rows):
-            draw(pixels[:, WIDTH:], slot, ring=kind != "kill", washed=kind == "washed")
+            draw(pixels[:, WIDTH:], slot, ring=kind in ("ring", "washed"), washed=kind == "washed", icon=kind == "icon")
         frame = Frame("source", timestamp_ms, timestamp_ms // 100, WIDTH * 2, HEIGHT, pixels)
         layout = _layout()
         layout = type(layout)(layout.layout_id, "1.0", layout.package_id, WIDTH * 2, HEIGHT, (), layout.regions)
@@ -64,6 +67,9 @@ class KnockdownTests(unittest.TestCase):
 
     def test_an_ordinary_row_on_the_same_player_is_a_kill(self):
         self.assertEqual(count([(1_000, ["kill"]), (1_800, ["kill"]), (2_600, [])]), [1_000])
+
+    def test_a_round_weapon_icon_is_no_ring(self):
+        self.assertEqual(count([(1_000, ["icon"]), (1_800, ["icon"]), (2_600, [])]), [1_000])
 
     def test_a_real_kill_after_the_knockdown_still_counts(self):
         frames = [(1_000, ["ring"]), (2_600, ["ring"]), (3_400, ["ring", "kill"]), (4_200, ["ring", "kill"]), (6_600, ["kill"])]
