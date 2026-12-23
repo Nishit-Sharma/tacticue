@@ -139,6 +139,7 @@ def _nothing() -> dict[str, Any]:
 
     return {
         "died_ms": None,
+        "deaths_ms": [],
         "abilities": {
             slot: {"state": NOT_SEEN, "uses": [], "back_ms": [], "left": None, "last_seen_ms": None,
                    "not_seen": [_unseen(None, None, NOT_READ)]}
@@ -167,6 +168,7 @@ class _Player:
     def facts(self) -> dict[str, Any]:
         return {
             "died_ms": self.died_ms,
+            "deaths_ms": [until for _, until in self.lives if until < self.end_ms],  # also those before a player came back
             "abilities": {slot: self._ability(number, slot) for number, slot in enumerate(SLOTS)},
             "ultimate": self._ultimate(),
         }
