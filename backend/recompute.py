@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
@@ -31,6 +32,8 @@ from wayfinder.review import (
     tactical_baseline_runs,
 )
 from wayfinder.store import WayfinderStore
+
+logger = logging.getLogger(__name__)
 
 
 def recompute_correction(
@@ -98,7 +101,20 @@ def _recompute_locked(
         round_models = {game_id: rounds for game_id, (rounds, _intervals) in saved.items()}
         intervals_by_game = {game_id: intervals for game_id, (_rounds, intervals) in saved.items()}
 
-    ReviewService(store, artifacts).validate_round_evidence(row.id for row in games)
+    parts: dict[int, list[EffectiveRound]] = {}
+    for game in games:
+        try:
+            ReviewService(store, artifacts).validate_round_evidence([game.id])
+            parts[game.id] = effective_rounds_of(
+                store, artifacts, game, round_models[game.id], intervals_by_game[game.id], corrections_by_game[game.id],
+                target_team=target_team, meta_window_id=meta_window_id,
+                unpublished=baselines.get(game.id, {}).get("tactical"))
+        except ValueError as error:
+            if game.id == game_id:
+                raise
+            # What is wrong with another map does not stop the work after this correction. A report says why it lacks that map.
+            logger.warning("Map Game %s is not in the saved report of a correction of %s: %s", game.id, game_id, error)
+    games = [row for row in games if row.id in parts]
 
     all_contexts: list[RoundContext] = []
     all_observations: list[AnalysisObservation] = []
@@ -116,10 +132,7 @@ def _recompute_locked(
     }
 
     for game in games:
-        part = effective_rounds_of(
-            store, artifacts, game, round_models[game.id], intervals_by_game[game.id], corrections_by_game[game.id],
-            target_team=target_team, meta_window_id=meta_window_id,
-            unpublished=baselines.get(game.id, {}).get("tactical"))
+        part = parts[game.id]
         all_contexts.extend(row.context for row in part)
         all_observations.extend(seen for row in part for seen in row.reviewed)
         all_tactical.extend(row.tactical for row in part)

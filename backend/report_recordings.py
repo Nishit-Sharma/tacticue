@@ -81,7 +81,7 @@ def recordings(session: Any, context: RecordedContext, *, target_team: str, meta
         state, text = _state(source_id in choices, analyses.get(source_id), source_id in analyses, maps[source_id], opened, last)
         rows.append({
             "source_id": source_id, "name": names.get(source_id) or Path(source.locator).name,
-            "maps": [_map(session, context, game, target_team, game.id in shown) for game in maps[source_id]],
+            "maps": [_map(session, context, game, target_team, game.id in shown, opened.people.maps.get(game.id, {})) for game in maps[source_id]],
             "added_at_ms": min((run.started_at_ms for run in own), default=source.created_at_ms),
             "state": state, "left_out": source_id in choices, "text": text})
     for text, own in unnamed.items():
@@ -107,16 +107,17 @@ def _state(left: bool, analysis: Mapping[str, Any] | None, was_run: bool, maps: 
                            "Run the recording again.")
     if here:
         no_rounds = unfinished.why_no_rounds(analysis) if analysis else None
-        instead = [f"The rounds of {game.official_map} are taken from {opened.instead[game.id]}, which shows the same map."
+        instead = [f"The rounds of {opened.people.maps.get(game.id, {}).get('official_map', game.official_map)} are taken from {opened.instead[game.id]}, which shows the same map."
                    for game in here if game.id in opened.instead]
         return "in_report", " ".join(filter(None, [
             f"In the report, but without rounds: {_sentence(no_rounds)}" if no_rounds else "In the report.", *instead, missing, again.strip()]))
+    if missing:
+        return "not_shown", missing + (" It is being analyzed again now." if active else f" Its last run failed: {why}" if failed else "")
     if active:
         return "running", "Still being analyzed." if last.status == "running" else "Waiting to be analyzed."
-    if missing:
-        return "not_shown", f"{missing}{again}"
     if analysis is not None:
-        return "nothing_found", f"Not in the report, because no map of it was saved: {_sentence(unfinished.why_no_rounds(analysis) or '')}{again}"
+        why_not = unfinished.why_no_rounds(analysis)
+        return "nothing_found", f"Not in the report, because no map of it was saved{f': {_sentence(why_not)}' if why_not else '.'}{again}"
     if failed:
         return "failed", f"Failed: {why}"
     if was_run or last is not None:
@@ -147,12 +148,13 @@ def _resolved(text: str) -> str:
         return text
 
 
-def _map(session: Any, context: RecordedContext, game: MapGame, target_team: str, in_report: bool) -> dict[str, Any]:
+def _map(session: Any, context: RecordedContext, game: MapGame, target_team: str, in_report: bool, people: Mapping[str, str]) -> dict[str, Any]:
     try:
         said = effective_replacement(session.scalars(select(GroundTruthCorrection).where(
             GroundTruthCorrection.map_game_id == game.id)), target_type="map_games", target_id=game.id)
     except ValueError:
         said = {}
+    said = {**said, **people}
     key = (context.metadata.resolve_team(target_team) or target_team).casefold()
     return {"map_game_id": str(game.id), "official_map": said.get("official_map", game.official_map),
             "opponent": said.get("opponent", opponent_name(context, game, key)), "in_report": in_report}

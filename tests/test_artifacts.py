@@ -15,6 +15,19 @@ class HashedCacheFileTests(unittest.TestCase):
                     store.put_bytes(b"reviewed artifact")
             self.assertEqual([path for path in store.root.rglob("*") if path.is_file()], [])
 
+    def test_a_damaged_file_is_repaired_and_never_missing_meanwhile(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = ArtifactStore(Path(temporary) / "artifacts")
+            path = store.resolve(store.replace_damaged(b"result"))
+            path.write_bytes(b"damaged")
+            store.put_bytes(b"result")
+            self.assertEqual(path.read_bytes(), b"damaged")
+            with patch("wayfinder.artifacts.os.replace", side_effect=OSError("disk full")), self.assertRaisesRegex(OSError, "disk full"):
+                store.replace_damaged(b"result")
+            self.assertEqual([one.read_bytes() for one in store.root.rglob("*") if one.is_file()], [b"damaged"])
+            store.replace_damaged(b"result")
+            self.assertEqual([one.read_bytes() for one in store.root.rglob("*") if one.is_file()], [b"result"])
+
     def test_resolves_existing_hash_bound_relative_file(self):
         with tempfile.TemporaryDirectory() as temporary:
             cache = Path(temporary) / "cache"

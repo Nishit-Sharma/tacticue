@@ -48,9 +48,12 @@ class PartialCorrectedDossierTests(unittest.TestCase):
                     stage = session.scalar(select(StageRun).where(StageRun.map_game_id == game_id,
                         StageRun.stage_key == 'canonical_game_state', StageRun.stale.is_(False)).order_by(StageRun.id.desc()))
                     stage.stale = True
-                unavailable = service.dossier(target_team='Fnatic', meta_window_id=window)
+                unavailable = service._report.dossier(target_team='Fnatic', meta_window_id=window)
                 self.assertTrue(unavailable['partial'])
                 self.assertEqual(unavailable['round_explorer']['rounds'], [])
+                # Opening the page finishes that work first.
+                finished = service.dossier(target_team='Fnatic', meta_window_id=window)
+                self.assertEqual([row['side'] for row in finished['round_explorer']['rounds']], ['defense', 'attack'])
                 with store.session() as session:
                     session.get(StageRun, stage.id).stale = False
                     game = session.get(MapGame, game_id)

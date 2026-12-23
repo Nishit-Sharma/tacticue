@@ -1,7 +1,8 @@
 """The reviewed Rounds of one report, from the published result of every recording in it.
 
-A round of an official map counts once, also when several recordings of that map were reviewed. Times and clips belong to
-one recording, so a round is never mixed from two: it is taken whole from one of them, and the report says which.
+A round of an official map counts once, also when several recordings of that map were reviewed. Its winner and side are
+settled by one_per_round, as those of the rounds that the app read. Times, clips and kills belong to one recording, so what is
+seen in a round is taken whole from one of them, and the report says which.
 """
 from __future__ import annotations
 
@@ -9,11 +10,12 @@ from collections import defaultdict
 from dataclasses import dataclass, replace
 from typing import Any, Iterable, Mapping, NamedTuple, Sequence
 
+from backend.said_by_people import fact
 from wayfinder.analysis import AnalysisObservation, RoundContext
 from wayfinder.analysis.round_claims import rounds_text
 from wayfinder.extraction.contract import ContractError
 from wayfinder.reviewed_manifest import collapse_repeated_observations
-from wayfinder.round_facts import SIDES
+from wayfinder.round_facts import RECORDINGS_DIFFER, RoundFact, one_per_round
 
 
 @dataclass(frozen=True)
@@ -22,8 +24,8 @@ class ReviewedRound:
     live_start_ms: int
     end_ms: int
     observations: tuple[AnalysisObservation, ...]
-    # What a person corrected here: the names of the values of this round, and "map" when they corrected anything on its map.
-    corrected: frozenset[str] = frozenset()
+    # The last correction of what is seen in it, such as its kills or a replay, or 0.
+    touched: int = 0
 
     def of(self, context: RoundContext) -> ReviewedRound:
         """The same round with other facts."""
@@ -33,7 +35,7 @@ class ReviewedRound:
 
 class ReviewedMap(NamedTuple):
     game_id: int
-    # The same map in every recording of its series, or None when its match is not known.
+    # The same map in every recording of its series.
     key: Any
     official_map: str
     recording: str
@@ -86,55 +88,57 @@ def rounds_of(analyses: Iterable[Mapping[str, Any]]) -> list[ReviewedRound]:
     return [ReviewedRound(context, *bounds[key], tuple(by_round[key])) for key, context in contexts.items()]
 
 
-def once_per_map(maps: Iterable[ReviewedMap]) -> CountedOnce:
-    """Each round of each official map once. What two recordings say differently, and no person settled, is unknown."""
+def once_per_map(maps: Iterable[ReviewedMap], said: Iterable[RoundFact]) -> CountedOnce:
+    """Each round of each official map once. said is what people said about winners and sides, in any recording."""
 
-    same: dict[Any, list[ReviewedMap]] = {}
+    maps, same = list(maps), defaultdict(list)
     for row in maps:
-        same.setdefault(("alone", row.game_id) if row.key is None else row.key, []).append(row)
+        same[row.key].append(row)
+    settled = {(row.map_key, row.number): row for row in one_per_round([*said, *(
+        fact(row.key, row.game_id, row.official_map, one.context.round_number, one.context.won, one.context.side)
+        for row in maps for one in row.rounds)])}
     found = CountedOnce([], {}, {}, {}, [])
-    for shown in same.values():
-        # The recording that a person worked on most comes first, then the one with the most rounds.
-        first, *others = shown = sorted(shown, key=lambda row: (
-            -sum(bool(round_.corrected) for round_ in row.rounds), -len(row.rounds), row.game_id))
+    for key, shown in same.items():
+        # The recording in which people corrected the most comes first, then the one with the most rounds.
+        first = min(shown, key=lambda row: (-sum(bool(one.touched) for one in row.rounds), -len(row.rounds), row.game_id))
+        shown.sort(key=lambda row: (row is not first, row.game_id))
         found.stands_for.update((row.game_id, first.game_id) for row in shown)
-        if not any(row.rounds for row in others):
-            found.rounds.extend(first.rounds)
-            found.instead.update((row.game_id, first.recording) for row in others if first.rounds)
-            continue
         by_number: dict[int, list[tuple[ReviewedMap, ReviewedRound]]] = defaultdict(list)
         for row in shown:
-            for round_ in row.rounds:
-                by_number[round_.context.round_number].append((row, round_))
-        used: dict[str, list[int]] = defaultdict(list)
-        differ: dict[str, list[int]] = defaultdict(list)
+            for one in row.rounds:
+                by_number[one.context.round_number].append((row, one))
+        used, differ, both = defaultdict(list), defaultdict(list), defaultdict(list)
         for number, rows in sorted(by_number.items()):
+            truth = settled[key, number]
+            won, side = truth.won, truth.side or "unknown"
             source, chosen = min(rows, key=lambda row: (
-                -len(row[1].corrected), row[1].context.won is None, row[1].context.side not in SIDES))
+                -row[1].touched, row[1].context.won != won or not row[1].context.evidence_ids, row[1].context.side != side))
             context = chosen.context
-            if _disagree(rows, "winner", lambda row: row.won):
-                differ["winner"].append(number)
-                context = replace(context, won=None, evidence_ids=())
-            if _disagree(rows, "side", lambda row: row.side if row.side in SIDES else None):
-                differ["side"].append(number)
-                context = replace(context, side="unknown")
+            for name in ("winner", "side"):
+                if truth.unknown.get(name) == RECORDINGS_DIFFER:
+                    differ[name].append(number)
+            if context.won != won:
+                context = replace(context, won=won, evidence_ids=())  # The clip shows something else.
+            if context.side != side:
+                context = replace(context, side=side)
             if source is not first:
                 found.taken_from[str(first.game_id), number] = source.game_id
                 # One map has one id, or everything that counts maps would count it twice.
                 context = replace(context, map_game_id=str(first.game_id))
             found.rounds.append(chosen if context is chosen.context else chosen.of(context))
             used[source.recording].append(number)
-        found.instead.update((row.game_id, " and ".join(used)) for row in shown if row.recording not in used)
+            if sum(bool(one.touched) for _map, one in rows) > 1:
+                both[source.recording].append(number)
+        if used:
+            found.instead.update((row.game_id, " and ".join(used)) for row in shown if row.recording not in used)
         names = [row.recording for row in sorted(shown, key=lambda row: row.game_id) if row.rounds]
-        where = " and ".join(f"{rounds_text(numbers).lower()} from {name}" for name, numbers in used.items())
-        found.said.append(f"{first.official_map}: {', '.join(names[:-1])} and {names[-1]} show the same map. "
-                          f"Each of its rounds counts once: {where}.")
+        if len(names) > 1:
+            where = " and ".join(f"{rounds_text(numbers).lower()} from {name}" for name, numbers in used.items())
+            found.said.append(f"{first.official_map}: {', '.join(names[:-1])} and {names[-1]} show the same map. "
+                              f"Each of its rounds counts once: {where}.")
         found.said.extend(f"{first.official_map}: the recordings disagree about the {name} of {rounds_text(numbers).lower()}, "
                           "so it is unknown." for name, numbers in differ.items())
+        found.said.extend(f"{first.official_map}: people corrected what is seen in {rounds_text(numbers).lower()} in more than one "
+                          f"recording. The kills of two recordings are not mixed, so {name} counts there, which was corrected last."
+                          for name, numbers in both.items())
     return found
-
-
-def _disagree(rows: Iterable[tuple[ReviewedMap, ReviewedRound]], name: str, value_of: Any) -> bool:
-    known = [(name in round_.corrected, value) for _map, round_ in rows if (value := value_of(round_.context)) is not None]
-    by_person = [value for corrected, value in known if corrected]
-    return len(set(by_person or [value for _corrected, value in known])) > 1

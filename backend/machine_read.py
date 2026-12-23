@@ -58,12 +58,14 @@ def machine_read_report(
     has_recording: Callable[[Source], bool],
     left_out: Collection[int] = (),
     withheld: Collection[int] = (),
+    people: tuple[Mapping[int, Mapping[str, str]], Sequence[RoundFact]] = ({}, ()),
 ) -> MachineReadReport:
     """Return the part itself, and what the rest of the report has to say differently because of it.
 
     intact is asked for the clips that still match their recorded hash. recording_names has a name of its own for every
     recording. has_recording tells whether a recording can still be read. persons_notes gives what a person wrote into an analysis, or None when that cannot be told.
     left_out are the sources that a person left out of this report, and withheld the Map Games that it cannot show now.
+    people is what they said about the maps, by Map Game, and about the winners and sides of rounds, in any recording.
     """
     games = {game.id: game for game in report_scope_games(session, target_team, meta_window_id) if game.id not in withheld}
     reviewed_ids = set(reviewed_game_ids)
@@ -86,7 +88,7 @@ def machine_read_report(
         ids = dict.fromkeys([*by_game, *(row.game_id for row in said if row.game_id is not None),
                              # With neither, a person's corrections still have to be named.
                              *(game_id for game_id in (sorted(games) if app_read else ()) if changes_for(session, game_id))])
-        teams_of = {game_id: _teams(session, context, game, target_team) for game_id in ids
+        teams_of = {game_id: _teams(session, context, game, target_team, people[0].get(game_id, {})) for game_id in ids
                     if (game := games.get(game_id)) and game.series.segment.source_id == publication.source_id}
         (recordings if app_read else reviewed_recordings).append(_Recording(
             recording_names[publication.source_id], analysis, by_game, said, teams_of))
@@ -205,7 +207,10 @@ def machine_read_report(
         if any(_map_key(game) not in others for game in missing) or any(
                 not (several and unfinished.only_starts(text)) for text in texts):
             every_map = False
-    facts, unmatched = with_sides_of_halves(facts), with_sides_of_halves(unmatched)
+    # A recording that cannot be shown now says nothing here but what people said about its map. That counts for a half too.
+    here, maps_here = {fact.map_game_id for fact in facts}, {fact.map_key for fact in facts}
+    said_elsewhere = [fact for fact in people[1] if fact.map_game_id not in here and fact.map_key in maps_here]
+    facts, unmatched = with_sides_of_halves([*facts, *said_elsewhere])[:len(facts)], with_sides_of_halves(unmatched)
     not_read_there = {(fact.map_game_id, fact.number): fact for fact in (*facts, *unmatched) if fact.side_from in (HALF, RECORD)}
     for row in rounds:
         place = row["map_game_id"], row["round_number"]
@@ -213,7 +218,8 @@ def machine_read_report(
             _show_side(row, fact, no_side[place])
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns)), "read_again": read_again}
     if rounds:
-        once = one_per_round(facts)
+        shown_rounds = {(fact.map_key, fact.number) for fact in facts}
+        once = one_per_round([*facts, *(fact for fact in said_elsewhere if (fact.map_key, fact.number) in shown_rounds)])
         part["claims"] = round_claims(once, every_map=every_map, other_event=any(elsewhere))
     if facts:
         # As the notices say it: the team's full name where the match is known.
@@ -461,10 +467,12 @@ def _official_map(context: RecordedContext, game: MapGame, summary: Mapping[str,
     return {**record, "kills_compared": summary["kills_compared"]}
 
 
-def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: str) -> dict[str, Any]:
-    corrected = effective_replacement(
+def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: str, said: Mapping[str, str] = {}) -> dict[str, Any]:
+    """said is what people said about this map in any recording of it. Without it, only their corrections here count."""
+
+    corrected = {**effective_replacement(
         session.scalars(select(GroundTruthCorrection).where(GroundTruthCorrection.map_game_id == game.id)),
-        target_type="map_games", target_id=game.id)
+        target_type="map_games", target_id=game.id), **said}
     key = lambda name: (context.metadata.resolve_team(name) or name).casefold()
     target_key = key(target_team)
     if is_unknown(game.series.external_id):

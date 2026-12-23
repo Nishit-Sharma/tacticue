@@ -16,10 +16,12 @@ from tests.test_end_to_end import _reviewed_manifest
 from tests.test_publication_sequences import TEAM, opened
 from wayfinder import reader_version
 from wayfinder.indexer import _identity
-from wayfinder.domain import GroundTruthCorrection, MapGame, Round, Segment, Series, Source, SourceEvidence, SourcePublication
+from wayfinder.domain import GroundTruthCorrection, MapGame, Round, Segment, Series, Source, SourceEvidence, SourcePublication, StateInterval
 
 SERIES = "vct-emea-2025-stage2-fnatic-giantx"
 ROUND_MS = 9_000
+# When something is seen in each reviewed round.
+SEEN_AT = {1: 2_500, 2: 6_500}
 
 
 class Desk:
@@ -138,6 +140,48 @@ class Desk:
                 GroundTruthCorrection.correction_kind == kind))
         return self.service.apply_correction(correction_kind=kind, map_game_id=game, target_id=target, replacement=replacement,
                                              reason="seen on the recording", author="analyst", supersedes_id=earlier)
+
+    def say(self, name, kind, number=None, game=None, **replacement):
+        """What a person says on the Review page about a map, or about one of its rounds. A second time replaces the first."""
+
+        game = game or self.game(name)
+        with self.store.session() as session:
+            target, target_type = game, "map_games"
+            if number is not None:
+                target, target_type = session.scalar(select(Round.id).where(Round.map_game_id == game, Round.number == number)), "rounds"
+            if kind == "live_replay":
+                target_type, target = "state_intervals", session.scalar(select(StateInterval.id).where(
+                    StateInterval.round_id == target, StateInterval.start_ms <= SEEN_AT[number], StateInterval.end_ms > SEEN_AT[number]))
+            earlier = session.scalar(select(func.max(GroundTruthCorrection.id)).where(
+                GroundTruthCorrection.target_type == target_type, GroundTruthCorrection.target_id == target,
+                GroundTruthCorrection.correction_kind == kind))
+        return self.service.apply_correction(correction_kind=kind, map_game_id=game, target_id=target, replacement=replacement,
+                                             reason="seen on the recording", author="analyst", supersedes_id=earlier)
+
+    def say_about(self, which, field, value):
+        """Correct the name or the opponent of a map, given by its recording or its Map Game."""
+
+        name = which if isinstance(which, str) else self.history.maps()[which]
+        kind, field = ("map_revision", "official_map") if field == "name" else ("identity", "opponent")
+        return self.say(name, kind, game=None if isinstance(which, str) else which, **{field: value})
+
+    def stored_corrections(self):
+        with self.store.session() as session:
+            return session.scalar(select(func.count()).select_from(GroundTruthCorrection))
+
+    def say_seen(self, name, number, value):
+        """Correct what happens in a round. It takes the same way as its kills."""
+
+        return self.say(name, "round_observations", number, observations=[{
+            "id": f"seen {value}", "timestamp_ms": SEEN_AT[number], "kind": "pressure", "value": value, "team_role": "target_team",
+            "evidence_ids": self.clips(name, number), "attributes": {"source_sha256": self.history.sha(name)}}])
+
+    def clips(self, name, number):
+        analysis = json.loads(self.result_file(name).read_bytes())["analysis"]
+        return next(row["evidence_ids"] for row in analysis["observations"] if row["round_number"] == number)
+
+    def clip_file(self, name, number=1):
+        return self.service.evidence_artifact(self.clips(name, number)[0])[0]
 
     def result_file(self, name):
         with self.store.session() as session:

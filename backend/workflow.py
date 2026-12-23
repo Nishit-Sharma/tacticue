@@ -1760,6 +1760,7 @@ class LocalWorkflowService:
         return Report(self.store, self.artifacts, self.recorded_context, self.intact_evidence, self._artifact_json)
 
     def dossier(self, *, target_team: str, meta_window_id: str) -> dict[str, Any]:
+        self._finish_corrections(target_team, meta_window_id)
         opened = self._report.open(target_team=target_team, meta_window_id=meta_window_id)
         try:
             listed = self._recordings(opened, target_team, meta_window_id)
@@ -1788,6 +1789,23 @@ class LocalWorkflowService:
                     if (path := result_file(session, row)) is not None and not path.exists()]
             names = _recording_names(session, target_team, meta_window_id) if gone else {}
         return [names[source_id] for source_id in gone]
+
+    def _finish_corrections(self, target_team: str, meta_window_id: str) -> None:
+        """Do what is left of a correction that was saved when the app stopped, so that its map is shown again."""
+
+        team = self.recorded_context.report_team(target_team)
+        with self.store.session() as session:
+            ids = [game.id for game in report_scope_games(session, team, meta_window_id)]
+        latest = {row.map_game_id: row for row in self.store.report_corrections(ids)}
+        try:
+            waiting = [row for row in ReviewService(self.store, self.artifacts).readiness_many(latest) if row.stale_stage_keys
+                       and not row.blocking_review_item_keys]
+            for row in waiting:
+                recompute_correction(store=self.store, artifacts=self.artifacts, runner=self.runner, correction=latest[row.map_game_id],
+                                     veto_trends=self.recorded_context.team_map_profiles(meta_window_id))
+        except Exception as error:
+            # The report opens without that map, and says why.
+            logger.warning("the work after a correction for %s was not finished: %s", target_team, error)
 
     def _recordings(self, opened: Opened, target_team: str, meta_window_id: str) -> list[dict[str, Any]]:
         team = self.recorded_context.report_team(target_team)

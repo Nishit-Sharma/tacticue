@@ -7,11 +7,13 @@ import multiprocessing
 import sqlite3
 import threading
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from sqlalchemy import select
 
 from backend.workflow import LocalWorkflowService
+from backend import left_out
 from tests.official_matches import KEY
 from tests.report_desk import TEAM, desk
 from tests.test_official_workflow import setup
@@ -20,6 +22,7 @@ from wayfinder import store as store_module
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import GroundTruthCorrection, MapGame, Source
 from wayfinder.recorded_context import NOT_KNOWN_WINDOW, SCRIM_WINDOW
+from wayfinder.review import ReviewService
 from wayfinder.store import WayfinderStore
 
 
@@ -215,6 +218,195 @@ class SameMapTests(DeskCase):
         self.assertEqual(self.desk.rounds(), {(self.desk.game("b.mp4"), 1): ("attack", "won"), (self.desk.game("b.mp4"), 2): ("attack", "lost")})
 
 
+class SaidByPeopleTests(DeskCase):
+    """What a person says about an official map holds for it in every recording, whichever one they said it in."""
+
+    def setUp(self):
+        super().setUp()
+        for name in ("a.mp4", "b.mp4"):
+            self.desk.recording(name, "one")
+            self.desk.run(name)
+
+    def facts(self, report=None):
+        return {number: facts for (_game, number), facts in self.desk.rounds(report).items()}
+
+    def seen(self, report=None):
+        return {row["round_number"]: [seen["value"] for seen in row["observations"]]
+                for row in (report or self.desk.report())["round_explorer"]["rounds"]}
+
+    def test_values_said_in_two_recordings_all_count(self):
+        winner, side = ("score", {"winner": "giantx"}), ("side", {"side": "defense"})
+        for first, second in ((winner, side), (side, winner)):
+            with self.subTest(first=first), desk() as again:
+                for name in ("a.mp4", "b.mp4"):
+                    again.recording(name, "one")
+                    again.run(name)
+                again.say("a.mp4", first[0], 1, **first[1])
+                again.say("b.mp4", second[0], 1, **second[1])
+                report = again.report()
+                self.assertEqual(self.facts.__func__(SimpleNamespace(desk=again), report), {1: ("defense", None), 2: ("attack", "won")})
+                claim, = report["map_playbooks"][0]["claims"]
+                self.assertEqual((claim["numerator"], claim["denominator"]), (1, 1), "a round that a person says was lost counts as won")
+
+    def test_two_people_who_contradict_each_other_leave_it_unknown(self):
+        self.desk.say("a.mp4", "side", 1, side="defense")
+        self.desk.say("b.mp4", "side", 1, side="attack")
+        self.desk.say("a.mp4", "score", 2, winner="giantx")
+        self.desk.say("b.mp4", "score", 2, winner="Fnatic")
+        report = self.desk.report()
+        self.assertEqual(self.facts(report), {1: ("unknown", "won"), 2: ("attack", None)})
+        for text in ("side of round 1", "winner of round 2"):
+            self.assertIn(f"Ascent: the recordings disagree about the {text}, so it is unknown.", report["unknowns"])
+
+    def test_a_corrected_name_is_the_name_of_the_map_everywhere(self):
+        for name, other in (("a.mp4", "b.mp4"), ("b.mp4", "a.mp4")):
+            with self.subTest(name=name):
+                self.desk.say(name, "map_revision", official_map="Pearl" if name == "a.mp4" else "Lotus")
+                self.desk.say(other, "side", 2, side="defense")
+                report, called = self.desk.report(), "Pearl" if name == "a.mp4" else "Lotus"
+                self.assertEqual({key: (len(ids), count) for key, (ids, count) in self.playbooks(report).items()}, {called: (1, 2)})
+                self.assertEqual({row["official_map"] for row in report["round_explorer"]["rounds"]}, {called})
+                self.assertEqual({played["official_map"] for row in report["recordings"] for played in row["maps"]}, {called})
+        self.assertIn("Lotus: people named this map Pearl in a.mp4 and Lotus in b.mp4. The newest name counts.", report["unknowns"])
+
+    def test_a_corrected_opponent_holds_and_two_different_ones_are_unknown(self):
+        self.desk.say("b.mp4", "identity", opponent="Karmine")
+        self.desk.say("a.mp4", "side", 2, side="defense")
+        report = self.desk.report()
+        self.assertEqual({row["opponent"] for row in report["round_explorer"]["rounds"]}, {"Karmine"})
+        # As in one recording: no clip proves a result against another team.
+        self.assertEqual(self.facts(report), {1: ("attack", None), 2: ("defense", None)})
+        self.desk.say("a.mp4", "identity", opponent="Heretics")
+        report = self.desk.report()
+        self.assertEqual({row["opponent"] for row in report["round_explorer"]["rounds"]}, {"Unknown"})
+        self.assertIn("Ascent: people corrected the opponent to Karmine in b.mp4 and Heretics in a.mp4, so it is unknown.", report["unknowns"])
+
+    def test_what_is_seen_comes_whole_from_the_recording_corrected_last(self):
+        self.desk.say_seen("b.mp4", 1, "B Main")
+        self.desk.say("a.mp4", "side", 1, side="defense")
+        report = self.desk.report()
+        self.assertEqual((self.seen(report)[1], self.facts(report)[1][0]), (["A Main->B Site", "B Main"], "defense"))
+        self.assertFalse([text for text in report["unknowns"] if "corrected last" in text])
+        self.desk.say_seen("a.mp4", 1, "C Main")
+        report = self.desk.report()
+        self.assertEqual(self.seen(report)[1], ["A Main->B Site", "C Main"])
+        self.assertIn("Ascent: people corrected what is seen in round 1 in more than one recording. The kills of two recordings are not "
+                      "mixed, so a.mp4 counts there, which was corrected last.", report["unknowns"])
+        self.desk.say("b.mp4", "live_replay", 2, broadcast_state="replay")
+        self.desk.say("a.mp4", "side", 2, side="defense")
+        self.assertEqual((self.seen()[2], self.facts()[2][0]), ([], "defense"))
+
+    def test_it_holds_when_its_own_recording_cannot_be_shown(self):
+        self.desk.say("a.mp4", "score", 1, winner="giantx")
+        self.desk.say("a.mp4", "map_revision", official_map="Pearl")
+        for path in (self.desk.clip_file("a.mp4"), self.desk.result_file("a.mp4")):
+            with self.subTest(path=path):
+                content = path.read_bytes()
+                path.write_bytes(b"{}")
+                report = self.desk.report()
+                self.assertEqual({game for game, _number in self.desk.rounds(report)}, {self.desk.game("b.mp4")})
+                self.assertEqual((self.facts(report), list(self.playbooks(report))), ({1: ("attack", None), 2: ("attack", "won")}, ["Pearl"]))
+                path.write_bytes(content)
+        self.desk.leave_out("a.mp4")
+        self.assertEqual((self.facts()[1], list(self.playbooks())), (("attack", "won"), ["Ascent"]))
+
+    def test_the_part_that_the_app_read_follows_the_same_rule(self):
+        self.desk.app_read("c.mp4", ("two", 1, "Haven", ["us", "us"]))
+        self.desk.app_read("d.mp4", ("two", 1, "Haven", ["us", "us"]))
+        self.desk.service._rebuild_report(TEAM, self.desk.window)
+        self.desk.say("d.mp4", "map_revision", official_map="Lotus")
+        report = self.desk.report()
+        part = report["machine_read_rounds"]
+        self.assertEqual({row["official_map"] for row in part["rounds"]}, {"Lotus"})
+        self.assertEqual([(row["official_map"], row["count"], row["out_of"]) for row in part["claims"]
+                          if row["kind"] == "rounds_won" and row["side"] == "attack"], [("Lotus", 2, 2)])
+        self.assertEqual({name: len(ids) for name, (ids, _count) in self.playbooks(report).items()}, {"Ascent": 1, "Lotus": 1})
+        # The app read this map too, and what a person said there holds for the reviewed rounds.
+        self.desk.app_read("e.mp4", ("one", 1, "Ascent", ["us", "us"]))
+        self.desk.service.correct_reading(map_game_id=self.desk.game("e.mp4"), key="round:4500", change={"winner": "opponent"},
+                                          author="analyst", reason="seen")
+        self.assertEqual(self.facts(), {1: ("attack", None), 2: ("attack", "won")})
+        # The other way round: the reviewed recordings are damaged, and the rounds that the app read are shown.
+        self.desk.say("a.mp4", "score", 2, winner="giantx")
+        for name in ("a.mp4", "b.mp4"):
+            self.desk.result_file(name).write_bytes(b"{}")
+        claim = next(row for row in self.desk.report()["machine_read_rounds"]["claims"] if row["official_map"] == "Ascent" and
+                     row["kind"] == "rounds_won" and row["side"] == "attack")
+        self.assertEqual((claim["count"], claim["out_of"]), (0, 2))
+
+
+class HeldBackTests(DeskCase):
+    """A map that cannot be shown is named with its real reason, also when it is the only one."""
+
+    def held_back(self, reason, *names):
+        report = self.desk.report()
+        for name in names:
+            text = f"Ascent in {name} is not in this report, because {reason}."
+            self.assertIn(text, report["unknowns"])
+            self.assertEqual((self.desk.listed(report)[name]["state"], self.desk.listed(report)[name]["text"]), ("not_shown", text))
+            self.assertNotIn(self.desk.game(name), {game for game, _number in self.desk.rounds(report)})
+        return report
+
+    def test_a_lost_clip_in_every_recording(self):
+        for names in (["a.mp4"], ["a.mp4", "b.mp4"]):
+            with self.subTest(names=names):
+                self.desk.recording(names[-1], names[-1][0])
+                self.desk.run(names[-1])
+                self.desk.clip_file(names[-1]).write_bytes(b"other")
+                self.assertEqual(self.held_back("one of its clips is missing or was changed", *names)["map_playbooks"], [])
+
+    def test_opening_the_report_finishes_a_correction_that_was_interrupted(self):
+        self.desk.recording("a.mp4", "one")
+        self.desk.run("a.mp4")
+        with mock.patch("backend.workflow.recompute_correction", side_effect=RuntimeError("the app stopped")):
+            with self.assertRaises(RuntimeError):
+                self.desk.say("a.mp4", "side", 1, side="defense")
+            self.held_back("the work after a correction of it was not finished. Run the recording again", "a.mp4")
+        self.assertEqual({side for side, _outcome in self.desk.rounds().values()}, {"defense", "attack"})
+        self.assertEqual(self.desk.listed()["a.mp4"]["text"], "In the report.")
+
+    def test_only_a_question_in_review_is_called_one(self):
+        self.desk.recording("a.mp4", "one")
+        self.desk.run("a.mp4")
+        self.desk.say("a.mp4", "side", 1, side="defense")
+        with self.desk.store.session() as session:
+            game = session.get(MapGame, self.desk.game("a.mp4"))
+            game.metadata_json = {**game.metadata_json, "critical_ambiguities": [{"code": "ambiguous_boundary", "message": "Which?"}]}
+        self.held_back("a person corrected it, and Review still has a question about it. Answer it there", "a.mp4")
+        self.assertTrue(ReviewService(self.desk.store).review_list(map_game_id=self.desk.game("a.mp4")))
+
+    def test_an_error_of_any_kind_costs_only_its_own_map(self):
+        for name in ("a.mp4", "b.mp4"):
+            self.desk.recording(name, name[0])
+            self.desk.run(name)
+        self.desk.say("a.mp4", "side", 1, side="defense")
+        with mock.patch("backend.report.effective_rounds_of", side_effect=ZeroDivisionError("odd")):
+            self.held_back("what was saved about it cannot be read", "a.mp4")
+            self.assertEqual({game for game, _number in self.desk.rounds()}, {self.desk.game("b.mp4")})
+
+    def test_a_map_that_the_app_read_is_held_back_there_too(self):
+        self.desk.recording("b.mp4", "two", "Bind")
+        self.desk.run("b.mp4")
+        self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us", "us"]))
+        self.assertTrue(self.desk.report()["machine_read_rounds"]["rounds"])
+        with mock.patch("backend.workflow.recompute_correction", side_effect=RuntimeError("the app stopped")):
+            with self.assertRaises(RuntimeError):
+                self.desk.say("a.mp4", "identity", opponent="Karmine")
+            report = self.held_back("the work after a correction of it was not finished. Run the recording again", "a.mp4")
+        self.assertEqual(report["machine_read_rounds"]["rounds"], [])
+
+    def test_a_saved_copy_that_counts_a_map_twice_is_not_opened(self):
+        for name in ("a.mp4", "b.mp4"):
+            self.desk.recording(name, "one")
+        self.desk.run("a.mp4", "b.mp4")
+        for name in ("a.mp4", "b.mp4"):
+            self.desk.result_file(name).write_bytes(b"{}")
+        report = self.desk.report()
+        self.assertEqual(self.desk.rounds(report), {})
+        self.assertIn("An earlier saved copy of this report is not shown, because it counts a map twice", report["unknowns"])
+        self.assertEqual({row["state"] for row in report["recordings"]}, {"damaged"})
+
+
 class AppReadTests(DeskCase):
     def counted(self, part):
         return {(row["official_map"], row["side"]): (row["count"], row["out_of"]) for row in part["claims"] if row["kind"] == "rounds_won"}
@@ -351,6 +543,23 @@ class LeaveOutTests(DeskCase):
             self.desk.store.get_or_create_source(kind="local_file", locator="new place", content_sha256=self.desk.history.sha("b.mp4"))
         others[0].join()
         self.assertEqual(self.shown(), {self.a})
+
+    def test_a_choice_while_another_program_is_saving_is_refused_in_plain_words(self):
+        with sqlite3.connect(self.desk.store.database_path, isolation_level=None) as other:
+            other.execute("BEGIN IMMEDIATE")
+            with self.assertRaisesRegex(ValueError, "Another program is saving something right now, so your choice was not saved"):
+                self.desk.leave_out("b.mp4")
+            other.execute("ROLLBACK")
+        other.close()
+        self.assertEqual(self.shown(), {self.a, self.b})
+
+    def test_a_moved_recording_keeps_the_choice_of_a_report_that_still_has_a_part_of_it(self):
+        for keep in (True, False):
+            with self.subTest(keep=keep), self.desk.store.session() as session:
+                source_id = self.desk.source_id("b.mp4")
+                left_out._write(session.get(Source, source_id), TEAM, "before", True)
+                left_out.move_choice(session, source_id, TEAM, "before", "now", keep=keep)
+                self.assertEqual([source_id in left_out.recordings_left_out(session, TEAM, event) for event in ("before", "now")], [keep, True])
 
     def test_two_programs_that_write_about_one_recording_at_once_lose_nothing(self):
         """The app notes each new place of a file where the choice is, so neither may write over the other."""

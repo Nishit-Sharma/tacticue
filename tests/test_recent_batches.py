@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 from fastapi.testclient import TestClient
+from sqlalchemy import select
 
 from backend.workflow import LocalWorkflowService
 from tests.scoreboard_video import app
@@ -301,9 +302,17 @@ class RealReportTests(unittest.TestCase):
         """Which batches link to the dossier, oldest first, after comparing each with the maps of the report it opens."""
         service, links = built.service(), []
         for row in service.recent_batches(20)["items"][::-1]:
-            listed = service.dossier(target_team=row["target_team_name"], meta_window_id=row["meta_window_id"])["recordings"] if (
-                row["meta_window_id"]) else []
-            held = {recording["source_id"] for recording in listed if any(played["in_report"] for played in recording["maps"])}
+            report = {"map_playbooks": [], "round_explorer": {"rounds": []}, "machine_read_rounds": {"rounds": []}}
+            if row["meta_window_id"]:
+                report = service.dossier(target_team=row["target_team_name"], meta_window_id=row["meta_window_id"])
+            shown = {int(game) for playbook in report["map_playbooks"] for game in playbook["map_games"]}
+            shown |= {int(kept["map_game_id"]) for part in ("round_explorer", "machine_read_rounds") for kept in report[part]["rounds"]}
+            with built.store.session() as session:
+                # Every recording that shows one of these maps, also when the map counts under another one.
+                maps = {(game.series.external_id, game.ordinal, game.metadata_json["meta_window_id"], game.series.target_team.casefold())
+                        for game in map(lambda one: session.get(MapGame, one), shown)}
+                held = {game.series.segment.source_id for game in session.scalars(select(MapGame)) if (
+                    game.series.external_id, game.ordinal, game.metadata_json["meta_window_id"], game.series.target_team.casefold()) in maps}
             own = {source["source_id"] for source in service.batch(row["id"])["sources"] if source["status"] == "completed"}
             self.assertEqual(row["has_dossier"], bool(own & held), row)
             links.append(row["has_dossier"])
