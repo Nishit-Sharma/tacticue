@@ -2432,6 +2432,7 @@ class LocalWorkflowService:
         official_record: list[dict[str, Any]] = []
         baselines: dict[int, dict[str, int]] = {}
         named = Counter(candidate.official_map for candidate in index_result.index.selected_map_games)
+        kill_backends: list[str] = []
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
             said: list[Notice] = []
@@ -2462,6 +2463,7 @@ class LocalWorkflowService:
                 meta_window_id=meta_window_id,
                 replacement=replacements.get(game_id),
                 layout_path=scoreboard.layout_path,
+                backends=kill_backends,
             )
             if state.machine_read_rounds:
                 rows, gaps = self._machine_read_result(candidate, state, machine_contexts, candidate_observations)
@@ -2568,7 +2570,7 @@ class LocalWorkflowService:
             "companion_revision_artifact_id": revision_artifact_id,
             "broadcast_index_artifact_id": index_result.artifact.id,
             "automatic_broadcast_index_artifact_id": automatic.artifact.id,
-            "decode": decode_summary,
+            "decode": {**decode_summary, "kill_backends": list(dict.fromkeys(kill_backends))},
             "game_state_artifact_ids": game_state_artifact_ids,
             "official_maps": list(dict.fromkeys(official_maps)),
             "rounds": [
@@ -2814,6 +2816,7 @@ class LocalWorkflowService:
         meta_window_id: str,
         replacement: tuple[ArtifactReference, int] | None,
         layout_path: Path | None,
+        backends: list[str],
     ) -> tuple[tuple[AnalysisObservation, ...], dict[str, int], tuple[Notice, ...]]:
         result = extract_vision_candidate(
             source_path=source_path,
@@ -2828,6 +2831,7 @@ class LocalWorkflowService:
             adapters=self.vision_adapters,
             layout_path=layout_path,
         )
+        backends.extend(result.backends)
         result = self._materialize_vision_crops(result, source_path, layout_path)
 
         clip_by_observation: dict[str, str] = {}
