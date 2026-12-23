@@ -6,6 +6,7 @@ and one plain text. Without it, every map was read, and older analyses never hav
 from __future__ import annotations
 
 import errno
+import re
 import subprocess
 from collections import Counter
 from typing import Any, Iterable, Mapping, NamedTuple, Sequence
@@ -16,6 +17,8 @@ from wayfinder.notices import NoticeKind
 from wayfinder.reviewed_manifest import NO_COMPANION
 
 KEPT = "The result of the earlier run was kept, because it has more of this recording."
+# How the text of a stopped analysis ends.
+_ADVICE = re.compile(r" ?(?:Free some disk space and run|Run) the recording again(?:; .*)?\.$")
 VIDEO = "the video could not be read"
 DISK = "the disk is full"
 
@@ -71,6 +74,22 @@ def stopped(read: Sequence[MapPart], missing: Sequence[MapPart]) -> dict[str, An
     return {"read": [row.game_id for row in read], "text": " ".join(texts),
             "missing": [{"map_game_id": row.game_id, "official_map": row.official_map, "place": row.place,
                          "rounds_shown": row.rounds_shown} for row in missing]}
+
+
+def maps_read(analysis: Mapping[str, Any]) -> set[int]:
+    """The Map Games that this analysis has, without those that it says it lacks something of."""
+
+    lacking = {row["map_game_id"] for row in (analysis.get("stopped") or {}).get("missing", ())}
+    return {int(game_id) for game_id in analysis.get("baselines") or ()} - lacking
+
+
+def now(stopped: Mapping[str, Any], published: Mapping[str, Any], *, later: bool) -> dict[str, Any]:
+    """What an analysis says about the maps it lacks, once the published one of the same report has all of them."""
+
+    if not maps_read(published).issuperset(row["map_game_id"] for row in stopped["missing"]):
+        return dict(stopped)
+    return {**stopped, "text": f"{_ADVICE.sub('', stopped['text'])} {'A later' if later else 'Another'} run of this recording "
+                               "read the rest, and the report has it."}
 
 
 def has_less(new: Mapping[str, Any], earlier: Mapping[str, Any]) -> bool:

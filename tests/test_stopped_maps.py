@@ -12,14 +12,14 @@ import unittest
 from contextlib import ExitStack
 from unittest import mock
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 
 from backend import workflow
 from tests.scoreboard_video import KILL_ROWS, MAP_STEP, layout_file, maps_board, recognize
 from tests.test_machine_read_report import correct
 from tests.test_official_several_maps import NAMES, STARTS, recap, recording
 from tests.test_official_workflow import second_recording
-from wayfinder.domain import MapGame, SourcePublication, StageRun
+from wayfinder.domain import Artifact, MapGame, SourcePublication, StageRun
 from wayfinder.extraction import killfeed, vision
 from wayfinder.extraction.killfeed import _UnreadableOCR
 from wayfinder.extraction.scoreboard import _SHEET
@@ -253,6 +253,42 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
         self.built.read[:] = []
         self.assert_whole(self.built.run())
         self.assertEqual(self.built.read, [1])
+
+    def test_a_stopped_batch_says_when_a_later_run_read_the_rest(self):
+        """Only while the report really has what this batch lacks."""
+
+        def said():
+            """What the page of the first batch and its line in the list say."""
+            service = self.built.service()
+            page = service.batch(first["id"], include_results=False)["sources"][0]["stopped"]["text"]
+            listed, = [row for row in service.recent_batches(9)["items"] if row["id"] == first["id"]]
+            self.assertEqual((listed["notes"], listed["status"]), ([page], "partial"))
+            return page
+
+        with self.stop_at("start", 1):
+            first = self.built.run()
+            text = first["sources"][0]["stopped"]["text"]
+            self.assertTrue(text.endswith(" Run the recording again; Ascent is not read a second time."), text)
+            self.built.run()
+        self.assertEqual(said(), text, "the second run stopped as well")
+        self.built.run()
+        now = said()
+        self.assertRegex(now, r"^Ascent was read to its end\. Bind \(from [\d:]+ to [\d:]+\) was not read, because text recognition "
+                              r"stopped\. A later run of this recording read the rest, and the report has it\.$")
+        with self.built.store.session() as session:
+            row = session.scalars(select(SourcePublication)).one()
+            kept = {name: getattr(row, name) for name in ("target_team", "meta_window_id", "status")}
+        for changed in ({"target_team": "koi"}, {"meta_window_id": "another event"}, {"status": "pending"}):
+            with self.subTest(changed), self.built.store.session() as session:
+                session.execute(update(SourcePublication).values(**changed))
+                session.commit()
+                self.assertEqual(said(), text)
+                session.execute(update(SourcePublication).values(**kept))
+        self.assertEqual(said(), now)
+        with self.built.store.session() as session:
+            path = self.built.artifacts.root / session.get(Artifact, self.published()).relative_path
+        path.write_bytes(path.read_bytes() + b" ")
+        self.assertEqual(said(), text, "a damaged result proves nothing")
 
     def test_a_video_that_cannot_be_read_takes_no_kills_from_an_earlier_result(self):
         read = vision.visit_selective

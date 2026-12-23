@@ -233,7 +233,7 @@ class _ResultSummary(NamedTuple):
     # Nothing, when the file of the result is gone.
     source_id: int | None
     # What the result says about maps that it lacks, and why it has no rounds.
-    stopped: str | None
+    stopped: Mapping[str, Any] | None
     no_rounds: str | None
 
 
@@ -1429,6 +1429,9 @@ class LocalWorkflowService:
                                any(row["stopped"] for row in sources))
         team, window = self._batch_scope(batch_run.input_json, [row["official_match"] for row in sources],
                                          [run.status for run in searches.values()])
+        for run, row in zip(source_runs, sources):
+            if row["stopped"]:
+                row["stopped"] = self._stopped_now(row["stopped"], row["source_id"], run.output_artifact_id, team, window)
         return {
             "id": batch_id,
             "status": status,
@@ -1447,6 +1450,17 @@ class LocalWorkflowService:
             ),
             "error": batch_run.error,
         }
+
+    def _stopped_now(self, stopped: Mapping[str, Any], source_id: int, artifact_id: int, target_team: str,
+                     meta_window_id: str) -> Mapping[str, Any]:
+        """What a finished analysis lacks. Another run of the recording can have read that for the same report."""
+
+        with self.store.session() as session:
+            publication = session.scalar(select(SourcePublication).where(
+                SourcePublication.source_id == source_id, SourcePublication.target_team == target_team.casefold(),
+                SourcePublication.meta_window_id == meta_window_id))
+            published = publication and _published_analysis(session, publication)
+            return unfinished.now(stopped, published, later=publication.result_artifact_id > artifact_id) if published else stopped
 
     def _batch_scope(self, inputs: Mapping[str, Any], matches: Sequence[Mapping[str, Any] | None],
                      searches: Sequence[str]) -> tuple[str, str]:
@@ -1497,9 +1511,12 @@ class LocalWorkflowService:
                                   key=lambda part: int(part.stage_key.split(":", 1)[1]))
                 matches = [*map(self._official_match, searches), *[None] * (len(recordings) - len(searches))]
                 team, window = self._batch_scope(inputs, matches, [part.status for part in searches])
-                results = [result for part in recordings if part.status == "completed" and part.output_artifact_id
-                           and (result := self._result_summary(part.output_artifact_id))]
-                stopped, no_rounds = ([text for result in results if (text := getattr(result, name))] for name in ("stopped", "no_rounds"))
+                results = {part.stage_key: (part.output_artifact_id, result) for part in recordings
+                           if part.status == "completed" and part.output_artifact_id
+                           and (result := self._result_summary(part.output_artifact_id))}
+                stopped = [self._stopped_now(result.stopped, result.source_id, artifact_id, team, window)["text"]
+                           for artifact_id, result in results.values() if result.stopped]
+                no_rounds = [result.no_rounds for _id, result in results.values() if result.no_rounds]
                 listed = {
                     **item, "readable": True, "status": _batch_status(row.status, states, bool(searches), bool(stopped)),
                     "target_team": team, "target_team_name": team_name(team),
@@ -1508,7 +1525,7 @@ class LocalWorkflowService:
                                    **({"partly_read": len(stopped)} if stopped else {}),
                                    **({"no_rounds": len(no_rounds)} if no_rounds else {})},
                     **({"notes": notes} if (notes := list(dict.fromkeys([*stopped, *no_rounds]))) else {}),
-                    "has_dossier": self._links_to_dossier({result.source_id for result in results} - {None}, team_name(team) or team, window),
+                    "has_dossier": self._links_to_dossier({result.source_id for _id, result in results.values()} - {None}, team_name(team) or team, window),
                 }
                 json.dumps(listed, ensure_ascii=False).encode()  # Half a character in a name cannot be sent.
                 items.append(listed)
@@ -1528,7 +1545,7 @@ class LocalWorkflowService:
                 return None
             analysis = result["analysis"] if isinstance(result.get("analysis"), dict) else None
             self._result_summaries[artifact_id] = _ResultSummary(
-                source_id, ((analysis or {}).get("stopped") or {}).get("text"),
+                source_id, (analysis or {}).get("stopped"),
                 None if analysis is None else unfinished.why_no_rounds(analysis))
         return self._result_summaries[artifact_id]
 
