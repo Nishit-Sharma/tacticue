@@ -24,7 +24,7 @@ from wayfinder.official_match import check_rounds
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
-from wayfinder.round_corrections import READING_CORRECTION, changes_for, corrected, state_of, with_side
+from wayfinder.round_corrections import READING_CORRECTION, changes_for, both_in_doubt, corrected, first_in_doubt, state_of, with_side
 from wayfinder.round_facts import HALF, RECORD, RoundFact, kill_key, one_per_round, round_facts, round_key, with_sides_of_halves
 from wayfinder.scoreboard_rounds import KILLS_MISSING
 from wayfinder.unknown_match import NOT_KNOWN, NOT_READ_YET, READ_NEXT, is_unknown, scouted_name
@@ -125,7 +125,7 @@ def machine_read_report(
             for key, text in {**laid.lost, **laid.doubtful}.items():
                 unknowns.append(f"{label}: {text}")
                 to_check.append({"map_game_id": str(game_id), "map_label": label, "key": key, "text": text,
-                                 "state": str(changes[key]["id"])})
+                                 "state": str(changes[key]["id"]), **({"about": "first"} if text == first_in_doubt(key) else {})})
             if changes and older_reader(session, source.analysis, game_id) is not None and not has_other_corrections(
                     session, game_id) and has_recording(game.series.segment.source):
                 read_again.append({"map_game_id": str(game_id), "map_label": label})
@@ -164,6 +164,15 @@ def machine_read_report(
                 kinds_known="notices" in source.analysis,
                 record=played, unplaced=source.unplaced(read[0]["context"]["official_map"]))
             rounds.extend(shown)
+            for fact in known:
+                if fact.first_in_doubt and (said := laid.lost.get(fact.key)):
+                    # The confirmation is not used either, and one sentence names both.
+                    unknowns[unknowns.index(f"{label}: {said}")] = f"{label}: {both_in_doubt(fact.key)}"
+                    next(row for row in to_check if (row["map_game_id"], row["key"]) == (str(game_id), fact.key))["text"] = both_in_doubt(fact.key)
+                elif fact.first_in_doubt:
+                    unknowns.append(f"{label}: {first_in_doubt(fact.key)}")
+                    to_check.append({"map_game_id": str(game_id), "map_label": label, "key": fact.key, "text": first_in_doubt(fact.key),
+                                     "state": str(changes[fact.key]["id"]), "about": "first"})
             if shown and game_id not in lacking_kills:
                 shown_of[recording].add(game_id)
             no_side.update({(str(game_id), row["number"]): {
@@ -536,6 +545,8 @@ def _map_rounds(
             .join(SourceEvidence, SourceEvidence.artifact_id == Artifact.id)
             .where(SourceEvidence.source_id == source.id, SourceEvidence.source_sha256 == source.content_sha256)):
         bounds[sha].append((start_ms, end_ms))
+    # Where each clip starts in the recording. The same pictures at two places say nothing about which one a clip shows.
+    starts = {sha: spans[0][0] for sha, spans in bounds.items() if sha in unchanged and len({start for start, _end in spans}) == 1}
     shown, unknowns = [], []
     withheld: set[int] = set()
     # When the killfeed of the whole map was not looked at, a round that says "may be missing" sounds as if the rest was.
@@ -608,6 +619,9 @@ def _map_rounds(
             "rejected_kills": row.get("rejected_kills", []),
             "state": state,
             "kills": found,
+            # Only the clips whose place is saved. A moment in one of them is a moment in the recording.
+            "clip_starts": {sha: starts[sha] for sha in (row.get("clip"), *(sha for kill in found for sha in kill["evidence_ids"]))
+                            if sha in starts},
             "unknowns": list(notices),
             # Older analyses did not save the kinds, so their report stays as it was.
             **({"notices": [{"kind": kind, "line": line_of(kind, text, killfeed_read=not unread), "text": text}
@@ -627,6 +641,12 @@ def _map_rounds(
         map_key=_map_key(game), official_map=label if teams["unknown"] else teams["official_map"])
     # A round that is not shown is not counted either, for want of a clip that proves it.
     facts = [replace(fact, clip=None) if fact.number in withheld else fact for fact in facts]
+    about_first = {fact.key: fact for fact in facts}
+    for row in shown:
+        fact = about_first[row["key"]]
+        # The kill that a person called the first one, those that can have been it, and whether a person has to say which one was.
+        row["first_said"] = next((kill.key for kill in fact.kills if kill.id == fact.first_said), None)
+        row["can_be_first"], row["asks_first"] = list(fact.can_be_first), fact.asks_first
     # What is left is about the whole map, whose name a person may have corrected since.
     numbers = {row["number"] for row in rows}
     return shown, [*unknowns, *(row.about(label, teams) for row in said if row.round_number not in numbers)], facts

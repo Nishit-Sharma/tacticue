@@ -4,9 +4,10 @@ A correction is a row of ground_truth_corrections of its own kind. It names a mo
 person saw there. The app's reading stays as it was saved: every time a report opens, corrected() lays the changes over it,
 so an analysis can be replaced and the corrections stay.
 
-What is saved for a key holds the change itself (winner, side, complete, killer, victim, killer_role, victim_role, rejected)
+What is saved for a key holds the change itself (winner, side, complete, first, killer, victim, killer_role, victim_role, rejected)
 and what is needed to find it again: around, what the app read there; read, the values it changed; clip, of a kill that the
-app missed; and shown, what a person saw who confirmed a round.
+app missed; and shown, what a person saw who confirmed a round. first holds the kill that a person called the first one of the
+round, and the others that were read close enough to have been it.
 """
 from __future__ import annotations
 
@@ -27,11 +28,13 @@ from .store import WayfinderStore
 READING_CORRECTION = "reading"
 UNCLEAR = "correction_unclear"
 ROLES = (TARGET, OPPONENT)
-_ROUND_FIELDS = ("winner", "side", "complete")
+_ROUND_FIELDS = ("winner", "side", "complete", "first")
 _KILL_VALUES = ("killer", "victim", "killer_role", "victim_role")
 _FIELDS = {"round": _ROUND_FIELDS, "kill": (*_KILL_VALUES, "rejected")}
 _CHANGED = "This round has changed since the page was opened. Reload the page and look at it again."
+_NOT_FIRST = "This kill cannot have been the first one of the round. Reload the page and look at it again."
 _WITH_SIDE = "."
+_KEY_LENGTH = 256
 _NAME_LENGTH, _AUTHOR_LENGTH, _REASON_LENGTH = 64, 200, 4_000
 Row = Mapping[str, Any]
 Changes = Mapping[str, Mapping[str, Any]]
@@ -138,6 +141,14 @@ def corrected(rows: Sequence[Row], changes: Changes, *, target_key: str, opponen
             elif kill is not None and _another(kill, change, rows):
                 doubtful[key] = (f"Your correction at {clock_text(ms)} is on the kill at {clock_text(kill['timestamp_ms'])} "
                                  "now, but the app reads other names there than before. Check it again.")
+    for key, (row, _kill) in found.items():
+        if row is None or not (said := changes[key].get("first")):
+            continue
+        copy = place[id(row)]
+        if (first := _still_first(copy, said)) is not None:
+            copy["first"] = first["id"]
+        else:
+            lost[key] = first_in_doubt(key)
     # Last, because a person confirmed the round with every other correction in it.
     for key, (row, _kill) in found.items():
         if row is None or not changes[key].get("complete"):
@@ -148,9 +159,47 @@ def corrected(rows: Sequence[Row], changes: Changes, *, target_key: str, opponen
             # Whoever says that the round is right also says this of the winner and the side shown.
             copy["confirmed"] = {"winner": _winner(copy), "side": copy["side"]}
         else:
-            lost[key] = (f"Your correction at {clock_text(moment(key).ms)}, that the round is right and no kill is missing, is "
-                         "no longer used, because the round now shows something else. Check it again.")
+            lost[key] = both_in_doubt(key) if key in lost else (
+                f"Your correction at {clock_text(moment(key).ms)}, that the round is right and no kill is missing, is "
+                "no longer used, because the round now shows something else. Check it again.")
     return Corrected(result, lost, doubtful)
+
+
+def first_in_doubt(key: str) -> str:
+    """What to tell a person when only their word about the first kill of this round is not used."""
+
+    return (f"Your correction at {clock_text(moment(key).ms)}, which kill came first, is no longer used, because the round now "
+            "shows other kills or times. Check it again.")
+
+
+def both_in_doubt(key: str) -> str:
+    """The same when their word that the round is right is not used either."""
+
+    return (f"Your correction at {clock_text(moment(key).ms)}, that the round is right and no kill is missing, and which kill came "
+            "first, is no longer used, because the round now shows something else. Check it again.")
+
+
+def _near_the_first(row: Row) -> list[Row]:
+    """The kills of a round that can have been its first one, if their times are as late as a time can be."""
+
+    kills = kills_of(row)
+    return [kill for kill in kills if kill["timestamp_ms"] - LOOK_BACK_MS <= kills[0]["timestamp_ms"]]
+
+
+def _still_first(row: Row, said: Row) -> Row | None:
+    """The kill that a person called the first one, while the round shows the same kills to choose from."""
+
+    name = lambda kill: json.dumps([kill[1:], kill[0]])
+    before = sorted([said["kill"], *said["others"]], key=name)
+    now = sorted(((_line(kill), kill) for kill in _near_the_first(row)), key=lambda item: name(item[0]))
+    if len(before) != len(now) or any(
+            old[1:] != new[1:] or abs(old[0] - new[0]) > SAME_KILL_MS for old, (new, _kill) in zip(before, now)):
+        return None
+    return now[before.index(said["kill"])][1]
+
+
+def _line(kill: Row) -> list[Any]:
+    return [kill["timestamp_ms"], *_values(kill).values()]
 
 
 def _maybe_the_same(row: Row, change: Row) -> Row | None:
@@ -263,7 +312,7 @@ def _winner(row: Row) -> str | None:
 def _shown(row: Row, target_key: str) -> dict[str, Any]:
     winner = _winner(row)
     return {"winner": winner and (TARGET if winner.casefold() == target_key.casefold() else OPPONENT), "side": row["side"],
-            "kills": [[kill["timestamp_ms"], *_values(kill).values()] for kill in kills_of(row)]}
+            "kills": [_line(kill) for kill in kills_of(row)]}
 
 
 def _same(before: Row, now: Row) -> bool:
@@ -277,14 +326,15 @@ def _same(before: Row, now: Row) -> bool:
 def correct_reading(
     store: WayfinderStore, *, map_game_id: int, key: str, change: Mapping[str, Any] | None, author: str, reason: str,
     teams_of: Callable[[Any, MapGame], tuple[str, str | None, Mapping[str, str], bool]], cut_clip: Callable[[MapGame, int, int, int], str],
-    saw: str | None = None, from_page: bool = False, side_shown: Callable[[MapGame], str] = lambda _game: "",
+    saw: str | None = None, from_page: bool = False,
+    round_shown: Callable[[MapGame], Mapping[str, Any]],
 ) -> int | None:
     """Save what a person changed about one round or kill that the app read, or take that back with None.
 
     Returns the id of the correction, or None when there was nothing to take back. teams_of gives the keys of the Target
     Team and its opponent, and their names by role. cut_clip makes a clip of a moment within a round. A page also sends what it showed of the round
-    (state_of), so that nobody replaces or confirms what they have not seen. Where the round shows a side that it got from
-    somewhere else (with_side), side_shown gives the one that the report shows for it now.
+    (state_of), so that nobody replaces or confirms what they have not seen. round_shown gives the round as the report shows it
+    now, or nothing: with a side that it got from somewhere else (with_side), and with the kills that can have been first.
     """
     author, reason, named = author.strip(), reason.strip(), moment(key)
     saw, _mark, side_seen = (saw or "").partition(_WITH_SIDE)
@@ -309,10 +359,15 @@ def correct_reading(
             lay = lambda all_changes: corrected(
                 rows, all_changes, target_key=target_key, opponent_key=opponent_key, record_shown=record_shown)
             if from_page:
-                _refuse_unseen(lay(changes).rows, changes, named, key, saw, bool((change or {}).get("complete")), session,
-                               names)
-                if (change or {}).get("complete") and side_seen != side_shown(game):
-                    raise ValueError(_CHANGED)
+                about_the_round = any((change or {}).get(name) for name in ("complete", "first"))
+                _refuse_unseen(lay(changes).rows, changes, named, key, saw, about_the_round, session, names)
+                if (change or {}).get("complete"):
+                    if side_seen != side_in(round_shown(game).get("state", "")):
+                        raise ValueError(_CHANGED)
+                    # Whoever confirms the round says this side too, also when the page did not send it.
+                    change = {**({"side": side_seen} if side_seen else {}), **change}
+            if (change or {}).get("first") and change["first"] not in round_shown(game).get("can_be_first", ()):
+                raise ValueError(_NOT_FIRST)
             if change is None or not any(value is not None for value in change.values()):
                 # Taking back what nobody said leaves everything as it is.
                 if not (set(changes.get(key, ())) & set(_FIELDS[named.kind] if change is None else change)):
@@ -361,7 +416,7 @@ def _published_rows(session: Any, game: MapGame) -> tuple[list[Row], int | None]
 
 def _refuse_unseen(rows: Sequence[Row], changes: Changes, named: Moment, key: str, saw: str | None, complete: bool,
                    session: Any, names: Mapping[str, str]) -> None:
-    """Refuse a change by somebody whose page did not show what is there now."""
+    """Refuse a change by somebody whose page did not show what is there now. complete: it is about the round as a whole."""
 
     row = next((row for row in rows if key in (
         round_key(row), *map(kill_key, kills_of(row)), *(kill["key"] for kill in row.get("rejected_kills", ())))), None) or next(
@@ -383,13 +438,15 @@ def _in_words(change: Row, teams: Mapping[str, str]) -> str:
     fields = {"winner": "winner", "side": "side", "killer": "killer", "victim": "victim", "killer_role": "killer's team",
              "victim_role": "victim's team"}
     parts = [f"{name} {teams.get(change[field], change[field])}" for field, name in fields.items() if field in change]
+    if first := change.get("first"):
+        parts.append(f"first kill by {first['kill'][1] or 'an unknown player'}")
     return ", ".join([*parts, *(["the round is right and complete"] if change.get("complete") else [])])
 
 
 def _checked(named: Moment, change: Mapping[str, Any], teams: Mapping[str, str]) -> dict[str, Any]:
     allowed = _FIELDS[named.kind]
     if not isinstance(change, Mapping) or not change or not set(change) <= set(allowed):
-        raise ValueError("For a round, you can change the winner, the side, or say that it is complete." if named.kind == "round"
+        raise ValueError("For a round, you can change the winner or the side, or say that it is complete or which kill came first." if named.kind == "round"
                          else "For a kill, you can change the two names and their teams, or say that it did not happen.")
     for name, value in change.items():
         if value is None:
@@ -402,6 +459,8 @@ def _checked(named: Moment, change: Mapping[str, Any], teams: Mapping[str, str])
             raise ValueError(f"A player's name must have 1 to {_NAME_LENGTH} characters.")
         if name in ("killer", "victim") and not value.strip().isprintable():
             raise ValueError("A player's name can only have letters, digits and signs that can be shown.")
+        if name == "first" and not (isinstance(value, str) and 0 < len(value) <= _KEY_LENGTH):
+            raise ValueError("Say which kill of the round came first.")
         if name in ("complete", "rejected") and value is not True:
             raise ValueError("This can only be said or taken back.")
     return {name: value.strip() if name in ("killer", "victim") and value else value for name, value in change.items()}
@@ -429,12 +488,14 @@ def _to_save(rows: Sequence[Row], changes: Changes, key: str, named: Moment, cha
     others = {name: value for name, value in changes.items() if name != key}
     if named.kind == "round":
         saved = {**kept, **values, "around": surroundings(key, rows, row)}
-        laid = lay({**others, key: {**saved, "complete": False, "id": 0}})
+        laid = lay({**others, key: {**saved, "complete": False, "first": None, "id": 0}})
         now = laid.rows[next(index for index, each in enumerate(rows) if each is row)]
         if key in laid.lost or _doubted(now) and change.get("complete"):
             raise ValueError("Another correction of this round has to be checked first. The report says which.")
         if change.get("complete"):
             saved["shown"] = _shown(now, target_key)
+        if change.get("first"):
+            saved["first"] = _called_first(now, change["first"])
         return saved
     if kill is not None:
         saved = {**kept, **values, "around": surroundings(key, rows, row, kill), "read": dict(kill["attributes"]["vision_value"]),
@@ -453,6 +514,14 @@ def _to_save(rows: Sequence[Row], changes: Changes, key: str, named: Moment, cha
     if kill is None and not before:
         saved["clip"] = clip_of(row)
     return saved
+
+
+def _called_first(row: Row, key: str) -> dict[str, Any]:
+    kills = _near_the_first(row)
+    first = [kill for kill in kills if kill_key(kill) == key]
+    if len(first) != 1:
+        raise ValueError(_NOT_FIRST)
+    return {"kill": _line(first[0]), "others": [_line(kill) for kill in kills if kill is not first[0]]}
 
 
 def _missed_kill(rows: Sequence[Row], key: str, named: Moment, values: dict[str, Any], row: Row,
