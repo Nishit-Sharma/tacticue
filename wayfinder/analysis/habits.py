@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field, replace
-from functools import cached_property, lru_cache
+from functools import cached_property, lru_cache, partial
 from math import comb, sqrt
 from typing import Callable, Collection, Iterable, Mapping, Optional, Sequence, Tuple, Union
 
@@ -108,12 +108,14 @@ class HabitRound:
     live_start_ms: Optional[int] = None
     end_ms: Optional[int] = None
     reviewed: bool = False
-    official: str = "not_compared"  # or "agrees" or "disagrees" with the official record
+    # Against the official record: "agrees", "app_differs" (the app read something else), "person_differs" (a person said
+    # something else) or "not_compared".
+    official: str = "not_compared"
     first_kill_unknown: Optional[str] = None  # Why the first kill is not known, where the source of the round says so.
 
     def __post_init__(self) -> None:
-        if self.official not in {"agrees", "disagrees", "not_compared"}:
-            raise ValueError("a round agrees, disagrees or is not compared with the official record")
+        if self.official not in {"agrees", "app_differs", "person_differs", "not_compared"}:
+            raise ValueError("a round agrees with the official record, differs from it or is not compared with it")
         if len({kill.id for kill in self.kills}) != len(self.kills):
             raise ValueError("kill ids must be unique within a round")
         object.__setattr__(self, "kills", tuple(sorted(self.kills, key=lambda kill: kill.time_ms)))
@@ -143,11 +145,13 @@ class Finding:
     left_out_rounds: Tuple[Tuple[str, Tuple[RoundRef, ...]], ...]  # Why, and which.
     reviewed: int  # Rounds a person reviewed, of the rounds counted here.
     agrees: int  # Rounds that agree with the official record.
-    differs: int  # Rounds that do not.
+    app_differs: int  # Rounds that the app read differently from it.
+    person_differs: int  # Rounds in which a person said something else than it.
     not_reviewed: int
     behavior: bool
     chance: Optional[float] = None
     stands_out: Optional[str] = None  # "often" or "seldom"
+    fragile: bool = False  # Whether it would no longer stand out with one or two of its rounds the other way.
     sureness: str = ""
     tell: Optional[str] = None
     label: str = ""  # The Tell in words, with what weakens it.
@@ -180,6 +184,8 @@ class HabitReport:
     rounds: int
     maps: int
     compared: int  # Findings with enough rounds to be compared.
+    # The kinds that no round answers although they came up, each with the rounds that are left out and why.
+    unanswered: Tuple[Tuple[str, Tuple[Tuple[str, Tuple[RoundRef, ...]], ...]], ...] = ()
     why_none: Optional[str] = None  # Why nothing is highlighted.
     rule: str = RULE
 
@@ -460,6 +466,19 @@ _KINDS = (
 )
 
 
+# What each kind asks, for when no round answers it.
+KIND_ASKS = {
+    "rounds_won": "how many rounds they win", "first_of_half": "how they do in the first round of a half",
+    "first_kill": "who gets the first kill", "won_after_first_kill": "how they do after getting the first kill",
+    "won_after_first_death": "how they do after losing the first player",
+    "first_kill_early": "how often the first kill comes early when they attack",
+    "first_kill_late": "how often the first kill comes late when they attack",
+    "first_death_answered": "whether they answer their first death",
+    "won_with_one_more": "how they do with one player more", "won_with_one_fewer": "how they do with one player fewer",
+    "won_with_last_player": "how they do with their last player", "second_half": "how they do in second halves",
+}
+
+
 # Luck -------------------------------------------------------------------------------------------
 
 # Chance of a count this high, this low, and of the highest and lowest count these totals allow.
@@ -579,6 +598,8 @@ class _Tested:
     smallest: float = 1.0
     direction: Optional[str] = None
     not_compared: str = ""  # Why a finding that is meant to be compared was not.
+    # The same finding judged again with these of its rounds the other way.
+    turned: Optional[Callable[[Collection[RoundRef]], "_Tested"]] = None
 
     def passes(self, limit: float) -> bool:
         return self.smallest <= limit and self.chance <= limit
@@ -655,10 +676,12 @@ def find_habits(rounds: Iterable[HabitRound], *, said_elsewhere: Collection[str]
     chosen = list(best.values())[:MAX_HIGHLIGHTS]
     seen = {row.context.ref: row for row in used}
     finished = {
-        row.finding.id: _finish(row, row in passed, row in chosen, without.get(_question(row.finding)), seen)
+        row.finding.id: _finish(row, row in passed, row in chosen, without.get(_question(row.finding)), seen,
+                                row in passed and _is_fragile(row, limit, seen))
         for row in tested
     }
     maps = len({row.context.map_game_id for row in used})
+    with_facts = {ref.map_game_id for row in tested for ref in (*row.finding.rounds, *row.finding.other_rounds)}
     return HabitReport(
         team,
         tuple(finished[row.finding.id] for row in chosen),
@@ -666,21 +689,57 @@ def find_habits(rounds: Iterable[HabitRound], *, said_elsewhere: Collection[str]
         len(used),
         maps,
         compared,
-        None if chosen else _why_none(maps, compared, used),
+        _unanswered(used, cuts, words.said_elsewhere),
+        None if chosen else _why_none(len(with_facts), compared, used),
     )
 
 
+def _unanswered(used: Sequence[HabitRound], cuts: Optional[Tuple[int, int]], said_elsewhere: Collection[str],
+                ) -> Tuple[Tuple[str, Tuple[Tuple[str, Tuple[RoundRef, ...]], ...]], ...]:
+    views = [_View(row, TARGET, cuts) for row in used]
+    late = [view for view in views if ROUNDS_PER_HALF < view.number <= REGULAR_ROUNDS]
+    counts = [(kind.name, _count(views, kind.answer)) for kind in _KINDS if kind.name not in said_elsewhere]
+    return tuple((name, _reasons(count.left_out)) for name, count in (*counts, ("second_half", _count(late, _won)))
+                 if not count.total and count.left_out)
+
+
+def _is_fragile(row: _Tested, limit: float, seen: Mapping[RoundRef, HabitRound]) -> bool:
+    """Whether one or two misread rounds could be all that makes it stand out. What a person confirmed is not misread."""
+
+    turned: list[RoundRef] = []
+    pattern = row.finding.rounds if row.direction == "often" else row.finding.other_rounds
+    for _ in range(2):
+        # Rounds of one half of a map all weigh the same, so one of each half is enough to try.
+        halves = {_half(seen[ref].context): ref for ref in pattern if not seen[ref].reviewed and ref not in turned}
+        if not row.turned or not halves:
+            return False
+        tried = [(row.turned([*turned, ref]), ref) for ref in halves.values()]
+        if any(not again.passes(limit) or again.direction != row.direction for again, _ in tried):
+            return True
+        turned.append(max(tried, key=lambda item: item[0].chance)[1])
+    return False
+
+
+def _turned(count: _Count, rounds: Collection[RoundRef]) -> _Count:
+    """The same count with these rounds the other way."""
+
+    return _Count([view for view in count.yes if view.ref not in rounds] + [view for view in count.no if view.ref in rounds],
+                  [view for view in count.no if view.ref not in rounds] + [view for view in count.yes if view.ref in rounds])
+
+
 def _why_none(maps: int, compared: int, used: Sequence[HabitRound]) -> str:
+    if not maps:
+        return "Nothing is highlighted. No round answers any of the questions that are asked here."
     if maps < 2:
-        return ("Nothing is highlighted. All rounds are from one map, and one map cannot tell a habit from one good or bad day. "
+        return ("Nothing is highlighted. All rounds that count are from one map, and one map cannot tell a habit from one good or bad day. "
                 "Add another map of this team.")
     if compared:
         fits = "One finding" if compared == 1 else f"{compared} findings"
         text = (f"Nothing is highlighted. {fits} had enough rounds to be held against luck, and luck could explain "
                 f"{'it' if compared == 1 else 'every one of them'}.")
     else:
-        text = ("Nothing is highlighted. No finding has enough rounds to tell a habit from luck. "
-                f"That takes {SMALL_SAMPLE} cases or more on both sides of the comparison.")
+        text = ("Nothing is highlighted. No finding could tell a habit from luck. That takes at least two maps, at least "
+                f"{SMALL_SAMPLE} cases on both sides of the comparison, and no more rounds left out than counted.")
     unknown = _all_left_out(_count((_View(row, TARGET, None) for row in used), _first_kill).left_out)
     if 2 * unknown > len(used):
         text += f" In {unknown} of {len(used)} rounds the first kill is not known, so little can be said about kills."
@@ -729,7 +788,8 @@ def _scopes(rounds: Sequence[HabitRound]) -> tuple[Scope, ...]:
     return (
         Scope(),
         *(Scope(side=side) for side in SIDES),
-        *(Scope(official_map=name, side=side) for name in maps for side in (None, *SIDES)),
+        # One side of one map is one run of rounds, or a few: too little to hold against anything.
+        *(Scope(official_map=name) for name in maps),
     )
 
 
@@ -766,23 +826,28 @@ def _finding(kind: _Kind, scope: Scope, ours: Sequence[_View], theirs: Sequence[
     )
     if finding.maps < 2:
         return _Tested(finding, not_compared=ONE_MAP)
-    # One side of one map is one run of rounds, or a few: too little to hold against anything.
     # The rounds won over all maps or on one of them are the score. One good day can decide it, and the coach knows it.
     score = kind.name == "rounds_won" and not scope.side
-    if score or (scope.official_map and scope.side) or (kind.mirrors and not scope.side):
+    if score or (kind.mirrors and not scope.side):
         return _Tested(finding)
     # The first kill when the other team attacks is the opponent's pace, so there is no other side to hold it to.
     alone = scope == Scope() or (kind.sides == ("attack",) and not scope.official_map)
     held = (("this finding", mine), (words.opponent_inside, other), ("the team's other rounds", elsewhere))
     if thin := _too_thin((whose, row.total, _all_left_out(row.left_out)) for whose, row in (held[:2] if alone else held)):
         return _Tested(finding, not_compared=thin)
-    if scope.side:
-        opponent = _against(mine, other, lambda view: view.ref.map_game_id)
-        own = [] if alone else [_against(mine, elsewhere, lambda view: view.ref.map_game_id)]
+
+    def judged(turned: Collection[RoundRef] = ()) -> _Tested:
+        # Where a yes of one team is a no of the other, both change.
+        ours, theirs = _turned(mine, turned), _turned(other, turned) if kind.shared else other
+        if scope.side:
+            opponent = _against(ours, theirs, lambda view: view.ref.map_game_id)
+            own = [] if alone else [_against(ours, elsewhere, lambda view: view.ref.map_game_id)]
+        else:
+            opponent = _paired(ours, theirs) if kind.shared or kind.paired else _against(ours, theirs, lambda view: view.side)
+            own = [_against(ours, elsewhere, lambda view: view.side)] if scope.official_map else []
         return _judge(finding, [*own, opponent])
-    opponent = _paired(mine, other) if kind.shared or kind.paired else _against(mine, other, lambda view: view.side)
-    own = [_against(mine, elsewhere, lambda view: view.side)] if scope.official_map else []
-    return _judge(finding, [*own, opponent])
+
+    return replace(judged(), turned=judged)
 
 
 def _second_half(ours: Sequence[_View], theirs: Sequence[_View], words: _Words) -> list[_Tested]:
@@ -797,14 +862,18 @@ def _second_half(ours: Sequence[_View], theirs: Sequence[_View], words: _Words) 
     before = _count((view for view in ours if view.number <= ROUNDS_PER_HALF), _won)
     other = _count(filter(late, theirs), _won)
     text = f"First halves: {before.pair[0]} of {before.pair[1]}." if before.total else ""
-    own = _against(mine, before, lambda view: view.side)
+
+    def judged(turned: Collection[RoundRef] = ()) -> _Tested:
+        ours = _turned(mine, turned)
+        return _judge(finding, [_against(ours, before, lambda view: view.side), _paired(ours, _turned(other, turned))])
+
     held = (("this finding", mine), ("first halves", before), (words.opponent_inside, other))
     thin = ONE_MAP if len({view.ref.map_game_id for view in (*mine.yes, *mine.no)}) < 2 else _too_thin(
         (whose, row.total, _all_left_out(row.left_out)) for whose, row in held)
     finding = _make("second_half", "second_half", Scope(), mine, behavior=False,
                     sentence=words.fill("{team} won {n} of {of} rounds in second halves.", mine.pair, Scope()),
                     comparison=text, elsewhere=before.pair, opponent=other.pair)
-    return [_Tested(finding, not_compared=thin) if thin else _judge(finding, [own, _paired(mine, other)])]
+    return [_Tested(finding, not_compared=thin) if thin else replace(judged(), turned=judged)]
 
 
 def _death_findings(scope: Scope, ours: Sequence[_View], theirs: Sequence[_View], words: _Words) -> list[_Tested]:
@@ -885,14 +954,23 @@ def _player_findings(scope: Scope, ours: Sequence[_View], theirs: Sequence[_View
         if thin:
             result.append(_Tested(finding, not_compared=thin))
             continue
-        # Every team has somebody who opens more fights than the others. So an equal share is not enough to hold it to.
-        high, _, highest, _ = _even(count, total, 1 / TEAM_SIZE)
-        above, _, most_above, _ = _same_rate(((total, len(other), count + most),), count)
-        tie = list(shares.values()).count(count) > 1
-        # Five players could have been the top one.
-        result.append(_Tested(finding, 1.0 if tie else min(1.0, max(TEAM_SIZE * high, above)),
-                              min(1.0, max(TEAM_SIZE * highest, most_above)), "often"))
+        judged = partial(_top_player, finding, sorted(shares.values()), len(other), most)
+        result.append(replace(judged(), turned=judged))
     return result
+
+
+def _top_player(finding: Finding, shares: Sequence[int], theirs: int, most: int, turned: Collection[RoundRef] = ()) -> _Tested:
+    """shares are the counts of the team's players, the top one last. A round the other way is one of another player."""
+
+    count, total = shares[-1] - len(turned), sum(shares)
+    # Every team has somebody who opens more fights than the others. So an equal share is not enough to hold it to.
+    high, _, highest, _ = _even(count, total, 1 / TEAM_SIZE)
+    above, _, most_above, _ = _same_rate(((total, theirs, count + most),), count)
+    # At worst the rounds went to the player who comes next.
+    tie = len(shares) > 1 and shares[-2] + len(turned) >= count
+    # Five players could have been the top one.
+    return _Tested(finding, 1.0 if tie else min(1.0, max(TEAM_SIZE * high, above)),
+                   min(1.0, max(TEAM_SIZE * highest, most_above)), "often")
 
 
 def _named(name: str, views: Iterable[_View]) -> tuple[list[tuple[_View, HabitKill, str]], dict[str, list[RoundRef]]]:
@@ -1005,7 +1083,8 @@ def _checks(views: Iterable[_View]) -> dict[str, int]:
     reviewed = sum(row.reviewed for row in rows)
     return {"reviewed": reviewed, "not_reviewed": len(rows) - reviewed,
             "agrees": sum(row.official == "agrees" for row in rows),
-            "differs": sum(row.official == "disagrees" for row in rows)}
+            "app_differs": sum(row.official == "app_differs" for row in rows),
+            "person_differs": sum(row.official == "person_differs" for row in rows)}
 
 
 def _lean(finding: Finding) -> int:
@@ -1052,14 +1131,16 @@ def _to_confirm(shown: Sequence[RoundRef], seen: Mapping[RoundRef, HabitRound]) 
 
 
 def _finish(row: _Tested, passed: bool, chosen: bool, without: Optional[Tuple[_Tested, bool]],
-            seen: Mapping[RoundRef, HabitRound]) -> Finding:
+            seen: Mapping[RoundRef, HabitRound], fragile: bool) -> Finding:
     finding, direction = row.finding, row.direction if passed else None
-    finding = replace(finding, stands_out=direction, chance=row.chance if row.smallest < 1 else None)
+    finding = replace(finding, stands_out=direction, fragile=fragile, chance=row.chance if row.smallest < 1 else None)
     size = f"{finding.total} {finding.unit}" if finding.total != 1 else f"1 {finding.unit[:-1]}"
     size += f" on {finding.maps} maps" if finding.maps != 1 else " on 1 map"
     fits = f"The true rate could be {_range_in_ten(finding.count, finding.total)}."
     if direction:
         sureness = f"Unlikely to be luck ({size}). {fits}"
+        if fragile:
+            sureness += " But one or two misread rounds could undo this."
     elif finding.total < SMALL_SAMPLE:
         sureness = f"Small sample ({size}): this says little yet."
     elif row.not_compared:
@@ -1123,10 +1204,16 @@ def _reasons(left_out: Mapping[str, Sequence[RoundRef]]) -> Tuple[Tuple[str, Tup
 
 
 def _with_the_record(finding: Finding, counted: int) -> str:
-    if not finding.agrees and not finding.differs:
+    if not finding.agrees and not finding.app_differs and not finding.person_differs:
         return "None was fully compared with the official record."
-    text = f"{finding.agrees} of {counted} agree with the official record"
-    return f"{text}, and {finding.differs} {'differs' if finding.differs == 1 else 'differ'} from it." if finding.differs else f"{text}."
+    parts = [f"{finding.agrees} of {counted} agree with the official record."]
+    if finding.app_differs:
+        parts.append(f"The app read {finding.app_differs} of the {counted} differently.")
+    if finding.person_differs:
+        parts.append(f"In {finding.person_differs} of the {counted}, a person said something else than the record.")
+    if rest := counted - finding.agrees - finding.app_differs - finding.person_differs:
+        parts.append(f"{rest} {'was' if rest == 1 else 'were'} not fully compared.")
+    return " ".join(parts)
 
 
 def _sentence(text: str) -> str:

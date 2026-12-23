@@ -15,7 +15,7 @@ from tools.habits import NO_HABIT, Style, play_series
 from wayfinder.analysis.round_claims import NO_CLIP
 from wayfinder.extraction.vision import moment_text
 from wayfinder.notices import NoticeKind
-from wayfinder.round_facts import NO_KILL, NO_NAME, RECORDINGS_DIFFER, one_per_round, round_facts
+from wayfinder.round_facts import AFTER_THE_END, LATE_CONFIRMED, NO_KILL, NO_NAME, RECORDINGS_DIFFER, one_per_round, round_facts
 
 SIDE = {"attack": "defense", "defense": "attack"}
 
@@ -215,6 +215,8 @@ class RuleTests(unittest.TestCase):
 
     def test_a_round_is_left_out_with_the_reason_that_its_facts_give(self):
         late = notice(NoticeKind.KILL_TIME_LATE, f"late: {moment_text(22_000)}", 1, 17, 22.001)
+        later = notice(NoticeKind.KILL_TIME_LATE, f"late: {moment_text(40_000)}", 1, 35, 40.001)
+        first_late = notice(NoticeKind.KILL_TIME_LATE, f"late: {moment_text(20_000)}", 1, 15, 20.001)
         for name, line, said, first, answered in (
                 ("nothing read", row(kills=()), (), {NO_KILL: [1]}, {NO_KILL: [1]}),
                 ("no kill and no clip", row(kills=(), clip=None), (), {NO_KILL: [1]}, {NO_KILL: [1]}),
@@ -228,8 +230,13 @@ class RuleTests(unittest.TestCase):
                  {"a kill that matters here has no name or is not certain": [1]}),
                 ("late time", row(kills=self.KILLS), [late], {"the time of a kill is not exact, so another one may have been first": [1]},
                  {"the time of a kill is not exact, so another one may have been first": [1]}),
-                ("late, and confirmed", row(kills=self.KILLS, person={"complete": True}), [late], {},
-                 {"the time of a kill that matters here is not exact": [1]})):
+                ("late, and confirmed", row(kills=self.KILLS, person={"complete": True}), [late], {LATE_CONFIRMED: [1]}, {LATE_CONFIRMED: [1]}),
+                ("the last one late, and confirmed", row(kills=self.KILLS, person={"complete": True}), [later], {}, {}),
+                ("the first one late, and confirmed", row(kills=self.KILLS, person={"complete": True}), [first_late], {}, {}),
+                ("read only after the end", row(kills=(kill(70, "A", "v"),)), (), {AFTER_THE_END: [1]}, {AFTER_THE_END: [1]}),
+                ("a nameless one only after the end", row(kills=(kill(70, None, "v"),)), (), {NO_NAME: [1]}, {AFTER_THE_END: [1]}),
+                ("confirmed, only after the end", row(kills=(kill(70, "A", "v"),), person={"complete": True}), (),
+                 {AFTER_THE_END: [1]}, {AFTER_THE_END: [1]})):
             with self.subTest(name):
                 facts = self.of({"clip": "end-1", **line}, said=said)
                 self.assertEqual(self.left_out(facts, "first_kill:general"), first)
@@ -241,7 +248,39 @@ class RuleTests(unittest.TestCase):
         won = lambda findings: (one(findings, "won_after_first_kill:general")["count"], one(findings, "won_after_first_kill:general")["out_of"])
         self.assertEqual(won(both()), (0, 1))
         self.assertEqual(won(both(person={"winner": "them"})), (1, 1))
-        self.assertIn("1 differs from it", one(both(), "first_kill:general")["checked"])
+        checked = lambda **changes: one(both(**changes), "first_kill:general")["checked"]
+        self.assertIn("The app read 1 of the 1 differently.", checked())
+        # Here the app had read what the record says, and only a person says something else.
+        self.assertIn("In 1 of the 1, a person said something else than the record.", checked(person={"winner": "them"}))
+        self.assertNotIn("The app read 1", checked(person={"winner": "them"}))
+
+    def test_one_player_more_is_unknown_where_a_late_kill_leaves_the_order_open(self):
+        kills = (kill(20, "A", "v"), kill(30, "w", "A"), kill(33, "B", "w"), kill(50, "C", "x"))
+        late = lambda second: [notice(NoticeKind.KILL_TIME_LATE, f"late: {moment_text(second * 1000)}", 1, second - 5, second + .001)]
+        line = row(kills=kills, person={"complete": True})
+        for second, known in ((33, False), (50, True), (20, True)):
+            with self.subTest(second):
+                findings = report(self.of(line, said=late(second)))
+                found = one(findings, "won_with_one_more:general")
+                self.assertEqual(bool(found), known)
+                self.assertEqual(any("won_with_one_more" in item["kinds"] for item in findings["unanswered"]), not known)
+                self.assertEqual(one(findings, "first_kill:general")["out_of"], 1)
+        # Read after the end, but it can have happened before it.
+        fact, = self.of(row(kills=(*kills, kill(63, "D", "y")), person={"complete": True}), said=late(63))
+        self.assertEqual(fact.kills_known_until_ms, 58_000)
+
+    def test_what_no_round_answers_is_said_once_with_the_main_reason(self):
+        hidden = notice(NoticeKind.ROW_UNREAD, number=1, since=11, until=12)
+        findings = report(self.of(row(1, kills=self.KILLS), row(2, kills=()), row(3, kills=()), said=[hidden]))
+        self.assertIsNone(one(findings, "first_kill:general"))
+        texts = [item["text"] for item in findings["unanswered"] if "first_kill" in item["kinds"]]
+        self.assertEqual(len(texts), 1)
+        self.assertTrue(texts[0].startswith("No round answers this: who gets the first kill, "), texts)
+        self.assertIn(f"The main reason: {NO_KILL} (2 rounds).", texts[0])
+        kinds = [kind for item in findings["unanswered"] for kind in item["kinds"]]
+        self.assertEqual(len(kinds), len(set(kinds)))
+        self.assertFalse(set(kinds) & {line["kind"] for line in everything(findings)})
+        self.assertFalse(any(line["official_map"] and line["side"] for line in everything(findings)))
 
     def test_halves_skip_overtime(self):
         rows = [row(n, "us" if n > 24 else "them", "attack" if n <= 12 or n == 25 else "defense", self.KILLS) for n in range(1, 27)]
@@ -277,6 +316,18 @@ class RuleTests(unittest.TestCase):
         gone = self.of({**row(1, kills=self.KILLS, person={"complete": True}, game="7"), "observations": []})
         fact, = one_per_round(gone + read)
         self.assertEqual((fact.reviewed, fact.map_game_id), (False, "8"))
+
+    def test_the_record_agrees_only_with_the_recording_that_was_held_against_it(self):
+        kills = (kill(30, "A", "v"), kill(40, "w", "B"))
+        whole = self.of(row(1, kills=kills), official=record(played()))
+        part = self.of(row(1, kills=kills[:1], gaps=[gap(NoticeKind.VIEW_INTERRUPTED, 35, 45)], game="8"))
+        for facts in (whole + part, part + whole):
+            fact, = one_per_round(facts)
+            self.assertEqual((fact.map_game_id, fact.agrees, len(fact.kills)), ("7", True, 2))
+        # What a person confirmed is used first, and that recording was not compared.
+        seen = self.of(row(1, kills=kills, person={"complete": True}, game="8"))
+        fact, = one_per_round(whole + seen)
+        self.assertEqual((fact.map_game_id, fact.agrees), ("8", None))
 
     def test_nothing_that_the_app_can_save_breaks_the_report(self):
         names = report(self.of(row(1, kills=self.KILLS)) + self.of(row(2, kills=self.KILLS), name="Bind"))
