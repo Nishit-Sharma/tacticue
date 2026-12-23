@@ -1376,6 +1376,7 @@ def _tesseract_ocr(pixels: Any, _field: str) -> OCRRead:
 def _apple_vision_modules() -> tuple[object, ...] | None:
     try:
         from Foundation import NSArray, NSData, NSString
+        from objc import autorelease_pool
         from Quartz import CIImage
         from Vision import (
             VNImageRequestHandler,
@@ -1399,6 +1400,7 @@ def _apple_vision_modules() -> tuple[object, ...] | None:
         VNRecognizeTextRequest,
         VNRequestTextRecognitionLevelAccurate,
         native_list,
+        autorelease_pool,
     )
 
 
@@ -1455,7 +1457,19 @@ def _apple_vision_ocr(
     modules = _apple_vision_modules()
     if modules is None:
         return None
-    NSData, CIImage, VNImageRequestHandler, VNRecognizeTextRequest, accurate, native_list = modules
+    *native, autorelease_pool = modules
+    # Every request leaves an image buffer in the pool of its thread, and macOS gives a process 16384 of them.
+    # A thread of Python never empties that pool.
+    with autorelease_pool():
+        return _native_text(native, pixels, roster, language)
+
+
+def _native_text(
+    native: Iterable[Any], pixels: Any, roster: tuple[RosterPlayer, ...], language: str
+) -> tuple[OCRBox, ...]:
+    """Read a picture with macOS objects, none of which are in what this returns."""
+
+    NSData, CIImage, VNImageRequestHandler, VNRecognizeTextRequest, accurate, native_list = native
     try:
         import cv2
 

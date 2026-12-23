@@ -259,6 +259,7 @@
   "tests.test_storage_recovery.PublicationMembershipTests.test_readiness_reads_only_the_publications_of_the_requested_map_games": 3,
   "tests.test_team_names.TeamNameTests.test_a_recording_analyzed_under_a_written_name_is_the_report_of_the_recorded_team": 4,
   "tests.test_team_names.TeamNameTests.test_the_batch_and_the_rounds_show_the_recorded_name": 2,
+  "tests.test_text_recognition.HeldBufferTests.test_hundreds_of_requests_on_a_worker_thread_hold_no_more_buffers": 8,
   "tests.test_text_recognition.TextRecognitionWorkflowTests.test_a_model_that_loads_late_still_yields_every_kill": 20,
   "tests.test_text_recognition.TextRecognitionWorkflowTests.test_a_video_is_refused_when_text_is_never_readable": 1,
   "tests.test_text_recognition.TextRecognitionWorkflowTests.test_frames_that_could_not_be_read_are_named_in_the_coach_report": 11,
