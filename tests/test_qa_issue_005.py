@@ -11,6 +11,7 @@ from wayfinder.extraction.automatic_broadcast import BroadcastCandidateDetector
 from wayfinder.extraction import BroadcastInterval, BroadcastState
 from wayfinder.extraction.abilities import AbilityRuleSet, AbilityTransitionRule
 from wayfinder.extraction.contract import Frame
+from wayfinder.extraction.decode import DecodeStopped
 from wayfinder.extraction.observations import TeamRole
 from wayfinder.extraction.vision import extract_candidate, roster
 from wayfinder.game_state import reconstruct_game_state
@@ -305,7 +306,7 @@ class CompetitiveIdentityBindingRegressionTests(unittest.TestCase):
                     np.zeros((1080, 1920, 3), dtype=np.uint8),
                 )
             )
-            return None
+            return SimpleNamespace(backend="generated"), 30.0
 
         adapters = {
             "ability_classifier": classifier,
@@ -345,6 +346,21 @@ class CompetitiveIdentityBindingRegressionTests(unittest.TestCase):
                 adapters=adapters,
             )
             self.assertEqual(visited, [])
+
+        with patch("wayfinder.extraction.vision.visit_selective", side_effect=DecodeStopped("cut off", "hardware, then software")):
+            unread = extract_candidate(
+                source_path=Path("unused.mp4"),
+                source_sha256=SOURCE_SHA256,
+                readable_end_ms=5_000,
+                candidate=candidate,
+                game_state=game_state,
+                game_id=1,
+                target_team="Fnatic",
+                meta_window_id=window,
+                recorded_context=context,
+                adapters=adapters,
+            )
+        self.assertEqual((unread.facts, unread.backends), ((), ("hardware, then software",)))
 
     def test_review_candidates_keep_offsets_replays_and_review_gates_consistent(self):
         five_minute = json.loads(
