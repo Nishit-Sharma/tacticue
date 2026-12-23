@@ -35,7 +35,8 @@ RULE = (
     "opponent. One about one side or one map is held against the opponent and also against the team's own other rounds. "
     "An early or late first kill on attack is held against the opponent's attack rounds, a player against an equal share "
     "of five and the opponent's top player, and second halves against first halves and the opponent. "
-    "The score itself is listed and never highlighted, and so is everything seen on one map only. "
+    "Rounds won over all maps or on one map are the score: they are listed and never highlighted, and so is everything "
+    "seen on one map only. "
     "In made-up matches between equal teams, at most 1 of 20 reports had a highlight. That holds for maps as one-sided "
     "as 13 to 7 on average; more one-sided maps can give more."
 )
@@ -1007,6 +1008,8 @@ def _finish(row: _Tested, passed: bool, chosen: bool, without: Optional[Tuple[_T
         sureness = f"Small sample ({size}): this says little yet."
     elif row.not_compared:
         sureness = f"{row.not_compared}, so this was not checked against luck ({size}). {fits}"
+    elif finding.chance is None:
+        sureness = f"Not checked against luck ({size}). {fits}"
     else:
         sureness = f"Could be luck ({size}). {fits}"
     reviewed_only = _reviewed_only(finding, direction, without)
@@ -1019,7 +1022,7 @@ def _finish(row: _Tested, passed: bool, chosen: bool, without: Optional[Tuple[_T
         if enough and not denied:
             tell = "confirmed_tell"
         elif len(shown) >= 2:
-            tell, to_confirm = "candidate_tell", _to_confirm(shown, seen)
+            tell, to_confirm = "candidate_tell", () if denied else _to_confirm(shown, seen)
     label = {"confirmed_tell": "Confirmed Tell", "candidate_tell": "Candidate Tell"}.get(tell or "", "")
     counted = finding.reviewed + finding.not_reviewed
     checked = [f"A person reviewed {finding.reviewed} of the {counted} rounds behind this, "

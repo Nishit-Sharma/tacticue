@@ -358,6 +358,10 @@ class TrustTests(unittest.TestCase):
         row = found(rows(2), "first_kill")
         self.assertEqual((row.stands_out, row.reviewed_only, row.tell), ("often", "flips", "candidate_tell"))
         self.assertIn("the reviewed rounds alone point the other way", row.checked)
+        # Two of the rounds that show it are reviewed. A third would not make it a Confirmed Tell, so none is asked for.
+        row = found(rows(1), "first_kill")
+        self.assertEqual((row.reviewed_only, row.tell, row.to_confirm), ("flips", "candidate_tell", ()))
+        self.assertIn("stays a Candidate Tell until more rounds are reviewed", row.checked)
         row = found(rows(5), "first_kill")
         self.assertEqual((row.stands_out, row.reviewed_only, row.tell), ("often", "fades", "confirmed_tell"))
         self.assertEqual(row.label, "Confirmed Tell, but it would not stand out from the reviewed rounds alone")
@@ -368,6 +372,23 @@ class TrustTests(unittest.TestCase):
         row = found(rows, "first_kill_by")
         self.assertEqual(row.reviewed_only, "other_player")
         self.assertIn("another player would lead", row.checked)
+
+    def test_a_player_who_does_not_lead_in_the_reviewed_rounds_is_never_confirmed(self):
+        # Three reviewed rounds on two maps show the player, and five show another one.
+        rows = [replace(row, reviewed=row.context.round_number <= 4,
+                        kills=kills("10 c>A, 30 B>b") if row.context.round_number <= (2 if row.context.map_game_id == "g1" else 3)
+                        else row.kills) for row in first_kills(reviewed=False)]
+        # The opponent's first kills are spread over its players.
+        rows += [round_(n, f"10 {'ABCDE'[n % 5]}>a, 30 b>B", game="g3", reviewed=False) for n in range(1, 25)]
+        row = found(rows, "first_kill_by")
+        self.assertEqual((row.stands_out, row.reviewed_only, row.tell, row.to_confirm),
+                         ("often", "other_player", "candidate_tell", ()))
+
+    def test_a_finding_that_was_never_compared_does_not_say_luck(self):
+        row = found(first_kills(), "rounds_won")
+        self.assertIsNone(row.chance)
+        self.assertIn("Not checked against luck", row.sureness)
+        self.assertNotIn("Could be luck", row.sureness)
 
     def test_agreement_with_the_official_record_is_counted_and_asked_first(self):
         rows = [replace(row, official="agrees") if row.context.round_number in (7, 8) else row
