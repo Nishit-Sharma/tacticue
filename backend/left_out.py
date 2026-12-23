@@ -9,6 +9,7 @@ import json
 from typing import Any
 
 from sqlalchemy import Text, case, cast, func, select, text
+from sqlalchemy.exc import OperationalError
 
 from wayfinder.domain import MapGame, Segment, Series, Source, SourcePublication, now_ms
 from wayfinder.store import WayfinderStore
@@ -32,6 +33,15 @@ def every_choice(session: Any) -> list[Any]:
 def leave_out(store: WayfinderStore, source_id: int, target_team: str, meta_window_id: str, *, left: bool) -> None:
     """Save what a person wants, not a change of what they saw. So a second click or a second window cannot turn it around."""
 
+    try:
+        _leave_out(store, source_id, target_team, meta_window_id, left)
+    except OperationalError as error:
+        if "database is locked" not in str(error.orig):
+            raise
+        raise ValueError("Another program is saving something right now, so your choice was not saved. Try again in a moment.") from error
+
+
+def _leave_out(store: WayfinderStore, source_id: int, target_team: str, meta_window_id: str, left: bool) -> None:
     with store.session() as session:
         # The new value is made from the saved one, so nobody may write between the two.
         session.execute(text("BEGIN IMMEDIATE"))
