@@ -153,7 +153,7 @@ class CoverageRevisionTests(unittest.TestCase):
                         original_persist = service.persist_vision_result
                         def changed_extraction(map_game_id, result):
                             return original_persist(map_game_id, replace(result, coverage=result.coverage[:-1],
-                                provenance={**result.provenance, 'contract_hash': 'f' * 64}))
+                                provenance={**result.provenance, 'temporal_rule_versions': {'killfeed': 'other'}}))
                         changed = service.submit_batch(sources=[str(source)], target_team='Fnatic', meta_window_id=batch['meta_window_id'])
                         with mock.patch.object(service, 'persist_vision_result', side_effect=changed_extraction):
                             service.run_batch(changed['id'])

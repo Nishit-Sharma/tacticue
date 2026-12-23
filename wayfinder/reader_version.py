@@ -12,9 +12,18 @@ from typing import Any, Iterable, Literal, Mapping
 READER_VERSION = 1
 
 # Results from before this number name the source files that read them, by hash. These are the files of the last such
-# release, which read what version 1 reads. A result of any other files counts as older.
+# release, which read what version 1 reads. A result of any other files counts as older. They are the output of
+# sha256sum for wayfinder/extraction/<name>.py at commit 26d5adf906, and never change again, whatever happens to the files.
 LAST_RELEASE: dict[str, str] = {
+    "abilities": "f33a361411e4e904c8212aa40a066603f810d7d1c87ac7aa2854edba2fff00ab",
+    "champions_killfeed": "3f3060f4b10e11a52ce8b296af72433d769c69466d3e46a5f02781f1fb8d8022",
+    "contract": "d76e1a9389d8be35ad67711b01a21c6edf3fb6dd8486d636c1c37b1f8f8d2721",
+    "killfeed": "e91c5dc1793af3847463131299aed73e82ebb366d8a9dfd7b6f0a74ecac2c19c",
+    "killfeed_onset": "a5a31afa51c51b4c7817b306f8354f35ed6d1221cac29c2cd93054811ef89421",
+    "killfeed_rounds": "ec01a2f9d9715fe04a4b36c946f657ee0d6451f2cadc94e60a1f90e109af4fdd",
     "layout_recognition": "c06431ab75c72dc303bb9bbdb5a9a9034a4180fb56c87099fca2a4fa8bd66a5a",
+    "objective": "49e1af8a77a3955429737745bbcaff505a1de9e6d9292c1e7bc0f593e993c2bc",
+    "observations": "a8c6d1ae1152b8ebe4303365e7d09d2782c5151227585465e385c4833163204c",
     "scoreboard": "03ebc801c4cbbccf158a3b954e0e5822d6a81db4da1d903120c01aa572755172",
 }
 # Where a saved result names one source file, and which one.

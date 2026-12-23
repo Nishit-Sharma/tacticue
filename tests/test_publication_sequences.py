@@ -155,7 +155,7 @@ class History:
         name = self.maps()[game]
 
         def release(row):
-            return self.alike(name, int(row.raw_sample.payload_json['provenance']['contract_hash'][0], 16))
+            return self.alike(name, int(row.raw_sample.payload_json['provenance']['temporal_rule_versions']['release']))
         with self.store.session() as session:
             rows = [row for row in session.scalars(select(Detection))
                     if row.raw_sample.state_interval.round.map_game_id == game]
@@ -616,9 +616,9 @@ def opened(rng, log):
             if source_sha256 not in provenance:
                 repository = Path(__file__).resolve().parents[1]
                 provenance[source_sha256] = vision.provenance(
-                    repository, source_sha256, {}, layout_path or vision._layout_path(repository, source_sha256))
+                    source_sha256, {}, layout_path or vision._layout_path(repository, source_sha256))
             return extraction(source_sha256, game_id, history.read_kills(history.maps()[game_id], history.release),
-                              {**provenance[source_sha256], 'contract_hash': f'{history.release:x}' * 64})
+                              {**provenance[source_sha256], 'temporal_rule_versions': {'release': str(history.release)}})
 
         def clip(spec, _source, artifacts, **_options):
             stored = artifacts.put_bytes(spec.to_bytes(), 'video/mp4')

@@ -166,6 +166,7 @@
   "tests.test_publication_sequences.PublicationSequenceTests.test_more_random_histories_keep_every_correction_and_report_only_verified_maps": 7,
   "tests.test_publication_sequences.PublicationSequenceTests.test_random_histories_keep_every_correction_and_report_only_verified_maps": 16,
   "tests.test_qa_issue_001.AutomaticBroadcastTailRegressionTests.test_missing_video_where_two_chunks_meet_does_not_stop_the_analysis": 2,
+  "tests.test_reader_comment.CommentTests.test_a_comment_in_every_reader_leaves_all_results_in_use_with_and_without_a_corrected_map": 15,
   "tests.test_reader_version.SavedScoreboardTests.test_a_comment_in_a_reader_reads_nothing_again": 10,
   "tests.test_reader_version.SavedScoreboardTests.test_a_result_of_the_last_release_is_used_and_any_other_is_read_again": 6,
   "tests.test_reader_version_maps.CorrectedMapTests": 17,

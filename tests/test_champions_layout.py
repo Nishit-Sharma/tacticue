@@ -75,8 +75,8 @@ class ChampionsLayoutTests(unittest.TestCase):
             f.source_id, f.timestamp_ms, round_id, CoverageState.VISIBLE, layout.layout_id, layout.layout_version, ()))
         objective = Mock(side_effect=AssertionError('unreviewed objective ROI must not run'))
         ability = Mock(side_effect=AssertionError('unreviewed side rail must not run'))
-        provenance = {'source_sha256': NRG, 'contract_version': '1.0', 'contract_hash': 'c'*64,
-            'layout_registry_hash': 'd'*64, 'detector_hashes': {}, 'template_hashes': {},
+        provenance = {'source_sha256': NRG, 'contract_version': '1.0', 'reader_version': 1,
+            'layout_registry_hash': 'd'*64, 'template_hashes': {},
             'model_hashes': {}, 'temporal_rule_versions': {}}
         result = extract_visual_facts([frame(NRG)], context=ObservationContext(NRG, NRG, '1', 'Haven',
             'revision', 'NRG', 'GIANTX'), game_state=_game_state(), roster=(), layout_registry=self.registry,
@@ -98,8 +98,8 @@ class ChampionsLayoutTests(unittest.TestCase):
         reader = ChampionsKillfeedReader(roi_ocr=ocr, row_presence=lambda _pixels: 1.0)
         def rows(pixels, _row_count):
             return ((pixels[:25], pixels[25:50]), ((0, 25), (25, 50)))
-        provenance = {'source_sha256': NRG, 'contract_version': '1.0', 'contract_hash': 'c'*64,
-            'layout_registry_hash': 'd'*64, 'detector_hashes': {}, 'template_hashes': {},
+        provenance = {'source_sha256': NRG, 'contract_version': '1.0', 'reader_version': 1,
+            'layout_registry_hash': 'd'*64, 'template_hashes': {},
             'model_hashes': {}, 'temporal_rule_versions': {}}
         with patch('wayfinder.extraction.killfeed._localized_row_crops', side_effect=rows):
             result = extract_visual_facts([frame(NRG, timestamp=5000), frame(NRG, timestamp=5100)],
@@ -322,8 +322,8 @@ class ChampionsLayoutTests(unittest.TestCase):
                     CombatEvent('Alpha', 'Bravo', TeamRole.TARGET, TeamRole.OPPONENT),
                     DetectorVersion('test-reader', '1'), .9, 'killfeed',
                     layout_id=PROFILE, layout_version='candidate-1.0', region='killfeed')
-                provenance = {'source_sha256': NRG, 'contract_version': '1.0', 'contract_hash': 'c'*64,
-                    'layout_registry_hash': file_sha256(candidate_path), 'detector_hashes': {},
+                provenance = {'source_sha256': NRG, 'contract_version': '1.0', 'reader_version': 1,
+                    'layout_registry_hash': file_sha256(candidate_path),
                     'template_hashes': {}, 'model_hashes': {}, 'temporal_rule_versions': {}}
                 result = VisionExtractionResult((fact,), (), (), provenance)
                 def source_hash(path):

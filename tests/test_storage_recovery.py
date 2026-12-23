@@ -104,7 +104,8 @@ class LegacyUpgradeTests(RecoveryCase):
             result = extract(**options)
             return result if read_the_same else replace(result, coverage=result.coverage[:-1])
 
-        with mock.patch.object(vision, 'provenance', lambda *args: {**provenance(*args), 'contract_hash': 'a' * 64}), \
+        with mock.patch.object(vision, 'provenance', lambda *args: {
+                    **provenance(*args), 'temporal_rule_versions': {'killfeed': 'earlier'}}), \
                 mock.patch.object(workflow, 'extract_vision_candidate', extract_less), \
                 mock.patch.object(TacticalRound, 'to_dict',
                                   lambda row: {key: value for key, value in to_dict(row).items() if key != 'outcome'}):

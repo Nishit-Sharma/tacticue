@@ -19,8 +19,9 @@ from wayfinder import reader_version, scoreboard_rounds
 from wayfinder.domain import (
     Detection, GroundTruthCorrection, MapGame, Observation, RawSample, Round, SourcePublication, StageRun,
 )
-from wayfinder.extraction import vision
+from wayfinder.extraction.vision import stable_digest
 from wayfinder.review import ReviewService
+from wayfinder.stage_input import StageInput
 from wayfinder.store import WayfinderStore
 
 BOARD = maps_board(*STARTS[:2], other=recap)
@@ -112,6 +113,29 @@ class TwoMaps(unittest.TestCase):
         return stored.id
 
 
+    def save_as_a_release_without_versions(self, files):
+        """Give the kill readings and the published result the form they had when source files named them."""
+        with self.built.store.session() as session:
+            inputs = {}
+            for run in session.scalars(select(StageRun).where(StageRun.stage_key.like("vision_%"))):
+                old = {key: value for key, value in run.input_json.items() if key != "reader_version"}
+                old["contract_hash"] = files["contract"]
+                old["detector_hashes"] = {name: files[name] for name in (
+                    "abilities", "killfeed", "killfeed_onset", "killfeed_rounds", "objective", "observations")}
+                old["template_hashes"] = {**old["template_hashes"], "killfeed_reader": files["killfeed"]}
+                if run.stage_key == "vision_detections":
+                    inputs[StageInput(run.input_json).sha256] = StageInput(old)
+                    run.idempotency_key = f"{run.idempotency_key.rpartition(':')[0]}:{StageInput(old).sha256}"
+                else:
+                    run.idempotency_key = f"{run.idempotency_key.rpartition(':')[0]}:{stable_digest(old)}"
+                run.input_json = old
+            for model, column, field in ((RawSample, "payload_json", "provenance"), (Observation, "value_json", "vision_provenance")):
+                for row in session.scalars(select(model)):
+                    value = getattr(row, column)
+                    setattr(row, column, {**value, field: inputs[value[field]["stage_input_sha256"]].reference})
+        self.publish(reader_version=None)
+
+
 class CorrectedMapTests(TwoMaps):
     def test_a_corrected_map_keeps_its_readings_and_the_other_one_gets_the_new_ones(self):
         self.correct_ascent()
@@ -150,7 +174,7 @@ class CorrectedMapTests(TwoMaps):
                 self.assertEqual(saved(), before)
 
     def test_a_corrected_map_with_an_unknown_old_hash_is_kept_too(self):
-        self.publish(reader_version=None)
+        self.save_as_a_release_without_versions({**reader_version.LAST_RELEASE, "killfeed": "e" * 64})
         self.correct_ascent()
         before, rows = self.readings(self.ascent), self.rows()
         source = self.analyze()
@@ -158,16 +182,17 @@ class CorrectedMapTests(TwoMaps):
         self.assertEqual((self.readings(self.ascent), self.rows()), (before, rows))
         self.assertIn(NEWER_EXISTS, " ".join(self.notes()))
 
-    def test_a_corrected_map_of_the_last_release_is_read_as_usual_when_its_hashes_are_known(self):
-        self.publish(reader_version=None)
+    def test_maps_of_the_last_release_are_used_as_they_are(self):
+        self.save_as_a_release_without_versions(reader_version.LAST_RELEASE)
         self.correct_ascent()
-        with self.built.store.session() as session:
-            files = session.scalar(select(StageRun).where(StageRun.stage_key == "vision_detections")).input_json
-        known = {"contract": files["contract_hash"], **files["detector_hashes"]}
-        with mock.patch.dict(reader_version.LAST_RELEASE, known):
+        rows, before = self.rows(), (self.readings(self.ascent), self.readings(self.bind))
+        baselines = self.published()[1]["baselines"]
+        for _run in range(2):
             self.assertIsNone(self.analyze()["error"])
-        self.assertNotIn(NEWER_EXISTS, " ".join(self.notes()))
-        self.assertNotIn("kept_maps", self.published()[1])
+            self.assertEqual((self.rows(), (self.readings(self.ascent), self.readings(self.bind))), (rows, before))
+            self.assertEqual(self.published()[1]["baselines"], baselines)
+            self.assertNotIn(NEWER_EXISTS, " ".join(self.notes()))
+            self.assertNotIn("kept_maps", self.published()[1])
 
     def test_a_reader_that_changed_without_a_new_version_still_replaces_no_corrected_map(self):
         self.correct_ascent()
@@ -232,18 +257,6 @@ class SameReadingsTests(TwoMaps):
                 self.assertEqual((self.rows(), (self.readings(self.ascent), self.readings(self.bind))), (rows, before))
                 shown = json.dumps(self.report()["machine_read_rounds"])
                 self.assertIn(f"Other words {corrected}.", shown)
-
-    def test_an_edited_source_file_refuses_nothing_and_saves_nothing_twice(self):
-        real = vision.provenance
-        edited = lambda *args: {**real(*args), "contract_hash": "e" * 64}
-        for corrected in (False, True):
-            with self.subTest(corrected=corrected), mock.patch.object(vision, "provenance", edited):
-                if corrected:
-                    self.correct_ascent()
-                rows, before = self.rows(), (self.readings(self.ascent), self.readings(self.bind))
-                source = self.analyze()
-                self.assertEqual((source["status"], source["error"]), ("completed", None))
-                self.assertEqual((self.rows(), (self.readings(self.ascent), self.readings(self.bind))), (rows, before))
 
     def test_a_new_version_that_reads_the_same_saves_nothing_twice(self):
         rows = self.rows()

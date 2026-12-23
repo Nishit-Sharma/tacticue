@@ -8,6 +8,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping
 
+from .. import reader_version
 from ..artifacts import file_sha256, is_sha256, resolve_hashed_cache_file
 from ..maps import UnknownMapRevision
 from ..notices import Notice, NoticeKind
@@ -68,9 +69,8 @@ PROVENANCE_KEYS = frozenset(
     {
         "source_sha256",
         "contract_version",
-        "contract_hash",
+        "reader_version",
         "layout_registry_hash",
-        "detector_hashes",
         "template_hashes",
         "model_hashes",
         "temporal_rule_versions",
@@ -111,9 +111,7 @@ def load_production_vision_adapters(
     root = Path(root).resolve()
     adapters: dict[str, Any] = {
         "killfeed_reader": KillfeedReader(),
-        "template_hashes": {
-            "killfeed_reader": file_sha256(root / "wayfinder/extraction/killfeed.py")
-        },
+        "template_hashes": {},
         "model_hashes": {},
     }
     adapters["_builtin_killfeed_reader"] = adapters["killfeed_reader"]
@@ -550,11 +548,8 @@ def extract_candidate(
             reader = ChampionsKillfeedReader()
         if not isinstance(reader, ChampionsKillfeedReader):
             reader = None
-        adapters = {**adapters, "killfeed_reader": reader,
-            "template_hashes": {**adapters.get("template_hashes", {}),
-                "killfeed_reader": file_sha256(root / "wayfinder/extraction/champions_killfeed.py"),
-                "killfeed_base": file_sha256(root / "wayfinder/extraction/killfeed.py")}}
-    provenance_value = provenance(root, source_sha256, adapters, layout_path)
+        adapters = {**adapters, "killfeed_reader": reader, "_builtin_killfeed_reader": reader}
+    provenance_value = provenance(source_sha256, adapters, layout_path)
     window = recorded_context.resolve_window(meta_window_id)
     source_binding = recorded_context.source_binding(
         source_sha256, candidate.series_key, candidate.ordinal
@@ -618,8 +613,10 @@ def extract_candidate(
             )
 
     def adapter(name: str) -> Any:
-        hashes = {**provenance_value["template_hashes"], **provenance_value["model_hashes"]}
-        return adapters.get(name) if name in hashes else None
+        """A reader of this app, or one whose reviewed file the result names. Any other is not used."""
+        reader = adapters.get(name)
+        named = name in provenance_value["template_hashes"] or name in provenance_value["model_hashes"]
+        return reader if named or reader is adapters.get(f"_builtin_{name}") else None
 
     rules = adapters.get("ability_rules")
     source_packages = {
@@ -1108,12 +1105,14 @@ def validate_provenance(value: Mapping[str, Any]) -> dict[str, Any]:
     if not isinstance(value, Mapping) or set(value) != PROVENANCE_KEYS:
         raise ContractError("vision provenance fields are incomplete")
     result = jsonable(dict(value))
-    for field in ("source_sha256", "contract_hash", "layout_registry_hash"):
+    if type(result["reader_version"]) is not int or result["reader_version"] < 1:
+        raise ContractError("vision provenance reader_version must be a positive number")
+    for field in ("source_sha256", "layout_registry_hash"):
         if not is_sha256(result.get(field)):
             raise ContractError(f"vision provenance {field} must be a SHA-256")
     if not isinstance(result.get("contract_version"), str) or not result["contract_version"].strip():
         raise ContractError("vision provenance contract_version is required")
-    for field in ("detector_hashes", "template_hashes", "model_hashes", "temporal_rule_versions"):
+    for field in ("template_hashes", "model_hashes", "temporal_rule_versions"):
         rows = result.get(field)
         if not isinstance(rows, dict) or any(not isinstance(key, str) or not isinstance(item, str) or not key.strip() or not item.strip() for key, item in rows.items()):
             raise ContractError(f"vision provenance {field} must contain named values")
@@ -1122,7 +1121,7 @@ def validate_provenance(value: Mapping[str, Any]) -> dict[str, Any]:
     return result
 
 
-def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any], layout_path: Path) -> dict[str, Any]:
+def provenance(source_sha256: str, adapters: Mapping[str, Any], layout_path: Path) -> dict[str, Any]:
     ability_rules = adapters.get("ability_rules")
     rules = {"killfeed": KILLFEED_RULE_VERSION, "killfeed_window": KILLFEED_WINDOW_RULE_VERSION, "objective": OBJECTIVE_RULE_VERSION}
     if isinstance(ability_rules, AbilityRuleSet):
@@ -1132,9 +1131,8 @@ def provenance(root: Path, source_sha256: str, adapters: Mapping[str, Any], layo
         {
             "source_sha256": source_sha256,
             "contract_version": CONTRACT_VERSION,
-            "contract_hash": file_sha256(root / "wayfinder/extraction/contract.py"),
+            "reader_version": reader_version.READER_VERSION,
             "layout_registry_hash": file_sha256(layout_path),
-            "detector_hashes": {name: file_sha256(root / f"wayfinder/extraction/{name}.py") for name in ("abilities", "killfeed", "killfeed_onset", "killfeed_rounds", "objective", "observations")},
             "template_hashes": hashes("template_hashes"),
             "model_hashes": hashes("model_hashes"),
             "temporal_rule_versions": rules,
