@@ -11,6 +11,7 @@ from ..round_facts import SIDES, TARGET, RoundFact
 COUNT_FROM, COUNT_OUT_OF = 3, 4  # From here on "4 of 6". Below, the rounds are named.
 SHARE_OUT_OF = 15  # From here on also a percentage.
 NO_CLIP = "it has no clip. Run the recording again"
+NAMED_AT_MOST = 6  # With more rounds, a sentence gives their number. The lists beside it have every one.
 MOST_UNKNOWN = "Most rounds are unknown."
 
 
@@ -65,7 +66,7 @@ def _first_kills(rows: Sequence[RoundFact], name: str | None, side: str) -> list
             by_player.setdefault(fact.first_kill.killer.casefold(), []).append(fact)
     about = ("first_kill", "side")
     if not by_player:
-        text = (f"In {_named(counted)}, the other team had the first kill on {side}." if counted else
+        text = (f"In {_named(counted)}, they were on {side} and the other team had the first kill." if counted else
                 f"{_place(name)}, the first kills on {side} are unknown.")
         return [_claim("first_kills", None, name, side, [], counted, left_out, text, about)]
     claims = []
@@ -99,15 +100,34 @@ def _split(rows: Sequence[RoundFact], side: str, asked: str) -> tuple[list[Round
 def _claim(kind: str, player: str | None, name: str | None, side: str, rounds: Sequence[RoundFact], against: Sequence[RoundFact],
            left_out: Sequence[tuple[RoundFact, str]], text: str, about: Sequence[str]) -> dict[str, Any]:
     counted = [*rounds, *against]
-    notes = [f"{fact.official_map}: {fact.notes[topic]}" if name is None else fact.notes[topic]
-             for fact in counted for topic in about if topic in fact.notes]
+    words = [text]
+    if counted and _mostly_unknown(counted, left_out):
+        words.append(MOST_UNKNOWN)
+    if left_out:
+        words.append("1 round is left out." if len(left_out) == 1 else f"{len(left_out)} rounds are left out.")
+    if note := _note(counted, about, with_map=name is None):
+        words.append(note)
     return {
         "kind": kind, "player": player, "official_map": name, "side": side, "maps": len({fact.map_key for fact in counted}),
         "count": len(rounds), "out_of": len(counted),
-        "text": " ".join([text, *([MOST_UNKNOWN] if counted and _mostly_unknown(counted, left_out) else []), *notes]),
+        "text": " ".join(words),
         "rounds": [_ref(fact, kind) for fact in rounds], "against": [_ref(fact, kind) for fact in against],
         "left_out": [{**_ref(fact, kind), "reason": reason} for fact, reason in left_out],
     }
+
+
+def _note(counted: Sequence[RoundFact], about: Sequence[str], *, with_map: bool) -> str:
+    """What the sources disagree about in the counted rounds, in one sentence or two."""
+
+    notes = [(fact, [fact.notes[topic] for topic in about if topic in fact.notes]) for fact in counted]
+    notes = [(fact, texts) for fact, texts in notes if texts]
+    if len(notes) == 1 and len(notes[0][1]) == 1:
+        (fact, (text,)), = notes
+        return f"{fact.official_map}: {text}" if with_map else text
+    if not notes:
+        return ""
+    return (f"The sources disagree about {len(notes)} of these rounds. A person counts first, then the official record, "
+            "then what the app read.")
 
 
 def _ref(fact: RoundFact, kind: str) -> dict[str, Any]:
@@ -138,11 +158,13 @@ def _place(name: str | None) -> str:
 
 
 def _named(facts: Sequence[RoundFact]) -> str:
-    """The rounds by their numbers, map by map: "rounds 1 and 2 on Ascent and round 3 on Bind"."""
+    """The rounds by their numbers, map by map: "rounds 1 and 2 on Ascent and round 3 on Bind". Many of them: "9 rounds on 2 maps"."""
 
     maps: dict[Any, list[RoundFact]] = {}
     for fact in facts:
         maps.setdefault(fact.map_key, []).append(fact)
+    if len(facts) > NAMED_AT_MOST:
+        return f"{len(facts)} rounds on {facts[0].official_map if len(maps) == 1 else f'{len(maps)} maps'}"
     parts, used = [], set()
     for rows in maps.values():
         name = rows[0].official_map

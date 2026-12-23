@@ -94,7 +94,6 @@ class CompletenessTests(FactCase):
              [notice(kinds.VIEW_INTERRUPTED, missing, since=29, until=36)], facts.HIDDEN_PLAY),
             ("no scoreboard after the round", {"gaps": [gap(kinds.AFTER_END, 62, 67, missing)]}, (), "A"),
             ("the end is hidden", {"gaps": [gap(kinds.END_UNKNOWN, 50, 70)], "resolution_ms": None}, (), "A"),
-            ("a round that is never shown", {"gaps": [gap(kinds.ROUND_NOT_SHOWN, 0, 99)], "kills": ()}, (), facts.NO_KILL),
             ("a restart", {"gaps": [gap(kinds.ROUND_RESTARTED, 0, 10)]}, (), "A"),
             ("a gap of a kind that is not known here", {"gaps": [gap("new_kind", 5, 6)]}, (), facts.NOT_READ),
             ("a correction that fits two kills", {"gaps": [gap("correction_unclear", 20, 21)]}, (),
@@ -153,6 +152,16 @@ class CompletenessTests(FactCase):
                 self.assertEqual((fact.won, fact.side, dict(fact.unknown)), (won, side, unknown))
         fact, = round_facts([row(winner="strangers")], said=(), record=None, target_key="us", opponent_key=None)
         self.assertIs(fact.won, False)
+
+    def test_a_round_that_is_never_shown_says_so_also_where_the_record_knows_its_winner(self):
+        hidden = row(winner=None, side=None, kills=(), gaps=[gap(NoticeKind.ROUND_NOT_SHOWN, 0, 99)])
+        checked, _summary = check_rounds([hidden], record(played()), "us", kills_read=True, name_of=NAMES)
+        for name, rows, full in (("no record", [hidden], None), ("a record", checked, record(played())), ("one that is gone", checked, None)):
+            with self.subTest(name):
+                fact, = read(*rows, record=full)
+                self.assertEqual(dict(fact.unknown), dict.fromkeys(("winner", "side", "first_kill"), facts.NEVER_SHOWN))
+                self.assertEqual((fact.won, fact.side, fact.agrees), (None, None, None))
+        self.assertIs(read({**hidden, "winner": "us", "person": {"winner": None}})[0].won, True)
 
     def test_a_round_has_what_the_findings_ask_for(self):
         fact, = read(row(kills=[kill(40, "w", "B"), kill(30, "A", "v")], gaps=[gap(NoticeKind.VIEW_INTERRUPTED, 50, 55)]),
@@ -214,12 +223,19 @@ class OfficialRecordTests(FactCase):
         self.assertEqual(dict(beyond.unknown), dict.fromkeys(("winner", "side", "first_kill"), reason))
 
     def test_without_the_record_a_saved_difference_leaves_the_round_unknown(self):
-        checked, _summary = check_rounds([row(), row(number=2, winner="them"), row(number=3, winner=None)],
-                                         record(*[played()] * 3), "us", kills_read=True, name_of=NAMES)
-        same, other, filled = read(*checked)
+        hidden = {"kills": [kill(30, "A", "v")], "gaps": [gap(NoticeKind.VIEW_INTERRUPTED, 39, 45)]}
+        checked, _summary = check_rounds(
+            [row(), row(number=2, winner="them"), row(number=3, winner=None), row(number=4, **hidden)],
+            record(*[played()] * 4), "us", kills_read=True, name_of=NAMES)
+        same, other, filled, fewer = read(*checked)
         self.assertEqual((same.won, dict(same.unknown)), (True, {}))
         self.assertEqual(dict(other.unknown), dict.fromkeys(("winner", "side", "first_kill"), facts.DIFFERS))
-        self.assertIs(filled.won, True)
+        # The app read no winner, and the one that was filled in is from a match that nobody stands for any more.
+        self.assertEqual((filled.won, dict(filled.unknown)), (None, {"winner": facts.OTHER_MATCH}))
+        # The record had more kills than were read. Which of them came first was not known then either.
+        self.assertEqual((fewer.won, dict(fewer.unknown)), (True, {"first_kill": facts.KILLS_DIFFER}))
+        confirmed, = read({**checked[3], "person": {"complete": True}})
+        self.assert_first(confirmed, "A")
 
     def test_a_person_beats_the_record_and_the_difference_is_shown(self):
         won = row(winner="them", side="defense", person={"winner": "us", "side": "attack"})

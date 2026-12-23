@@ -9,7 +9,10 @@ import cv2
 
 from tests.parts import OPPONENT, TARGET, PartCase, first_kill, round_, save_rounds
 from tests.scoreboard_video import _CELLS, KILL_ROWS, app, board_at, layout_file, recognize, write_video
+from tests.test_machine_read_report import correct, games
+from tests.test_notices import changed_analysis, without_kinds
 from tests.test_official_workflow import second_recording, setup
+from wayfinder.round_facts import DIFFERS, NEVER_SHOWN, OTHER_MATCH
 
 ACE, SECOND = TARGET[:2]
 THEIRS = OPPONENT[0]
@@ -49,6 +52,22 @@ class SavedRoundTests(PartCase):
                     self.assertEqual(self.counted(self.claim("rounds_won"))[:2], (2, 2))
 
 
+    def test_an_older_notice_that_fits_two_maps_of_one_name_counts_against_both(self):
+        unread = ("killfeed_row_unread", "a kill there may be missing")
+        rounds = lambda **second: [round_(1, kills=first_kill(ACE)), round_(2, kills=first_kill(ACE), **second)]
+        for name, maps, left_out in (
+                ("a kill line", (rounds(notices=(unread,)), rounds()), [2, 2]),
+                # This gap is saved with the round it is about, so it says nothing against the other map.
+                ("a gap", (rounds(gaps=(("view_interrupted", 1, 2),), notices=(("view_interrupted", "Invented gap (view_interrupted)."),)),
+                           rounds()), [2])):
+            with self.subTest(name):
+                save_rounds(self.built, ("Ascent", maps[0]), ("Ascent", maps[1]))
+                with changed_analysis(without_kinds):
+                    claim = self.claim("first_kills", player=ACE)
+                self.assertEqual([row["round_number"] for row in claim["left_out"]], left_out)
+                self.assertEqual(claim["out_of"], 4 - len(left_out))
+
+
 class OfficialRecordTests(PartCase):
     """With a key: the official record settles the winner, and says whether every kill was read."""
 
@@ -73,11 +92,35 @@ class OfficialRecordTests(PartCase):
         claim = self.claim("rounds_won", part=part)
         self.assertEqual(self.counted(claim)[:4], (1, 2, [2], [1]))
         self.assertTrue(all(row["official"]["differences"] for row in part["rounds"]))
-        self.assertIn("The official record says", claim["text"])
-        # When another match takes the place of the one it was compared with, a difference no longer says who won.
-        value["record"]["date"] = "2030-01-01"
+        self.assertIn("The sources disagree about 2 of these rounds.", claim["text"])
+
+        def no_winner(analysis, _place):
+            """As if the recording did not show who won round 1, and the app had taken the winner from the match."""
+            first = analysis["machine_read_rounds"][0]
+            first["official"] = {**first["official"], "differences": [], "winner": "koi"}
+            first["winner"] = None
+
+        def left_out():
+            claim = self.claim("rounds_won", side="defense")
+            self.assertEqual(self.counted(claim), (0, 0, [], [], [1, 2]))
+            return [row["reason"] for row in claim["left_out"]]
+
+        with changed_analysis(no_winner):
+            self.assertEqual(self.counted(self.claim("rounds_won")), (1, 2, [2], [1], []))
+        # A person chose another match, or says that this one is wrong. Until the recording is run again, the report has
+        # only the old comparison, and neither its differences nor the winners it filled in say who won.
+        another = json.dumps({**value, "record": {**value["record"], "date": "2030-01-01"}})
+        for name, change in (("another match", lambda: saved.write_text(another)), ("no match", saved.unlink)):
+            with self.subTest(name):
+                change()
+                self.assertEqual(left_out(), [DIFFERS, DIFFERS])
+                with changed_analysis(no_winner):
+                    self.assertEqual(left_out(), [OTHER_MATCH, DIFFERS])
+        # A person who changes only the name of the map does not make the winners that were read any better.
         saved.write_text(json.dumps(value))
-        self.assertEqual(self.counted(self.claim("rounds_won", side="defense")), (0, 0, [], [], [1, 2]))
+        game_id = games(built).popitem()[1]
+        correct(built, "map_revision", game_id, game_id, {"official_map": "Bind"})
+        self.assertEqual(left_out(), [DIFFERS, DIFFERS])
 
     def test_a_kill_that_only_the_official_record_has_leaves_the_first_kill_unknown(self):
         pairs = list(zip(TARGET, OPPONENT))
@@ -127,6 +170,24 @@ def swap_sides(path, from_second):
             frame[areas[0]], frame[areas[1]] = right, left
         writer.write(frame)
     writer.release()
+
+
+class NeverShownTests(PartCase):
+    def test_a_round_the_scoreboard_never_shows_is_left_out_by_name(self):
+        def board(second):
+            """Round 2 is played while the scoreboard is away: the next one that it shows is round 3."""
+            shown = board_at(second)
+            if shown is None or shown[0] == 1:
+                return shown
+            number, score, clock = shown
+            return number + 1, (score[0] + 1, score[1]), clock
+
+        self.built = built = self.enterContext(app())
+        built.recognize = recognize(KILL_ROWS, board=board)
+        built.analysis()
+        for claim in self.claims("rounds_won") + self.claims("first_kills"):
+            self.assertIn((2, NEVER_SHOWN), [(row["round_number"], row["reason"]) for row in claim["left_out"]])
+            self.assertIn("left out.", claim["text"])
 
 
 class SideTests(PartCase):

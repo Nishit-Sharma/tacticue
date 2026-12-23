@@ -117,7 +117,8 @@ def machine_read_report(
                     })
             shown, gaps, known = _map_rounds(
                 session, game, rows, own, teams, label, recording, intact, kinds_known="notices" in source.analysis,
-                record=None if teams["corrected"] else _official_map(context, game, record))
+                record=None if teams["corrected"] else _official_map(context, game, record),
+                unplaced=source.unplaced(rows[0]["context"]["official_map"]))
             rounds.extend(shown)
             facts.extend(known)
             unknowns.extend(gaps)
@@ -190,6 +191,16 @@ class _Recording:
             return name
         place = map_place(rows) if rows else next(row.place for row in self.said if row.game_id == game_id)
         return f"{name} in {self.name} {place}"
+
+    def unplaced(self, name: str) -> list[_Said]:
+        """Notices of an older analysis that fit several maps with this name. Each of the maps may be meant.
+
+        The gaps of a round are saved with it as well, so they are not in doubt."""
+
+        gaps = {(row["number"], gap["message"]) for rows in self.by_game.values() for row in rows for gap in row["critical_ambiguities"]}
+        found = [replace(row, round_number=about[1] and int(about[1]), body=row.text[about.end():]) for row in self.said
+                 if row.game_id is None and (about := re.match(rf"{re.escape(name)}(?: round (\d+))?: ", row.text))]
+        return [row for row in found if (row.round_number, row.body) not in gaps]
 
     def named(self, row: _Said, names: Mapping[str, int], several: bool) -> str:
         """A notice about no map that this report lists, with its recording where the report has several."""
@@ -365,7 +376,7 @@ def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: s
 def _map_rounds(
     session: Any, game: MapGame, rows: list[Mapping[str, Any]], said: list[_Said], teams: Mapping[str, Any],
     label: str, recording: str, intact: Callable[[set[str]], set[str]], *, kinds_known: bool,
-    record: Mapping[str, Any] | None,
+    record: Mapping[str, Any] | None, unplaced: Sequence[_Said],
 ) -> tuple[list[dict[str, Any]], list[str], list[RoundFact]]:
     kills = [_kills(row) for row in rows]
     clips = {sha for found in kills for kill in found for sha in kill["evidence_ids"]}
@@ -455,9 +466,8 @@ def _map_rounds(
             },
         })
     facts = round_facts(
-        [{**row, "clip": sha if (sha := row.get("clip")) in unchanged else None,
-          "official": None if teams["corrected"] else row.get("official")} for row in rows],
-        said=said, record=record, target_key=teams["key"], opponent_key=teams["opponent_key"],
+        [{**row, "clip": sha if (sha := row.get("clip")) in unchanged else None} for row in rows],
+        said=[*said, *unplaced], record=record, target_key=teams["key"], opponent_key=teams["opponent_key"],
         map_key=_map_key(game), official_map=teams["official_map"])
     # A round that is not shown is not counted either, for want of a clip that proves it.
     facts = [replace(fact, clip=None) if fact.number in withheld else fact for fact in facts]

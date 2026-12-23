@@ -35,6 +35,8 @@ LATE_TIME = "the time of a kill is not exact, so another one may have been first
 KILLS_DIFFER = "its kills differ from the official record"
 DIFFERS = "it differs from the official record"
 RECORDINGS_DIFFER = "two recordings of it disagree"
+NEVER_SHOWN = "the scoreboard never shows it"
+OTHER_MATCH = "its winner came from a match that no longer counts for this map"
 HIDDEN_START = "its start is hidden"
 HIDDEN_PLAY = "part of the play is hidden"
 NOT_READ = "part of it could not be read"
@@ -135,6 +137,7 @@ def round_facts(rows: Iterable[Mapping[str, Any]], *, said: Iterable[Said], reco
     """The facts of one map's rounds, from the rows saved as machine_read_rounds.
 
     record is the official map with its rounds, and says in kills_compared whether its kills can be held against these.
+    Without it, a comparison that is saved with a row can only leave the round out: its match no longer counts for this map.
     A row that a person corrected has the new values, and in person what the app had read: {"winner": ..., "side": ...}
     for what was changed, and "complete" when the person said that the round is right. A kill that a person changed or
     added has a true person in its observation. A key in the row or the observation stays what it is.
@@ -152,21 +155,25 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
           opponent: str | None, map_key: Any, official_map: str | None) -> RoundFact:
     number, context, person = row["number"], row["context"], row.get("person") or {}
     played = _recorded(record, number, target)
+    compared_before = row.get("official") or {}
     # Why neither the app nor the record can be believed about this round.
     refused = ""
-    if record is not None and played is None:
+    if any(gap["code"] == NoticeKind.ROUND_NOT_SHOWN.value for gap in row["critical_ambiguities"]):
+        refused = NEVER_SHOWN
+    elif record is not None and played is None:
         refused = f"the official record has only {len(record['rounds'])} rounds"
-    elif record is None and (row.get("official") or {}).get("differences"):
-        refused = DIFFERS  # The record itself is gone, so nothing says what the difference means.
+    elif record is None and compared_before.get("differences"):
+        refused = DIFFERS  # Without the record itself, nothing says what the difference means.
     unknown: dict[str, str] = {}
     notes: dict[str, str] = {}
 
-    read = (row["winner"] or (row.get("official") or {}).get("winner") or "").casefold() or None
+    read = (row["winner"] or "").casefold() or None
     recorded = played and played["winner"]
     winner = read if "winner" in person else None if refused else recorded or read
     won = True if winner == target else False if winner and opponent in (None, winner) else None
     if won is None:
-        unknown["winner"] = refused or NO_WINNER
+        filled = record is None and not read and compared_before.get("winner")
+        unknown["winner"] = refused or (OTHER_MATCH if filled else NO_WINNER)
     if read and recorded and read != recorded:
         notes["winner"] = _winner_note("winner" in person, number, _names(record), read, recorded)
 
@@ -191,17 +198,17 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         # Whoever says that no kill is missing also says that each of these is one.
         kills = tuple(replace(kill, certain=True) for kill in kills)
     if not complete:
-        if refused or compared and not same:
+        if refused or compared and not same or record is None and compared_before.get("unread"):
             until, why = 0, refused or KILLS_DIFFER
         else:
             late = _late(kills, [*_bodies(said, NoticeKind.KILL_TIME_LATE), *vague], corrected)
             until, why = min([*([] if same else _missing(row, said)), *late], key=lambda item: item[0], default=(None, ""))
-    if reason := _first_kill_unknown(kills, until, why, row["resolution_ms"]):
+    if reason := not complete and refused or _first_kill_unknown(kills, until, why, row["resolution_ms"]):
         unknown["first_kill"] = reason
     if compared and not exact and (complete or same):
         notes["first_kill"] = (f"A person {'confirmed' if complete else 'corrected'} the kills of round {number}. They differ "
                                "from the official record, and the person's are counted.")
-    differs = refused or "winner" in notes or "side" in notes or (
+    differs = refused not in ("", NEVER_SHOWN) or "winner" in notes or "side" in notes or (
         compared and not exact and not _only_hidden(kills, row, played))
     return RoundFact(
         key=round_key(row), map_game_id=str(context["map_game_id"]),

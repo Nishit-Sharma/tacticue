@@ -62,9 +62,9 @@ class WordTests(unittest.TestCase):
         unknown = games(("Ascent", [row(winner=None, kills=())]))
         for name, known, won, first in (
                 ("lost", lost, "In rounds 1 to 6 on Ascent, they lost on attack.",
-                 "In rounds 1 to 6 on Ascent, the other team had the first kill on attack."),
-                ("unknown", unknown, "On Ascent, it is unknown how many rounds they won on attack.",
-                 "On Ascent, the first kills on attack are unknown.")):
+                 "In rounds 1 to 6 on Ascent, they were on attack and the other team had the first kill."),
+                ("unknown", unknown, "On Ascent, it is unknown how many rounds they won on attack. 1 round is left out.",
+                 "On Ascent, the first kills on attack are unknown. 1 round is left out.")):
             with self.subTest(name):
                 claims = round_claims(known)
                 self.assertEqual([claim["text"] for claim in claims], [won, first])
@@ -72,15 +72,29 @@ class WordTests(unittest.TestCase):
         self.assertEqual([numbers(claim["left_out"]) for claim in claims], [[1], [1]])
         self.assertEqual(round_claims([]), [])
 
+    def test_a_sentence_names_at_most_six_rounds(self):
+        lost = lambda count: [row(number=number, winner="them", kills=[kill(30, "v", "A")]) for number in range(1, 2 * count, 2)]
+        for maps, won, first in (
+                ([("Ascent", lost(6))], "In rounds 1, 3, 5, 7, 9 and 11 on Ascent, they lost on attack.",
+                 "In rounds 1, 3, 5, 7, 9 and 11 on Ascent, they were on attack and the other team had the first kill."),
+                ([("Ascent", lost(7))], "In 7 rounds on Ascent, they lost on attack.",
+                 "In 7 rounds on Ascent, they were on attack and the other team had the first kill."),
+                ([("Ascent", lost(4)), ("Bind", lost(3))], "In 7 rounds on 2 maps, they lost on attack.",
+                 "In 7 rounds on 2 maps, they were on attack and the other team had the first kill.")):
+            with self.subTest(won):
+                claims = round_claims(games(*maps))[:2]
+                self.assertEqual([claim["text"] for claim in claims], [won, first])
+                self.assertEqual([len(claim["against"]) for claim in claims], [sum(len(rows) for _name, rows in maps)] * 2)
+
     def test_with_more_rounds_unknown_than_known_the_rounds_are_named(self):
         known = [row(number=number) for number in range(1, 5)]
         lost = [row(number=number, winner=None, kills=()) for number in range(5, 10)]
         claims = round_claims(games(("Ascent", known + lost[:4])))
-        self.assertIn("4 of 4", self.one(claims)["text"])
+        self.assertEqual(self.one(claims)["text"], "On Ascent, they won 4 of 4 rounds on attack. 4 rounds are left out.")
         claims = round_claims(games(("Ascent", known + lost)))
-        self.assertEqual(self.one(claims)["text"], f"In rounds 1 to 4 on Ascent, they won on attack. {MOST_UNKNOWN}")
+        self.assertEqual(self.one(claims)["text"], f"In rounds 1 to 4 on Ascent, they won on attack. {MOST_UNKNOWN} 5 rounds are left out.")
         self.assertEqual(self.one(claims, "first_kills", player="A")["text"],
-                         f"In rounds 1 to 4 on Ascent, A had the first kill on attack. {MOST_UNKNOWN}")
+                         f"In rounds 1 to 4 on Ascent, A had the first kill on attack. {MOST_UNKNOWN} 5 rounds are left out.")
 
     def test_every_reason_is_given_where_the_round_would_have_counted(self):
         known = read(row(), row(number=2, winner=None), row(number=3, side=None), row(number=4, kills=()),
@@ -106,7 +120,10 @@ class WordTests(unittest.TestCase):
         app = "The app read KOI as the winner of round 1. The official record says Fnatic, and that is counted."
         person = "A person says that KOI won round 2. The official record says Fnatic, and KOI is counted."
         self.assertEqual(self.one(claims)["text"],
-                         f"In round 1 on Ascent, they won on attack. They lost round 2 on Ascent. {app} {person}")
+                         "In round 1 on Ascent, they won on attack. They lost round 2 on Ascent. The sources disagree about 2 of these "
+                         "rounds. A person counts first, then the official record, then what the app read.")
+        for line, note in ((row(winner="them"), app), (row(number=2, winner="them", person={"winner": "us"}), person)):
+            self.assertTrue(self.one(round_claims(read(line, record=full)))["text"].endswith(f" on attack. {note}"), note)
         self.assertNotIn("record", self.one(claims, "first_kills", player="A")["text"])
         claims = round_claims([*read(row(winner="them"), record=full), *games(("Bind", [row()]))])
         self.assertIn(f"Ascent: {app}", self.one(claims, official_map=None)["text"])
