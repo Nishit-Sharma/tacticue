@@ -181,7 +181,7 @@ class ScreenReaders:
             save = lambda: artifacts.put_bytes(json.dumps(found, sort_keys=True).encode(), f"application/vnd.wayfinder.{reader.stage_key}+json")
             reference = save()
             if file_sha256(path := artifacts.resolve(reference)) != reference.sha256:
-                path.unlink()  # The store leaves a file that is there as it is, also a damaged one.
+                path.unlink(missing_ok=True)  # The store leaves a file that is there as it is, also a damaged one.
                 save()
             if unread := sum(row["why"] == _TEXT_FAILED for row in found["not_read"]):
                 runner.store.register_artifact(reference)
@@ -278,7 +278,7 @@ def _read_together(readers: Sequence[Any], asked: Mapping[str, tuple[str, list[t
                                 source_id=source_sha256)
             except _NobodyLeft:
                 pass
-    except (ContractError, OSError) as error:  # The recording itself could not be read.
+    except Exception as error:  # The recording itself could not be read.
         for name in tracks.keys() & looks.keys():  # A reader that wanted no more pictures has all of its own.
             results[name] = error
             del tracks[name]
@@ -386,6 +386,8 @@ _ALWAYS_IN_DOUBT = re.compile("[0O]")
 _IN_DOUBT_WHEN_MIXED = re.compile("[1lI]")
 # Other errors split the readings: jkuro was read 64 times as jkura and 31 times right. No right name had less than 0.94.
 _SAME_SPELLING = 0.9
+# With fewer readings chance hides that split: of 10 readings of jkuro, 9 or 10 are jkura in one recording of ten.
+_ENOUGH_READINGS = 30
 # Letters and digits read for each other, in small letters. Teammates whose names differ only by them can be mixed up.
 _SAME_LOOK = str.maketrans("0a1it8", "oolllb")
 
@@ -586,7 +588,9 @@ def _certain(player: player_cards.MapPlayer) -> bool:
     name, counts = player.name, Counter()
     for text, count in player.spellings:
         counts[_without_signs(text)] += count
-    mixed = name not in (name.lower(), name.upper(), name.capitalize()) or re.search(r"\d", name)
+    if counts.total() < _ENOUGH_READINGS:
+        return False
+    mixed = name[0] == "I" or name not in (name.lower(), name.upper(), name.capitalize()) or re.search(r"\d", name)
     return (name == _without_signs(name) and counts[name] >= _SAME_SPELLING * counts.total()
             and not _ALWAYS_IN_DOUBT.search(name) and not (mixed and _IN_DOUBT_WHEN_MIXED.search(name)))
 

@@ -391,6 +391,12 @@ class OnePass(unittest.TestCase):
         self.assertEqual(files, {"cards": {"readings": [1_000], "not_read": []}})
         self.assertTrue(saved["text"].startswith("The spike"), saved["text"])
 
+    def test_an_unexpected_decoder_error_does_not_start_the_whole_reading_again(self):
+        with (mock.patch.object(screen_readings, "_picture_times", side_effect=RuntimeError("decoder")) as opened,
+              self.assertLogs("backend.screen_readings", "WARNING")):
+            self.read(reader("cards", [1_000]), reader("spike", [2_000]))
+        self.assertEqual(opened.call_count, 1)
+
     def test_a_recording_that_cannot_be_decoded_is_said_once_for_all_readers(self):
         with (mock.patch.object(screen_readings, "_picture_times", side_effect=OSError("gone")),
               self.assertLogs("backend.screen_readings", "WARNING")):
@@ -464,7 +470,9 @@ class OnePass(unittest.TestCase):
                     # The next run asks again, and the limit for everything ends it even sooner.
                     screen_readings.new_run()
                     with mock.patch.object(screen_readings, "_ICONS_WITHIN_S", 0.5):
+                        began = time.monotonic()
                         self.read(cards, key="three")
+                        self.assertLess(time.monotonic() - began, 3)
                     self.assertEqual(len(asked), 2)
             finally:
                 stop.set()
@@ -533,18 +541,18 @@ class Facts(unittest.TestCase):
                 self.assertIsNone(shown[0]["spike"]["ending"]["value"])
                 self.assertEqual(shown[1]["unknowns"], [])
 
-    def cards(self, *names, agents=("sova", "omen"), pictures=6):
-        """Two teammates on the left, seen for up to 60 s. A name can be a list with one spelling for each picture."""
+    def cards(self, *names, agents=("sova", "omen"), pictures=30):
+        """Two teammates on the left, seen for up to 60 s. A name can be a list of spellings, one picture after the other."""
 
         return {"readings": [{"at_ms": 100_000 + at * 600, "phase": "live", "cards": [
-            {"side": "left", "place": place, "agent": agent, "name": name if isinstance(name, str) else name[at]}
+            {"side": "left", "place": place, "agent": agent, "name": name if isinstance(name, str) else name[at % len(name)]}
             for place, (name, agent) in enumerate(zip(names, agents))]} for at in range(pictures)], "not_read": [], "doubts": []}
 
     def planter(self, card, teammate, banner, **more):
         """What the report says about who planted, and its players."""
 
         round_ = MadeUp(60, plant_s=30, after="spike", banner=banner)
-        saved = self.analysis(spike=round_.readings.to_dict(), player_cards=self.cards(card, teammate, pictures=more.pop("pictures", 6)))
+        saved = self.analysis(spike=round_.readings.to_dict(), player_cards=self.cards(card, teammate, pictures=more.pop("pictures", 30)))
         shown, _, part = self.add(saved, round_.row, **more)
         return shown[0]["spike"]["planter"], part["players"][0]["players"]
 
@@ -573,16 +581,19 @@ class Facts(unittest.TestCase):
             (often(leaf=74, Teaf=16), "leaf", True), (often(trent=81, trcnt=9), "trent", False),
             (often(trent=80, trcnt=10), "trent", True), (often(Filu=49, _Filu=41), "Filu", False),
             (often(_Filu=49, Filu=41), "¡Filu", True),
+            # Ten readings alike can be chance, and a first I can be an l.
+            (often(jkura=10), "jkura", True), ("Ieaf", "Ieaf", True),
         ):
             with self.subTest(card=name, marked=marked):
-                pictures = len(card) if isinstance(card, list) else 6
+                pictures = len(card) if isinstance(card, list) else 30
                 saw = lambda **more: self.planter(card, ["Zed"] * pictures, f"TIG {name} PLANTING", pictures=pictures, **more)
                 mark = {"as_read": True} if marked else {}
                 planter, shown = saw()
+                other = {"as_read": True} if pictures < 30 else {}
                 self.assertEqual(planter, {"value": name, "picture_ms": planter["picture_ms"], "why": None, **mark})
                 self.assertEqual(shown, [
                     {"name": name, "agent": "sova", "agent_from": "screen", "team": "target_team", **mark},
-                    {"name": "Zed", "agent": "omen", "agent_from": "screen", "team": "target_team"}])
+                    {"name": "Zed", "agent": "omen", "agent_from": "screen", "team": "target_team", **other}])
                 listed = (RosterPlayer(name, TeamRole.TARGET, "Sova"), RosterPlayer("Zed", TeamRole.TARGET, "Omen"))
                 planter, shown = saw(listed=listed)
                 self.assertEqual((planter["value"], planter.keys()), (name, {"value", "picture_ms", "why"}))
