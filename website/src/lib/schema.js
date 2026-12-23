@@ -20,9 +20,9 @@ export function isWorkflowBatch(value) {
 export function isBatchList(value) {
   const isCount = (count) => Number.isInteger(count) && count >= 0;
   return isRecord(value) && isCount(value.total) && Array.isArray(value.items) && value.items.every((row) => (
-    isRecord(row) && isText(row.id) && Number.isFinite(row.started_at_ms) && (row.readable === false || (
+    isRecord(row) && isText(row.id) && orNull(Number.isFinite)(row.started_at_ms) && (row.readable === false || (
       row.readable === true &&
-      ["status", "target_team", "target_team_name", "meta_window_id"].every((key) => isText(row[key])) &&
+      ["status", "target_team", "target_team_name", "meta_window_id", "meta_window_name"].every((key) => isText(row[key])) &&
       isRecord(row.recordings) && ["total", "done", "failed"].every((key) => isCount(row.recordings[key])) &&
       typeof row.has_dossier === "boolean"
     ))

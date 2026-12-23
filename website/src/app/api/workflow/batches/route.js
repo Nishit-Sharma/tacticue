@@ -4,10 +4,12 @@ export async function GET(request) {
   const deadline = AbortSignal.timeout(15000);
   try {
     const limit = new URL(request.url).searchParams.get("limit");
-    return await forwardJson(await fetch(backendUrl(`/workflow/batches${limit ? `?limit=${encodeURIComponent(limit)}` : ""}`), {
+    const response = await fetch(backendUrl(`/workflow/batches${limit ? `?limit=${encodeURIComponent(limit)}` : ""}`), {
       cache: "no-store",
       signal: AbortSignal.any([request.signal, deadline]),
-    }));
+    });
+    if (response.status === 500) return Response.json({ detail: "The analyzer on this computer could not list your batches." }, { status: 500 });
+    return await forwardJson(response);
   } catch {
     return deadline.aborted
       ? Response.json({ detail: "The analyzer on this computer took too long to list your batches." }, { status: 504 })

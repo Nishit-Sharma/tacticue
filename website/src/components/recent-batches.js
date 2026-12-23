@@ -3,7 +3,7 @@
 import Link from "next/link";
 import React from "react";
 import { BatchBadge } from "@/components/batch-badge";
-import { batchHref, dossierHref, isFinished, missingWindowText, recordingsText, windowText } from "@/lib/batch-state";
+import { askAgainIn, batchHref, finishedText, focusAfterList, listedDossierHref, missingWindowText, recordingsText, windowText } from "@/lib/batch-state";
 import { isBatchList } from "@/lib/schema";
 
 const FIRST = 5;
@@ -11,7 +11,7 @@ const MORE = 20;
 
 function startedText(ms) {
   const day = new Date(ms);
-  return Number.isNaN(day.getTime()) ? "Start time unknown" : `Started ${day.toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}`;
+  return ms === null || Number.isNaN(day.getTime()) ? "Start time unknown" : `Started ${day.toLocaleString("en-GB", { dateStyle: "medium", timeStyle: "short" })}`;
 }
 
 function BatchRow({ batch }) {
@@ -27,11 +27,12 @@ function BatchRow({ batch }) {
     );
   }
   const team = batch.target_team_name || batch.target_team;
+  const dossier = listedDossierHref(batch);
   return (
     <li tabIndex={-1}>
       <div className="batch-about">
         <h3>{team}</h3>
-        <p>{windowText(batch.meta_window_id) || `Patch and stage: ${missingWindowText(batch.status).toLowerCase()}`}</p>
+        <p>{windowText(batch) || `Patch and stage: ${missingWindowText(batch.status).toLowerCase()}`}</p>
         <p>{started}</p>
       </div>
       <div className="batch-state">
@@ -40,7 +41,7 @@ function BatchRow({ batch }) {
       </div>
       <div className="batch-links">
         <Link href={batchHref(batch.id)} className="secondary-button" aria-label={`Open batch: ${team}, ${started}`}>Open batch</Link>
-        {batch.has_dossier ? <Link href={dossierHref(batch)} className="secondary-button" aria-label={`Open dossier: ${team}, ${windowText(batch.meta_window_id)}`}>Open dossier</Link> : null}
+        {dossier ? <Link href={dossier} className="secondary-button" aria-label={`Open dossier: ${team}, ${windowText(batch)}`}>Open dossier</Link> : null}
       </div>
     </li>
   );
@@ -53,36 +54,57 @@ export function RecentBatches() {
   const [retryKey, setRetryKey] = React.useState(0);
   const [loading, setLoading] = React.useState(true);
   const [slow, setSlow] = React.useState(false);
+  const [finished, setFinished] = React.useState("");
+  const headingRef = React.useRef(null);
   const rowsRef = React.useRef(null);
-  const focusRow = React.useRef(null);
+  const olderRef = React.useRef(null);
+  const retryRef = React.useRef(null);
+  const shown = React.useRef([]);
+  // Where the keyboard goes after an answer that takes away the button it is on: a row's number, or "heading".
+  const nextFocus = React.useRef(null);
 
   React.useEffect(() => {
     const controller = new AbortController();
     let timer;
+    let asking = false;
     async function refresh() {
-      // After a failure it asks again too, so the list appears once the analyzer runs.
-      let again = 5000;
+      window.clearTimeout(timer);
+      if (asking) return;
+      asking = true;
+      let failed = false;
       try {
         const response = await fetch(`/api/workflow/batches?limit=${limit}`, { cache: "no-store", signal: controller.signal });
         const payload = await response.json();
         if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : "Your batches could not be loaded.");
         if (!isBatchList(payload)) throw new Error("The analyzer sent a list of batches that this page cannot read.");
         if (controller.signal.aborted) return;
+        const news = finishedText(shown.current, payload.items);
+        if (news) setFinished(news);
+        if (document.activeElement && document.activeElement === retryRef.current) nextFocus.current = "heading";
+        shown.current = payload.items;
         setList(payload);
         setError("");
-        again = payload.items.some((batch) => batch.readable && !isFinished(batch.status)) ? 3000 : 0;
       } catch (caught) {
         if (controller.signal.aborted) return;
+        failed = true;
         setError(caught.message);
       }
+      asking = false;
       setLoading(false);
-      if (again) timer = window.setTimeout(refresh, again);
+      const wait = askAgainIn({ items: shown.current, failed, hidden: document.hidden });
+      if (wait !== null) timer = window.setTimeout(refresh, wait);
+    }
+    function onVisibility() {
+      if (document.hidden) window.clearTimeout(timer);
+      else refresh();
     }
     setLoading(true);
     refresh();
+    document.addEventListener("visibilitychange", onVisibility);
     return () => {
       controller.abort();
       window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
     };
   }, [limit, retryKey]);
 
@@ -91,29 +113,34 @@ export function RecentBatches() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  // The button that asked for older batches can be gone, so the keyboard goes on at the first new one.
   React.useEffect(() => {
-    if (focusRow.current === null || !list || list.items.length <= focusRow.current) return;
-    rowsRef.current?.children[focusRow.current]?.focus();
-    focusRow.current = null;
+    const wanted = nextFocus.current;
+    if (wanted === null || !list) return;
+    nextFocus.current = null;
+    const next = focusAfterList({
+      wanted, rows: list.items.length, movedOn: ![document.body, olderRef.current].includes(document.activeElement),
+    });
+    if (next !== null) (next === "heading" ? headingRef.current : rowsRef.current?.children[next])?.focus();
   }, [list]);
 
   function showOlder() {
     if (loading) return;
-    focusRow.current = list.items.length;
+    nextFocus.current = list.items.length;
     setLimit(limit + MORE);
   }
 
   const older = list ? list.total - list.items.length : 0;
-  if (!error && !list) return slow ? <p role="status" className="muted">Loading your batches…</p> : null;
-  if (!error && !list.items.length) return null;
-  return (
+  const status = <p role="status" className="sr-only">{finished}</p>;
+  if (!error && !list) return <>{status}{slow ? <p role="status" className="muted">Loading your batches…</p> : null}</>;
+  if (!error && !list.items.length) return status;
+  return (<>
+    {status}
     <section className="recent-batches" aria-labelledby="batches-heading">
-      <h2 id="batches-heading">Recent batches</h2>
+      <h2 id="batches-heading" ref={headingRef} tabIndex={-1}>Recent batches</h2>
       {error ? (
         <div className="stack">
           <div role="alert" className="alert" data-tone="error">{error}{list ? " The list below is from before." : ""}</div>
-          <div><button type="button" className="secondary-button" aria-disabled={loading} onClick={() => { if (!loading) setRetryKey((value) => value + 1); }}>{loading ? "Trying…" : "Try again"}</button></div>
+          <div><button ref={retryRef} type="button" className="secondary-button" aria-disabled={loading} onClick={() => { if (!loading) setRetryKey((value) => value + 1); }}>{loading ? "Trying…" : "Try again"}</button></div>
         </div>
       ) : null}
       {list?.items.length ? (
@@ -123,10 +150,10 @@ export function RecentBatches() {
       ) : null}
       {older > 0 ? (
         <div className="status-line">
-          <button type="button" className="secondary-button" aria-disabled={loading} onClick={showOlder}>Show older batches</button>
+          <button ref={olderRef} type="button" className="secondary-button" aria-disabled={loading} onClick={showOlder}>Show older batches</button>
           <span className="muted">{list.items.length} of {list.total} shown</span>
         </div>
       ) : null}
     </section>
-  );
+  </>);
 }

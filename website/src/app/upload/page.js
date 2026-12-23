@@ -5,7 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import React from "react";
 import { BatchBadge } from "@/components/batch-badge";
 import { MatchChoice, OfficialDataPanel } from "@/components/official-data";
-import { batchHref, batchStateText, countRecordings, dossierHref, isFinished, missingWindowText, windowText } from "@/lib/batch-state";
+import { asksForBatchAgain, batchHref, batchStateText, countRecordings, dossierHref, isFinished, missingWindowText, windowText } from "@/lib/batch-state";
 import { needsChoice, searchStep } from "@/lib/official-search";
 import { isWorkflowBatch } from "@/lib/schema";
 
@@ -110,10 +110,10 @@ function UploadWorkflow() {
           signal: controller.signal,
         });
         const payload = await response.json();
-        if (response.status === 404) keepPolling = false;
+        keepPolling = asksForBatchAgain({ httpStatus: response.status });
         if (!response.ok) throw new Error(payload.detail || "Unable to refresh batch progress");
         if (!isWorkflowBatch(payload) || payload.id !== batchId) throw new Error("The local analyzer returned invalid batch progress");
-        keepPolling = !isFinished(payload.status);
+        keepPolling = asksForBatchAgain({ httpStatus: response.status, status: payload.status });
         if (!cancelled) {
           setBatch(payload);
           setProgressError("");
@@ -253,7 +253,7 @@ function UploadWorkflow() {
                   <option value="">Find it from the recording</option>
                   {metaWindows.map((row) => (
                     <option key={row.id} value={row.id}>
-                      {row.patch_window_id} × {row.competition_phase_id}
+                      {row.name || `${row.patch_window_id} × ${row.competition_phase_id}`}
                     </option>
                   ))}
                 </select>
@@ -323,7 +323,7 @@ function UploadWorkflow() {
               </div>
               <div>
                 <div className="section-label">Meta Window</div>
-                <strong>{windowText(batch.meta_window_id) || missingWindowText(batch.status)}</strong>
+                <strong>{windowText(batch) || missingWindowText(batch.status)}</strong>
               </div>
               {availableGames.length ? (
                 <ul className="plain-list">
