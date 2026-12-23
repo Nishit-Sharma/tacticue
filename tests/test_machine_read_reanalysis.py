@@ -275,7 +275,7 @@ class ReanalysisTests(ReanalysisCase):
                     self.recording.start()
                     self.recording.analyze(earlier)
                     before = built.dossier()
-                    with mock.patch.object(workflow, "_unmatched_scoreboard", return_value=["A new notice."]):
+                    with mock.patch.object(workflow, "_unmatched_scoreboard", return_value={"A new notice.": ""}):
                         with mock.patch.object(owner, moment, side_effect=Crash), self.assertRaises(Crash):
                             self.recording.analyze(new)
                         self.assertEqual(built.dossier(), before)

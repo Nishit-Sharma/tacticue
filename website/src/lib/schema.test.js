@@ -114,7 +114,7 @@ test("the rounds the app read are optional, and a damaged one is refused", () =>
     evidence_ids: ["a".repeat(64)], clip_start_ms: 5000,
   };
   const round = {
-    map_game_id: "1", official_map: "Ascent", recording: "map.mp4", target_team: "FNATIC", opponent: "Movistar KOI",
+    map_game_id: "1", official_map: "Ascent", map_label: "Ascent", recording: "map.mp4", target_team: "FNATIC", opponent: "Movistar KOI",
     round_number: 1, side: null, winner: null, score_before: { target_team: 0, opponent: 0 }, score_after: null,
     start_ms: 0, live_start_ms: null, resolution_ms: null, end_ms: 9000, reviewed: false, kills: [kill], unknowns: [],
   };
@@ -129,6 +129,14 @@ test("the rounds the app read are optional, and a damaged one is refused", () =>
     { kills: [{ ...kill, clip_start_ms: null }] }, { kills: [{ ...kill, evidence_ids: [] }] },
     { kills: [{ ...kill, evidence_ids: ["javascript:alert(1)"] }] }, { kills: [{ ...kill, killer_team: "FNC" }] },
   ]) assert.equal(read([{ ...round, ...damage }]), false, JSON.stringify(damage));
+  // The notices with their kinds are optional, but none may be missing or say something else than its round.
+  const row = { kind: "after_end_not_shown", line: "Scoreboard gone right after the round", text: "Gone" };
+  const known = { ...round, unknowns: ["Gone", "New"], notices: [row, { kind: null, line: null, text: "New" }], partly_read: true };
+  assert.equal(read([known, { ...round, notices: [], partly_read: false }]), true);
+  for (const damage of [
+    { map_label: null }, { notices: [row] }, { notices: null }, { notices: [row, { ...row, text: "Other" }] }, { unknowns: ["Gone"] },
+    { notices: [row, { kind: 1, line: null, text: "New" }] }, { notices: [row, { kind: null, text: "New" }] }, { partly_read: undefined },
+  ]) assert.equal(read([{ ...known, ...damage }]), false, JSON.stringify(damage));
   for (const part of [null, [], { rounds: [] }, { rounds: {}, unknowns: [] }]) {
     assert.equal(isDossier({ ...base, machine_read_rounds: part }), false, JSON.stringify(part));
   }
@@ -142,7 +150,7 @@ test("the official record is optional, and a damaged one is refused", () => {
     veto_trends: [], unknowns: [],
   };
   const round = {
-    map_game_id: "1", official_map: "Ascent", recording: "map.mp4", target_team: "FNATIC", opponent: "Movistar KOI",
+    map_game_id: "1", official_map: "Ascent", map_label: "Ascent", recording: "map.mp4", target_team: "FNATIC", opponent: "Movistar KOI",
     round_number: 1, side: null, winner: null, score_before: null, score_after: null,
     start_ms: 0, live_start_ms: null, resolution_ms: null, end_ms: 9000, reviewed: false, kills: [], unknowns: [],
   };
