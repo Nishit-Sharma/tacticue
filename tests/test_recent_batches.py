@@ -346,7 +346,7 @@ class RealReportTests(unittest.TestCase):
         built.match_known = False
         built.run()
         add_reviewed_recording(built)
-        self.assertEqual(self.links(built), [False, True])
+        self.assertEqual(self.links(built), [True, True], "a recording without a known match has its rounds in the report")
         built.match_known, during = True, []
 
         def fail(*_args, **_kwargs):
@@ -355,8 +355,8 @@ class RealReportTests(unittest.TestCase):
 
         with mock.patch.object(LocalWorkflowService, "_extract_candidate_vision", fail):
             built.run()
-        self.assertEqual(during, [[False, True, False]], "the map just found is not in the published result")
-        self.assertEqual(self.links(built), [False, True, False], "and the failed rerun did not add it")
+        self.assertEqual(during, [[True, True, False]], "the map just found is not in the published result")
+        self.assertEqual(self.links(built), [True, True, False], "and the failed rerun did not add it")
         self.run_batch(built, built.root / "missing.mp4", built.source, built.root / "reviewed.mp4")
         self.assertEqual(self.links(built), [True, True, False, True])
         reviewed = built.root / "reviewed.mp4"

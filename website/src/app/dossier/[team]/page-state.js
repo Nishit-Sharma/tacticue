@@ -86,6 +86,20 @@ export function roundsByMap(rounds) {
   return [...maps.values()];
 }
 
+// The maps in the order they are shown: those with an official match first, then the group without one.
+export function mapGroups(part) {
+  const unmatched = new Set(part.unknown_match?.map_game_ids);
+  const maps = roundsByMap(part.rounds);
+  return {
+    matched: maps.filter(([first]) => !unmatched.has(first.map_game_id)),
+    unmatched: maps.filter(([first]) => unmatched.has(first.map_game_id)),
+  };
+}
+
+export function onlyUnmatched(part) {
+  return Boolean(part?.unknown_match) && !mapGroups(part).matched.length;
+}
+
 export function clock(ms) {
   if (!Number.isFinite(ms)) return "unknown";
   const seconds = Math.floor(ms / 1000);

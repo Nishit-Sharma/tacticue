@@ -37,7 +37,7 @@ from wayfinder.domain import (
 )
 from wayfinder.extraction.contract import ContractError
 from wayfinder.ingest import recording_path
-from wayfinder.recorded_context import RecordedContext
+from wayfinder.recorded_context import NO_MATCH_WINDOWS, RecordedContext
 from wayfinder.review import (
     ReviewService,
     _clip_certifies,
@@ -50,6 +50,7 @@ from wayfinder.review import (
 )
 from wayfinder.reviewed_manifest import collapse_repeated_observations, reviewed_veto
 from wayfinder.store import WayfinderStore
+from wayfinder.unknown_match import is_unknown
 from backend.machine_read import MachineReadReport, machine_read_report
 from backend.recompute import list_map_games
 
@@ -108,7 +109,8 @@ class Report:
                     yield run, payload, map_game_ids
 
     def dossier(self, *, target_team: str, meta_window_id: str) -> dict[str, Any]:
-        doubt = [text] if (text := self.recorded_context.team_doubt(target_team)) else []
+        # A team without an official match does not have to be one of the recorded teams.
+        doubt = [text] if meta_window_id not in NO_MATCH_WINDOWS and (text := self.recorded_context.team_doubt(target_team)) else []
         target_team = self.recorded_context.report_team(target_team)
         elsewhere = (f"Some work for this team and Meta Window is saved under another name of the team: {names}. "
                      "This version does not open it, and nothing in it was changed."
@@ -183,6 +185,8 @@ class Report:
                     stale_map_game_ids.update(scope_ids)
                     continue
                 payload["machine_read_rounds"] = machine_read
+                # A map without a match is no official map, whatever name a person gave it.
+                payload["map_playbooks"] = self._official_playbooks(payload["map_playbooks"], target_team, meta_window_id)
                 if not_read := machine_read.get("maps_not_read"):
                     # What was found, or not found, is not about the whole series.
                     for place in (payload["emergency_brief"], payload["pattern_library"]):
@@ -393,6 +397,13 @@ class Report:
                 has_recording=self._has_recording,
                 recording_names=_recording_names(session, target_team, meta_window_id),
             )
+
+    def _official_playbooks(self, playbooks: list[dict[str, Any]], target_team: str, meta_window_id: str) -> list[dict[str, Any]]:
+        with self.store.session() as session:
+            unknown = {str(game.id) for game in report_scope_games(session, target_team, meta_window_id)
+                       if is_unknown(game.series.external_id)}
+        rows = [{**row, "map_games": [game_id for game_id in row["map_games"] if str(game_id) not in unknown]} for row in playbooks]
+        return [row for row, before in zip(rows, playbooks) if row["map_games"] or not before["map_games"]]
 
     def _has_recording(self, source: Source) -> bool:
         try:

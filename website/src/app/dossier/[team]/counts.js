@@ -99,13 +99,14 @@ function allKnown(table, side) {
 }
 
 export function Counts({ claims, team, headingRef }) {
+  const headingId = React.useId();
   const tables = countTables(claims);
   if (!tables.length) return null;
   const [first, ...others] = tables;
   return (
-    <section className="stack" aria-labelledby="counts-heading">
+    <section className="stack" aria-labelledby={headingId}>
       <div>
-        <h3 id="counts-heading" ref={headingRef} tabIndex={-1}>What {team} did, {first.map === null ? "all maps" : first.map}</h3>
+        <h3 id={headingId} ref={headingRef} tabIndex={-1}>What {team} did, {first.map === null ? "all maps" : first.map}</h3>
         <p className="muted">Tap a count to see its rounds and clips.</p>
       </div>
       <CountTable table={first} team={team} />

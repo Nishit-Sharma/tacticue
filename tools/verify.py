@@ -20,6 +20,10 @@ ROOT = Path(__file__).resolve().parents[1]
 WEBSITE = ROOT / "website"
 PYTHON_TESTS = "python_tests"
 COMMANDS = {
+    # Also one of the python tests. It has a line of its own here, so that nobody can lose what it guards without a red check.
+    "rounds_without_a_match_are_saved": ([
+        sys.executable, "-m", "unittest", "tests.test_unknown_match.UnknownMatchGuard."
+        "test_GUARD_a_recording_without_a_key_or_a_match_ends_with_its_rounds_in_the_report"], ROOT),
     "ground_truth": ([sys.executable, "tools/ground_truth.py", "validate"], ROOT),
     "vod_corpus": ([sys.executable, "tools/corpus.py"], ROOT),
     "website_tests": (["npm", "test"], WEBSITE),

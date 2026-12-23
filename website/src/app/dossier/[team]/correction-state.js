@@ -12,6 +12,11 @@ function rows(value) {
   return Array.isArray(value) ? value : [];
 }
 
+/** The counts of the maps with an official match, and those of the others, which stand apart from them. */
+function allClaims(part) {
+  return [...rows(part?.claims), ...rows(part?.unknown_match?.claims)];
+}
+
 /** One round of a map, for a list of rounds or for a link between two parts of the report. */
 export function roundId(row) {
   return `${row.map_game_id}:${row.round_number}`;
@@ -24,7 +29,7 @@ export function roundsById(part) {
 /** The clip of each round. A count of rounds won has the clip of the round's end, so it goes first. */
 export function clipsByRound(part) {
   const clips = new Map();
-  const claims = [...rows(part?.claims)].sort((a, b) => Number(b.kind === "rounds_won") - Number(a.kind === "rounds_won"));
+  const claims = allClaims(part).sort((a, b) => Number(b.kind === "rounds_won") - Number(a.kind === "rounds_won"));
   for (const claim of claims) {
     for (const row of [...claim.rounds, ...claim.against, ...claim.left_out]) {
       if (row.clip && !clips.has(roundId(row))) clips.set(roundId(row), row.clip);
@@ -38,7 +43,7 @@ export function leftOutRounds(part) {
   const shown = roundsById(part);
   const clips = clipsByRound(part);
   const found = new Map();
-  for (const claim of rows(part?.claims)) {
+  for (const claim of allClaims(part)) {
     for (const row of claim.left_out) {
       const id = roundId(row);
       if (!found.has(id)) {
@@ -89,16 +94,17 @@ export function otherRecordings(round, part) {
 
 // A count has each round once, so of two recordings of one map only one is in it.
 function leftOutAsOne(round, other, part) {
-  const counted = new Set(rows(part?.claims).flatMap((claim) => [...claim.rounds, ...claim.against, ...claim.left_out].map(roundId)));
+  const counted = new Set(allClaims(part).flatMap((claim) => [...claim.rounds, ...claim.against, ...claim.left_out].map(roundId)));
   return counted.size > 0 && counted.has(roundId(round)) !== counted.has(roundId(other));
 }
 
 /** The rounds to ask a person about: those with a clip to look at and a key that a correction can name. The answers that
- * complete the most counts are asked for first. */
+ * complete the most counts are asked for first, and those on maps without an official match last. */
 export function questions(part) {
+  const unmatched = new Set(part?.unknown_match?.map_game_ids);
   const place = new Map(rows(part?.rounds).map((round, index) => [roundId(round), index]));
   return leftOutRounds(part).filter((row) => row.clip && row.round?.key && row.ask.length)
-    .sort((a, b) => b.counts / b.ask.length - a.counts / a.ask.length || place.get(a.id) - place.get(b.id));
+    .sort((a, b) => Number(unmatched.has(a.map_game_id)) - Number(unmatched.has(b.map_game_id)) || b.counts / b.ask.length - a.counts / a.ask.length || place.get(a.id) - place.get(b.id));
 }
 
 /** The counts as one table for all maps and one for each map. */
@@ -160,12 +166,14 @@ export function allFirstKills(table, side) {
 
 /** The part without the counts and findings that only a newer app knows, and how many those are. */
 export function withoutNewKinds(part) {
-  const claims = part.claims?.filter((row) => KNOWN_COUNTS.includes(row.kind));
+  const known = (claims) => claims?.filter((row) => KNOWN_COUNTS.includes(row.kind));
+  const claims = known(part.claims);
+  const unknown_match = part.unknown_match && { ...part.unknown_match, claims: known(part.unknown_match.claims) };
   const keep = (list) => list.filter((row) => KNOWN_UNITS.includes(row.unit));
   const findings = part.findings && { ...part.findings, highlights: keep(part.findings.highlights), others: keep(part.findings.others) };
-  const left = rows(part.claims).length - rows(claims).length + (part.findings
+  const left = allClaims(part).length - rows(claims).length - rows(unknown_match?.claims).length + (part.findings
     ? part.findings.highlights.length + part.findings.others.length - findings.highlights.length - findings.others.length : 0);
-  return left ? { part: { ...part, claims, findings }, left } : { part, left };
+  return left ? { part: { ...part, claims, unknown_match, findings }, left } : { part, left };
 }
 
 export function mostlyUnknown(claim) {
@@ -364,7 +372,7 @@ export function savedText(part, id) {
   const left = leftOutRounds(part);
   const own = left.find((row) => row.id === id);
   if (own) return `Saved. ${where} is still not in every count: ${own.reasons.join("; ")}.`;
-  if (rows(part.claims).some((claim) => [...claim.rounds, ...claim.against].some((row) => roundId(row) === id))) return `Saved. ${where} is in every count.`;
+  if (allClaims(part).some((claim) => [...claim.rounds, ...claim.against].some((row) => roundId(row) === id))) return `Saved. ${where} is in every count.`;
   const [other] = otherRecordings(round, part);
   if (!other) return "Saved.";
   const reasons = left.find((row) => row.id === roundId(other))?.reasons;

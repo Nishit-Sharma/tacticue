@@ -35,8 +35,9 @@ from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.killfeed import _UnreadableOCR
 from wayfinder.extraction.scoreboard import _SHEET
 from wayfinder.extraction.vision import load_production_vision_adapters
+from wayfinder import unknown_match
 from wayfinder.notices import Notice, NoticeKind
-from wayfinder.recorded_context import RecordedContext, default_recorded_context
+from wayfinder.recorded_context import NOT_KNOWN_WINDOW, RecordedContext, default_recorded_context
 from wayfinder.review import ReviewService
 from wayfinder.reviewed_manifest import NO_COMPANION
 from wayfinder.store import WayfinderStore
@@ -290,16 +291,12 @@ class OfficialWorkflowTests(unittest.TestCase):
                 self.assertEqual([text for text in analysis["unknowns"] if text not in said], plain["unknowns"])
                 self.assertEqual((analysis["machine_read_rounds"], analysis["official_record"]),
                                  (plain["machine_read_rounds"], []))
-                # Without an event, there is nowhere to put the result.
+                # Without an event, the rounds go to the recordings without an official match.
                 built.window = ""
-                if key is None:
-                    with self.assertRaisesRegex(ValueError, "Choose the event in Meta Window, or save a GRID key"):
-                        built.run()
-                    continue
                 batch = built.run()
-                self.assertEqual(batch["status"], "failed")
-                self.assertIn(reason.rstrip("."), batch["error"])
-                self.assertIn("hoose the event yourself", batch["error"])
+                self.assertEqual((batch["status"], batch["meta_window_id"]), ("completed", NOT_KNOWN_WINDOW))
+                self.assertIn(reason.rstrip("."), json.dumps(rounds(built, batch)["unknowns"]))
+                self.assertEqual(len(rounds(built, batch)["rounds"]), 2)
                 self.assertNotIn(KEY, json.dumps(batch))
 
     def test_a_saved_key_that_cannot_be_read_is_named_as_such(self):
@@ -375,8 +372,8 @@ class OfficialWorkflowTests(unittest.TestCase):
     def test_several_fitting_matches_are_left_to_a_person_whose_choice_is_used(self):
         with setup(others=1) as built:
             batch = built.run()
-            self.assertEqual(batch["status"], "failed")
-            self.assertIn("Several official maps fit", batch["error"])
+            self.assertEqual((batch["status"], batch["meta_window_id"]), ("completed", NOT_KNOWN_WINDOW))
+            self.assertIn("Several official maps fit", batch["sources"][0]["official_match"]["reason"])
             closest = batch["sources"][0]["official_match"]["closest"]
             self.assertEqual({row["series_id"] for row in closest}, set(built.series))
             with self.assertRaisesRegex(ValueError, "no finished map 4"):
@@ -571,22 +568,24 @@ class OfficialWorkflowTests(unittest.TestCase):
             found.insert(0, game(random.Random(5), teams, 1, name="split", won=winners(random.Random(5), (0, 1))))
             segments, found[0]["segments"] = found[0]["segments"], None
             batch = built.run()
-            self.assertEqual(batch["status"], "failed")
-            self.assertTrue(batch["error"].endswith("Try again in an hour or later, when the app asks GRID again."), batch["error"])
-            self.assertNotIn("Choose the event", batch["error"])
+            self.assertEqual(batch["meta_window_id"], NOT_KNOWN_WINDOW)
+            reason = batch["sources"][0]["official_match"]["reason"]
+            self.assertTrue(reason.rstrip(".").endswith("Try again in an hour or later, when the app asks GRID again"), reason)
             # GRID completes the map, and the app asks again when its saved answer is an hour old.
             found[0]["segments"] = segments
-            self.assertEqual(built.run()["status"], "failed")
+            self.assertEqual(built.run()["meta_window_id"], NOT_KNOWN_WINDOW)
             for path in (built.root / "official" / "answers").iterdir():
                 os.utime(path, (time.time() - 3_700,) * 2)
-            self.assertEqual(built.run()["status"], "completed")
+            batch = built.run()
+            self.assertEqual((batch["status"], len(rounds(built, batch)["official_record"])), ("completed", 1))
 
     def test_a_match_from_outside_the_chosen_event_is_not_used(self):
         with setup() as built:
             built.window = LocalWorkflowService(built.store, built.artifacts).meta_windows()[0]["id"]
             batch = built.run()
             self.assertIn("outside the event you chose", batch["sources"][0]["official_match"]["reason"])
-            self.assertEqual((games(built), rounds(built, batch).get("official_record")), ({}, None))
+            self.assertTrue(all(map(unknown_match.is_unknown, games(built))))
+            self.assertIsNone(rounds(built, batch).get("official_record"))
             # Without an event the match is used, and then the recording has no place in a report of the first one.
             chosen, built.window = built.window, ""
             self.assertEqual(built.run()["status"], "completed")

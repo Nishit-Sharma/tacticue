@@ -4,8 +4,10 @@ import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import React from "react";
 import { BatchBadge } from "@/components/batch-badge";
+import { MatchSearch } from "@/components/match-search";
 import { MatchChoice, OfficialDataPanel } from "@/components/official-data";
-import { asksForBatchAgain, batchHref, batchStateText, countRecordings, dossierHref, isFinished, missingWindowText, sourceNote, sourceStateText, windowText } from "@/lib/batch-state";
+import { TeamQuestion } from "@/components/team-question";
+import { asksForBatchAgain, asksForTeam, batchHref, batchStateText, countRecordings, dossierHref, isFinished, missingWindowText, sourceNote, sourceStateText, windowText } from "@/lib/batch-state";
 import { needsChoice, searchStep } from "@/lib/official-search";
 import { isWorkflowBatch } from "@/lib/schema";
 
@@ -26,7 +28,7 @@ function SourceProgress({ row, batch, onChosen }) {
   const finished = isFinished(batch.status);
   const search = searchStep(row);
   return (
-    <details className="source-row" open={finished && needsChoice(row.official_match) ? true : undefined}>
+    <details className="source-row" open={finished && (asksForTeam(row) || needsChoice(row.official_match)) ? true : undefined}>
       <summary>
         <span className="status-line">
           {sourceNote(row) ? <span className="status-badge" data-status="partial">{sourceStateText(row)}</span> : <StatusBadge status={search ? "running" : row.status} />}
@@ -53,6 +55,9 @@ function SourceProgress({ row, batch, onChosen }) {
         </ol>
         {row.error ? <div className="alert" data-tone="error">{row.error}</div> : null}
         {sourceNote(row) ? <div className="alert" data-tone="warning">{sourceNote(row)}</div> : null}
+        {finished ? (row.team_questions || []).map((question) => (
+          <TeamQuestion key={question.names.join()} batchId={batch.id} source={row} question={question} onChosen={onChosen} />
+        )) : null}
         {finished ? <MatchChoice batchId={batch.id} source={row} onChosen={onChosen} /> : null}
       </div>
     </details>
@@ -258,7 +263,7 @@ function UploadWorkflow() {
                     </option>
                   ))}
                 </select>
-                <small id="window-help">The app finds the event from the official match, which needs a GRID key. Without one, choose the event here.</small>
+                <small id="window-help">The app finds the event from the official match, which needs a GRID key. When there is no match, such as for a scrim, the rounds are saved under the team names on the scoreboard.</small>
               </label>
               <div id="form-error" role={error ? "alert" : undefined} className={error ? "alert" : undefined} data-tone="error">
                 {error}
@@ -301,6 +306,7 @@ function UploadWorkflow() {
               <div role="status">
                 {notice.text && notice.batch === batch.id ? <div className="alert" data-tone="warning">{notice.text}</div> : null}
               </div>
+              {isFinished(batch.status) && batch.meta_window_id ? <MatchSearch team={batch.target_team} window={batch.meta_window_id} /> : null}
               {(batch.sources || []).filter(sourceNote).map((row) => <div key={row.index} className="alert" data-tone="warning">Source {row.index + 1}: {sourceNote(row)}</div>)}
               {batch.status === "partial" && recordings.failed ? <div className="alert" data-tone="warning">Some sources failed. Available Map Games and dossiers remain usable.</div> : null}
               {batch.error ? <div role="alert" className="alert" data-tone="error">{batch.error}</div> : null}
@@ -339,9 +345,9 @@ function UploadWorkflow() {
                   ))}
                 </ul>
               ) : (
-                <div className="empty-state">{isFinished(batch.status) ? "No Map Games were indexed. Expand each source to check its status and errors." : "No Map Games yet. This list updates while the batch runs."}</div>
+                <div className="empty-state">{isFinished(batch.status) && batch.sources.some(asksForTeam) ? "Choose the team you want to scout under its recording. Then the rounds are saved." : isFinished(batch.status) ? "No Map Games were indexed. Expand each source to check its status and errors." : "No Map Games yet. This list updates while the batch runs."}</div>
               )}
-              {batch.meta_window_id ? <Link href={dossierHref(batch)} className="primary-button">Open dossier</Link> : null}
+              {batch.meta_window_id && (availableGames.length || !batch.sources.some(asksForTeam)) ? <Link href={dossierHref(batch)} className="primary-button">Open dossier</Link> : null}
               {availableGames.some((game) => !game.ready) ? <Link href="/review" className="secondary-button">Review ambiguities</Link> : null}
             </div>
           </aside>

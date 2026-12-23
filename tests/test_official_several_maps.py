@@ -156,10 +156,10 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
             left = maps_of(batch)[1]
             self.assertIn("No official map fits", left["reason"])
             self.assertLess(left["start_ms"], 62_000)
-            said = [text for text in rounds(built, batch)["unknowns"] if "not in this report" in text]
+            said = [text for text in rounds(built, batch)["unknowns"] if "did not compare the map" in text]
             self.assertEqual(len(said), 1)
-            self.assertRegex(said[0], r"The map from 0:00:\d\d to 0:01:\d\d is not in this report: No official map fits")
-            self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Ascent", "Lotus"})
+            self.assertRegex(said[0], r"did not compare the map from 0:00:\d\d to 0:01:\d\d with the official record: No official map fits")
+            self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Ascent", "unknown map 2", "Lotus"})
             # The next run looks for the missing one only.
             before = built.saved.read_bytes()
             other = add(built, STARTS[1])
@@ -177,7 +177,7 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
 
     def test_a_map_without_kills_is_named_with_its_place_where_another_has_its_name(self):
         reason = "no kills were read, because"
-        left_out = "The map from 0:01:48 to 0:02:35 is not in this report: No official map fits"
+        left_out = "The app did not compare the map from 0:01:48 to 0:02:35 with the official record: No official map fits"
         for listed, name in (((STARTS[:2],), "Bind"), (((STARTS[0],), (STARTS[1],)), "Ascent in map.mp4 from 0:01:02 to 0:01:34")):
             read = vision.visit_selective
 
@@ -189,8 +189,9 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
             with (self.subTest(name=name), recording(*STARTS, listed=listed) as built,
                   mock.patch.object(vision, "visit_selective", only_the_first_map)):
                 part = rounds(built, built.run())
+                texts = [text for text in part["unknowns"] if not text.startswith("unknown map 3: ")]
+                part["rounds"] = [row for row in part["rounds"] if row["official_map"] != "unknown map 3"]
                 self.assertEqual([len(row["kills"]) for row in part["rounds"]], [1, 1, 0, 0])
-                texts = part["unknowns"]
                 self.assertEqual([text.partition(f": {reason}")[0] for text in texts if reason in text], [name], texts)
                 self.assertEqual(len([text for text in texts if text.startswith(left_out)]), 1, texts)
                 # What is about one round is only at that round, and only the map that was looked at may miss some kills.
@@ -201,9 +202,10 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
     def test_nothing_is_guessed_when_no_map_is_listed(self):
         with recording(*STARTS[:2]) as built:
             batch = built.run()
-            self.assertEqual((batch["status"], matched(batch)), ("failed", [None, None]))
-            self.assertIn("No official map", batch["error"])
+            self.assertEqual((batch["status"], matched(batch)), ("completed", [None, None]))
+            self.assertIn("No official map", batch["sources"][0]["official_match"]["reason"])
             self.assertFalse(built.saved.exists())
+            self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"unknown map 1", "unknown map 2"})
 
     def test_a_person_decides_for_one_map_and_wins_over_the_app(self):
         with recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
@@ -220,7 +222,7 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
             batch = choose(built, batch, 0, series, 2)
             self.assertEqual(matched(batch), [(series, 2), None])
             self.assertIn("A person chose the official map that fits this one", maps_of(batch)[1]["reason"])
-            self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Bind"})
+            self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Bind", "unknown map 2"})
             self.assertEqual({row["ordinal"] for row in games_of(built)}, {2})
             with self.assertRaisesRegex(ValueError, "Choose the match for one of the maps"):
                 built.service().pick_match(batch["id"], 0, series, 1)
@@ -285,7 +287,8 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
                                          "2031-07-25, is from VCT Nowhere .*, and this report covers another event$")
                 self.assertIn(reason, said)
                 self.assertNotIn("could not be kept", said)
-                self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]}, {"Bind"})
+                self.assertEqual({row["official_map"] for row in rounds(built, batch)["rounds"]
+                                  if row["recording"] == "map.mp4"}, {"Bind"})
             built.window = nowhere
             batch = built.run()
             self.assertEqual(matched(batch)[0], (twin, 1))
@@ -477,9 +480,8 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
             here = built.series[0]
             there = add(built, STARTS[1], **ELSEWHERE)
             batch = built.run()
-            self.assertEqual((batch["status"], matched(batch)), ("failed", [None, None, None]))
-            self.assertIn("as many maps from VCT Elsewhere - Stage 1 2031 (Playoffs) as from VCT Nowhere", batch["error"])
-            self.assertIn("Choose the match under its recording", batch["error"])
+            self.assertEqual((batch["status"], matched(batch)), ("completed", [None, None, None]))
+            self.assertIn("as many maps from VCT Elsewhere - Stage 1 2031 (Playoffs) as from VCT Nowhere", maps_of(batch)[0]["reason"])
             self.assertEqual(maps_of(batch)[1]["closest"][0]["series_id"], there)
             batch = choose(built, batch, 1, there, 1)
             self.assertEqual(matched(batch), [None, (there, 1), None])

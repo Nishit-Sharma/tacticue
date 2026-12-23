@@ -82,6 +82,14 @@ export function finishedText(before, after) {
     .join(" ");
 }
 
+/** What the address of a report has where no official match gives the event. */
+export const NO_MATCH_WINDOWS = { "no-official-match": "No official match (scrim)", "match-not-known": "Match not known yet" };
+
+/** Whether a recording still waits for a person to say which team is the scouted one. */
+export function asksForTeam(source) {
+  return (source.team_questions || []).some((question) => !question.chosen);
+}
+
 export function missingWindowText(status) {
   return isFinished(status) ? "Not found" : "Being found from the recording";
 }

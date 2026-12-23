@@ -182,6 +182,9 @@ test("the official record is optional, and a damaged one is refused", () => {
   for (const damage of [{ teams: "A" }, { chosen_by: "nobody" }, { chosen_by: undefined }]) {
     assert.equal(source({ reason: null, closest: [closest], match: { ...match, ...damage } }), false, JSON.stringify(damage));
   }
+  const asks = (team_questions) => isWorkflowBatch({ ...batch, sources: [{ index: 0, team_questions }] });
+  const names = ["AAA", "BBB"];
+  assert.deepEqual([null, [{ names, chosen: null }], [{ names, chosen: "BBB" }], [{ names, chosen: "CCC" }], [{ names: ["AAA"], chosen: null }], "AAA"].map(asks), [true, true, true, false, false, false]);
   const map = { start_ms: 0, end_ms: 60_000, reason: null, closest: [closest], match };
   const several = (...maps) => source({ reason: null, closest: [], match: null, maps });
   assert.equal(several(map, { ...map, start_ms: 90_000, reason: "None fits", closest: [], match: null }), true);

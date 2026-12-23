@@ -285,6 +285,9 @@
   "tests.test_text_recognition.TextRecognitionWorkflowTests.test_a_model_that_loads_late_still_yields_every_kill": 20,
   "tests.test_text_recognition.TextRecognitionWorkflowTests.test_a_video_is_refused_when_text_is_never_readable": 1,
   "tests.test_text_recognition.TextRecognitionWorkflowTests.test_frames_that_could_not_be_read_are_named_in_the_coach_report": 11,
+  "tests.test_unknown_match.MatchFoundLaterTests.test_a_match_found_later_wins_without_new_readings_and_keeps_what_a_person_corrected": 15,
+  "tests.test_unknown_match.SeveralRecordingsTests.test_a_map_without_a_match_beside_a_known_one_is_a_group_of_its_own": 18,
+  "tests.test_unknown_match.TeamQuestionTests.test_a_name_that_does_not_settle_the_team_leads_to_one_question": 7,
   "tests.test_verify_tool.VerifyToolTest.test_a_test_that_hangs_fails_and_is_named": 6,
   "tests.test_vision_release_fixes.RealVODReviewDecisionTests.test_reviewed_companion_and_decision_apply_to_real_item_and_recompute": 6,
   "tests.test_vision_release_fixes.ReviewDecisionTests.test_an_accepted_vision_fact_is_resolved_and_recomputes_the_report": 5

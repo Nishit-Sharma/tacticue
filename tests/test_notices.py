@@ -399,16 +399,18 @@ class RecordingWithoutMatchTests(unittest.TestCase):
             built.layouts.write_text(json.dumps(layouts))
             source, = built.run(path)["sources"]
             assert source["status"] == "completed", source["error"]
-            cls.said[name] = [text for text in source["result"]["analysis"]["unknowns"] if "this recording" in text]
+            cls.said[name] = [text for text in source["result"]["analysis"]["unknowns"] if "compare this recording" in text]
 
     def named(self):
         part = self.built.dossier()["machine_read_rounds"]
-        self.assertEqual({row["map_label"] for row in part["rounds"]}, {"Ascent"})
-        return [text for text in part["unknowns"] if not text.startswith("Ascent: ")]
+        # The rounds without a match are in the report too. What is said about their maps names the recording in the label.
+        self.assertEqual({row["map_label"] for row in part["rounds"] if not row["map_label"].startswith("unknown map ")}, {"Ascent"})
+        return [text for text in part["unknowns"]
+                if not text.startswith(("Ascent: ", "unknown map ")) and "show the same two teams" not in text]
 
     def test_every_notice_names_its_recording(self):
         self.assertEqual(self.said["one.mp4"], self.said["two.mp4"])
-        self.assertEqual(len(self.said["one.mp4"]), 2)
+        self.assertEqual(len(self.said["one.mp4"]), 1)
         expected = [f"{name}: {text}" for name, texts in self.said.items() for text in texts]
         self.assertEqual(self.named(), expected)
         with changed_analysis(without_kinds):

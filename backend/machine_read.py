@@ -26,6 +26,7 @@ from wayfinder.reviewed_manifest import NO_COMPANION
 from wayfinder.round_corrections import READING_CORRECTION, changes_for, corrected, state_of
 from wayfinder.round_facts import RoundFact, kill_key, one_per_round, round_facts, round_key
 from wayfinder.scoreboard_rounds import KILLS_MISSING
+from wayfinder.unknown_match import NOT_KNOWN, is_unknown, scouted_name
 
 _ROLES = ("target_team", "opponent")
 # What can still be said about a round after a person said that it is right and that no kill is missing.
@@ -101,6 +102,9 @@ def machine_read_report(
     to_check: list[dict[str, Any]] = []
     # The corrected maps that a newer reader can read again.
     read_again: list[dict[str, Any]] = []
+    # Maps without an official match are a group of their own. Nothing counts them together with official ones.
+    unmatched: list[RoundFact] = []
+    recorded_twice: dict[frozenset[str], set[str]] = defaultdict(set)
     for source in recordings:
         recording = source.name
         records = {str(row["map_game_id"]): row for row in source.analysis.get("official_record", ())}
@@ -154,7 +158,9 @@ def machine_read_report(
                 kinds_known="notices" in source.analysis,
                 record=played, unplaced=source.unplaced(read[0]["context"]["official_map"]))
             rounds.extend(shown)
-            facts.extend(known)
+            (unmatched if teams["unknown"] else facts).extend(known)
+            if teams["unknown"]:
+                recorded_twice[frozenset((teams["target_team"], teams["opponent"]))].add(recording)
             opponents[str(game_id)] = teams["opponent"]
             unknowns.extend(gaps)
         for row in source.said:
@@ -167,8 +173,17 @@ def machine_read_report(
     if rounds:
         once = one_per_round(facts)
         part["claims"] = round_claims(once, every_map=not not_read)
+    if facts:
         # As the notices say it: the team's full name where the match is known.
-        part["findings"] = round_findings(once, target_team=rounds[0]["target_team"], opponents=opponents, meta_window_id=meta_window_id)
+        shown_as = next(row["target_team"] for row in rounds if row["map_game_id"] == facts[0].map_game_id)
+        part["findings"] = round_findings(once, target_team=shown_as, opponents=opponents, meta_window_id=meta_window_id)
+    if unmatched:
+        part["unknown_match"] = {
+            "text": NOT_KNOWN, "map_game_ids": list(dict.fromkeys(fact.map_game_id for fact in unmatched)),
+            "claims": round_claims(one_per_round(unmatched), every_map=not not_read)}
+        part["unknowns"] += [
+            f"{' and '.join(sorted(names))} show the same two teams, and their matches are not known. If they show the same map, "
+            "its rounds are in this report more than once." for names in recorded_twice.values() if len(names) > 1]
     if to_check:
         part["corrections_to_check"] = to_check
     if not_read:
@@ -402,10 +417,20 @@ def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: s
         target_type="map_games", target_id=game.id)
     key = lambda name: (context.metadata.resolve_team(name) or name).casefold()
     target_key = key(target_team)
+    if is_unknown(game.series.external_id):
+        return {
+            "key": target_key, "opponent_key": game.series.opponent, "unknown": True,
+            "target_team": scouted_name(game.metadata_json.get("identity_evidence") or ()) or target_team,
+            "opponent": corrected.get("opponent", game.series.opponent), "read_opponent": game.series.opponent,
+            "official_map": corrected.get("official_map", game.official_map),
+            "corrected": not corrected.keys().isdisjoint({"opponent", "official_map"}),
+            "changed": "opponent" in corrected and key(corrected["opponent"]) == target_key,
+        }
     recorded = next((row.teams for row in context.metadata.series if row.key == game.series.external_id), ())
     read_opponent = opponent_name(context, game, target_key)
     return {
         "key": target_key,
+        "unknown": False,
         # Nothing, when the app does not know the team: then every other winner is taken for it.
         "opponent_key": context.metadata.resolve_team(read_opponent),
         "target_team": context.team_name(target_key) if target_key in recorded else target_team,
@@ -558,7 +583,8 @@ def _map_rounds(
     facts = round_facts(
         [{**row, "clip": sha if (sha := row.get("clip")) in unchanged else None} for row in rows],
         said=[*said, *unplaced], record=record, target_key=teams["key"], opponent_key=teams["opponent_key"],
-        map_key=_map_key(game), official_map=teams["official_map"])
+        # Two maps without a match are never one, so each is counted under the name that only it has.
+        map_key=_map_key(game), official_map=label if teams["unknown"] else teams["official_map"])
     # A round that is not shown is not counted either, for want of a clip that proves it.
     facts = [replace(fact, clip=None) if fact.number in withheld else fact for fact in facts]
     # What is left is about the whole map, whose name a person may have corrected since.

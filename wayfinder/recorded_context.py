@@ -22,6 +22,9 @@ from .meta import MetaWindow, RosterWindow, TimeWindow, build_meta_windows
 
 # How a saved official match is written: for a recording with one map, and for one with several.
 ONE_MAP, SEVERAL_MAPS = "1.0", "2.0"
+# What stands for the event where no official match is known: a person said that there is none, or nobody knows yet.
+SCRIM_WINDOW, NOT_KNOWN_WINDOW = "no-official-match", "match-not-known"
+NO_MATCH_WINDOWS = {SCRIM_WINDOW: "No official match (scrim)", NOT_KNOWN_WINDOW: "Match not known yet"}
 _RECORD_FIELDS = {"series_id", "ordinal", "official_map", "date", "event", "teams", "score", "team_keys", "left", "chosen_by",
                   "closest", "rounds"}
 
@@ -278,6 +281,8 @@ class RecordedContext:
         return values
 
     def team_map_profiles(self, meta_window_id: str) -> tuple[TeamMapProfile, ...]:
+        if meta_window_id in NO_MATCH_WINDOWS:
+            return ()
         self.resolve_window(meta_window_id)
         return derive_team_map_profiles(
             self.context.facts, meta_window_id=meta_window_id
@@ -310,6 +315,8 @@ class RecordedContext:
     def window_name(self, window_id: str) -> str:
         """Event, stage and patch of a Meta Window by their recorded names. A part without one name keeps its id."""
 
+        if window_id in NO_MATCH_WINDOWS:
+            return NO_MATCH_WINDOWS[window_id]
         patch, _, phase = window_id.partition("@")[0].partition("&")
         series = {fact.entity_key for fact in self.context.facts
                   if (fact.entity_type, fact.field, fact.value) == ("series", "competition_phase_id", phase)}
