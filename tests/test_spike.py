@@ -262,18 +262,22 @@ class ReadingTimesTest(unittest.TestCase):
 
 
 class Round:
-    """One round of a made up recording, read every 200 ms: 100 seconds on the clock from 100 000 ms on."""
+    """One round of a made up recording, read every 200 ms: 100 seconds on the clock from 100 000 ms on.
+
+    The score changes `score_late_s` after the end.
+    """
 
     START = 100_000
 
     def __init__(self, end_s, *, plant_s=None, attackers_won=True, hidden=(), after="running", end_shown=True, sites=SITES,
-                 spike_at=(330.0, 180.0), banner="TIG Zed PLANTING", fuse_left=None):
-        self.end_ms = self.START + round(end_s * 1_000)
+                 spike_at=(330.0, 180.0), banner="TIG Zed PLANTING", fuse_left=None, score_late_s=0):
+        over_ms = self.START + round(end_s * 1_000)
+        self.end_ms = over_ms + round(score_late_s * 1_000)
         plant_ms = None if plant_s is None else self.START + round(plant_s * 1_000)
         rows, lost = [], []
         for time_ms in range(self.START, self.end_ms + 8_000, 200):
-            played = time_ms < self.end_ms
-            phase = "live" if played else "after_round"
+            played = time_ms < over_ms
+            phase = "live" if time_ms < self.end_ms else "after_round"
             if any(self.START + a * 1_000 <= time_ms < self.START + b * 1_000 for a, b in hidden):
                 lost.append(NotRead(time_ms, time_ms, "not_shown"))
                 continue
@@ -284,7 +288,7 @@ class Round:
             elif not played and after == "stopped":
                 row = SpikeReading(time_ms, "stopped", fuse_left)
             elif not played:
-                row = SpikeReading(time_ms, "running", 6.0)
+                row = SpikeReading(time_ms, "running", float(max(0, 6 - (time_ms - over_ms) // 1_000)))
             else:
                 row = SpikeReading(time_ms, "running" if left > 15 else "low", float(int(left)) if left > 15 else left)
                 if plant_ms is not None and banner and plant_ms - 4_000 < time_ms:
@@ -363,8 +367,89 @@ class SpikeFactsTest(unittest.TestCase):
     def test_the_plant_is_when_the_clock_goes_though_the_spike_is_recognized_later(self):
         for until in (130_600, 131_200):
             pale = Round(60, plant_s=30, after="spike").change(
-                lambda row: {"clock": None} if 130_000 <= row.time_ms < until else None).facts()
+                lambda row: {"clock": None, "doing": None} if 130_000 <= row.time_ms < until else {"doing": None}).facts()
             self.assertEqual((130_000, until), (pale.plant_ms.value, pale.plant_ms.picture_ms))
+
+    def test_the_countdown_after_a_round_is_not_the_time_left(self):
+        for end_s, end_shown, expected in ((100, True, "time"), (87.2, True, "elimination"), (87.2, False, "elimination"),
+                                           (60, False, "elimination"), (100, False, "time")):
+            for score_late_s in (0, 0.6, 1.4):
+                with self.subTest(end_s=end_s, end_shown=end_shown, score_late_s=score_late_s):
+                    # This is the last round of its map, so no bar of past rounds follows.
+                    round_ = Round(end_s, attackers_won=False, end_shown=end_shown, score_late_s=score_late_s)
+                    self.assertEqual((False, None, None, None, expected), self.values(round_.facts()))
+        # Near its end the last clock was not read. The countdown still tells that the time ran out.
+        late = Round(100, attackers_won=False, score_late_s=0.6).change(
+            lambda row: {"clock": None, "seconds": None} if 199_200 <= row.time_ms < 200_000 else None)
+        self.assertEqual("time", late.facts().ending.value)
+        # The countdown runs in step with the last seven seconds of a round.
+        self.assertEqual("elimination", Round(93.2, attackers_won=False, score_late_s=6.6).facts().ending.value)
+        # A countdown that starts before the new score does not hide a plant or an explosion.
+        self.assertEqual((True, 130_000, "A", "Zed", "detonation"),
+                         self.values(Round(75, plant_s=30, score_late_s=0.6).facts()))
+
+    def test_a_win_whose_end_only_the_countdown_shows_names_a_picture(self):
+        ending = Round(40, end_shown=False, score_late_s=0.6).facts().ending
+        self.assertEqual(("elimination", 139_800), (ending.value, ending.picture_ms))
+
+    def test_a_win_just_before_the_time_ran_out_is_not_a_win_by_time(self):
+        # The score comes late, and nothing shows when in the last second the round was over.
+        round_ = Round(99.2, attackers_won=False, score_late_s=0.6).change(
+            lambda row: {"clock": None, "seconds": None} if row.time_ms >= 199_200 else None)
+        self.assertEqual((False, None), (round_.facts().planted.value, round_.facts().ending.value))
+
+    def test_a_countdown_that_starts_after_the_new_score_does_not_move_the_end(self):
+        for end_s, expected in ((98.6, "elimination"), (99.2, None)):
+            round_ = Round(end_s, attackers_won=False)
+            round_.change(lambda row: {
+                "clock": "running" if row.time_ms >= round_.end_ms + 800 else None,
+                "seconds": float(max(0, 6 - (row.time_ms - round_.end_ms - 800) // 1_000)),
+            } if row.phase == "after_round" else None)
+            with self.subTest(end_s=end_s):
+                self.assertEqual((False, expected), (round_.facts().planted.value, round_.facts().ending.value))
+
+    def test_a_clock_that_stands_still_is_no_countdown(self):
+        round_ = Round(40, attackers_won=False, end_shown=False).change(
+            lambda row: {"seconds": 6.0} if row.phase == "after_round" else None)
+        self.assertEqual((None,) * 5, self.values(round_.facts()))
+
+    def test_hundredths_say_how_much_time_was_left(self):
+        # Minutes and seconds change up to half a second early on some broadcasts.
+        early = Round(98.9, attackers_won=False).change(
+            lambda row: {"seconds": float(int(99.6 - (row.time_ms - 100_000) / 1_000))}
+            if row.phase == "live" and row.clock == "running" else None)
+        self.assertEqual("elimination", early.facts().ending.value)
+
+    def test_a_countdown_seen_once_or_without_a_new_score_does_not_end_a_round(self):
+        for name, gone in (("once", lambda time_ms: time_ms >= 140_800), ("no new score", lambda time_ms: False)):
+            round_ = Round(40, attackers_won=False, end_shown=False, score_late_s=0.6).change(
+                lambda row: {"clock": None, "seconds": None} if gone(row.time_ms) or 140_000 <= row.time_ms < 140_600
+                else {"phase": "live"} if name == "no new score" else None)
+            with self.subTest(name):
+                self.assertEqual((None,) * 5, self.values(round_.facts()))
+
+    def test_a_clock_out_of_step_with_the_rounds_own_is_another_one(self):
+        for name, first in (("the next buy phase", 25.0), ("the next round", 99.0)):
+            round_ = Round(60, attackers_won=False, hidden=[(30, 50)]).change(
+                lambda row: {"clock": "running", "seconds": float(first - (row.time_ms - 150_000) // 1_000)}
+                if 150_000 <= row.time_ms < 160_000 else None)
+            with self.subTest(name):
+                self.assertEqual((None,) * 5, self.values(round_.facts()))
+        # One misread clock changes nothing, not even a last one of 00.20 instead of 12.20.
+        lower = Round(88, attackers_won=False).change(lambda row: {"seconds": 0.2} if row.time_ms == 187_800 else None)
+        self.assertEqual("elimination", lower.facts().ending.value)
+        misread = Round(40).change(lambda row: {"seconds": 6.0} if row.time_ms == 120_000 else None).facts()
+        self.assertEqual((False, "elimination"), (misread.planted.value, misread.ending.value))
+
+    def test_a_clock_that_goes_on_lower_after_a_cut_in_the_recording_is_the_rounds_own(self):
+        facts = Round(60, attackers_won=False, end_shown=True).change(
+            lambda row: {"seconds": row.seconds - 21} if row.phase == "live" and row.time_ms >= 120_000 else None).facts()
+        self.assertEqual((False, "elimination"), (facts.planted.value, facts.ending.value))
+
+    def test_one_picture_of_the_spike_is_not_enough(self):
+        facts = Round(60, plant_s=30, after="spike").change(
+            lambda row: {"clock": None} if row.clock == "spike" and row.time_ms != 131_000 else None).facts()
+        self.assertEqual((None, "unclear"), (facts.planted.value, facts.planted.why))
 
     def test_the_site_needs_the_spike_and_the_letters_in_several_pictures(self):
         twice = Round(60, plant_s=30, after="spike").change(
