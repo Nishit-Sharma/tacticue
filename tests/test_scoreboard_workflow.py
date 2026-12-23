@@ -1,6 +1,7 @@
 """A recording without reviewed round data, taken through the app's batch path."""
 from __future__ import annotations
 
+import subprocess
 import unittest
 from unittest import mock
 
@@ -18,6 +19,7 @@ from wayfinder.domain import (
     StageRun,
     StateInterval,
 )
+from wayfinder.extraction import decode, scoreboard, vision
 from wayfinder.extraction.killfeed import TextRecognitionUnavailable
 
 
@@ -126,13 +128,28 @@ class ScoreboardWorkflowTests(unittest.TestCase):
             self.assertIn("Cut the recording so that it holds only that map", error)
 
     def test_the_slow_identity_pass_is_skipped_when_the_scoreboard_was_read(self):
+        """The hardware decoder fails here, so the analysis also has to say that rounds and kills were read in software."""
+        real = subprocess.Popen
+
+        def without_hardware(command, *args, **options):
+            return real(("false",) if "-hwaccel" in command else command, *args, **options)
+
         with app() as built, mock.patch(
             "wayfinder.extraction.automatic_broadcast.BroadcastCandidateDetector.detect",
             side_effect=AssertionError("the one frame a second identity pass ran"),
-        ):
+        ), mock.patch.object(decode, "_videotoolbox_gate", return_value=(True, None)), mock.patch.object(
+            decode, "_HARDWARE_CODECS", {"mpeg4"}
+        ), mock.patch.object(decode.subprocess, "Popen", without_hardware), mock.patch.object(
+            # The tests share the pictures of a recording, but these have to come from this decoder and stay here.
+            scoreboard, "visit_selective", decode.visit_selective
+        ), mock.patch.object(vision, "visit_selective", decode.visit_selective):
             analysis = built.analysis()
             self.assertEqual(len(analysis["machine_read_rounds"]), 2)
             self.assertGreaterEqual(analysis["decode"]["decoded_frames"], 36)
+            for backends in (analysis["decode"]["backends"], analysis["decode"]["kill_backends"]):
+                self.assertTrue(backends)
+                for backend in backends:
+                    self.assertRegex(backend, r"^ffmpeg-videotoolbox-corevideo, in software from 0:\d\d$")
 
     def test_what_the_scoreboard_did_not_show_is_said_in_plain_words(self):
         with app() as built:

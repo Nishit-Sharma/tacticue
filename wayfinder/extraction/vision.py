@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
@@ -26,7 +26,7 @@ from .ability_release import load_promoted_ability_release, validate_ability_run
 from .broadcast_signals import BroadcastState
 from .contract import CONTRACT_VERSION, ContractError, CoverageState, Frame
 from .champions_killfeed import ChampionsKillfeedReader
-from .decode import DecodePlan, visit_selective
+from .decode import DecodePlan, DecodeStopped, visit_selective
 from .killfeed import (
     KILLFEED_ROW_LIFE_MS,
     KILLFEED_RULE_VERSION,
@@ -476,6 +476,8 @@ class VisionExtractionResult:
     coverage: tuple[Mapping[str, Any], ...]
     provenance: Mapping[str, Any]
     unknowns: tuple[Notice, ...] = ()
+    # How the video was decoded. It is saved beside the analysis and is no part of what the kills are saved under.
+    backends: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         # Not a ContractError: that would pass for a video that cannot be read.
@@ -649,16 +651,23 @@ def extract_candidate(
     prove = getattr(accumulator.killfeed_reader, "prove_text_recognition", None)
     if prove is not None:
         prove()
+    backends: dict[str, None] = {}
     try:
         def visit(timestamps_ms, visitor):
-            return visit_selective(source_path, DecodePlan.requested(timestamps_ms=timestamps_ms), visitor, source_id=source_sha256)
+            try:
+                stats, _fps = visit_selective(source_path, DecodePlan.requested(timestamps_ms=timestamps_ms), visitor, source_id=source_sha256)
+            except DecodeStopped as error:
+                backends[error.backend] = None
+                raise
+            backends[stats.backend] = None
 
         visit(requested, accumulator.observe)
         accumulator.trace_kill_onsets(visit)
-        return accumulator.finish()
+        return replace(accumulator.finish(), backends=tuple(backends))
     except (ContractError, OSError, RuntimeError, ValueError) as error:
-        return unavailable(source_sha256, provenance_value, requested[0],
-                           f"selective vision decode failed closed: {error}", official_map, _VIDEO_UNREADABLE)
+        return replace(unavailable(source_sha256, provenance_value, requested[0],
+                                   f"selective vision decode failed closed: {error}", official_map, _VIDEO_UNREADABLE),
+                       backends=tuple(backends))
 
 
 class UnnamedRows:
