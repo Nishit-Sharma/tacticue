@@ -192,8 +192,10 @@ def _shown(readings: Iterable[HUDSignal]) -> ShownMap:
 
 
 def killfeed_texts(source: Path, *, source_sha256: str, layout: LayoutProfile,
-                   times: Sequence[int]) -> tuple[str, ...]:
-    """Every text in the killfeed at some of these moments. Empty where macOS cannot read text."""
+                   times: Sequence[int], failed: list[int] | None = None) -> tuple[str, ...]:
+    """Every text in the killfeed at some of these moments. Empty where macOS cannot read text.
+
+    failed gets the moments at which text recognition failed."""
 
     times = times[:: max(1, len(times) // NAME_FRAMES)]
     texts: dict[str, None] = {}
@@ -201,7 +203,11 @@ def killfeed_texts(source: Path, *, source_sha256: str, layout: LayoutProfile,
     def read(frame: Frame) -> None:
         try:
             boxes = killfeed._apple_vision_ocr(killfeed.killfeed_pixels(frame, layout), ())
-        except (ContractError, killfeed._UnreadableOCR):
+        except killfeed._UnreadableOCR:
+            if failed is not None:
+                failed.append(frame.timestamp_ms)
+            return
+        except ContractError:
             return
         texts.update(dict.fromkeys(box.text for box in boxes or ()))
 

@@ -126,9 +126,13 @@ def machine_read_report(
             if row.game_id in source.teams_of:
                 continue
             unknowns.append(source.named(row, names, several))
+    not_read = [source.named(row, names, several) for source in recordings for row in source.said
+                if row.text == (source.analysis.get("stopped") or {}).get("text")]
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns))}
     if rounds:
-        part["claims"] = round_claims(one_per_round(facts))
+        part["claims"] = round_claims(one_per_round(facts), every_map=not not_read)
+    if not_read:
+        part["maps_not_read"] = not_read
     if any(source.analysis.get("official_record") for source in recordings):
         part["official_record"] = official
     said_as: dict[str, list[str]] = {row.text: [] for source in recordings for row in source.said}

@@ -38,6 +38,7 @@ function BatchRow({ batch }) {
       <div className="batch-state">
         <BatchBadge status={batch.status} recordings={batch.recordings} />
         <span className="muted">{recordingsText(batch.recordings)}</span>
+        {(batch.notes || []).map((note) => <span key={note} className="muted">{note}</span>)}
       </div>
       <div className="batch-links">
         <Link href={batchHref(batch.id)} className="secondary-button" aria-label={`Open batch: ${team}, ${started}`}>Open batch</Link>

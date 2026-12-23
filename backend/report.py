@@ -182,6 +182,10 @@ class Report:
                     stale_map_game_ids.update(scope_ids)
                     continue
                 payload["machine_read_rounds"] = machine_read
+                if not_read := machine_read.get("maps_not_read"):
+                    # What was found, or not found, is not about the whole series.
+                    for place in (payload["emergency_brief"], payload["pattern_library"]):
+                        place["unknowns"] = list(dict.fromkeys([*not_read, *place["unknowns"]]))
                 for row in payload["round_explorer"]["rounds"]:
                     if label := reviewed_labels.get(int(row["map_game_id"])):
                         row["map_label"] = label

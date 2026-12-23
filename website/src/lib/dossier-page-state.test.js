@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPartlyRead, isPlainClick, killCountText, missingLines, noKillsReason,
-  followRoundLink, patternState, placeAfterMove, resultState, roundIdFromHash, roundsByMap, roundTimesText, scoreText, winnerText,
+  followRoundLink, patternState, placeAfterMove, reportState, resultState, roundIdFromHash, roundsByMap, roundTimesText, scoreText, winnerText,
 } from "../app/dossier/[team]/page-state.js";
 
 const withheld = "Tactical patterns unavailable until per-kind Round coverage is reviewed";
@@ -24,6 +24,15 @@ test("strengths and weaknesses are a finding only where a reviewed round was com
     assert.equal(text(value), "Strengths: not checked yet. There are no finished round reviews to compare.");
   }
   assert.equal(text(dossier([withheld])), "No evidence-backed strengths.");
+});
+
+test("a report without any round says so, and one with missing maps names them first", () => {
+  const app = (rounds, more = {}) => ({ partial: true, round_explorer: { rounds: [] }, machine_read_rounds: { rounds, unknowns: [], ...more } });
+  assert.equal(reportState(app([])).text, "No rounds saved");
+  assert.equal(reportState({ ...app([]), partial: false }).tone, "partial");
+  assert.equal(reportState(app([{}], { maps_not_read: ["Lotus was not read."] })).alerts[0], "Lotus was not read.");
+  assert.equal(reportState(app([{}])).text, "Partial dossier");
+  assert.deepEqual(reportState({ ...app([{}]), partial: false }), { text: "Ready", tone: "ready", alerts: [] });
 });
 
 test("only generated round anchors are read from the page address", () => {

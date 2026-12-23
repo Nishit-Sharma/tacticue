@@ -24,7 +24,7 @@ export function isBatchList(value) {
       row.readable === true &&
       ["status", "target_team", "target_team_name", "meta_window_id", "meta_window_name"].every((key) => isText(row[key])) &&
       isRecord(row.recordings) && ["total", "done", "failed"].every((key) => isCount(row.recordings[key])) &&
-      typeof row.has_dossier === "boolean"
+      typeof row.has_dossier === "boolean" && (row.notes === undefined || (Array.isArray(row.notes) && row.notes.every(isText)))
     ))
   ));
 }

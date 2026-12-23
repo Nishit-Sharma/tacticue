@@ -7,7 +7,7 @@ import { flushSync } from "react-dom";
 import { evidenceArtifactHref, isDossier } from "@/lib/schema";
 import {
   appRoundsPlace, clipStartSeconds, clock, emptyPatternText, followRoundLink, isPartlyRead, isPlainClick, killCountText,
-  missingLines, noKillsReason, patternState, placeAfterMove, resultState, roundIdFromHash, roundsByMap, roundTimesText,
+  missingLines, noKillsReason, patternState, reportState, placeAfterMove, resultState, roundIdFromHash, roundsByMap, roundTimesText,
   scoreText, teamFromAddress, winnerText,
 } from "./page-state";
 
@@ -589,7 +589,7 @@ export default function DossierPage() {
           <h1>{team || "Target Team unknown"}</h1>
           <p>{metaWindow || "Choose one exact Meta Window from an ingest batch."}</p>
         </div>
-        {dossier ? <span className="status-badge" data-status={dossier.partial ? "partial" : "ready"}>{dossier.partial ? "Partial dossier" : "Ready"}</span> : null}
+        {dossier ? <span className="status-badge" data-status={reportState(dossier).tone}>{reportState(dossier).text}</span> : null}
       </header>
 
       {team === null ? <div role="alert" className="alert" data-tone="error">The team name in this address is not readable. <Link href="/upload">Open the dossier from its batch</Link> again.</div> : null}
@@ -605,7 +605,7 @@ export default function DossierPage() {
             {appRounds === "after_reviewed" ? appRoundsLink : null}
             <a href="#veto">Veto Forecast</a><a href="#veto-trends">Veto trends</a>
           </nav>
-          {dossier.partial ? <div className="alert" data-tone="warning">This dossier is partial. Critical review or analysis stages are still incomplete; unknowns remain explicit below.</div> : null}
+          {reportState(dossier).alerts.map((text) => <div key={text} className="alert" data-tone="warning">{text}</div>)}
           {dossier.saved_elsewhere ? <div className="alert" data-tone="warning">{dossier.saved_elsewhere}</div> : null}
           {nothingToShow ? <Unknowns values={dossier.unknowns} /> : null}
           {appRounds === "first" ? <AppRounds part={dossier.machine_read_rounds} /> : null}

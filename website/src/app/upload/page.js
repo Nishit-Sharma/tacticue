@@ -5,7 +5,7 @@ import { useRouter, useSearchParams } from "next/navigation";
 import React from "react";
 import { BatchBadge } from "@/components/batch-badge";
 import { MatchChoice, OfficialDataPanel } from "@/components/official-data";
-import { asksForBatchAgain, batchHref, batchStateText, countRecordings, dossierHref, isFinished, missingWindowText, windowText } from "@/lib/batch-state";
+import { asksForBatchAgain, batchHref, batchStateText, countRecordings, dossierHref, isFinished, missingWindowText, sourceNote, sourceStateText, windowText } from "@/lib/batch-state";
 import { needsChoice, searchStep } from "@/lib/official-search";
 import { isWorkflowBatch } from "@/lib/schema";
 
@@ -29,7 +29,7 @@ function SourceProgress({ row, batch, onChosen }) {
     <details className="source-row" open={finished && needsChoice(row.official_match) ? true : undefined}>
       <summary>
         <span className="status-line">
-          <StatusBadge status={search ? "running" : row.status} />
+          {sourceNote(row) ? <span className="status-badge" data-status="partial">{sourceStateText(row)}</span> : <StatusBadge status={search ? "running" : row.status} />}
           <strong>Source {row.index + 1}</strong>
           <span className="muted mono">{row.progress}%</span>
         </span>
@@ -52,6 +52,7 @@ function SourceProgress({ row, batch, onChosen }) {
           ))}
         </ol>
         {row.error ? <div className="alert" data-tone="error">{row.error}</div> : null}
+        {sourceNote(row) ? <div className="alert" data-tone="warning">{sourceNote(row)}</div> : null}
         {finished ? <MatchChoice batchId={batch.id} source={row} onChosen={onChosen} /> : null}
       </div>
     </details>
@@ -300,7 +301,8 @@ function UploadWorkflow() {
               <div role="status">
                 {notice.text && notice.batch === batch.id ? <div className="alert" data-tone="warning">{notice.text}</div> : null}
               </div>
-              {batch.status === "partial" ? <div className="alert" data-tone="warning">Some sources failed. Available Map Games and dossiers remain usable.</div> : null}
+              {(batch.sources || []).filter(sourceNote).map((row) => <div key={row.index} className="alert" data-tone="warning">Source {row.index + 1}: {sourceNote(row)}</div>)}
+              {batch.status === "partial" && recordings.failed ? <div className="alert" data-tone="warning">Some sources failed. Available Map Games and dossiers remain usable.</div> : null}
               {batch.error ? <div role="alert" className="alert" data-tone="error">{batch.error}</div> : null}
               {progressError ? (
                 <div className="stack">
