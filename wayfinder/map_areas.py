@@ -32,6 +32,7 @@ ENOUGH_PLACES = 8  # an area printed in fewer places than this may reach further
 POINT_REACH = 0.2  # how far such an area may reach from its callout point
 ASTRAY = 0.35  # an area printed further than this from its callout point was printed for a device or somebody else
 SPAWN_REACH = 0.3  # a spawn is a whole part of the map with one point
+SPAWN_ASTRAY = 0.5  # on Split the attackers' spawn is really printed up to 0.42 from its point
 
 SITE, SPAWN = "Site", "Spawn"
 
@@ -111,7 +112,8 @@ def drop_misfits(markers: Sequence[Marker], near: float = 0.03, least: int = 3) 
     kept = []
     for marker in markers:
         close = np.hypot(*(spots - (marker.u, marker.v)).T) <= near
-        names = Counter(markers[i].area for i in np.flatnonzero(close))
+        # Somebody who stands still is one place, however many pictures show it.
+        names = Counter(area for area, _ in {(markers[i].area, _cell(*spots[i])) for i in np.flatnonzero(close)})
         others = sum(names.values()) - names[marker.area]
         if others < least or names[marker.area] - 1 >= others / 2:
             kept.append(marker)
@@ -149,11 +151,12 @@ class MapAreas:
         return np.stack([_walks(self.floor, _cells(m for m in markers if m.area == name)) for name in self.names])
 
     def _astray(self, marker: Marker, from_point: np.ndarray) -> bool:
-        """Spawns are left alone: they are large and have one point. So is an area without a point."""
+        """An area without a point is never astray."""
         cell = _cell(marker.u, marker.v)
-        if cell is None or marker.area.endswith(SPAWN):
+        if cell is None:
             return False
-        return ASTRAY < from_point[self.names.index(marker.area)][cell] < np.inf
+        limit = SPAWN_ASTRAY if marker.area.endswith(SPAWN) else ASTRAY
+        return limit < from_point[self.names.index(marker.area)][cell] < np.inf
 
     def _near_as_the_nearest(self, callouts: Sequence[Marker]) -> np.ndarray:
         heights = {m.area: m.height for m in callouts if m.height is not None}
@@ -179,7 +182,7 @@ class MapAreas:
     def on_site(self, u: float, v: float) -> tuple[str, bool]:
         """The site a place belongs to ("" for none), and whether that is sure or only its border, where many turn back.
 
-        The borders of a site that was hardly printed are not known. Then only its planting field counts.
+        The borders of a site that was hardly printed are not known. Then only its planting field is sure.
         """
         cell = _cell(u, v)
         if cell is None or not self._known[cell]:
@@ -188,15 +191,18 @@ class MapAreas:
             return field, True
         site = self._nearest[cell[0]][cell[1]]
         if site not in self.sites or site in self.little_known:
-            return "", False
+            reached = [name for name in self.sites if name in self.little_known and self._in_reach[(self.names.index(name), *cell)]]
+            return min(reached, key=lambda name: self._walks[(self.names.index(name), *cell)], default=""), False
         others = np.delete(self._walks[(slice(None), *cell)], self.names.index(site))
         return site, bool(self._walks[(self.names.index(site), *cell)] <= NEARER * others.min(initial=np.inf))
 
     def walk(self, site: str, u: float, v: float) -> float:
-        """The shortest walk from a place to a site, in shares of the plan."""
+        """The shortest walk from a place to a site or its border, in shares of the plan."""
         if site not in self._to_site:
-            inside = [(r, c) for r, row in enumerate(self._nearest) for c, near in enumerate(row) if near == site]
-            self._to_site[site] = _walks(self.floor, inside)
+            near = np.array(self._nearest) == site
+            if site in self.little_known:
+                near |= self._in_reach[self.names.index(site)]
+            self._to_site[site] = _walks(self.floor, [tuple(cell) for cell in np.argwhere(near).tolist()])
         cell = _cell(u, v)
         return float(self._to_site[site][cell]) if cell else float("inf")
 

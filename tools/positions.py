@@ -179,8 +179,23 @@ def fetch_callouts(cache: Path, version: str, maps: list[dict], pin: dict | None
     path = cache / version / "callouts.json"
     if pin and path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == pin["sha256"]:
         return pin
-    english, chinese = (json.loads(_curl(CALLOUTS.format(language)))["data"] for language in ("en-US", "zh-CN"))
-    wanted, found = {row["id"] for row in maps}, {}
+    answers = [_curl(CALLOUTS.format(language)) for language in ("en-US", "zh-CN")]
+    try:
+        found = _named_areas(*(json.loads(answer)["data"] for answer in answers), {row["id"] for row in maps})
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise PositionsUnavailable("valorant-api.com gave an answer this tool cannot read, so the named areas are missing") from error
+    data = json.dumps(found, ensure_ascii=False, sort_keys=True, indent=0).encode()
+    got = hashlib.sha256(data).hexdigest()
+    if pin and got != pin["sha256"]:
+        raise PositionsUnavailable(f"the named areas have changed: hash {got} is not the pinned {pin['sha256']}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    print(f"the named areas of {len(found)} maps fetched from valorant-api.com")
+    return {"source": "valorant-api.com", "file": path.name, "sha256": got}
+
+
+def _named_areas(english: list, chinese: list, wanted: set[str]) -> dict[str, dict[str, list]]:
+    found = {}
     translated = {row["uuid"]: row["callouts"] or [] for row in chinese}
     for row in english:
         name = _agent_id(row["displayName"])
@@ -198,14 +213,7 @@ def fetch_callouts(cache: Path, version: str, maps: list[dict], pin: dict | None
         }
     if missing := wanted - set(found):
         raise PositionsUnavailable(f"no named areas for {', '.join(sorted(missing))}")
-    data = json.dumps(found, ensure_ascii=False, sort_keys=True, indent=0).encode()
-    got = hashlib.sha256(data).hexdigest()
-    if pin and got != pin["sha256"]:
-        raise PositionsUnavailable(f"the named areas have changed: hash {got} is not the pinned {pin['sha256']}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(data)
-    print(f"the named areas of {len(found)} maps fetched from valorant-api.com")
-    return {"source": "valorant-api.com", "file": path.name, "sha256": got}
+    return found
 
 
 class _Batches:

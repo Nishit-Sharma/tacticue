@@ -352,9 +352,9 @@ def check_players(players: Sequence[Player], agents: Iterable[str]) -> None:
 
 def match_icons(
     icons: np.ndarray, likeness: np.ndarray, agents: Sequence[str], players: Sequence[Player], ground: Ground,
-    minimap: float = 1.0,
+    minimap: float = 1.0, unlisted: int = 0,
 ) -> Reading:
-    """Give icons to players.
+    """Give icons to players. `unlisted` players are known to be missing from the list, so they are no sign that it is wrong.
 
     `icons` is 3 x H x W (nothing, attacker, defender; adds up to 1) and `likeness` agents x H x W, one
     value for every 2 x 2 pixels of the view.
@@ -421,7 +421,7 @@ def match_icons(
         return replace(_all_unknown(players, KILLS_DISAGREE, minimap), dead_shown=dead_shown, strangers=strangers)
     # One stranger leaves the others believable. Two mean a wrong list, such as one with the sides swapped, and
     # then an agent both teams picked would be given to the wrong player without any sign of it.
-    if len(strangers) > 1:
+    if len(strangers) > 1 + unlisted:
         return replace(_all_unknown(players, LIST_DISAGREES, minimap), dead_shown=dead_shown, strangers=strangers)
     places = []
     for player in players:
@@ -498,7 +498,7 @@ class Reader:
         return match_icons(icons, likeness, self.agents, players, ground, share)
 
     def read_many(
-        self, views: Sequence[np.ndarray], players: Sequence[Sequence[Player]], ground: Ground
+        self, views: Sequence[np.ndarray], players: Sequence[Sequence[Player]], ground: Ground, unlisted: int = 0
     ) -> list[Reading]:
         """The same as `read` for pictures of live play, about twice as fast for eight at once.
 
@@ -511,7 +511,7 @@ class Reader:
         def placed(share: float, listed: Sequence[Player], answer) -> Reading:
             if answer is None:
                 return _all_unknown(listed, NO_MINIMAP, share)
-            reading = match_icons(*answer, self.agents, listed, part, share)
+            reading = match_icons(*answer, self.agents, listed, part, share, unlisted)
             left, top = columns.start or 0, rows.start or 0
             return replace(
                 reading,

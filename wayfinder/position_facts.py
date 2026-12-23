@@ -32,11 +32,15 @@ STRAIGHT = 2  # a kept line may be this many thousandths off the places it stand
 BLIP = 0.06  # one picture that puts a player this far from where they are before and after is a wrong reading
 BLIP_MS = 1500
 NEAR_MS = 750  # how far in time a place may be from the moment asked for
+UNREAD_MS = 1000  # a longer time without any picture was not read
+BACK_MS, BACK_PICTURES = 1000, 3  # seen this often, this long after their death, a player is alive
 BEFORE_KILL_MS = 1500  # the victim's icon goes before the killfeed shows the row
 LATER_MS = 20_000  # the second moment of a round a coach looks at
 COMMIT_MS = 5000
 RUN = MAX_SPEED / 380 / 1000  # shares of the plan a running player covers in a millisecond
 ENOUGH_MOMENTS = 20
+TEAM = 5
+UNLISTED = " "  # stands before the number of an attacker who is not on the list; no name begins with it
 
 Point = tuple[float, float]
 
@@ -65,9 +69,9 @@ def save_readings(tracks: Sequence[Sequence[tuple[int, Reading]]], step_ms: int 
             "players": {name: {"side": side, "path": _corners(places)} for (name, side), places in paths.items()},
         })
         nobody = [all(rows[index] == NOT_SHOWN for rows in whys.values()) for index in range(len(times))]
-        not_read += _stretches(times, [NOT_SHOWN if gone else "" for gone in nobody], None)
+        not_read += stretches_of(times, [NOT_SHOWN if gone else "" for gone in nobody], None)
         for (name, _), rows in whys.items():
-            not_read += _stretches(times, ["" if gone else why for why, gone in zip(rows, nobody)], name)
+            not_read += stretches_of(times, ["" if gone else why for why, gone in zip(rows, nobody)], name)
     return {
         "reader": READER, "version": VERSION, "step_ms": step_ms, "readings": kept, "not_read": not_read,
         "doubts": list_doubts(tracks),
@@ -104,7 +108,8 @@ def _blips(times: Sequence[int], places: Sequence[Point | None]) -> list[int]:
     return found
 
 
-def _stretches(times: Sequence[int], whys: Sequence[str], who: str | None) -> list[dict]:
+def stretches_of(times: Sequence[int], whys: Sequence[str], who: str | None) -> list[dict]:
+    """The rows of `not_read`: neighbouring moments with the same reason together, "" for a moment that was read."""
     out: list[dict] = []
     before = ""
     for at, why in zip(times, whys):
@@ -254,47 +259,72 @@ class RoundPlay:
 
 
 def facts(readings: Mapping, rounds: Sequence[RoundPlay], players: Mapping[str, str], areas: MapAreas | None) -> list[dict]:
-    """The facts of each round. `players` gives the team of each name; `areas` the names of this map, or None without them."""
+    """The facts of each round. `areas` are the names of this map, or None without them.
+
+    `players` gives the team of each name that is sure. `not_listed` in a round says how many of a side's five are
+    missing from it. A missing attacker may have been anywhere, so it can leave a site unknown.
+    """
     not_read = [row for row in readings["not_read"] if row["why"] != TEXT_FAILED]  # that is about names, not places
     stretches = [stretch_of(row) for row in readings["readings"] if row["phase"] == "live"]
     return [_round_facts(row, _of_round(row, stretches, players), not_read, players, areas) for row in rounds]
 
 
 def _of_round(row: RoundPlay, stretches: Iterable[Stretch], players: Mapping[str, str]) -> Stretch | None:
-    """The stretch of a round, cut to its live play. None when nothing in it was read, or with the sides the other way."""
-    if row.end_ms is None and row.live_start_ms is None:
+    """The pictures of a round's live play, joined when they were read in parts.
+
+    None when nothing in it was read, or with the sides the other way.
+    """
+    start, end = row.live_start_ms, row.end_ms
+    if start is None and end is None:
         return None
-    since = row.live_start_ms if row.live_start_ms is not None else -np.inf
-    until = row.end_ms if row.end_ms is not None else np.inf
-    best = None
-    for stretch in stretches:
-        inside = [i for i, at in enumerate(stretch.times_ms) if since - NEAR_MS <= at <= until]
-        if inside and (best is None or len(inside) > len(best[1])):
-            best = stretch, inside
-    if best is None:
+    parts = sorted(
+        (s for s in stretches if (start is None or s.times_ms[-1] >= start) and (end is None or s.times_ms[0] <= end)),
+        key=lambda stretch: stretch.times_ms[0],
+    )
+    if start is None or end is None:
+        parts = parts[-1:] if start is None else parts[:1]
+    sides = {name: side for part in parts for name, side in part.sides.items()}
+    if any(
+        name in players and (players[name] == row.attackers) != (side == ATTACKER)
+        for part in parts for name, side in part.sides.items()
+    ):
         return None
-    stretch, inside = best
-    for name, side in stretch.sides.items():
-        if name in players and (players[name] == row.attackers) != (side == ATTACKER):
-            return None
-    cut = slice(inside[0], inside[-1] + 1)
-    died = {victim: at for at, _, victim in reversed(row.kills)}
-    times = stretch.times_ms[cut]
-    places = {
-        name: tuple(place if at < died.get(name, np.inf) else None for at, place in zip(times, row_[cut]))
-        for name, row_ in stretch.places.items()
+    rows = [
+        (at, {name: places[index] for name, places in part.places.items()})
+        for part in parts for index, at in enumerate(part.times_ms)
+        if (start is None or at >= start - NEAR_MS) and (end is None or at <= end)
+    ]
+    if not rows:
+        return None
+    whole = Stretch(tuple(at for at, _ in rows), {n: tuple(places.get(n) for _, places in rows) for n in sides}, sides)
+    died = _died(row, whole)
+    return replace(whole, places={
+        name: tuple(place if at < died.get(name, np.inf) else None for at, place in zip(whole.times_ms, places))
+        for name, places in whole.places.items()
+    })
+
+
+def _died(row: RoundPlay, stretch: Stretch | None) -> dict[str, int]:
+    """When each player was gone for good. Somebody seen again well after a kill came back, or was not the victim."""
+    died = {victim: at for at, _, victim in sorted(row.kills)}
+    seen = stretch.places if stretch else {}
+    return {
+        name: at for name, at in died.items()
+        if sum(bool(place) and t >= at + BACK_MS for t, place in zip(stretch.times_ms if stretch else (), seen.get(name, ()))) < BACK_PICTURES
     }
-    return Stretch(times, places, stretch.sides)
 
 
 def _round_facts(row, stretch, not_read, players, areas) -> dict:
-    died = {victim: at for at, _, victim in reversed(row.kills)}
+    died = _died(row, stretch)
 
-    def why(name: str, since: float, until: float) -> str:
+    def why(name: str | None, since: float, until: float) -> str:
         """Why nothing is known of a player from one moment to another."""
-        if stretch is None or until < stretch.times_ms[0] or since > stretch.times_ms[-1]:
-            return NOT_READ
+        pictures = (-np.inf, *stretch.times_ms, np.inf) if stretch else (-np.inf, np.inf)
         near = [r for r in not_read if r["who"] in (None, name) and r["since_ms"] <= until and r["until_ms"] >= since]
+        if any(min(two, until) - max(one, since) > UNREAD_MS for one, two in zip(pictures, pictures[1:])) or any(
+            r["why"] == NOT_READ for r in near
+        ):
+            return NOT_READ
         return max(near, key=lambda r: min(until, r["until_ms"]) - max(since, r["since_ms"]))["why"] if near else UNCLEAR
 
     def spot(name: str, found: tuple[Point, int] | None, since: float, until: float) -> dict:
@@ -328,6 +358,9 @@ def _round_facts(row, stretch, not_read, players, areas) -> dict:
     live = row.live_start_ms
     return {
         "round": row.number,
+        "not_listed": {
+            side: max(0, TEAM - sum((team == row.attackers) == (side == ATTACKER) for team in players.values())) for side in SIDES
+        },
         "live_start": standing(live),
         "later": standing(live + LATER_MS if live is not None else None),
         "plant": standing(row.plant_ms),
@@ -336,112 +369,119 @@ def _round_facts(row, stretch, not_read, players, areas) -> dict:
              "killer_at": at_kill(killer, at, killer == victim), "victim_at": at_kill(victim, at, True)}
             for at, killer, victim in row.kills
         ],
-        **_sites(row, stretch, died, why, areas),
+        **_sites(row, stretch, died, why, players, areas),
     }
 
 
-def _sites(row, stretch, died, why, areas) -> dict:
+def _sites(row, stretch, died, why, players, areas) -> dict:
     """Which site an attacker entered first, and which one two attackers entered within five seconds of each other."""
-    unknown = {"site": None, "why": NOT_READ, "who": None}
-    if stretch is None or row.live_start_ms is None or row.end_ms is None:
+    if stretch is None or row.live_start_ms is None or row.end_ms is None or areas is None:
+        unknown = {"site": None, "why": UNCLEAR if stretch and areas is None else NOT_READ, "who": None}
         return {"first_site": unknown, "commitment": unknown}
-    if areas is None:
-        unknown = {"site": None, "why": UNCLEAR, "who": None}
-        return {"first_site": unknown, "commitment": unknown}
-    entries = site_entries(stretch, areas)
-    unseen = [
-        chance for name, side in stretch.sides.items() if side == ATTACKER
-        for chance in _chances(stretch, name, min(died.get(name, np.inf), row.end_ms), areas)
+    attackers = [name for name, team in players.items() if team == row.attackers]
+    entries = [
+        entry for name in attackers
+        for entry in site_entries(stretch, name, row.live_start_ms, min(died.get(name, np.inf), row.end_ms), areas)
+    ] + [
+        Entry(f"{UNLISTED}{number}", site, row.live_start_ms, row.end_ms, False)
+        for number in range(len(attackers), TEAM) for site in areas.sites
     ]
+    entries.sort(key=lambda entry: (entry.at_ms, entry.player))
+    unprinted = areas.little_known.intersection(areas.sites)
 
-    def fact(entry: tuple[int, str, str] | None, others: Iterable[tuple[int, str, str]]) -> dict:
-        """What was seen, unless an unseen player may have been earlier and somewhere else."""
-        earlier = sorted(other for other in others if entry is None or other[0] < entry[0])
-        seen = {"site": entry[2], "at_ms": entry[0], "player": entry[1]} if entry else {"site": "none"}
-        if entry and entry[2] in areas.little_known:
-            seen["seen_on"] = "planting field"
-        if not earlier and not entry and areas.little_known.intersection(areas.sites):
-            return {"site": None, "why": UNCLEAR, "who": None, "seen": seen}
-        if not earlier:
-            return seen
-        if entry and all(site == entry[2] for _, _, site in earlier):
-            return {**seen, "maybe_since_ms": earlier[0][0]}  # the site is sure, only the time is not
-        since, name, _ = next(other for other in earlier if entry is None or other[2] != entry[2])
-        return {"site": None, "why": why(name, since, entry[0] if entry else row.end_ms), "who": name, "seen": seen}
+    def fact(seen: Entry | None, possible: Iterable[Entry], unprinted: Iterable[str]) -> dict:
+        """What was seen, unless something that was not seen may have been earlier and somewhere else."""
+        earlier = sorted((e for e in possible if seen is None or e.since_ms <= seen.at_ms), key=lambda e: (e.since_ms, e.sure, e.player))
+        told = {"site": seen.site, "at_ms": seen.at_ms, "player": seen.player} if seen else {"site": "none"}
+        if seen and seen.site in areas.little_known:
+            told["seen_on"] = "planting field"
+        other = next((e for e in earlier if seen is None or e.site != seen.site), None)
+        if other:
+            who = None if other.player.startswith(UNLISTED) else other.player
+            reason = why(who, other.since_ms, min(other.at_ms, seen.at_ms) if seen else other.at_ms)
+            return {"site": None, "why": reason, "who": who, "seen": told}
+        if set(unprinted) - {seen.site if seen else ""}:
+            return {"site": None, "why": UNCLEAR, "who": None, "seen": told}
+        # From here on the site is sure. The moment or the player may not be.
+        fact = dict(told)
+        if earlier and earlier[0].since_ms < seen.at_ms:
+            fact["maybe_since_ms"] = earlier[0].since_ms
+        if len(anybody := sorted({e.player for e in earlier})) > 1:
+            fact |= {"player": None, "either": anybody, "seen": told}
+        return fact
 
     return {
-        "first_site": fact(entries[0] if entries else None, [(c.since_ms, c.player, c.site) for c in unseen]),
-        "commitment": fact(commitment(entries), _unseen_commitments(entries, unseen)),
+        "first_site": fact(next((e for e in entries if e.sure), None), entries, unprinted),
+        "commitment": fact(commitment(entries), _possible_commitments(entries), () if commitment(entries) else unprinted),
     }
-
-
-def site_entries(stretch: Stretch, areas: MapAreas) -> list[tuple[int, str, str]]:
-    """Every (time, player, site) at which an attacker came into a site, in order.
-
-    A stay counts when at least one place in it is surely in the site. It begins at the site's border.
-    """
-    found = []
-    for player, places in stretch.places.items():
-        if stretch.sides[player] != ATTACKER:
-            continue
-        began, site, sure = 0, "", False
-        for at_ms, place in zip(stretch.times_ms, places):
-            if place is None:
-                continue
-            here, is_sure = areas.on_site(*place)
-            if not here:
-                site = ""
-                continue
-            if here != site:
-                began, site, sure = at_ms, here, False
-            if not sure and is_sure:
-                sure = True
-                found.append((began, player, site))
-    return sorted(found)
-
-
-def commitment(entries: Sequence[tuple[int, str, str]], within_ms: int = COMMIT_MS) -> tuple[int, str, str] | None:
-    """The second of any two attackers who came into one site within five seconds of each other."""
-    for index, (at, player, site) in enumerate(entries):
-        if any(s == site and p != player and at - t <= within_ms for t, p, s in entries[:index]):
-            return at, player, site
-    return None
 
 
 @dataclass(frozen=True)
-class _Chance:
-    """An unseen player could have come into this site at any moment from `since_ms` to `until_ms`."""
+class Entry:
+    """A player came into a site at some moment from `since_ms` to `at_ms`. When it is not `sure`, they may not have."""
 
     player: str
     site: str
     since_ms: int
-    until_ms: int
+    at_ms: int
+    sure: bool
 
 
-def _chances(stretch: Stretch, name: str, until_ms: float, areas: MapAreas) -> list[_Chance]:
-    """Only gaps long enough to run from the last place seen to a site and on to the next place seen."""
-    known = [(at, place) for at, place in zip(stretch.times_ms, stretch.places[name]) if place]
-    ends = [(stretch.times_ms[0], None), *known, (min(until_ms, stretch.times_ms[-1]), None)]
-    found = []
-    for (one_ms, one), (two_ms, two) in zip(ends, ends[1:]):
-        if two_ms - one_ms <= NEAR_MS:
-            continue
-        for site in areas.sites:
-            since = one_ms + (areas.walk(site, *one) / RUN if one else 0)
-            until = two_ms - (areas.walk(site, *two) / RUN if two else 0)
-            if since <= until:
-                found.append(_Chance(name, site, int(since), int(until)))
+def site_entries(stretch: Stretch, name: str, start_ms: int, end_ms: float, areas: MapAreas) -> list[Entry]:
+    """Every time a player came into a site, or may have, between two moments.
+
+    Only a place past the border of a site proves it. On the border, or out of sight for long enough to run there,
+    they may have been in it.
+    """
+    found: list[Entry] = []
+    maybe: dict[str, tuple[int, int]] = {}  # from when to when they may have come into each site
+    surely_in = ""
+
+    def close(but: str = "") -> None:
+        for site in [site for site in maybe if site != but]:
+            found.append(Entry(name, site, *maybe.pop(site), False))
+
+    before_ms, before = start_ms, None
+    known = [(at, place) for at, place in zip(stretch.times_ms, stretch.places.get(name, ())) if place]
+    for at_ms, place in (*known, (int(end_ms), None)):
+        if at_ms - before_ms > (NEAR_MS if before else 0):
+            for site in areas.sites:
+                since = before_ms + (areas.walk(site, *before) / RUN if before else 0)
+                until = at_ms - (areas.walk(site, *place) / RUN if place else 0)
+                if since <= until:
+                    maybe[site] = maybe.get(site, (int(since),))[0], int(until)
+        if place:
+            site, sure = areas.on_site(*place)
+            close(but=site)
+            if sure and site != surely_in:
+                found.append(Entry(name, site, maybe.pop(site, (at_ms,))[0], at_ms, True))
+            elif sure:
+                close()
+            elif site:
+                maybe[site] = maybe.get(site, (at_ms,))[0], at_ms
+            surely_in = site if sure or site == surely_in else ""
+        before_ms, before = at_ms, place
+    close()
     return found
 
 
-def _unseen_commitments(entries: Sequence[tuple[int, str, str]], unseen: Sequence[_Chance]) -> list[tuple[int, str, str]]:
-    """The earliest moment of each commitment that needs at least one unseen player."""
-    seen = [_Chance(player, site, at, at) for at, player, site in entries]
+def commitment(entries: Sequence[Entry], within_ms: int = COMMIT_MS) -> Entry | None:
+    """The second of the first two attackers who surely came into one site within five seconds of each other."""
+    sure = sorted((e for e in entries if e.sure), key=lambda e: e.at_ms)
+    for index, two in enumerate(sure):
+        for one in sure[:index]:
+            apart = max(two.at_ms - one.since_ms, one.at_ms - two.since_ms)
+            if one.site == two.site and one.player != two.player and apart <= within_ms:
+                return two
+    return None
+
+
+def _possible_commitments(entries: Sequence[Entry]) -> list[Entry]:
+    """Whoever may have been the second of a pair, from the earliest moment at which that can have been."""
     found = []
-    for index, one in enumerate(unseen):
-        for two in (*unseen[:index], *seen):
-            if one.player == two.player or one.site != two.site:
-                continue
-            if one.since_ms - two.until_ms <= COMMIT_MS and two.since_ms - one.until_ms <= COMMIT_MS:
-                found.append((max(one.since_ms, two.since_ms), one.player, one.site))
+    for index, one in enumerate(entries):
+        for two in entries[:index]:
+            since = max(one.since_ms, two.since_ms)
+            if one.site == two.site and one.player != two.player and since - min(one.at_ms, two.at_ms) <= COMMIT_MS:
+                found += [replace(entry, since_ms=since) for entry in (one, two) if entry.at_ms >= since]
     return found

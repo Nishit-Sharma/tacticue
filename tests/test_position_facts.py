@@ -13,7 +13,7 @@ import numpy as np
 
 from wayfinder.map_areas import AreaName, MapAreas, Marker, Watched, callout_markers, drop_misfits, part_of, printed_markers
 from wayfinder.position_facts import (
-    COVERED, NOT_READ, NOT_SHOWN, RoundPlay, commitment, facts, list_doubts, save_readings, site_entries, stretch_of,
+    COVERED, NOT_READ, NOT_SHOWN, UNCLEAR, Entry, RoundPlay, commitment, facts, list_doubts, save_readings, site_entries, stretch_of,
 )
 from wayfinder.positions import CHECK_ROSTER, NO_MINIMAP, NOT_SEEN, SEEN, UNKNOWN, Place, Player, Reading, Stranger
 
@@ -44,13 +44,15 @@ def border_of_a() -> float:
 
 RED = [Player("Ana", "ash", "attacker"), Player("Ben", "birch", "attacker")]
 BLUE = [Player("Cem", "cedar", "defender")]
-TEAMS = {"Ana": "Red", "Ben": "Red", "Cem": "Blue"}
+OTHERS = [Player("Dan", "dogwood", "attacker"), Player("Eve", "elm", "attacker"), Player("Fay", "fir", "attacker")]
+TEAMS = {"Ana": "Red", "Ben": "Red", "Cem": "Blue", "Dan": "Red", "Eve": "Red", "Fay": "Red"}
 IN_A, A_MAIN, IN_B, B_MAIN = (0.1, 0.45), (0.38, 0.45), (0.9, 0.45), (0.62, 0.45)
+WAITING = {player.name: (0.5, 0.65) for player in OTHERS}  # in the door all round long
 
 
 def reading(spots: dict, reason: str = NOT_SEEN, strangers=()) -> Reading:
     places = []
-    for player in (*RED, *BLUE):
+    for player in (*RED, *BLUE, *(other for other in OTHERS if other.name in spots)):
         spot = spots.get(player.name)
         places.append(
             Place(player, SEEN, "", spot[0] * 380, spot[1] * 380, *spot, 0.9) if spot else Place(player, UNKNOWN, reason)
@@ -67,9 +69,18 @@ def still(**spots):
     return dict(spots)
 
 
+def whole_team(moments):
+    return [{**WAITING, **spots} for spots in moments]
+
+
 def round_of(moments, kills=(), **changes):
     row = RoundPlay(1, 10_000, 10_000 + 500 * (len(moments) - 1), "Red", tuple(kills))
-    return facts(save_readings([track(*moments)]), [RoundPlay(**{**row.__dict__, **changes})], TEAMS, AREAS)[0]
+    return facts(save_readings([track(*whole_team(moments))]), [RoundPlay(**{**row.__dict__, **changes})], TEAMS, AREAS)[0]
+
+
+def only(spots: dict) -> dict:
+    """The spots of the players a test is about."""
+    return {name: spot for name, spot in spots.items() if name not in WAITING}
 
 
 class NamedAreas(unittest.TestCase):
@@ -138,7 +149,7 @@ class NamedAreas(unittest.TestCase):
         plan[190:260, 30:70] = (110, 150, 150, 255)
         areas = MapAreas(plan, callout_markers(CALLOUTS))
         self.assertEqual(("A Site", True), areas.on_site(0.1, 0.45))
-        self.assertEqual(("", False), areas.on_site(0.1, 0.54), "in the room, but nothing shows where it ends")
+        self.assertEqual(("A Site", False), areas.on_site(0.1, 0.54), "in the room, but nothing shows where it ends")
         learned = MapAreas(plan, callout_markers(CALLOUTS), PRINTED)
         self.assertEqual(("A Site", True), learned.on_site(0.1, 0.54))
 
@@ -154,7 +165,7 @@ class NamedAreas(unittest.TestCase):
         self.assertEqual((), printed_markers([view(0, "Ana", ""), view(500, "Ana", u=None)]))
 
     def test_a_name_printed_for_somebody_else_is_left_out(self) -> None:
-        good = [Marker("A Site", 0.1 + 0.002 * k, 0.4) for k in range(6)]
+        good = [Marker("A Site", 0.1 + 0.006 * k, 0.4) for k in range(5)]
         alone = Marker("B Main", 0.7, 0.4)
         self.assertEqual((*good, alone), drop_misfits([*good, Marker("B Site", 0.105, 0.4), alone]))
 
@@ -164,6 +175,17 @@ class NamedAreas(unittest.TestCase):
         self.assertNotEqual("B Site", areas.on_site(0.32, 0.42)[0])
         self.assertNotIn("B Site", (areas.name(0.32, 0.42).area, *areas.name(0.32, 0.42).either))
         self.assertEqual("A Main", areas.name(0.4, 0.42).area)
+
+    def test_the_text_of_a_device_does_not_rename_the_place_where_its_owner_stands(self) -> None:
+        walked = [Marker("A Site", 0.1 + 0.006 * k, 0.4) for k in range(5)]
+        camera = [Marker("B Main", 0.115, 0.4)] * 20
+        self.assertEqual(tuple(walked), drop_misfits(walked + camera), "twenty pictures of one place are one place")
+
+    def test_a_spawn_is_large_but_not_everywhere(self) -> None:
+        callouts = callout_markers({"Attacker Side Spawn": (0.06, 0.4, 0), "B Site": (0.9, 0.4, 0)})
+        areas = MapAreas(hall(), callouts, printed(("Attacker Side Spawn", 0.42, 0.42), ("Attacker Side Spawn", 0.68, 0.42)))
+        self.assertEqual("Attacker Side Spawn", areas.name(0.44, 0.42).area)
+        self.assertNotEqual("Attacker Side Spawn", areas.name(0.7, 0.42).area)
 
     def test_parts_and_sites(self) -> None:
         self.assertEqual("Attacker Side", part_of("Attacker Side Spawn"))
@@ -237,9 +259,9 @@ class RoundFacts(unittest.TestCase):
         row = round_of(moments, [(19_800, "Ana", "Cem")])
         self.assertEqual(
             {"Ana": "A Main", "Ben": "B Main", "Cem": "B Site"},
-            {name: spot["area"] for name, spot in row["live_start"]["players"].items()},
+            {name: spot["area"] for name, spot in only(row["live_start"]["players"]).items()},
         )
-        self.assertEqual({"Ana": "A Site", "Ben": "B Main"}, {n: s["area"] for n, s in row["later"]["players"].items()})
+        self.assertEqual({"Ana": "A Site", "Ben": "B Main"}, {n: s["area"] for n, s in only(row["later"]["players"]).items()})
 
     def test_a_round_shorter_than_twenty_seconds_has_no_later_moment(self) -> None:
         self.assertIsNone(round_of([still(Ana=A_MAIN)] * 10)["later"])
@@ -269,10 +291,14 @@ class RoundFacts(unittest.TestCase):
     def test_one_attacker_alone_is_no_commitment(self) -> None:
         moments = [still(Ana=A_MAIN, Ben=B_MAIN)] * 10 + [still(Ana=IN_A, Ben=B_MAIN)] * 10
         self.assertEqual({"site": "none"}, round_of(moments)["commitment"])
-        late = [(10_000, "Ana", "A Site"), (15_001, "Ben", "A Site")]
-        self.assertIsNone(commitment(late))
-        self.assertEqual(late[1], commitment([(10_001, "Ana", "A Site"), late[1]]))
-        self.assertIsNone(commitment([(1, "Ana", "A Site"), (2, "Ana", "A Site"), (3, "Ben", "B Site")]))
+
+        def came(player, at_ms, site="A Site"):
+            return Entry(player, site, at_ms, at_ms, True)
+
+        late = came("Ben", 15_001)
+        self.assertIsNone(commitment([came("Ana", 10_000), late]))
+        self.assertEqual(late, commitment([came("Ana", 10_001), late]))
+        self.assertIsNone(commitment([came("Ana", 1), came("Ana", 2), came("Ben", 3, "B Site")]))
 
     def test_a_defender_in_a_site_is_no_entry(self) -> None:
         self.assertEqual({"site": "none"}, round_of([still(Ana=A_MAIN, Ben=B_MAIN, Cem=IN_B)] * 10)["first_site"])
@@ -329,12 +355,13 @@ class RoundFacts(unittest.TestCase):
 
         def first(moments):
             row = RoundPlay(1, 10_000, 10_000 + 500 * (len(moments) - 1), "Red")
-            return facts(save_readings([track(*moments)]), [row], TEAMS, areas)[0]["first_site"]
+            return facts(save_readings([track(*whole_team(moments))]), [row], TEAMS, areas)[0]["first_site"]
 
         away = [still(Ana=A_MAIN, Ben=B_MAIN)] * 10
         self.assertEqual((None, "none"), (first(away)["site"], first(away)["seen"]["site"]))
         entered = first(away + [still(Ana=IN_A, Ben=B_MAIN)] * 4)
-        self.assertEqual(("A Site", "planting field"), (entered["site"], entered["seen_on"]))
+        self.assertIsNone(entered["site"], "nobody knows whether somebody was in B before")
+        self.assertEqual(("A Site", "planting field"), (entered["seen"]["site"], entered["seen"]["seen_on"]))
 
     def test_a_dead_attacker_is_not_an_unseen_one(self) -> None:
         moments = [still(Ana=A_MAIN, Ben=B_MAIN)] * 4 + [still(Ana=A_MAIN)] * 60
@@ -357,7 +384,9 @@ class RoundFacts(unittest.TestCase):
 
     def test_passing_the_border_only_is_no_entry(self) -> None:
         moments = [still(Ana=A_MAIN)] * 3 + [still(Ana=(border_of_a(), 0.45))] * 3 + [still(Ana=A_MAIN)] * 3
-        self.assertEqual([], site_entries(stretch_of(save_readings([track(*moments)])["readings"][0]), AREAS))
+        stretch = stretch_of(save_readings([track(*moments)])["readings"][0])
+        self.assertEqual([Entry("Ana", "A Site", 11_500, 12_500, False)], site_entries(stretch, "Ana", 10_000, 14_000, AREAS))
+        self.assertIsNone(round_of([{"Ben": B_MAIN, **spots} for spots in moments])["first_site"]["site"])
 
 
 if __name__ == "__main__":

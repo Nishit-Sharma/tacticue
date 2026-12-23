@@ -9,17 +9,16 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
-from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 import cv2
 import numpy as np
 
-from wayfinder.extraction.decode import DecodePlan, visit_selective
-from wayfinder.extraction.killfeed import _apple_vision_ocr, _UnreadableOCR, prove_text_recognition
-from wayfinder.extraction.layouts import frame_pixel_array
+from wayfinder.extraction.killfeed import (
+    TextRecognitionUnavailable, _apple_vision_ocr, _UnreadableOCR, prove_text_recognition,
+)
 from wayfinder.map_areas import MapAreas, Marker, Watched, callout_markers, printed_markers
-from wayfinder.position_facts import NOT_READ, STEP_MS, TEXT_FAILED, UNITS, save_readings
+from wayfinder.position_facts import ATTACKER, DEFENDER, NOT_READ, STEP_MS, TEXT_FAILED, UNCLEAR, UNITS, save_readings, stretches_of
 from wayfinder.positions import (
     SIDES, Ground, Pictures, Player, PositionsUnavailable, Reader, Reading, fit_map, minimap_view,
 )
@@ -35,15 +34,22 @@ PRINTED_AT = {
 }
 NO_PLACES = "The minimap of this kind of broadcast cannot be read yet."
 NO_MAP = "No map was found on the minimap. Is this the right recording, and is the map one the reader knows?"
+NO_PICTURES = "No picture of the rounds could be read from the recording, so nobody has a place."
 NO_AREAS = "The names of the map's areas are missing, so places have no names. `tools/positions.py fetch` brings them."
 
 AT_ONCE = 8
+FRAME_MS = 42  # a picture carries its own time, up to one frame beside the moment asked for
 FIT_EVERY_MS, FIT_VIEWS, FIT_TRIES = 4_000, 8, 5
 TEXT_LEFT, TEXT_WIDTH, TEXT_HEIGHT = 110, 250, 42  # in a 1080p picture
 SHEET_ROWS, SHEET_COLUMNS = 6, 2
 SAME_TEXT = 0.8
 # The watched player has a cream outline: its darkest color channel, and how far it is above everybody else's.
 OUTLINE, OUTLINE_LEAD = 180, 15
+# The bars under the watched player's four abilities, in a 1080p picture: red for an attacker, teal for a defender.
+# Charges fill the first three, points the last. A device's view has none.
+BARS_TOP, BARS_BOTTOM = 1039, 1051
+BARS = (756, 824), (870, 938), (984, 1050), (1098, 1162)
+BARS_SHARE, BARS_LEAD = 0.015, 4
 
 
 @dataclass(frozen=True)
@@ -60,13 +66,17 @@ class PositionTrack:
 
     `players` gives the agent and the team of each of the ten names. `map_id` can be left out: then all maps are
     compared, which takes some seconds. `ocr` takes a picture and a language and gives the text boxes.
+    A player whose agent is not known, or is also a teammate's, has no places; the others have.
     """
 
     def __init__(
         self, layout_id: str, live: Sequence[Live], players: Mapping[str, tuple[str, str]], reader: Reader,
         *, map_id: str | None = None, ocr: Callable[[np.ndarray, str], Any] | None = None,
     ) -> None:
-        self.live, self.players, self.reader = sorted(live, key=lambda stretch: stretch.start_ms), players, reader
+        self.live, self.reader = sorted(live, key=lambda stretch: stretch.start_ms), reader
+        count = Counter(players.values())
+        self.players = {name: row for name, row in players.items() if row[0] in reader.agents and count[row] == 1}
+        self.left_out = sorted(set(players) - set(self.players))
         self.readable = layout_id in PRINTED_AT
         self.language, self._top = PRINTED_AT.get(layout_id, (ENGLISH, 0))
         self.ground: Ground | None = None
@@ -75,20 +85,21 @@ class PositionTrack:
         self._ocr = ocr
         self._views: list[np.ndarray] = []
         self._viewed_ms: int | None = None
-        self._waiting: list[tuple[int, Live, np.ndarray]] = []
+        self._waiting: list[tuple[int, Live, np.ndarray, str]] = []
         self._read: dict[Live, list[tuple[int, Reading]]] = {stretch: [] for stretch in self.live}
         self._watched: dict[int, tuple[str, float | None, float | None]] = {}
         self._strips: list[tuple[int, np.ndarray]] = []
         self._texts: dict[int, str] = {}
         self._text_failed: list[int] = []
+        self._no_text = False
 
     def read(self, picture: np.ndarray, time_ms: int) -> None:
-        """One picture with blue first. Pictures outside live play are passed over."""
-        stretch = next((s for s in self.live if s.start_ms <= time_ms <= s.end_ms), None)
+        """One picture with blue first (the Mac's own decoder gives red first). Pictures outside live play are passed over."""
+        stretch = next((s for s in self.live if s.start_ms - FRAME_MS <= time_ms <= s.end_ms + FRAME_MS), None)
         if not self.readable or stretch is None or self._no_map:
             return
         view = minimap_view(picture)
-        self._waiting.append((time_ms, stretch, view))
+        self._waiting.append((time_ms, stretch, view, watched_side(picture)))
         self._strips.append((time_ms, self._strip(picture)))
         if self.ground is None and (self._viewed_ms is None or time_ms - self._viewed_ms >= FIT_EVERY_MS):
             self._views.append(view)
@@ -109,13 +120,23 @@ class PositionTrack:
         if self._strips:
             self._read_texts()
         out = save_readings([self._read[stretch] for stretch in self.live], step_ms)
+        for stretch in self.live:
+            asked = np.arange(stretch.start_ms, stretch.end_ms + 1, step_ms)
+            read = np.array([at for at, _ in self._read[stretch]] or [-np.inf])
+            missing = np.abs(asked[:, None] - read).min(1) > step_ms / 2
+            out["not_read"] += stretches_of(asked.tolist(), [NOT_READ if gone else "" for gone in missing], None)
         out["not_read"] += [
-            {"since_ms": s.start_ms, "until_ms": s.end_ms, "why": NOT_READ, "who": None}
-            for s in self.live if not self._read[s]
+            {"since_ms": s.start_ms, "until_ms": s.end_ms, "why": UNCLEAR, "who": name} for name in self.left_out for s in self.live
         ]
         out["not_read"] += [{"since_ms": at, "until_ms": at, "why": TEXT_FAILED, "who": None} for at in self._text_failed]
+        out["doubts"] += [
+            {"kind": "unknown_agent", "who": name, "text": f"Which agent does {name} play? Without it they have no places."}
+            for name in self.left_out
+        ]
         if not self.readable:
             out["doubts"].append({"kind": "no_places", "who": None, "text": NO_PLACES})
+        elif self.live and self._viewed_ms is None:
+            out["doubts"].append({"kind": "no_pictures", "who": None, "text": NO_PICTURES})
         elif self._no_map or (self.live and self.ground is None):
             out["doubts"].append({"kind": "no_map", "who": None, "text": NO_MAP})
         elif self.ground is not None and self._callouts() is None:
@@ -137,11 +158,12 @@ class PositionTrack:
         now, self._waiting = self._waiting[:AT_ONCE], self._waiting[AT_ONCE:]
         listed = [
             [Player(name, agent, SIDES[team != stretch.attackers]) for name, (agent, team) in self.players.items()]
-            for _, stretch, _ in now
+            for _, stretch, _, _ in now
         ]
-        for (time_ms, stretch, view), reading in zip(now, self.reader.read_many([v for *_, v in now], listed, self.ground)):
+        readings = self.reader.read_many([view for _, _, view, _ in now], listed, self.ground, len(self.left_out))
+        for (time_ms, stretch, view, side), reading in zip(now, readings):
             self._read[stretch].append((time_ms, reading))
-            self._watched[time_ms] = watched_player(view, reading)
+            self._watched[time_ms] = watched_player(view, reading, side)
 
     # The printed area ------------------------------------------------------------------------------
 
@@ -162,9 +184,9 @@ class PositionTrack:
                 row, column = divmod(number, SHEET_COLUMNS)
                 sheet[row * strip.shape[0] :, column * strip.shape[1] :][: strip.shape[0], : strip.shape[1]] = strip
             try:
-                boxes = self._recognize(sheet)
-            except _UnreadableOCR:
-                boxes = None
+                boxes = None if self._no_text else self._recognize(sheet)
+            except (_UnreadableOCR, TextRecognitionUnavailable) as error:
+                boxes, self._no_text = None, isinstance(error, TextRecognitionUnavailable)
             if boxes is None:
                 self._text_failed += [time_ms for time_ms, _ in part]
                 continue
@@ -224,12 +246,30 @@ def area_printed(text: str, names: Mapping[str, str]) -> str:
     return best[1] if best[0] >= SAME_TEXT else ""
 
 
-def watched_player(view: np.ndarray, reading: Reading) -> tuple[str, float | None, float | None]:
-    """Whose view the broadcast shows, from the cream outline of their icon, and their place. "" when unclear."""
-    bright = sorted(((_outline(view, p.x, p.y), p.player.name, p.u, p.v) for p in reading.places if p.x is not None), reverse=True)
+def watched_player(view: np.ndarray, reading: Reading, side: str) -> tuple[str, float | None, float | None]:
+    """Whose view the broadcast shows, from the cream outline of their icon, and their place. "" when unclear.
+
+    Light walls around an icon look like an outline, so nobody is taken when `side`, the side that is shown, is the
+    other one. It is often not known (""); asking for it then costs names of areas and makes none of them safer.
+    """
+    bright = sorted(((_outline(view, p.x, p.y), p.player.name, p) for p in reading.places if p.x is not None), key=lambda b: b[:2], reverse=True)
     if not bright or bright[0][0] < OUTLINE or (len(bright) > 1 and bright[0][0] - bright[1][0] < OUTLINE_LEAD):
         return "", None, None
-    return bright[0][1:]
+    _, name, place = bright[0]
+    return (name, place.u, place.v) if side in ("", place.player.side) else ("", None, None)
+
+
+def watched_side(picture: np.ndarray) -> str:
+    """The side of the player whose view is shown, from the color of their ability bars. "" when there are none."""
+    scale = picture.shape[0] / 1080
+    rows = slice(round(BARS_TOP * scale), round(BARS_BOTTOM * scale))
+    bars = [picture[rows, round(left * scale) : round(right * scale)].reshape(-1, 3) for left, right in BARS]
+    blue, green, red = np.concatenate(bars).astype(int).T
+    reds = np.mean((red > 150) & (red - np.maximum(green, blue) > 80) & (abs(green - blue) < 50))
+    teals = np.mean((green > 150) & (green - red > 60) & (blue - red > 30) & (green > blue + 5))
+    if max(reds, teals) < BARS_SHARE or max(reds, teals) < BARS_LEAD * min(reds, teals):
+        return ""
+    return ATTACKER if reds > teals else DEFENDER
 
 
 def _outline(view: np.ndarray, x: float, y: float) -> float:
@@ -253,20 +293,3 @@ def map_areas(saved: Mapping[str, Any], pictures: Pictures) -> MapAreas | None:
         return None
     printed = [Marker(area, u / UNITS, v / UNITS) for area, u, v in saved["printed"]]
     return MapAreas(pictures.plan(saved["map"]), callout_markers({name: row[:3] for name, row in callouts.items()}), printed)
-
-
-def read_positions(
-    source: str | Path, live: Sequence[Live], players: Mapping[str, tuple[str, str]], reader: Reader, *,
-    source_sha256: str, layout_id: str, map_id: str | None = None, step_ms: int = STEP_MS,
-) -> dict[str, Any]:
-    """Decode a recording for this reader alone. A caller with more readers hands each picture to all of them."""
-    track = PositionTrack(layout_id, live, players, reader, map_id=map_id)
-    times = [at for stretch in track.live for at in range(stretch.start_ms, stretch.end_ms + 1, step_ms)]
-    if track.readable and times:
-        def visit(frame) -> None:
-            picture = frame_pixel_array(frame)
-            # The Mac's own decoder gives red first, OpenCV blue first.
-            track.read(picture[..., ::-1] if frame.pixel_format == "rgb24" else picture, frame.timestamp_ms)
-
-        visit_selective(source, DecodePlan.requested(timestamps_ms=times), visit, source_id=source_sha256)
-    return track.saved(step_ms)

@@ -9,10 +9,11 @@ import cv2
 import numpy as np
 
 from tests.test_positions import AGENTS, FIT, HALLS, YARDS, drawn, network_answer
-from wayfinder.extraction.killfeed import _UnreadableOCR
+from wayfinder.extraction.killfeed import TextRecognitionUnavailable, _UnreadableOCR
 from wayfinder.position_facts import NOT_READ, TEXT_FAILED, RoundPlay, facts
 from wayfinder.position_track import (
-    CHINESE, ENGLISH, PRINTED_AT, Live, PositionTrack, area_names, area_printed, map_areas, watched_player,
+    BARS, BARS_BOTTOM, BARS_TOP, CHINESE, ENGLISH, PRINTED_AT, Live, PositionTrack, area_names, area_printed, map_areas,
+    watched_player, watched_side,
 )
 from wayfinder.positions import PositionsUnavailable, Reader, fit_map
 
@@ -72,10 +73,11 @@ class DrawnNetwork:
 
 
 RED, GREEN = (20, 20, 220), (20, 220, 20)  # blue first
+RED_BAR, TEAL_BAR = (80, 70, 235), (190, 235, 100)
 
 
-def picture(attackers="Red", watched="Ana", height=1080, shown=True) -> np.ndarray:
-    """A whole broadcast picture with the minimap, three icons and an outline around the watched one."""
+def picture(attackers="Red", watched="Ana", height=1080, shown=True, bars=True) -> np.ndarray:
+    """A whole broadcast picture: the minimap, three icons, an outline around the watched one and their ability bars."""
     whole = np.zeros((1080, 1920, 3), np.uint8)
     view = drawn(FIT, HALLS) if shown else np.zeros((491, 470, 3), np.uint8)
     if shown:
@@ -85,6 +87,9 @@ def picture(attackers="Red", watched="Ana", height=1080, shown=True) -> np.ndarr
             cv2.circle(view, (x, y), 10, (235, 240, 240) if name == watched else (20, 20, 20), -1)
             cv2.circle(view, (x, y), 7, color.tolist(), -1)
     whole[:491, :470] = view
+    if bars and watched in PLAYERS:
+        left, right = BARS[1]
+        whole[BARS_TOP:BARS_BOTTOM, left:right] = RED_BAR if PLAYERS[watched][1] == attackers else TEAL_BAR
     return whole if height == 1080 else cv2.resize(whole, (height * 16 // 9, height), interpolation=cv2.INTER_NEAREST)
 
 
@@ -110,7 +115,7 @@ def says(*texts):
 
 
 def run(count=20, layout=EMEA, ocr=None, live=None, callouts=CALLOUTS, height=1080, map_id="halls", shown=True, step=500):
-    live = live or [Live(0, count * step, "Red")]
+    live = live or [Live(0, (count - 1) * step, "Red")]
     track = PositionTrack(layout, live, PLAYERS, reader(callouts), map_id=map_id, ocr=ocr or says("A Site"))
     for at in range(0, count * step, step):
         side = next((s.attackers for s in live if s.start_ms <= at <= s.end_ms), "Red")
@@ -169,6 +174,29 @@ class Track(unittest.TestCase):
         self.assertEqual({TEXT_FAILED}, {row["why"] for row in saved["not_read"]})
         self.assertEqual(3, len(saved["readings"][0]["players"]))
 
+    def test_text_that_cannot_be_read_on_this_computer_costs_the_names_only(self) -> None:
+        asked = []
+
+        def missing(sheet, language):
+            asked.append(language)
+            raise TextRecognitionUnavailable("no Chinese on this Mac")
+
+        _, saved = run(count=30, ocr=missing)
+        self.assertEqual(({TEXT_FAILED}, 30), ({row["why"] for row in saved["not_read"]}, len(saved["not_read"])))
+        self.assertEqual((3, []), (len(saved["readings"][0]["players"]), saved["printed"]))
+        self.assertEqual(1, len(asked), "asking again could take two minutes each time")
+
+    def test_an_unknown_agent_costs_that_player_only(self) -> None:
+        for agent in ("nobody-knows", None, "ash"):
+            with mock.patch.dict(PLAYERS, Ben=(agent, "Red")):
+                track = PositionTrack(EMEA, [Live(0, 4_500, "Red")], PLAYERS, reader(), map_id="halls", ocr=says("A Site"))
+            for at in range(0, 5_000, 500):
+                track.read(picture(), at)
+            saved, lost = track.saved(), {"Ben", "Ana"} if agent == "ash" else {"Ben"}
+            self.assertEqual(lost, {row["who"] for row in saved["doubts"] if row["kind"] == "unknown_agent"})
+            self.assertEqual({"Ana", "Ben", "Cem"} - lost, set(saved["readings"][0]["players"]))
+            self.assertEqual({(name, 0, 4_500) for name in lost}, {(r["who"], r["since_ms"], r["until_ms"]) for r in saved["not_read"]}, agent)
+
     def test_an_unknown_broadcast_is_one_plain_sentence(self) -> None:
         _, saved = run(layout="something-new")
         self.assertEqual(["no_places"], [row["kind"] for row in saved["doubts"]])
@@ -181,6 +209,29 @@ class Track(unittest.TestCase):
     def test_a_stretch_nobody_gave_pictures_for_is_not_read(self) -> None:
         _, saved = run(live=[Live(0, 9_500, "Red"), Live(20_000, 30_000, "Red")])
         self.assertEqual([(20_000, 30_000, NOT_READ)], [(r["since_ms"], r["until_ms"], r["why"]) for r in saved["not_read"]])
+
+    def test_every_asked_moment_was_read_or_is_told_as_not_read(self) -> None:
+        asked = range(0, 9_501, 500)
+        for given in (range(0, 4_001, 500), [*range(0, 3_001, 500), *range(7_000, 9_501, 500)], range(5_000, 9_501, 500)):
+            track = PositionTrack(EMEA, [Live(0, 9_500, "Red")], PLAYERS, reader(), map_id="halls", ocr=says("A Site"))
+            for at in given:
+                track.read(picture(), at)
+            rows = track.saved()["not_read"]
+            self.assertEqual({NOT_READ}, {row["why"] for row in rows})
+            self.assertEqual(set(asked) - set(given), {at for at in asked if any(r["since_ms"] <= at <= r["until_ms"] for r in rows)})
+
+    def test_a_picture_labelled_a_little_beside_the_round_counts(self) -> None:
+        for off in (-8, 8):
+            track = PositionTrack(EMEA, [Live(1_000, 5_000, "Red")], PLAYERS, reader(), map_id="halls", ocr=says("A Site"))
+            for at in range(1_000, 5_001, 500):
+                track.read(picture(), at + off)
+            saved = track.saved()
+            self.assertEqual((1_000 + off, 5_000 + off, []), (saved["readings"][0]["since_ms"], saved["readings"][0]["until_ms"], saved["not_read"]))
+
+    def test_no_picture_at_all_is_said_as_it_is(self) -> None:
+        saved = PositionTrack(EMEA, [Live(0, 9_500, "Red")], PLAYERS, reader(), map_id="halls", ocr=says("A Site")).saved()
+        self.assertEqual(["no_pictures"], [row["kind"] for row in saved["doubts"]])
+        self.assertEqual([(0, 9_500, NOT_READ)], [(r["since_ms"], r["until_ms"], r["why"]) for r in saved["not_read"]])
 
 
 class PrintedText(unittest.TestCase):
@@ -204,7 +255,19 @@ class PrintedText(unittest.TestCase):
             track.read(picture(watched=watched), 0)
             track.saved()
             self.assertEqual("" if watched == "nobody" else watched, track._watched[0][0])
-        self.assertEqual("", watched_player(np.zeros((491, 470, 3), np.uint8), track._read[track.live[0]][0][1])[0])
+        self.assertEqual("", watched_player(np.zeros((491, 470, 3), np.uint8), track._read[track.live[0]][0][1], "attacker")[0])
+
+    def test_the_watched_player_is_of_the_side_whose_bars_are_shown(self) -> None:
+        for watched, side in (("Ana", "attacker"), ("Cem", "defender")):
+            for height in (1080, 720):
+                self.assertEqual(side, watched_side(picture(watched=watched, height=height)))
+        self.assertEqual("", watched_side(picture(bars=False)), "the view of a device")
+        for shown, taught in ((picture(), True), (picture(bars=False), True), (np.where(
+            picture() == RED_BAR, np.uint8(TEAL_BAR), picture()), False)):
+            track = PositionTrack(EMEA, [Live(0, 4_500, "Red")], PLAYERS, reader(), map_id="halls", ocr=says("A Site"))
+            for at in range(0, 5_000, 500):
+                track.read(shown, at)
+            self.assertEqual(taught, bool(track.saved()["printed"]))
 
 
 if __name__ == "__main__":
