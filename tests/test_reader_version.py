@@ -33,6 +33,11 @@ class VersionTests(unittest.TestCase):
             self.assertEqual([reader_version.read_by({"reader_version": number}) for number in (2, 3, 4)],
                              ["older", "current", "newer"])
 
+    def test_a_number_this_app_does_not_know_is_newer(self):
+        for number in (2, 99, "2", "3-beta", 1.5, None, -1, [2]):
+            with self.subTest(number=number):
+                self.assertEqual(reader_version.read_by({**vision_input(), "reader_version": number}), "newer")
+
     def test_the_hashes_of_the_last_release_count_as_version_1(self):
         champions = {**vision_input(), "template_hashes": {"killfeed_reader": OLD["champions_killfeed"],
                                                            "killfeed_base": OLD["killfeed"]}}

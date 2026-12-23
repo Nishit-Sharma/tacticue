@@ -185,6 +185,10 @@ _OTHER_EVENT = "The official match that fits belongs to another event than the o
 _KEPT = "{}: the result of the earlier run was kept, because"
 _KEPT_FOR_CORRECTION = ("a person corrected this map, so it keeps the readings that the corrections were made on. "
                         "A newer version of the reader exists.")
+_CORRECTED_MAP_LOST = ("{} a person corrected this map, and the newer version of the reader does not find it as the same map in "
+                       "the same part of the recording")
+# A map that a newer reader finds may start or end this much earlier or later. That is less than any round lasts.
+_SAME_MAP_MS = 10_000
 _NEWER_READER = ("A newer version of the app has read this recording, so its result was kept. "
                  "Update this app, then run the recording again")
 _CORRECTED_ANALYSIS_KEPT = ("this recording has saved corrections, so its report keeps the analysis they were made on; "
@@ -400,6 +404,16 @@ class LocalWorkflowService:
         if existing is None:
             self.store.set_source_publication(source_id, target_team, meta_window_id, "pending")
 
+    def _refuse_lost_maps(self, keep: Collection[int], candidates: Iterable[Any]) -> None:
+        """Stop when a newer reader no longer finds each map to keep where the older one found it, as the same map."""
+        with self.store.session() as session:
+            for game in session.scalars(select(MapGame).where(MapGame.id.in_(keep))):
+                saved = game.series.segment
+                if not any((row.series_key, row.ordinal or 1) == (game.series.external_id, game.ordinal)
+                           and max(abs(row.start_ms - saved.start_ms), abs(row.end_ms - saved.end_ms)) <= _SAME_MAP_MS
+                           for row in candidates):
+                    raise RuntimeError(_CORRECTED_MAP_LOST.format(_KEPT.format(game.official_map)))
+
     @staticmethod
     def _published(session: Any, source_id: int, target_team: str, meta_window_id: str) -> Mapping[str, Any]:
         """The published analysis of a recording for one report, or nothing."""
@@ -411,8 +425,32 @@ class LocalWorkflowService:
     def _refuse_publication(self, session: Any, source_id: int, target_team: str, meta_window_id: str,
                             baselines: Mapping[int, Mapping[str, int]]) -> None:
         """Runs in the step that publishes, so nothing can change between this look and the new result."""
-        _refuse_newer(self._published(session, source_id, target_team, meta_window_id))
+        self._refuse_newer_result(session, source_id, target_team, meta_window_id)
         _refuse_changed_corrected_baseline(session, baselines)
+        for game_id in baselines:
+            game = session.get(MapGame, game_id)
+            if game is not None and (state := game.metadata_json.get("machine_state")):
+                # Kept beside the result, so that it still counts when the file of the result is damaged.
+                game.metadata_json = {**game.metadata_json, "machine_state": {
+                    **state, "reader_version": reader_version.READER_VERSION}}
+
+    @staticmethod
+    def _refuse_newer_result(session: Any, source_id: int, target_team: str, meta_window_id: str) -> None:
+        """Stop when a newer reader has read this recording for this report, also when nothing else of its result can be read."""
+        publication = session.scalar(select(SourcePublication).where(
+            SourcePublication.source_id == source_id, SourcePublication.target_team == target_team.casefold(),
+            SourcePublication.meta_window_id == meta_window_id))
+        if publication is not None and publication.result_artifact_id and publication.artifact_root:
+            path = Path(publication.artifact_root) / session.get(Artifact, publication.result_artifact_id).relative_path
+            try:
+                analysis = json.loads(path.read_bytes())["analysis"]
+            except (OSError, ValueError, KeyError, TypeError):
+                analysis = {}
+            _refuse_newer(analysis if isinstance(analysis, Mapping) else {})
+        for game in session.scalars(select(MapGame).join(Series).join(Segment).where(Segment.source_id == source_id)):
+            if (game.series.target_team.casefold(), game.metadata_json.get("meta_window_id")) == (
+                    target_team.casefold(), meta_window_id):
+                _refuse_newer(game.metadata_json.get("machine_state") or {})
 
     def _recover_source_analysis(self, source_id: int, source_sha256: str) -> None:
         # The source lock proves these baseline workers no longer own this source.
@@ -2059,8 +2097,8 @@ class LocalWorkflowService:
             existing_games = list(session.scalars(
                 select(MapGame).join(Series).join(Segment).where(Segment.source_id == source_id)
             ))
+            self._refuse_newer_result(session, source_id, target_team, meta_window_id)
             published = self._published(session, source_id, target_team, meta_window_id)
-            _refuse_newer(published)
             keep = _maps_to_keep(session, existing_games, published)
         if existing_games:
             if file_sha256(source_path) != source_sha256:
@@ -2312,8 +2350,10 @@ class LocalWorkflowService:
             samples=first_samples,
             metadata=catalog,
             target_team=target_team,
-            on_deep_ready=deep_ready,
+            # Nothing is saved before it is clear that every map to keep is still there.
+            on_deep_ready=None if keep else deep_ready,
         )
+        self._refuse_lost_maps(keep, index_result.index.selected_map_games)
         automatic = index_result
         if reviewed_override is not None:
             automatic = BroadcastIndexPipeline(

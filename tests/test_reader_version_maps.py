@@ -6,6 +6,7 @@ import shutil
 import sqlite3
 import unittest
 from contextlib import contextmanager
+from dataclasses import replace
 from unittest import mock
 
 from sqlalchemy import func, select
@@ -163,6 +164,40 @@ class CorrectedMapTests(TwoMaps):
         self.assertEqual((self.readings(self.ascent), self.readings(self.bind), self.published()), before)
 
 
+    def test_a_recording_is_refused_when_the_corrected_map_is_not_found_again(self):
+        self.correct_ascent()
+        before = self.readings(self.ascent), self.readings(self.bind), self.published(), self.rows(), self.report()
+        real = workflow.BroadcastIndexPipeline.run
+
+        def found(change):
+            def run(pipeline, **options):
+                result = real(pipeline, **options)
+                maps = change(*result.index.selected_map_games)
+                index = mock.Mock(wraps=result.index, selected_map_games=maps, map_games=maps)
+                for candidate in maps if options.get("on_deep_ready") else ():
+                    options["on_deep_ready"](candidate)
+                return replace(result, index=index)
+            return mock.patch.object(workflow.BroadcastIndexPipeline, "run", run)
+
+        for name, change in {
+            "gone": lambda first, second: (second,),
+            "another start": lambda first, second: (replace(first, start_ms=first.start_ms + 12_000), second),
+            "joined with the next": lambda first, second: (replace(first, end_ms=second.end_ms),),
+            "another map of the match": lambda first, second: (replace(first, ordinal=3), second),
+        }.items():
+            with self.subTest(name=name), self.version(2, OTHER_READER), found(change):
+                source = self.analyze()
+                self.assertEqual((source["status"], source["error"]), ("failed", (
+                    "Ascent: the result of the earlier run was kept, because a person corrected this map, and the newer version "
+                    "of the reader does not find it as the same map in the same part of the recording")))
+                self.assertEqual((self.readings(self.ascent), self.readings(self.bind), self.published(), self.rows(),
+                                  self.report()), before)
+        with self.version(2, OTHER_READER), found(lambda first, second: (
+                replace(first, start_ms=first.start_ms + 2_000), second)):
+            self.assertIsNone(self.analyze()["error"])
+        self.assertEqual(self.readings(self.ascent), before[0])
+
+
 class SameReadingsTests(TwoMaps):
     def test_another_wording_of_a_notice_refuses_nothing_and_saves_nothing_twice(self):
         for corrected in (False, True):
@@ -211,6 +246,33 @@ class OlderAppTests(TwoMaps):
         self.assert_refused(self.built.run(), before)
         self.assertEqual((self.readings(self.ascent), self.readings(self.bind), self.rows()), state)
 
+    def test_a_newer_result_counts_even_when_nothing_else_in_it_can_be_read(self):
+        def damage(_path, content):
+            return content[: len(content) // 2]
+
+        def another_format(_path, content):
+            return json.dumps({"analysis": {"reader_version": "2027.1"}}).encode()
+
+        with self.version(2):
+            self.assertIsNone(self.analyze()["error"])
+        artifact_id, _analysis = self.published()
+        path = self.built.artifacts.root / self.built.store.artifact(artifact_id).relative_path
+        content = path.read_bytes()
+        for change in (damage, another_format):
+            with self.subTest(change=change.__name__):
+                path.write_bytes(change(path, content))
+                if change is another_format:
+                    # Without the number beside the maps, the one in the result is all there is.
+                    with self.built.store.session() as session:
+                        for game in session.scalars(select(MapGame)):
+                            state = {**game.metadata_json["machine_state"], "reader_version": 1}
+                            game.metadata_json = {**game.metadata_json, "machine_state": state}
+                rows, source = self.rows(), self.analyze()
+                self.assertIn(UPDATE, source["error"])
+                self.assertEqual(self.rows(), rows)
+                with self.built.store.session() as session:
+                    self.assertEqual(session.scalar(select(SourcePublication.result_artifact_id)), artifact_id)
+
     def test_a_newer_result_that_arrives_during_the_run_of_an_older_app_stays(self):
         real, arrived = WayfinderStore.set_source_publication, []
 
@@ -225,7 +287,7 @@ class OlderAppTests(TwoMaps):
         self.assert_refused(run, self.published())
 
     def test_no_other_app_can_write_between_the_check_and_the_new_result(self):
-        real, refused = workflow._refuse_newer, []
+        real, answers = workflow._refuse_newer, []
 
         def write_from_another_app(saved):
             real(saved)
@@ -233,15 +295,17 @@ class OlderAppTests(TwoMaps):
             try:
                 other.execute("UPDATE source_publications SET status = 'complete'")
                 other.rollback()
+                answers.append("written")
             except sqlite3.OperationalError as error:
-                refused.append(str(error))
+                answers.append(str(error))
             finally:
                 other.close()
 
         with mock.patch.object(workflow, "_refuse_newer", write_from_another_app):
             self.assertEqual(self.built.run()["status"], "completed")
         # The first look, before the analysis, holds no lock. The one that publishes does.
-        self.assertEqual(refused, ["database is locked"])
+        self.assertEqual((answers[0], answers[-1], set(answers)), (
+            "written", "database is locked", {"written", "database is locked"}))
 
     def test_an_older_app_does_not_replace_rounds_whose_newer_analysis_is_not_published_yet(self):
         with self.version(2, OTHER_READER), mock.patch.object(

@@ -23,11 +23,14 @@ _WORDS = frozenset({"message", "reason"})
 
 
 def version_of(saved: Mapping[str, Any]) -> int:
-    """The reader version of a saved result, or 0 for one that is older than every version."""
+    """The reader version of a saved result, or 0 for one that is older than every version.
 
-    number = saved.get("reader_version")
-    if type(number) is int:
-        return number
+    Whatever this app does not know as a version comes from a newer app, so it counts as the next one.
+    """
+
+    if "reader_version" in saved:
+        number = saved["reader_version"]
+        return number if type(number) is int and number >= 0 else READER_VERSION + 1
     files = [(name, saved[field]) for field, name in _HASH_FIELDS.items() if field in saved]
     files += dict(saved.get("detector_hashes") or {}).items()
     # The killfeed reader of one event has a file of its own, and is saved beside the shared one.
