@@ -7,6 +7,7 @@ is known now. A reader that cannot work costs only its own facts, and the report
 """
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import logging
@@ -25,7 +26,7 @@ from sqlalchemy import delete, select
 from backend import unfinished
 from wayfinder.artifacts import ArtifactReference, ArtifactStore, file_sha256
 from wayfinder.domain import StageRun
-from wayfinder.extraction import player_cards, spike
+from wayfinder.extraction import ability_use, player_cards, spike
 from wayfinder.extraction.contract import ContractError, Frame
 from wayfinder.extraction.decode import DecodePlan, _picture_times, visit_selective
 from wayfinder.extraction.hud import HUDSignal
@@ -379,6 +380,7 @@ SITES = {"abyss": 2, "ascent": 2, "bind": 2, "breeze": 2, "corrode": 2, "fractur
 _ENDINGS = {spike.ELIMINATION: "an elimination", spike.DEFUSE: "a defuse", spike.DETONATION: "an explosion",
             spike.TIME: "the time running out"}
 _UNKNOWN = spike.Fact(why=spike.UNCLEAR)
+_TEAMS = {TeamRole.TARGET: TARGET, TeamRole.OPPONENT: OPPONENT}
 # When a name is not certain without a list, by about 100 to 170 readings of each of 40 players.
 # A 0 was read as an O in 313 of 314 readings on three maps, with no other spelling beside it.
 _ALWAYS_IN_DOUBT = re.compile("[0O]")
@@ -390,6 +392,41 @@ _SAME_SPELLING = 0.9
 _ENOUGH_READINGS = 30
 # Letters and digits read for each other, in small letters. Teammates whose names differ only by them can be mixed up.
 _SAME_LOOK = str.maketrans("0a1it8", "oolllb")
+# Riot's English names in the pinned catalog 13.11, in the order of the card, the ultimate last.
+ABILITIES = {agent: dict(zip((*player_cards.SLOTS, player_cards.ULTIMATE), names, strict=True)) for agent, names in {
+    "astra": ("Gravity Well", "Nova Pulse", "Nebula", "Cosmic Divide"),
+    "breach": ("Aftershock", "Flashpoint", "Fault Line", "Rolling Thunder"),
+    "brimstone": ("Stim Beacon", "Incendiary", "Sky Smoke", "Orbital Strike"),
+    "chamber": ("Trademark", "Headhunter", "Rendezvous", "Tour De Force"),
+    "clove": ("Pick-me-up", "Meddle", "Ruse", "Not Dead Yet"),
+    "cypher": ("Trapwire", "Cyber Cage", "Spycam", "Neural Theft"),
+    "deadlock": ("Barrier Mesh", "Sonic Sensor", "GravNet", "Annihilation"),
+    "fade": ("Prowler", "Seize", "Haunt", "Nightfall"),
+    "gekko": ("Mosh Pit", "Wingman", "Dizzy", "Thrash"),
+    "harbor": ("Storm Surge", "High Tide", "Cove", "Reckoning"),
+    "hush": ("Flow", "Flashbulb", "Displacement", "Suspension"),
+    "iso": ("Contingency", "Undercut", "Double Tap", "Kill Contract"),
+    "jett": ("Cloudburst", "Updraft", "Tailwind", "Blade Storm"),
+    "kayo": ("FRAG/ment", "FLASH/drive", "ZERO/point", "NULL/cmd"),
+    "killjoy": ("Nanoswarm", "ALARMBOT", "TURRET", "Lockdown"),
+    "miks": ("M-pulse", "Harmonize", "Waveform", "Bassquake"),
+    "neon": ("Fast Lane", "Relay Bolt", "High Gear", "Overdrive"),
+    "omen": ("Shrouded Step", "Paranoia", "Dark Cover", "From the Shadows"),
+    "phoenix": ("Blaze", "Hot Hands", "Curveball", "Run it Back"),
+    "raze": ("Boom Bot", "Blast Pack", "Paint Shells", "Showstopper"),
+    "reyna": ("Leer", "Devour", "Dismiss", "Empress"),
+    "sage": ("Barrier Orb", "Slow Orb", "Healing Orb", "Resurrection"),
+    "skye": ("Regrowth", "Trailblazer", "Guiding Light", "Seekers"),
+    "sova": ("Owl Drone", "Shock Bolt", "Recon Bolt", "Hunter's Fury"),
+    "tejo": ("Stealth Drone", "Special Delivery", "Guided Salvo", "Armageddon"),
+    "veto": ("Crosscut", "Chokehold", "Interceptor", "Evolution"),
+    "viper": ("Snake Bite", "Poison Cloud", "Toxic Screen", "Viper's Pit"),
+    "vyse": ("Razorvine", "Shear", "Arc Rose", "Steel Garden"),
+    "waylay": ("Saturate", "Lightspeed", "Refract", "Convergent Paths"),
+    "yoru": ("FAKEOUT", "BLINDSIDE", "GATECRASH", "DIMENSIONAL DRIFT"),
+}.items()}
+# The ring of every other agent's ultimate can empty some time after the use, so it only says that the ultimate was gone by then.
+_ULTIMATE_TIME_PROVEN = frozenset({"clove", "kayo", "phoenix"})
 
 
 class ScreenFacts:
@@ -452,6 +489,13 @@ class ScreenFacts:
                     "players": [{**_player(row, listed, target_place), **_mark(row.name, as_read)} for row in players]})
             elif missing:
                 texts = [f"{label}: {missing}"]
+            if missing is None:
+                try:
+                    _add_abilities(shown, _ability_facts(*cards, rounds, players), {
+                        row.name: _player(row, listed, target_place)["team"] for row in players}, target_place, as_read)
+                except Exception:
+                    logger.exception("no abilities for %s", label)
+                    texts.append(f"{label}: the app could not work out who used which ability.")
         if file := self._file(analysis, _Spike):
             known = tuple(listed) or _sure_players(players, target_place)
             found = {row.number: row for row in _spike_facts(
@@ -511,6 +555,99 @@ def _spike_facts(path: Path, sha256: str, rounds: tuple[OfficialRound, ...], pla
         return found
     # A name that can be misread takes no planter away from one that cannot.
     return tuple(row if row.planter.value is not None else more for row, more in zip(found, checked(players), strict=True))
+
+
+@lru_cache(maxsize=256)
+def _ability_facts(path: Path, sha256: str, rounds: tuple[OfficialRound, ...], players: tuple[player_cards.MapPlayer, ...]
+                   ) -> Mapping[int, list[dict[str, Any]]]:
+    """What the players of one map used in each round, by the side of the screen. Copy it before changing it."""
+
+    saved = _load(path, sha256)
+    # Another map of the recording can have the same agent with other charges.
+    here = [row for row in saved["readings"] if rounds[0].start_ms <= row["at_ms"] <= rounds[-1].end_ms]
+    spans = [_span(row, here) for row in rounds]
+    seen = Counter((card["side"], card["agent"]) for one in here for card in one["cards"])
+    full = {side for side, count in Counter(row.side for row in players if row.sure).items() if count == 5}
+    # A card without a player can be a misread one, and a team has no sixth agent.
+    real = lambda one: one["player"] is not None or (
+        one["side"] not in full and seen[one["side"], one["agent"]] >= player_cards.MIN_PICTURES)
+    found = {}
+    for row, span, facts in zip(rounds, spans, ability_use.facts({**saved, "readings": here}, spans, players), strict=True):
+        found[row.number] = [
+            _abilities_of(one, None if row.live_start_ms is not None else span.live_start_ms,
+                          None if row.resolution_ms is not None else span.end_ms) for one in facts["players"] if real(one)]
+    return found
+
+
+def _span(row: OfficialRound, readings: Iterable[Mapping[str, Any]]) -> ability_use.RoundSpan:
+    """The live play of a round, or as much of it as was shown."""
+
+    start = row.live_start_ms if row.live_start_ms is not None else row.live_play_ms
+    end = row.resolution_ms
+    if start is not None and end is None:
+        last = max((one["at_ms"] for one in readings if start <= one["at_ms"] <= row.end_ms), default=None)
+        end = None if last is None else last + 1
+    return ability_use.RoundSpan(row.number, start, end)
+
+
+def _abilities_of(found: Mapping[str, Any], shown_from: int | None, shown_until: int | None) -> dict[str, Any]:
+    """One player in one round. shown_from and shown_until are set where the start or the end of the round was not shown.
+
+    An ability in none of `uses`, `left` and `not_seen` was not used. `left` has what a player who died still had in the last
+    clear picture before it. What they used after that, nobody saw, so its rows have a `why` like those of `not_seen`.
+    A row of `not_seen` without `abilities` is about all four, and one without a time begins or ends with something that has
+    no exact time here, such as a death: the cards show it late, and the kills of the round have its time.
+    An ultimate without `ready_ms` was never seen ready, so not at a death either."""
+
+    agent, slots, ultimate = found["agent"], found["abilities"], found["ultimate"]
+    names = ABILITIES[agent]
+    unseen: dict[tuple[int | None, int | None, str], list[str]] = {}
+    everything = [(slot, one["not_seen"]) for slot, one in (*slots.items(), (player_cards.ULTIMATE, ultimate))]
+    deaths = {found["died_ms"], *(row["until_ms"] for _, rows in everything for row in rows if row["why"] == ability_use.BEFORE_DEATH)}
+    for slot, rows in everything:
+        for row in rows:
+            since, until = (None if at in deaths else at for at in (row["since_ms"], row["until_ms"]))
+            unseen.setdefault((since, until, row["why"]), []).append(names[slot])
+        if shown_from is not None:
+            unseen.setdefault((None, shown_from, player_cards.NOT_READ), []).append(names[slot])
+        if shown_until is not None:
+            unseen.setdefault((shown_until, None, player_cards.NOT_READ), []).append(names[slot])
+    uses = [{"ability": names[slot], "since_ms": use["since_ms"], "at_ms": use["at_ms"],
+             **({"charges": use["charges"]} if use["charges"] > 1 else {}),
+             **({"last_ms": use["last_ms"]} if use["last_ms"] != use["at_ms"] else {}),
+             **({"maybe_same_device": True} if use["maybe_same_device"] else {})}
+            for slot, one in slots.items() for use in one["uses"]]
+    left: dict[int, dict[str, int]] = {}
+    for slot, one in slots.items():
+        at = one["last_seen_ms"]
+        if found["died_ms"] is not None and at is not None and (agent, slot) not in ability_use.FUEL | ability_use.SHARED:
+            left.setdefault(at, {})[names[slot]] = one["left"]
+            about = unseen.get((at, None, ability_use.BEFORE_DEATH), [])
+            if names[slot] in about:
+                about.remove(names[slot])
+    ready = {"ready_ms": ultimate["ready_ms"], "ready_at_start": shown_from is None and ultimate["ready_at_start"] or None,
+             "uses": [{"since_ms": since, "at_ms": at, "time_proven": agent in _ULTIMATE_TIME_PROVEN}
+                      for since, at in zip(ultimate["used_since_ms"], ultimate["used_ms"], strict=True)],
+             "ready_at_death": None if ultimate["ready_ms"] is None else ultimate["ready_at_death"]}
+    ready = {name: value for name, value in ready.items() if value not in (None, [])}
+    not_seen = [{**({"abilities": about} if len(about) < len(names) else {}),
+                 **{name: at for name, at in (("since_ms", since), ("until_ms", until)) if at is not None}, "why": why}
+                for (since, until, why), about in sorted(unseen.items(), key=lambda row: (row[0][0] or 0, row[0][1] or 0, row[0][2])) if about]
+    return {"name": found["player"], "side": found["side"], "agent": agent,
+            **({"uses": sorted(uses, key=lambda use: use["at_ms"])} if uses else {}),
+            **({"ultimate": {"ability": names[player_cards.ULTIMATE], **ready}} if ready else {}),
+            **({"left": [{"at_ms": at, "why": ability_use.BEFORE_DEATH, "charges": left[at]} for at in sorted(left)]} if left else {}),
+            **({"not_seen": not_seen} if not_seen else {})}
+
+
+def _add_abilities(shown: Iterable[dict[str, Any]], found: Mapping[int, Sequence[Mapping[str, Any]]], teams: Mapping[str, str | None],
+                   target_place: int | None, as_read: frozenset[str]) -> None:
+    for row in shown:
+        if (entries := found.get(row["round_number"])) is not None:
+            row["abilities"] = [
+                {"name": one["name"], **_mark(one["name"], as_read),
+                 "team": teams[one["name"]] if one["name"] is not None else _TEAMS.get(_role_of(one["side"], target_place)),
+                 **{name: copy.deepcopy(value) for name, value in one.items() if name not in ("name", "side")}} for one in entries]
 
 
 def _names_only(line: str, name: str, others: Iterable[str]) -> bool:
@@ -624,7 +761,7 @@ def _player(row: player_cards.MapPlayer, listed: Sequence[RosterPlayer], target_
     role = entry.team_role if entry else _role_of(row.side, target_place)
     agent, source = (row.agent, "screen") if row.sure else (entry.agent, "match") if entry and entry.agent else (None, None)
     return {"name": row.name, "agent": agent, "agent_from": source,
-            "team": {TeamRole.TARGET: TARGET, TeamRole.OPPONENT: OPPONENT}.get(role)}
+            "team": _TEAMS.get(role)}
 
 
 def _add_spike(row: dict[str, Any], fact: spike.SpikeFacts, as_read: frozenset[str]) -> None:

@@ -29,6 +29,7 @@ from tests.official_matches import KEY
 from tests.parts import TARGET, first_kill, round_
 from tests.scoreboard_video import app, layout_file
 from tests.screen_video import AGENTS, LAYOUT, readers_know_the_layout, screen_text, write_screen_video
+from tests.test_ability_use import DEAD, card
 from tests.test_machine_read_report import correct, games
 from tests.test_official_workflow import setup
 from tests.test_round_corrections import ReportCase
@@ -114,6 +115,9 @@ class NormalRuns(unittest.TestCase):
                 (name, agent, "screen", team) for names, side, team in (
                     (target, "right", "target_team"), (opponent, "left", "opponent")) for name, agent in zip(names, AGENTS[side])})
             self.assertNotIn("screen_readings", part)
+            for row in part["rounds"]:
+                self.assertEqual({(one["name"], one["agent"], one["team"]) for one in row["abilities"]},
+                                 {(one["name"], one["agent"], one["team"]) for one in shown["players"]})
 
     def test_the_same_recording_again_and_corrections_read_nothing(self):
         with screen_app() as built, doors(built) as ask:
@@ -143,7 +147,7 @@ class NormalRuns(unittest.TestCase):
             part = built.dossier()["machine_read_rounds"]
             self.assertEqual(part["screen_readings"], [{"recording": "map.mp4", "text": (
                 "The player cards and the Spike were not read from this recording yet. Run the recording again to add them.")}])
-            self.assertTrue(all("spike" not in row for row in part["rounds"]))
+            self.assertTrue(all(row.keys().isdisjoint({"spike", "abilities"}) for row in part["rounds"]))
             self.assertNotIn("players", part)
             before, built.screen = stages(built), now
             new = built.analysis()
@@ -154,7 +158,8 @@ class NormalRuns(unittest.TestCase):
                              json.dumps(old, sort_keys=True))
             later = built.dossier()["machine_read_rounds"]
             self.assertEqual([values(row) for row in spikes(later)], [NO_PLANT, PLANTED])
-            self.assertEqual([{key: value for key, value in row.items() if key != "spike"} for row in later["rounds"]], part["rounds"])
+            self.assertEqual([{key: value for key, value in row.items() if key not in ("spike", "abilities")} for row in later["rounds"]], part["rounds"])
+            self.assertTrue(all(len(row["abilities"]) == 10 for row in later["rounds"]))
             # A better reader of the cards reads the cards again, and nothing else.
             before = stages(built)
             with (mock.patch.object(screen_readings._Cards, "version", 2),
@@ -223,6 +228,9 @@ class WithoutMatch(unittest.TestCase):
                 # Nobody knows how many sites this map has.
                 self.assertEqual([values(row) for row in spikes(part)], [NO_PLANT, {**PLANTED, "site": None}])
                 self.assertIn((opponent[0], role), {(row["name"], row["team"]) for row in part["players"][0]["players"]})
+                for row in part["rounds"]:
+                    self.assertEqual(len(row["abilities"]), 10)
+                    self.assertIn((opponent[0], role), {(one["name"], one["team"]) for one in row["abilities"]})
 
     def test_a_match_found_later_turns_the_facts_and_nothing_is_read_again(self):
         """The Target Team is on the right. Chosen wrongly it attacks, and the planter is one of its own players."""
@@ -248,6 +256,7 @@ class WithoutMatch(unittest.TestCase):
                         if look or not chosen:
                             self.assertEqual([values(row) for row in spikes(part)], [NO_PLANT, PLANTED])
                             self.assertEqual((planter(part), part.get("screen_readings")), ("opponent", None))
+                            self.assertIn((opponent[0], "opponent"), {(one["name"], one["team"]) for one in part["rounds"][1]["abilities"]})
                         match_search.look(built.service())
 
 
@@ -480,8 +489,8 @@ class OnePass(unittest.TestCase):
                 screen_readings.new_run()
 
 
-class Facts(unittest.TestCase):
-    """The facts of a report from made-up readings of one round, which starts at 100 s."""
+class MadeUpReadings(unittest.TestCase):
+    """The facts of a report from made-up readings, without a run of the app."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -504,6 +513,10 @@ class Facts(unittest.TestCase):
         facts_of.add("a.mp4", analysis, shown, rows, [replace(fact, side=None) for fact in facts], label="Ascent",
                      official_map=official_map, listed=listed, target_place=place)
         return shown, facts_of.make(facts), facts_of.part()
+
+
+class Facts(MadeUpReadings):
+    """One round, which starts at 100 s."""
 
     def test_the_winner_and_the_side_say_who_won_whatever_the_teams_are_called(self):
         """The defenders win when the time runs out. The attackers can only have won it in another way."""
@@ -545,7 +558,7 @@ class Facts(unittest.TestCase):
         """Two teammates on the left, seen for up to 60 s. A name can be a list of spellings, one picture after the other."""
 
         return {"readings": [{"at_ms": 100_000 + at * 600, "phase": "live", "cards": [
-            {"side": "left", "place": place, "agent": agent, "name": name if isinstance(name, str) else name[at % len(name)]}
+            {**card(agent, (1, 1, 1), place=place), "name": name if isinstance(name, str) else name[at % len(name)]}
             for place, (name, agent) in enumerate(zip(names, agents))]} for at in range(pictures)], "not_read": [], "doubts": []}
 
     def planter(self, card, teammate, banner, **more):
@@ -684,6 +697,175 @@ class Facts(unittest.TestCase):
             # An unknown screen layout is already said once for the recording.
             unread["doubts"] = [{"what": player_cards.NO_PLACES}]
             self.assertEqual(self.add(self.analysis(player_cards=unread), MadeUp(60).row)[1:], ([], {}))
+
+
+
+class Abilities(MadeUpReadings):
+    """Who used what, from made-up cards. A look is (agent, charges or DEAD or None, ultimate ready), one a second from 100 s on."""
+
+    def watch(self, looks, *rounds, names=("Zed",), side="left", more=(), name_pictures=40, **options):
+        """looks has one row of cards for each second. Pictures before the first round name every player often enough."""
+
+        second = lambda at, cards: {"at_ms": 100_000 + round(1_000 * at), "phase": "live", "cards": cards}
+        named = [second(-40 + at / 2, [{**card(look[0], (None,) * 3, ready=None, side=side, place=place), "name": name}
+                                        for place, (look, name) in enumerate(zip(looks[0], names))]) for at in range(name_pictures)]
+        played = [second(at, [card(look[0], look[1], ready=look[2], side=side, place=place) for place, look in enumerate(row)])
+                  for at, row in enumerate(looks)]
+        rounds = rounds or (self.round(len(looks)),)
+        first, *others = rounds
+        rounds = (replace(first, start_ms=first.start_ms - 20_000), *others)
+        saved = self.analysis(player_cards={"readings": [*named, *played, *more], "not_read": [], "doubts": []})
+        return self.add(saved, *rounds, **options)[0]
+
+    def round(self, seconds, number=1, start=100_000, **changed):
+        return replace(MadeUp(seconds).row, number=number, start_ms=start - 30_000, live_start_ms=start, live_play_ms=start,
+                       resolution_ms=start + 1_000 * seconds, end_ms=start + 1_000 * seconds + 5_000, **changed)
+
+    def one(self, agent, looks, *rounds, ready=(), **more):
+        """The entry of one player, second by second."""
+
+        ready = [*ready, *[False] * (len(looks) - len(ready))]
+        entry, = self.watch([[(agent, look, full)] for look, full in zip(looks, ready)], *rounds, **more)[0]["abilities"]
+        return entry
+
+    def test_every_pinned_agent_has_four_names(self):
+        agents = {row["id"] for row in json.loads((ROOT / "data/vision/minimap-positions.json").read_text())["agents"]}
+        self.assertEqual(set(screen_readings.ABILITIES), agents)
+        self.assertTrue(all(len(set(names.values())) == 4 for names in screen_readings.ABILITIES.values()))
+
+    def test_a_use_has_the_name_of_the_ability_and_what_is_empty_is_left_out(self):
+        looks = [(1, 2, 1)] * 3 + [(1, 1, 1)] * 3
+        self.assertEqual(self.one("sova", looks), {
+            "name": "Zed", "team": "target_team", "agent": "sova",
+            "uses": [{"ability": "Shock Bolt", "since_ms": 102_000, "at_ms": 103_000}]})
+        # Two at once, several shots of one gun, and a device that can be the same one again.
+        self.assertEqual(self.one("fade", [(2, 1, 1)] * 2 + [(0, 1, 1)] * 3)["uses"][0]["charges"], 2)
+        shots = self.one("chamber", [(1, 8, 1)] * 3 + [(1, 7, 1)] * 3 + [(1, 5, 1)] * 3)["uses"]
+        self.assertEqual(shots, [{"ability": "Headhunter", "since_ms": 102_000, "at_ms": 103_000, "charges": 3, "last_ms": 106_000}])
+        turret = self.one("killjoy", [(2, 1, 1)] * 3 + [(2, 1, 0)] * 3 + [(2, 1, 1)] * 3 + [(2, 1, 0)] * 3)["uses"]
+        self.assertEqual([(use["ability"], use.get("maybe_same_device")) for use in turret], [("TURRET", None), ("TURRET", True)])
+
+    def test_what_was_left_at_a_death_and_no_time_of_the_death_itself(self):
+        entry = self.one("breach", [(1, 2, 1)] * 3 + [(1, 2, 0)] * 3 + [None] + [DEAD] * 3, ready=[True] * 10)
+        self.assertEqual(entry["left"], [{
+            "at_ms": 105_000, "why": "before_death", "charges": {"Aftershock": 1, "Flashpoint": 2, "Fault Line": 0}}])
+        self.assertEqual(entry["ultimate"]["ready_at_death"], True)
+        self.assertNotIn("not_seen", entry)
+        self.assertNotIn("ultimate", self.one("breach", [(1, 2, 1)] * 5 + [DEAD] * 3))
+        self.assertIs(self.one("breach", [(1, 2, 1)] * 6 + [DEAD] * 3, ready=[True] * 2)["ultimate"]["ready_at_death"], False)
+        for agent in ("breach", "clove", "viper", "reyna", "phoenix"):
+            with self.subTest(agent):
+                entry = self.one(agent, [(1, 1, 1)] * 3 + [None] * 4 + [DEAD] * 3, ready=[True] * 10)
+                self.assertNotIn("died", json.dumps(entry))
+                self.assertNotIn("107000", json.dumps(entry))
+        # Who lives has nothing left at a death.
+        self.assertNotIn("left", self.one("breach", [(1, 2, 1)] * 5))
+
+    def test_only_three_ultimates_have_a_proven_time_of_use(self):
+        for agent, proven in (("sova", False), ("raze", False), ("phoenix", True), ("kayo", True)):
+            with self.subTest(agent):
+                entry = self.one(agent, [(1, 1, 1)] * 24, ready=[True] * 18)["ultimate"]
+                self.assertEqual((entry["ready_ms"], entry["ready_at_start"]), (100_000, True))
+                use, = entry["uses"]
+                self.assertEqual((use["at_ms"], use["time_proven"]), (118_000, proven))
+                # The ring of Phoenix stays full while he is back at the start.
+                self.assertEqual(use["since_ms"], 102_000 if agent == "phoenix" else 117_000)
+        clove = self.one("clove", [(1, 1, 1)] * 3 + [DEAD] * 4 + [(1, 1, 1)] * 5, ready=[True] * 6)["ultimate"]
+        self.assertEqual([use["time_proven"] for use in clove["uses"]], [True])
+
+    def test_every_reason_reaches_the_report(self):
+        full = [(1, 2, 1)] * 6
+        whys = lambda agent, looks, **more: {
+            row["why"] for entry in [self.one(agent, looks, **more)] for row in (*entry.get("left", ()), *entry.get("not_seen", ()))}
+        self.assertEqual(whys("sova", full), set())
+        self.assertIn("gone_before", whys("sova", [(0, 2, 1)] * 6))
+        self.assertIn("no_charge_shown", whys("viper", full))
+        self.assertIn("before_death", whys("sova", full + [DEAD] * 3))
+        self.assertIn("after_death", whys("clove", full + [DEAD] * 3))
+        self.assertIn("maybe_running", whys("phoenix", full, ready=[True] * 6))
+        self.assertIn("unclear", whys("sova", full[:2] + [None] * 5 + full[:2]))
+        self.assertIn("not_read", {row["why"] for row in self.one("sova", full, self.round(20))["not_seen"]})
+        gone = self.watch([[("sova", (1, 2, 1), False)]] * 3 + [[]] * 6 + [[("sova", (1, 2, 1), False)]] * 3)[0]["abilities"][0]
+        self.assertEqual(gone["not_seen"], [{"since_ms": 102_000, "until_ms": 109_000, "why": "not_shown"}])
+        for looks in ([(1, 2, 2)] * 6, [(1, 2, 2)] * 3 + [(1, 1, 1)] * 5, [(1, 2, 2)] * 3 + [DEAD] * 4):
+            entry = self.one("reyna", looks)
+            self.assertNotIn("uses", entry)
+            self.assertIn({"Devour", "Dismiss"}, [set(row["abilities"]) for row in entry["not_seen"] if row["why"] == "shared_charge"])
+            self.assertFalse({"Devour", "Dismiss"} & {name for row in entry.get("left", ()) for name in row["charges"]})
+
+    def test_names_teams_and_a_card_without_a_sure_player(self):
+        looks = [[("sova", (1, 2, 1), False), ("omen", (2, 1, 2), False)]] * 5
+        who = lambda **more: [(row["name"], row.get("as_read"), row["team"], row["agent"]) for row in self.watch(looks, **more)[0]["abilities"]]
+        for place, side, team in ((0, "left", "target_team"), (1, "left", "opponent"), (0, "right", "opponent"), (None, "left", None)):
+            with self.subTest(place=place, side=side):
+                self.assertEqual(who(names=("f0x", "Trent"), place=place, side=side),
+                                 [("Trent", None, team, "omen"), ("f0x", True, team, "sova")])
+        listed = (RosterPlayer("f0x", TeamRole.TARGET, "Sova"), RosterPlayer("Trent", TeamRole.TARGET, "Omen"))
+        self.assertEqual(who(names=("f0x", "Trent"), listed=listed), [
+            ("Trent", None, "target_team", "omen"), ("f0x", None, "target_team", "sova")])
+        # The name of Trent's card was never read.
+        self.assertEqual(who(names=("Zed", None)), [(None, None, "target_team", "omen"), ("Zed", None, "target_team", "sova")])
+
+    def test_an_agent_misread_for_a_moment_is_nobody(self):
+        zed = [[("sova", (1, 2, 1), False)]] * 9
+        agents = lambda looks, **more: [row["agent"] for row in self.watch(looks, **more)[0]["abilities"]]
+        self.assertEqual(agents([*zed[:7], [("sova", (1, 2, 1), False), ("jett", (1, 1, 1), False)]] + zed[:1]), ["sova"])
+        team = [[(agent, (1, 1, 1), False) for agent in ("sova", "omen", "sage", "raze", "jett")]]
+        looks = [*team * 2, *[[*team[0], ("skye", (1, 1, 1), False)]] * 8]
+        self.assertEqual(agents(looks, names=("Ann", "Bob", "Cid", "Dan", "Eve")), ["jett", "omen", "raze", "sage", "sova"])
+
+    def test_a_start_or_an_end_that_was_not_shown_is_not_taken_for_nothing_happened(self):
+        looks = [(1, 2, 1)] * 6
+        entry = self.one("sova", looks, replace(self.round(6), live_start_ms=None), ready=[True] * 6)
+        self.assertEqual(entry["not_seen"], [{"until_ms": 100_000, "why": "not_read"}])
+        self.assertEqual(entry["ultimate"], {"ability": "Hunter's Fury", "ready_ms": 100_000})
+        used = [(1, 2, 1)] * 3 + [(1, 1, 1)] * 3
+        entry = self.one("sova", used, replace(self.round(20), resolution_ms=None))
+        self.assertEqual([use["at_ms"] for use in entry["uses"]], [103_000])
+        self.assertEqual(entry["not_seen"], [{"since_ms": 105_001, "why": "not_read"}])
+        entry = self.one("sova", used, replace(self.round(6), live_start_ms=None, live_play_ms=None))
+        self.assertEqual(entry, {"name": "Zed", "team": "target_team", "agent": "sova", "not_seen": [{"why": "not_read"}]})
+
+    def test_what_comes_after_the_round_was_decided_is_no_use(self):
+        """The cards are still there, and the row of a round ends later than its play."""
+
+        looks = [(1, 2, 1)] * 5 + [(0, 0, 0)] * 3
+        self.assertNotIn("uses", self.one("sova", looks, replace(self.round(5), end_ms=112_000)))
+
+    def test_another_map_of_the_recording_changes_nothing(self):
+        looks = [(1, 2, 1)] * 5
+        other = [{"at_ms": 900_000 + 1_000 * at, "phase": "live", "cards": [card("sova", (1, 3, 1))]} for at in range(5)]
+        self.assertEqual(self.one("sova", looks, more=other), self.one("sova", looks))
+
+    def test_a_corrected_round_turns_the_facts_without_reading(self):
+        looks = [[("sova", (1, 2, 1), False)]] * 3 + [[("sova", (1, 1, 1), False)]] * 7
+        uses = lambda *rounds: [len(row["abilities"][0].get("uses", ())) for row in self.watch(looks, *rounds)]
+        with mock.patch.object(screen_readings, "visit_selective", side_effect=AssertionError("read")):
+            self.assertEqual(uses(self.round(5), self.round(4, number=2, start=106_000)), [1, 0])
+            self.assertEqual(uses(self.round(2), self.round(7, number=2, start=102_000)), [0, 1])
+
+    def test_a_failure_costs_only_the_abilities(self):
+        round_ = MadeUp(60, plant_s=30, after="spike")
+        cards = {"readings": [{"at_ms": 100_000 + 1_000 * at, "phase": "live", "cards": [{**card("sova", (1, 2, 1)), "name": "Zed"}]}
+                              for at in range(60)], "not_read": [], "doubts": []}
+        saved = self.analysis(spike=round_.readings.to_dict(), player_cards=cards)
+        whole, _, players = self.add(saved, round_.row)
+        self.assertEqual(whole[0]["abilities"][0]["name"], "Zed")
+        screen_readings._ability_facts.cache_clear()
+        with (mock.patch.object(screen_readings.ability_use, "facts", side_effect=ZeroDivisionError("broken")),
+              self.assertLogs("backend.screen_readings", "ERROR")):
+            shown, texts, part = self.add(saved, round_.row)
+        self.assertEqual((shown[0]["spike"], part), (whole[0]["spike"], players))
+        self.assertNotIn("abilities", shown[0])
+        self.assertEqual(texts, ["Ascent: the app could not work out who used which ability."])
+
+    def test_the_facts_are_made_once_and_one_report_cannot_change_the_next(self):
+        looks = [(1, 2, 1)] * 3 + [(1, 1, 1)] * 3
+        first = self.one("sova", looks)
+        expected = copy.deepcopy(first)
+        first["uses"].clear()
+        with mock.patch.object(screen_readings.ability_use, "facts", side_effect=AssertionError("made twice")):
+            self.assertEqual(self.one("sova", looks), expected)
 
 
 class FilledSides(ReportCase):
