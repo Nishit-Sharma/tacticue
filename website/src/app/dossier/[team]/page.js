@@ -11,6 +11,7 @@ import { AppRounds } from "./app-rounds";
 import {
   appRoundsPlace, emptyPatternText, onlyUnmatched, patternState, placeAfterMove, reportState, resultState, roundIdFromHash, teamFromAddress,
 } from "./page-state";
+import { Recordings } from "./recordings";
 import { openRoundCard, roundAnchorId, roundKey, RoundLink } from "./round-link";
 
 const STAGE_ORDER = ["setup", "opening", "mid_round", "commitment", "resolution"];
@@ -426,6 +427,7 @@ export default function DossierPage() {
             {appRounds === "after_reviewed" ? appRoundsLink : null}
             <a href="#veto">Veto Forecast</a><a href="#veto-trends">Veto trends</a>
           </nav>
+          <Recordings rows={dossier.recordings} team={dossier.target_team} window={metaWindow} reload={load} />
           <MatchSearch team={dossier.target_team} window={metaWindow} onFound={load} />
           {onlyUnmatched(dossier.machine_read_rounds) ? <div className="alert" data-tone="warning"><strong>{dossier.machine_read_rounds.unknown_match.text}</strong></div> : null}
           {reportState(dossier).alerts.map((text) => <div key={text} className="alert" data-tone="warning">{text}</div>)}
