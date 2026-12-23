@@ -34,14 +34,16 @@ def reason_of(error: BaseException) -> str:
     """Why a map could not be read, in words that follow "because"."""
 
     seen: BaseException | None = error
+    clip_failed = False
     while seen is not None:
         # SQLite gives no number, only its own words.
-        if getattr(seen, "errno", None) in (errno.ENOSPC, errno.EDQUOT) or "disk is full" in str(seen):
+        if getattr(seen, "errno", None) in (errno.ENOSPC, errno.EDQUOT) or "database or disk is full" in str(seen):
             return DISK
+        clip_failed = clip_failed or isinstance(seen, subprocess.SubprocessError)
         seen = seen.__cause__ or seen.__context__
     if isinstance(error, TextRecognitionUnavailable):
         return "text recognition stopped"
-    if isinstance(error, subprocess.SubprocessError):
+    if clip_failed:
         return "a clip could not be made"
     return VIDEO if isinstance(error, ContractError) else "the app failed while reading"
 

@@ -19,6 +19,8 @@ CLIP_SPEC_VERSION = "1.0"
 _EDGE_SLACK_MS = 50
 # A picture held longer than this is treated as missing footage.
 _MAX_FRAME_GAP_MS = 250
+# Pictures of a recording at the wanted rate can come this much early, because some files round their times.
+_RATE_SLACK_S = 0.001
 
 
 class ClipRefused(ContractError):
@@ -109,12 +111,17 @@ def regenerate_clip(
     ffmpeg: str = "ffmpeg",
     runner: Runner = subprocess.run,
     verified_source_sha256: str | None = None,
+    max_height: int | None = None,
+    max_rate: int | None = None,
+    timeout_s: float | None = None,
 ) -> EvidenceClip:
     """Materialize and content-address a clip after verifying the source bytes.
 
     The clip holds the source frames that start inside [start_ms, end_ms) on the millisecond clock every
     extractor uses. A picture already on screen at start_ms belongs to the footage before the request, which
     may be a replay or another Round, so it is left out and the clip starts with the next frame.
+
+    max_height and max_rate make a clip smaller than its source, never larger. timeout_s limits each run of the video tools.
     """
 
     source = Path(source_path).resolve()
@@ -130,8 +137,11 @@ def regenerate_clip(
     # both round to whole frames, which can pull in a frame from outside the interval.
     frame_ms = "round(t*1000)"
     start, end = f"{spec.start_ms / 1_000:.3f}", f"{spec.end_ms / 1_000:.3f}"
+    fewer = "" if max_rate is None else (
+        f"select='isnan(prev_selected_t)+gte(t-prev_selected_t,{1 / max_rate - _RATE_SLACK_S:.6f})',")
+    smaller = "" if max_height is None else f"scale=-2:'min({max_height},trunc(ih/2)*2)',"
     video_filter = (
-        f"select='gte({frame_ms},{spec.start_ms})*lt({frame_ms},{spec.end_ms})',"
+        f"select='gte({frame_ms},{spec.start_ms})*lt({frame_ms},{spec.end_ms})',{fewer}{smaller}"
         f"settb=1/90000,setpts='max(PTS-{spec.start_ms * 90},0)'"
     )
     audio_filter = f"atrim=start={start}:end={end},asetpts=PTS-{start}/TB"
@@ -189,21 +199,21 @@ def regenerate_clip(
             "-y",
             str(output),
         )
-        runner(command, check=True)
+        runner(command, check=True, **({} if timeout_s is None else {"timeout": timeout_s}))
         if not output.is_file():
             raise RuntimeError("ffmpeg completed without producing a clip")
         replaced = following.is_file() and any(not row.startswith("#") for row in following.read_text().splitlines())
-        start_ms, end_ms = _picture_span_ms(output, spec, source, ffmpeg, replaced)
+        start_ms, end_ms = _picture_span_ms(output, spec, source, ffmpeg, replaced, timeout_s)
         return EvidenceClip(**asdict(store.put_file(output, "video/mp4")), start_ms=start_ms, end_ms=end_ms)
 
 
-def _shown_until_ms(source: Path, picture_ms: float, ffmpeg: str) -> float:
+def _shown_until_ms(source: Path, picture_ms: float, ffmpeg: str, timeout_s: float | None) -> float:
     """When the source replaces the picture it shows from picture_ms, or stops showing it if that is its last one."""
     result = subprocess.run(
         (ffmpeg, "-v", "error", "-copyts", "-start_at_zero", "-ss", f"{max(0, picture_ms - 2) / 1_000:.3f}",
          "-i", str(source), "-map", "0:v:0", "-vf", f"select='gte(t*1000,{picture_ms - 1:.3f})',settb=1/90000",
          "-fps_mode", "passthrough", "-enc_time_base:v", "1/90000", "-frames:v", "2", "-f", "framecrc", "-"),
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, timeout=timeout_s,
     )
     # Each row holds stream, decode time, presentation time and duration.
     rows = [[int(value) for value in line.split(",")[2:4]] for line in result.stdout.splitlines() if not line.startswith("#")]
@@ -212,7 +222,9 @@ def _shown_until_ms(source: Path, picture_ms: float, ffmpeg: str) -> float:
     return (rows[1][0] if len(rows) > 1 else sum(rows[0])) / 90
 
 
-def _picture_span_ms(path: Path, spec: ClipSpec, source: Path, ffmpeg: str, replaced: bool) -> tuple[int, int]:
+def _picture_span_ms(
+    path: Path, spec: ClipSpec, source: Path, ffmpeg: str, replaced: bool, timeout_s: float | None
+) -> tuple[int, int]:
     """Source time the encoded pictures are on screen: the first frame until the last one stops being shown.
 
     replaced means the source shows a later picture, so the last one stays on screen for the whole request.
@@ -221,7 +233,7 @@ def _picture_span_ms(path: Path, spec: ClipSpec, source: Path, ffmpeg: str, repl
     probe = subprocess.run(
         ("ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
          "frame=best_effort_timestamp_time", "-of", "json", str(path)),
-        capture_output=True, text=True, check=False,
+        capture_output=True, text=True, check=False, timeout=timeout_s,
     )
     try:
         times = sorted(spec.start_ms + float(frame["best_effort_timestamp_time"]) * 1_000
@@ -232,7 +244,7 @@ def _picture_span_ms(path: Path, spec: ClipSpec, source: Path, ffmpeg: str, repl
         raise ClipRefused("encoded evidence clip has no decodable video frames")
     end = spec.end_ms
     # The clip cannot say how long its last picture is held: an encoder may repeat an earlier duration.
-    shown_until = end if replaced else _shown_until_ms(source, times[-1], ffmpeg)
+    shown_until = end if replaced else _shown_until_ms(source, times[-1], ffmpeg, timeout_s)
     end = min(end, round(min(shown_until, times[-1] + _MAX_FRAME_GAP_MS)))
     if (
         max(right - left for left, right in zip([spec.start_ms, *times], times)) > _MAX_FRAME_GAP_MS

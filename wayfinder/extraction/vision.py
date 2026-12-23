@@ -40,7 +40,7 @@ from .killfeed import (
     killfeed_pixels,
 )
 from .killfeed_onset import LOOK_BACK_MS, KillfeedLookBack
-from .killfeed_rounds import KILLFEED_WINDOW_RULE_VERSION, in_kill_window, settle_kills
+from .killfeed_rounds import KILLFEED_WINDOW_RULE_VERSION, MAX_ROW_MS, LeftOutRow, in_kill_window, settle_kills
 from .layouts import LayoutRegistry, identify_layout, load_layout_registry
 from .objective import (
     OBJECTIVE_RULE_VERSION,
@@ -685,27 +685,47 @@ class UnnamedRows:
         read = sum(not row.teammates for row in sample.rows)
         self._samples.append((sample.timestamp_ms, bands, read, (round_number, live_from_ms)))
 
+    def not_shown_until(self, timestamp_ms: int, live_from_ms: int) -> int:
+        """The moment after the last picture that was read before this one, or else the start of the live footage.
+
+        What this picture shows first can have come up at any time since then.
+        """
+
+        return max((now + 1 for now, *_row in self._samples if live_from_ms <= now < timestamp_ms), default=live_from_ms)
+
     def notices(self, official_map: str, named: Iterable[tuple[int, int]]) -> tuple[Notice, ...]:
         """Name each time with more bands than rows. `named` holds when each row that was ever read was on screen."""
 
         named = tuple(named)
+        # The round, the first and last picture with the row, and the first moment it can have come up.
         spans: list[list[int]] = []
         last = None
+        # The last picture of each stretch in which every band was read. In a later one, a band can be a new row, although
+        # `named` takes it for an older one, whose exact end is not known.
+        clear: dict[tuple[int, int], int] = {}
         for now, bands, read, stretch in self._samples:
+            if bands <= read:
+                clear[stretch] = now
             if bands <= max(read, sum(start <= now <= end for start, end in named)):
                 last = None
                 continue
             if last != stretch:
-                spans.append([stretch[0], now, now])
+                since = min(self.not_shown_until(now, stretch[1]),
+                            max(clear.get(stretch, stretch[1] - 1) + 1, now - KILLFEED_ROW_LIFE_MS))
+                # A row that was out of sight for a moment is older than its return.
+                if spans and spans[-1][0] == stretch[0] and stretch[1] <= spans[-1][3] and now - spans[-1][3] <= MAX_ROW_MS:
+                    since = spans[-1][3]
+                spans.append([stretch[0], now, now, since])
             last, spans[-1][2] = stretch, now
-        rounds: dict[int, list[str]] = {}
-        for number, start, end in spans:
-            if end - start >= self.MIN_MS:
-                rounds.setdefault(number, []).append(f"{clock_text(start)} to {clock_text(end)}")
+        rounds: dict[int, list[list[int]]] = {}
+        for number, *span in spans:
+            if span[1] - span[0] >= self.MIN_MS:
+                rounds.setdefault(number, []).append(span)
         return tuple(
             Notice(NoticeKind.ROW_UNREAD, official_map, "what looks like a killfeed row could not be read "
-                   f"from {', '.join(times)}, so a kill there may be missing", number)
-            for number, times in sorted(rounds.items())
+                   f"from {', '.join(f'{clock_text(start)} to {clock_text(end)}' for start, end, _since in rows)}, "
+                   "so a kill there may be missing", number, rows[0][2], rows[-1][1] + 1)
+            for number, rows in sorted(rounds.items())
         )
 
 
@@ -891,20 +911,30 @@ class VisionAccumulator:
         owner = round_at(self.game_state, timestamp_ms)
         return owner is not None and in_kill_window(owner, timestamp_ms)
 
+    def _not_shown_until(self, timestamp_ms: int) -> int:
+        return self.unnamed_rows.not_shown_until(timestamp_ms, self._live_from(timestamp_ms))
+
+    def _earliest(self, timestamp_ms: int, back_ms: int) -> int:
+        """So long before this moment, but not before its live footage."""
+
+        return max(timestamp_ms - back_ms, self._live_from(timestamp_ms))
+
     def _late_kills(self) -> tuple[Notice, ...]:
         """Name the counted kills that the second look had no picture for, so they keep the time of their first read."""
 
-        rounds: dict[int, list[str]] = {}
+        rounds: dict[int, list[DetectedFact]] = {}
         for fact in self.facts if self.look_back else ():
             seen = self.killfeed.sightings.get(fact.detection_id)
             if seen is not None and seen.row.image is None:
-                rounds.setdefault(round_at(self.game_state, fact.timestamp_ms).number, []).append(
-                    f"{fact.value.killer} killing {fact.value.victim} at {moment_text(fact.timestamp_ms)}"
-                )
+                rounds.setdefault(round_at(self.game_state, fact.timestamp_ms).number, []).append(fact)
         return tuple(
             Notice(NoticeKind.KILL_TIME_LATE, self.context.official_map,
                    "the first moment of a killfeed row could not be found, "
-                   f"so these times can be up to {LOOK_BACK_MS // 1_000} seconds late: {', '.join(kills)}", number)
+                   f"so these times can be up to {LOOK_BACK_MS // 1_000} seconds late: "
+                   + ", ".join(f"{fact.value.killer} killing {fact.value.victim} at {moment_text(fact.timestamp_ms)}"
+                               for fact in kills),
+                   number, min(self._earliest(fact.timestamp_ms, LOOK_BACK_MS) for fact in kills),
+                   max(fact.timestamp_ms for fact in kills) + 1)
             for number, kills in sorted(rounds.items())
         )
 
@@ -912,21 +942,40 @@ class VisionAccumulator:
         """Keep the kills of each Round, and name every other row that no counted kill explains."""
 
         self._end_killfeed()
+        unproven = frozenset(
+            detection_id
+            for detection_id, seen in self.killfeed.sightings.items()
+            if (self.look_back is None or seen.row.image is None)
+            and seen.follows is not None
+            and not seen.beside
+        ) | (self.look_back.unproven() if self.look_back else frozenset())
         kept, left_out = settle_kills(
             self.facts,
             owner_at=lambda timestamp_ms: round_at(self.game_state, timestamp_ms),
             roster=self.roster,
-            unproven=frozenset(
-                detection_id
-                for detection_id, seen in self.killfeed.sightings.items()
-                if (self.look_back is None or seen.row.image is None)
-                and seen.follows is not None
-                and not seen.beside
-            )
-            | (self.look_back.unproven() if self.look_back else frozenset()),
+            unproven=unproven,
             already_shown=self._already_shown(),
         )
         self.facts = list(kept)
+        counted = {fact.detection_id for fact in kept}
+
+        def times(row: LeftOutRow) -> tuple[int, int]:
+            """From when to when the kill of this row can have happened."""
+
+            key, shown_ms, pair = row.fact.detection_id, row.fact.timestamp_ms, _names(row.fact.value)
+            if row.since_ms is not None:
+                return row.since_ms, shown_ms + 1
+            untraced = not any(value.startswith("look-back-onset:") for value in row.fact.evidence)
+            # Its time is only a moment at which it was on screen, or the one at which it was first read.
+            doubtful = key in counted or key in unproven
+            back_ms = MAX_ROW_MS if doubtful else LOOK_BACK_MS if untraced else 0
+            # A second kill of the same names comes after the counted one.
+            earlier = (fact.timestamp_ms + 1 for fact in kept if isinstance(fact.value, CombatEvent)
+                       and fact.timestamp_ms < shown_ms and _names(fact.value) == pair)
+            # Where the look back ended without an answer, the kill can also be later, up to the picture it began at.
+            later_ms = LOOK_BACK_MS if key in unproven and not untraced else 0
+            return max(self._earliest(shown_ms, back_ms), max(earlier, default=0)), shown_ms + later_ms + 1
+
         return tuple(
             Notice(
                 NoticeKind.ROW_LEFT_OUT,
@@ -940,6 +989,7 @@ class VisionAccumulator:
                     else ""
                 ),
                 row.round_number,
+                *times(row),
             )
             for row in left_out
         ) + (
@@ -963,6 +1013,8 @@ class VisionAccumulator:
                 f"has a sign that {fact.value.victim} may have come back. It is counted as a kill, so check whether it "
                 "was one",
                 round_at(self.game_state, fact.timestamp_ms).number,
+                fact.timestamp_ms,
+                fact.timestamp_ms + 1,
             )
             for fact in self.facts
             if MAY_COME_BACK in fact.evidence
@@ -983,6 +1035,8 @@ class VisionAccumulator:
                     f"a sign that {killer} brought {victim} back. It is not counted, so check whether {killer} killed "
                     f"{victim}",
                     number,
+                    self._not_shown_until(seen.first_ms),
+                    seen.first_ms + 1,
                 ),
             )
         return (*returns, *teammates.values())
@@ -1049,7 +1103,8 @@ class VisionAccumulator:
                 unknowns.append(Notice(
                     NoticeKind.TEXT_FAILED, self.context.official_map,
                     f"text recognition failed on {len(failed)} of {len(rows)} killfeed frames between "
-                    f"{clock_text(min(failed))} and {clock_text(max(failed))}, so kills there may be missing", number))
+                    f"{clock_text(min(failed))} and {clock_text(max(failed))}, so kills there may be missing", number,
+                    self._not_shown_until(min(failed)), max(failed) + 1))
         return tuple(unknowns)
 
     def _cover_all(self, frame: Frame, state: CoverageState, reason: str) -> None:
@@ -1310,6 +1365,10 @@ def jsonable(value: Any) -> Any:
     if isinstance(value, (tuple, list)):
         return [jsonable(item) for item in value]
     return value
+
+
+def _names(value: CombatEvent) -> tuple[str, str]:
+    return value.killer.casefold(), value.victim.casefold()
 
 
 def round_at(game_state: MapGameState, timestamp_ms: int):

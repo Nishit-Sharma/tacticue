@@ -6,6 +6,7 @@ is one line in NoticeKind, with the words that stand for it under "What may be m
 from __future__ import annotations
 
 from enum import Enum
+from typing import Any
 
 from .rounds import ROUND_RESTARTED
 
@@ -46,6 +47,9 @@ class NoticeKind(Enum):
     KILL_TIME_LATE = "kill_time_late", "The time of a kill can be some seconds late"
     WITHOUT_CLIP = "left_out_without_clip", "A kill or another event was left out, because it has no clip"
 
+    # From the clip of the end of a round, which shows who won it.
+    ROUND_WITHOUT_CLIP = "round_without_clip", "The end of the round has no clip"
+
     # From the comparison with the official record.
     PLAY_HIDDEN = "play_hidden", "Part of the play is hidden, kills are missing"
     OFFICIAL_WINNER = "winner_from_official_record", "The winner is from the official record"
@@ -63,23 +67,38 @@ def line_of(code: str | None, text: str = "", *, killfeed_read: bool = True) -> 
 
 
 class Notice(str):
-    """One notice, in plain words. It reads as its whole text: the map, the Round if it is about one, and what is unknown."""
+    """One notice, in plain words. It reads as its whole text: the map, the Round if it is about one, and what is unknown.
+
+    It holds from since_ms up to until_ms in the recording. For a notice about kills, a missing or doubtful kill happened in
+    that time. A notice about a whole map has neither.
+    """
 
     kind: NoticeKind
     official_map: str
     round_number: int | None
     body: str
+    since_ms: int | None
+    until_ms: int | None
 
-    def __new__(cls, kind: NoticeKind, official_map: str, body: str, round_number: int | None = None) -> "Notice":
+    def __new__(cls, kind: NoticeKind, official_map: str, body: str, round_number: int | None = None,
+                since_ms: int | None = None, until_ms: int | None = None) -> "Notice":
         about = official_map if round_number is None else f"{official_map} round {round_number}"
         notice = super().__new__(cls, f"{about}: {body}")
         notice.kind, notice.official_map, notice.body, notice.round_number = NoticeKind(kind), official_map, body, round_number
+        notice.since_ms, notice.until_ms = since_ms, until_ms
         return notice
 
-    def __getnewargs__(self) -> tuple[NoticeKind, str, str, int | None]:
-        return self.kind, self.official_map, self.body, self.round_number
+    def __getnewargs__(self) -> tuple[NoticeKind, str, str, int | None, int | None, int | None]:
+        return self.kind, self.official_map, self.body, self.round_number, self.since_ms, self.until_ms
 
     def at(self, place: str) -> "Notice":
         """The same notice where another map has this map's name."""
 
-        return Notice(self.kind, f"{self.official_map} {place}", self.body, self.round_number)
+        return Notice(self.kind, f"{self.official_map} {place}", self.body, self.round_number, self.since_ms, self.until_ms)
+
+    def saved(self, game_id: int, place: str) -> dict[str, Any]:
+        """What an analysis saves about this notice beside its text. Older ones have no times."""
+
+        times = {} if self.since_ms is None else {"since_ms": self.since_ms, "until_ms": self.until_ms}
+        return {"map_game_id": str(game_id), "place": place, "kind": self.kind.value, "round_number": self.round_number,
+                "body": self.body, **times}
