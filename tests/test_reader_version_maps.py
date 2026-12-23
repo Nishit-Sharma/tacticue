@@ -142,5 +142,61 @@ class SameReadingsTests(TwoMaps):
         self.assertEqual(self.rows(), rows)
 
 
+class OlderAppTests(TwoMaps):
+    def assert_refused(self, run, before):
+        source = run["sources"][0]
+        self.assertIn(UPDATE, f"{source['error']} {run['error']}")
+        self.assertEqual(self.published(), before)
+
+    def test_an_older_app_leaves_a_newer_result_alone(self):
+        with self.version(2, OTHER_READER):
+            self.analyze()
+        self.assertEqual(self.published()[1]["reader_version"], 2)
+        before, state = self.published(), (self.readings(self.ascent), self.readings(self.bind), self.rows())
+        self.assert_refused(self.built.run(), before)
+        self.assertEqual((self.readings(self.ascent), self.readings(self.bind), self.rows()), state)
+
+    def test_a_newer_result_that_arrives_during_the_run_of_an_older_app_stays(self):
+        real, arrived = WayfinderStore.set_source_publication, []
+
+        def publish_first(store, *args, **options):
+            if args[3] == "complete" and not arrived:
+                arrived.append(self.publish(reader_version=2))
+            return real(store, *args, **options)
+
+        with mock.patch.object(WayfinderStore, "set_source_publication", publish_first):
+            run = self.built.run()
+        self.assertEqual(self.published()[0], arrived[0])
+        self.assert_refused(run, self.published())
+
+    def test_no_other_app_can_write_between_the_check_and_the_new_result(self):
+        real, refused = workflow._refuse_newer, []
+
+        def write_from_another_app(saved):
+            real(saved)
+            other = sqlite3.connect(self.built.root / "wayfinder.sqlite3", timeout=0)
+            try:
+                other.execute("UPDATE source_publications SET status = 'complete'")
+                other.rollback()
+            except sqlite3.OperationalError as error:
+                refused.append(str(error))
+            finally:
+                other.close()
+
+        with mock.patch.object(workflow, "_refuse_newer", write_from_another_app):
+            self.assertEqual(self.built.run()["status"], "completed")
+        # The first look, before the analysis, holds no lock. The one that publishes does.
+        self.assertEqual(refused, ["database is locked"])
+
+    def test_an_older_app_does_not_replace_rounds_whose_newer_analysis_is_not_published_yet(self):
+        with self.version(2, OTHER_READER), mock.patch.object(
+                WayfinderStore, "set_source_publication", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                self.built.run()
+        before, state = self.published(), (self.readings(self.ascent)[0], self.readings(self.bind)[0], self.rows())
+        self.assert_refused(self.built.run(), before)
+        self.assertEqual((self.readings(self.ascent)[0], self.readings(self.bind)[0], self.rows()), state)
+
+
 if __name__ == "__main__":
     unittest.main()

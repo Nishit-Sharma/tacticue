@@ -183,6 +183,8 @@ _HASH_WORKERS = 8
 _FROM_GRID = "application/vnd.wayfinder.official-match+json"
 _OTHER_EVENT = "The official match that fits belongs to another event than the one you chose"
 _KEPT = "{}: the result of the earlier run was kept, because"
+_NEWER_READER = ("A newer version of the app has read this recording, so its result was kept. "
+                 "Update this app, then run the recording again")
 _CORRECTED_ANALYSIS_KEPT = ("this recording has saved corrections, so its report keeps the analysis they were made on; "
                             "the new analysis read it differently and was not used")
 
@@ -395,6 +397,20 @@ class LocalWorkflowService:
         # A published source keeps serving its last good result while a rerun is unfinished.
         if existing is None:
             self.store.set_source_publication(source_id, target_team, meta_window_id, "pending")
+
+    @staticmethod
+    def _published(session: Any, source_id: int, target_team: str, meta_window_id: str) -> Mapping[str, Any]:
+        """The published analysis of a recording for one report, or nothing."""
+        publication = session.scalar(select(SourcePublication).where(
+            SourcePublication.source_id == source_id, SourcePublication.target_team == target_team.casefold(),
+            SourcePublication.meta_window_id == meta_window_id))
+        return publication and _published_analysis(session, publication) or {}
+
+    def _refuse_publication(self, session: Any, source_id: int, target_team: str, meta_window_id: str,
+                            baselines: Mapping[int, Mapping[str, int]]) -> None:
+        """Runs in the step that publishes, so nothing can change between this look and the new result."""
+        _refuse_newer(self._published(session, source_id, target_team, meta_window_id))
+        _refuse_changed_corrected_baseline(session, baselines)
 
     def _recover_source_analysis(self, source_id: int, source_sha256: str) -> None:
         # The source lock proves these baseline workers no longer own this source.
@@ -1123,7 +1139,8 @@ class LocalWorkflowService:
                     self.store.set_source_publication(
                         source_id, batch["target_team"], batch["meta_window_id"], "complete", artifact_id,
                         str(self.artifacts.root),
-                        validate=lambda session, value=source_baselines: _refuse_changed_corrected_baseline(session, value))
+                        validate=lambda session, source=source_id, value=source_baselines: self._refuse_publication(
+                            session, source, batch["target_team"], batch["meta_window_id"], value))
                 except ValueError as error:
                     superseded.append(str(error))
             if superseded:
@@ -2040,6 +2057,8 @@ class LocalWorkflowService:
             existing_games = list(session.scalars(
                 select(MapGame).join(Series).join(Segment).where(Segment.source_id == source_id)
             ))
+            published = self._published(session, source_id, target_team, meta_window_id)
+            _refuse_newer(published)
         if existing_games:
             if file_sha256(source_path) != source_sha256:
                 raise ContractError("reviewed companion revision requires correction-aware reconciliation: source bytes changed")
@@ -2481,6 +2500,7 @@ class LocalWorkflowService:
                     baselines[game_id]["tactical"] = stage.run.id
         return {
             "review_status": manifest["review_status"],
+            "reader_version": reader_version.READER_VERSION,
             "baselines": {str(game_id): stages for game_id, stages in baselines.items()},
             "unknowns": list(dict.fromkeys([*manifest.get("unknowns", []), *(revision or {}).get("unknowns", []), *vision_unknowns])),
             "manifest_artifact_id": manifest_result.artifact.id,
@@ -3076,7 +3096,8 @@ class LocalWorkflowService:
                     ),
                     "meta_window_id": meta_window_id,
                     **({} if reviewed_override else {"machine_state": {
-                        "sha256": reference.sha256, "revision": 0, "unread_frames": unread_frames}}),
+                        "sha256": reference.sha256, "revision": 0, "unread_frames": unread_frames,
+                        "reader_version": reader_version.READER_VERSION}}),
                 },
             )
             self._write_game_state(session, game, source, candidate, state, target_team)
@@ -3183,7 +3204,8 @@ class LocalWorkflowService:
             old, source_id = game.series.segment, game.series.segment.source_id
             _detach_rounds(session, game)
             game.metadata_json = {**game.metadata_json, "machine_state": {
-                "sha256": reference.sha256, "revision": _rounds_revision(game) + 1, "unread_frames": unread_frames}}
+                "sha256": reference.sha256, "revision": _rounds_revision(game) + 1, "unread_frames": unread_frames,
+                "reader_version": reader_version.READER_VERSION}}
             self._write_game_state(session, game, old.source, candidate, state, target_team)
             _delete_unused_segment(session, old)
         self._save_canonical_state(game_id, source_id, candidate, reference)
@@ -4013,8 +4035,15 @@ def _saved_state_sha256(session: Any, game: MapGame) -> str | None:
     return states.pop() if len(states) == 1 else None
 
 
+def _refuse_newer(saved: Mapping[str, Any]) -> None:
+    """Stop this version of the app from replacing what a newer one has read."""
+    if reader_version.read_by(saved) == "newer":
+        raise ValueError(_NEWER_READER)
+
+
 def _refuse_reviewed(session: Any, game: MapGame) -> None:
-    """Stop a new analysis from replacing anything a person has corrected or reviewed."""
+    """Stop a new analysis from replacing rounds of a newer reader, or anything a person has corrected or reviewed."""
+    _refuse_newer(game.metadata_json.get("machine_state") or {})
     if session.scalar(select(GroundTruthCorrection.id).where(GroundTruthCorrection.map_game_id == game.id).limit(1)):
         raise RuntimeError(f"{_KEPT.format(game.official_map)} a person has corrected this map.")
     if (game.metadata_json.get("reviewed_override_artifact_id") is not None or tactical_baseline_runs(session, game)
