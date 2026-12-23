@@ -3,7 +3,7 @@
 import Link from "next/link";
 import React from "react";
 import { ClipToggle } from "./clip";
-import { killText, mapsToReadAgain, mayMissKills, roundId, withoutNewKinds } from "./correction-state";
+import { killText, mapsToReadAgain, roundId, withoutNewKinds } from "./correction-state";
 import {
   ChangeButton, CorrectionsProvider, draftId, KillCorrection, KillForm, RoundCorrection, RoundForm, useCorrections, useDraft,
 } from "./corrections";
@@ -46,7 +46,7 @@ function KillRow({ kill, round, canCorrect, isGone, setHeld, onSaved }) {
   return (
     <li className="kill-row">
       <span className="mono muted">{clock(kill.timestamp_ms)}</span>
-      {isGone ? <span className="muted">The report no longer has the kill you were correcting: {text}.</span> : (
+      {isGone ? <span className="muted">You were correcting: {text}</span> : (
         <span><strong>{kill.killer || "Unknown player"}</strong> {team(kill.killer_team)} killed <strong>{kill.victim || "an unknown player"}</strong> {team(kill.victim_team)}</span>
       )}
       <ClipToggle sha={kill.evidence_ids[0]} start={clipStartSeconds(kill)} name={text} label={`${text} at ${clock(kill.timestamp_ms)}`} />
@@ -56,7 +56,7 @@ function KillRow({ kill, round, canCorrect, isGone, setHeld, onSaved }) {
         </button>
       ) : null}
       {kill.corrected && !isGone ? <div className="full-row"><KillCorrection kill={kill} round={round} onSaved={close} /></div> : null}
-      {editing ? <div className="full-row"><KillForm round={round} kill={kill} autoFocus={pressed} onSaved={close} onCancel={() => close()} /></div> : null}
+      {editing ? <div className="full-row"><KillForm round={round} kill={kill} isGone={isGone} autoFocus={pressed} onSaved={close} onCancel={() => close()} /></div> : null}
     </li>
   );
 }
@@ -69,7 +69,7 @@ function RoundKills({ round, onSaved }) {
   const [adding, setAdding] = React.useState(isTyped);
   const [pressed, setPressed] = React.useState(false);
   // The kills with an open form. Their rows stay when somebody else takes the kill out of the round.
-  const [held, setHeldKills] = React.useState(() => new Map());
+  const [held, setHeldKills] = React.useState(() => new Map(drafts.killsOf(round).map((kill) => [kill.id, kill])));
   const setHeld = (kill, on) => setHeldKills((before) => {
     const next = new Map(before);
     if (on) next.set(kill.id, kill);
@@ -78,6 +78,8 @@ function RoundKills({ round, onSaved }) {
   });
   const shown = new Set(round.kills.map((kill) => kill.id));
   const kills = [...round.kills, ...[...held.values()].filter((kill) => !shown.has(kill.id))].sort((a, b) => a.timestamp_ms - b.timestamp_ms);
+  // A kill with an open form says itself that it did not happen.
+  const rejected = list(round.rejected_kills).filter((row) => !kills.some((kill) => kill.key === row.key));
   const addRef = React.useRef(null);
   const canCorrect = Boolean(round.key);
   function close(part, what) {
@@ -97,9 +99,9 @@ function RoundKills({ round, onSaved }) {
           {kills.map((kill) => <KillRow key={kill.id} kill={kill} round={round} canCorrect={canCorrect} isGone={!shown.has(kill.id)} setHeld={setHeld} onSaved={(part, what) => onSaved?.(part, what)} />)}
         </ol>
       ) : <div className="empty-state">{round.reviewed ? "A person confirmed that this round has no kills." : "The app read no kills in this round. There may have been some."}</div>}
-      {list(round.rejected_kills).length ? (
+      {rejected.length ? (
         <ul className="kill-list" aria-label={`Kills that did not happen in round ${round.round_number}`}>
-          {round.rejected_kills.map((kill) => (
+          {rejected.map((kill) => (
             <li key={kill.key} className="kill-row">
               <span className="mono muted">{clock(kill.time_ms)}</span>
               <span className="muted">Not counted. The app had read: {killText(kill)}. A person said that this did not happen.</span>
@@ -125,7 +127,7 @@ function RoundBadges({ round }) {
     <span className="status-line">
       {round.official?.differences.length ? <span className="status-badge" data-status="failed">Differs</span> : null}
       {round.reviewed ? <span className="status-badge" data-status="ready">Confirmed</span> : round.corrected ? <span className="status-badge">Corrected</span> : null}
-      {isPartlyRead(round) ? <span className="status-badge" data-status="unknown">{mayMissKills(round) ? "Some kills may be missing" : "Partly read"}</span> : null}
+      {isPartlyRead(round) ? <span className="status-badge" data-status="unknown">Partly read</span> : null}
     </span>
   );
 }

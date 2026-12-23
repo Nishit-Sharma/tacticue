@@ -27,7 +27,7 @@ function start(command, args, env) {
   started.push(child);
   return async (url) => {
     const until = Date.now() + 60_000;
-    while (Date.now() < until && child.exitCode === null) {
+    while (Date.now() < until && child.exitCode === null && child.signalCode === null) {
       if (await fetch(url).then((response) => response.ok, () => false)) return;
       await new Promise((resolve) => setTimeout(resolve, 100));
     }

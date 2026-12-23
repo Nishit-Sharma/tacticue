@@ -3,7 +3,7 @@
 import React from "react";
 import { ClipToggle, ClipVideo } from "./clip";
 import {
-  changeBack, changeToKeep, differenceIn, inRounds, killText, otherRecordings, placeOfCheck, questions, roundId, roundNow,
+  changeBack, changeToKeep, differenceIn, inRounds, killText, onlyThisChange, otherRecordings, placeOfCheck, questions, roundId, roundNow,
 } from "./correction-state";
 import { ChangeButton, killWithTeams, RoundForm, useCorrections } from "./corrections";
 import { clipStartSeconds, clock } from "./page-state";
@@ -36,7 +36,11 @@ export function Questions({ kills: Kills }) {
     show(now.find((row) => !done.has(row.id)));
   }
   function answered(newPart, what) {
-    if (what) setLast({ round, key: what.key, change: changeBack(round, what.key, what.change) });
+    const after = newPart?.rounds.find((row) => roundId(row) === current);
+    // With the state right after this answer, so that what somebody else says later is refused and not overwritten. When
+    // somebody was in between, nobody here saw what an undo would take away.
+    const isOwn = what && onlyThisChange(round, after, what.key, what.change);
+    setLast(isOwn ? { round, saw: after.state, key: what.key, change: changeBack(round, what.key, what.change) } : null);
     if (!newPart) return;
     const now = questions(newPart);
     const still = now.find((row) => row.id === current);
@@ -59,7 +63,7 @@ export function Questions({ kills: Kills }) {
   const lastAnswer = lastRound ? (
     <div className="status-line">
       <span className="muted">You answered round {lastRound.round_number} on {lastRound.map_label}.</span>
-      <ChangeButton round={lastRound} name={last.key} change={last.change} label={`for round ${lastRound.round_number} on ${lastRound.map_label}`} onSaved={tookBack}>Take that back</ChangeButton>
+      <ChangeButton round={lastRound} name={last.key} change={last.change} saw={last.saw} label={`for round ${lastRound.round_number} on ${lastRound.map_label}`} onSaved={tookBack}>Take that back</ChangeButton>
     </div>
   ) : null;
   if (!round) {

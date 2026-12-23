@@ -93,13 +93,12 @@ pageTest("typed text stays when the form or the round is closed, and leaving ask
   assert.deepEqual([await killer(card).inputValue(), await card.getByLabel("Time in the recording").inputValue()], ["Quill", "0:00:01"]);
   const asked = [];
   page.on("dialog", (dialog) => { asked.push(dialog.type()); dialog.dismiss(); });
-  const [address] = [page.url()];
-  await page.getByRole("link", { name: "Home" }).click();
-  await page.waitForTimeout(100);
-  assert.deepEqual([asked, page.url()], [["confirm"], address]);
-  await page.close({ runBeforeUnload: true });
-  await page.waitForTimeout(200);
-  assert.deepEqual(asked, ["confirm", "beforeunload"]);
+  const address = page.url();
+  for (const [leave, question] of [[() => page.getByRole("link", { name: "Home" }).click(), "confirm"], [() => page.close({ runBeforeUnload: true }), "beforeunload"]]) {
+    await Promise.all([page.waitForEvent("dialog"), leave()]);
+    assert.equal(asked.at(-1), question);
+  }
+  assert.equal(page.url(), address);
   await card.getByRole("button", { name: "Cancel" }).click();
   await page.getByRole("link", { name: "Home" }).click();
   await page.waitForURL(/\/$/);
@@ -122,8 +121,8 @@ pageTest("whoever is second sees who was first and what the report says now, and
   // Now the kill is taken out of the round under the open form.
   await robin(1, key, { rejected: true });
   await save(card);
-  await card.getByText("The report now says: this kill did not happen").waitFor();
-  assert.match(await alert.textContent(), /Robin already corrected this/);
+  await alert.getByText("Robin already corrected this: this kill did not happen").waitFor();
+  assert.equal((await card.textContent()).match(/did not happen/g).length, 2, "once in words, and once on the button");
   assert.equal(await killer(card).inputValue(), "Oslo");
   await save(card);
   await saved(page);
@@ -187,6 +186,70 @@ pageTest("an error, a slow answer, a double click and no answer at all", async (
   await submit.click();
   await card.getByRole("alert").waitFor();
   assert.match(await card.getByRole("alert").textContent(), /may or may not be saved/);
+  // The app saved it, and only its answer got lost.
+  await page.unroute("**/readings/corrections");
+  await page.route("**/readings/corrections", async (route) => { await route.fetch(); await route.abort(); });
+  await submit.click();
+  await saved(page, "answer got lost, but the report has the correction");
+  assert.equal(await card.locator("form").count(), 0);
+  const asked = [];
+  page.on("dialog", (dialog) => { asked.push(dialog.type()); dialog.accept(); });
+  await page.getByRole("link", { name: "Home" }).click();
+  await page.waitForURL(/\/$/);
+  assert.deepEqual(asked, []);
+});
+
+pageTest("taking an answer back brings an undone correction back, and refuses to wipe what somebody else said", async () => {
+  await scene({ scene: "small" });
+  const before = (await report()).rounds[2];
+  await robin(3, before.kills[1].key, { killer: "Oslo" });
+  const page = await open();
+  const question = page.locator(".question");
+  const back = question.getByRole("button", { name: /^Take that back/ });
+  for (let skips = 0; skips < 2; skips += 1) await question.getByRole("button", { name: /^Skip/ }).click();
+  await undo(question).click();
+  await back.waitFor();
+  assert.equal((await report()).rounds[2].kills[1].killer, "Tamsin");
+  await back.click();
+  await question.getByText("the app had read Tamsin").waitFor();
+  assert.equal((await report()).rounds[2].kills[1].killer, "Oslo");
+
+  await scene({ scene: "small" });
+  await page.reload();
+  await question.getByLabel("Attack").check();
+  await save(question);
+  await back.waitFor();
+  await robin(5, null, { side: "defense" });
+  // Another correction loads the report with Robin's answer in it.
+  const card = await openRound(page, 1);
+  await card.getByRole("button", { name: /^Correct winner or side/ }).click();
+  await card.getByLabel("Defense").check();
+  await save(card);
+  await card.getByText("Corrected by a person.").waitFor();
+  await back.click();
+  await question.getByRole("alert").waitFor();
+  assert.match(await question.getByRole("alert").textContent(), /Robin already corrected this/);
+  assert.equal((await report()).rounds[4].side, "defense");
+});
+
+pageTest("text for a kill that somebody took out of the round comes back with the question", async () => {
+  await scene({ scene: "small" });
+  const page = await open();
+  const question = page.locator(".question");
+  const skip = () => question.getByRole("button", { name: /^Skip/ }).click();
+  for (let skips = 0; skips < 2; skips += 1) await skip();
+  await question.getByRole("button", { name: /^Correct Tamsin/ }).click();
+  await killer(question).fill("Oslo");
+  await robin(3, (await report()).rounds[2].kills[1].key, { rejected: true });
+  await save(question);
+  await question.getByRole("alert").waitFor();
+  await skip();
+  await question.getByRole("button", { name: "Look at them again" }).click();
+  for (let skips = 0; skips < 2; skips += 1) await skip();
+  assert.equal(await killer(question).inputValue(), "Oslo");
+  assert.match(await question.textContent(), /The report now says: this kill did not happen/);
+  await question.getByRole("button", { name: "Cancel" }).click();
+  await question.getByText("A person said that this did not happen").waitFor();
 });
 
 pageTest("corrections to check are kept or taken back, and the recording is read again", async () => {

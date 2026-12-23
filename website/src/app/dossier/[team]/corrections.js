@@ -17,6 +17,7 @@ const LEAVE_TEXT = "Something you typed is not saved yet. Leave this page and lo
 /** What was typed into the forms and is not saved. It outlives a form that is closed, and two forms about one thing share it. */
 function createDrafts() {
   const typed = new Map();
+  const kills = new Map();
   const listeners = new Set();
   return {
     subscribe(listener) {
@@ -26,10 +27,16 @@ function createDrafts() {
     get: (id) => typed.get(id) ?? NOTHING,
     set(id, next) {
       if (Object.keys(next).length) typed.set(id, next);
-      else typed.delete(id);
+      else {
+        typed.delete(id);
+        kills.delete(id);
+      }
       listeners.forEach((listener) => listener());
     },
     any: () => typed.size > 0,
+    // The kill that a text is about. The report can lose it while the text is not saved.
+    keepKill: (round, kill) => kills.set(draftId(round, kill.key), kill),
+    killsOf: (round) => [...kills].filter(([id]) => id.startsWith(`${roundId(round)}/`)).map(([, kill]) => kill),
     ofRound: (round) => [...typed.keys()].some((id) => id.startsWith(`${roundId(round)}/`)),
   };
 }
@@ -152,19 +159,22 @@ export function CorrectionsProvider({ part, reload, children }) {
     const before = roundsById(shownPart.current).get(roundId(round));
     // What the page shows now is never an older state.
     if (before?.state !== seen) while (ownChanges.current.has(seen)) seen = ownChanges.current.get(seen);
-    const result = await sendCorrection({ round, key, change, author, saw: seen });
+    let result = await sendCorrection({ round, key, change, author, saw: seen });
     let now = null;
     try {
       now = (await reload()).machine_read_rounds;
     } catch { /* The page keeps what it showed, and the words below say so. */ }
+    const after = now && roundsById(now).get(roundId(round));
+    // The answer got lost on its way, but the correction did not.
+    const wasLost = !result.saved && !result.refused && after?.state !== before?.state && onlyThisChange(before, after, key, change);
+    if (wasLost) result = { saved: true };
     if (result.saved) {
-      const after = now && roundsById(now).get(roundId(round));
       const state = after?.state;
       // An undo can bring an earlier state back, and that one is then the newest again.
       if (state) ownChanges.current.delete(state);
       if (state && state !== seen && onlyThisChange(before, after, key, change)) ownChanges.current.set(seen, state);
       const text = now ? savedText(now, roundId(round)) : "Saved, but the report could not be loaded again. Reload the page to see it.";
-      say(text);
+      say(wasLost ? `The app's answer got lost, but the report has the correction. ${text}` : text);
       return { saved: true, part: now };
     }
     return { ...result, part: now, message: refusalText(result.message, round, Boolean(now)) };
@@ -239,7 +249,7 @@ export function SaveState({ state, now, typed = true }) {
       {problem ? (
         <div role="alert" className="alert" data-tone="error">
           <strong>{problem.message}</strong>
-          {problem.changed ? <div>The report now says: {now}. {typed ? "What you entered is still here. Save again to replace it." : "Look at it before you try again."}</div> : null}
+          {problem.changed ? <div>{problem.message.includes(now) ? "" : `The report now says: ${now}. `}{typed ? "What you entered is still here. Save again to replace it." : "Look at it before you try again."}</div> : null}
         </div>
       ) : null}
     </>
@@ -314,8 +324,8 @@ export function RoundForm({ round, ask, onSaved, onCancel }) {
 const TEAMS = ["target_team", "opponent"];
 
 /** The names and teams of one kill. Without a kill, it adds one that the app missed. */
-export function KillForm({ round, kill, autoFocus = true, onSaved, onCancel }) {
-  const { part } = useCorrections();
+export function KillForm({ round, kill, isGone = false, autoFocus = true, onSaved, onCancel }) {
+  const { part, drafts } = useCorrections();
   const state = useSave();
   const id = React.useId();
   const formRef = React.useRef(null);
@@ -332,6 +342,7 @@ export function KillForm({ round, kill, autoFocus = true, onSaved, onCancel }) {
 
   function choose(name, value) {
     setWrong(null);
+    if (kill) drafts.keepKill(round, kill);
     setTyped((all) => {
       const { [name]: _before, ...others } = all;
       return value === (name === "time" ? "" : before[name] ?? "") ? others : { ...all, [name]: value };
@@ -394,6 +405,7 @@ export function KillForm({ round, kill, autoFocus = true, onSaved, onCancel }) {
       {oneTeam ? <p className="muted">Both players are on {round[fields.killer_role]} now. Is that right?</p> : null}
       {wrong ? <div id={`${id}-wrong`} role="alert" className="alert" data-tone="error">{wrong.message}</div> : null}
       {round.reviewed ? <p className="muted">A person confirmed this round. After a change, it has to be confirmed again.</p> : null}
+      {isGone && !state.problem ? <p className="muted">The report now says: {killNow(round, kill.key, killText)}.</p> : null}
       <SaveState state={state} now={kill ? killNow(round, kill.key, (row) => killWithTeams(row, round)) : roundNow(round)} />
       <div className="form-actions">
         <button type="submit" className="primary-button" aria-disabled={state.saving}>{state.saving ? "Saving…" : kill ? "Save" : "Add this kill"}</button>

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   allFirstKills, changeBack, changeToKeep, countTables, countText, isAddedKill, killChange, killChanges, killFields, killNow, knownPlayers,
-  leftOutRounds, mapsToReadAgain, mayMissKills, onlyThisChange, placeOfCheck, questions, refusalText, withoutNewKinds,
+  leftOutRounds, mapsToReadAgain, onlyThisChange, placeOfCheck, questions, refusalText, whyNothing, withoutNewKinds,
   savedText, sendCorrection, timeFromText, timeProblem,
 } from "../app/dossier/[team]/correction-state.js";
 import { POST as correct } from "../app/api/workflow/readings/corrections/route.js";
@@ -111,6 +111,8 @@ test("a change that somebody else mixed into is noticed", () => {
   assert.equal(own({ ...winner, winner: "target_team" }), false);
   assert.equal(own({ ...winner, kills: [kill({ killer: "Dune" }), before.kills[1]] }), false);
   assert.equal(own({ ...winner, reviewed: true }), false);
+  assert.equal(own({ ...before, state: "new" }, before.key, { complete: true }), false);
+  assert.equal(own({ ...before, reviewed: true }, before.key, { complete: true }), true);
   assert.equal(own(winner, before.key, { winner: "opponent" }, { ...before, reviewed: true }), true);
   const named = (killer) => ({ ...before, kills: [kill({ killer, corrected: true }), before.kills[1]] });
   assert.equal(own(named("Oslo"), kill().key, { killer: "Oslo" }), true);
@@ -130,6 +132,13 @@ test("taking an answer back brings back what was there, also an earlier correcti
   const corrected = round(1, { read: {}, kills: [kill({ corrected: true, read: {} })] });
   assert.deepEqual(changeBack(corrected, kill().key, { killer: "Dune" }), { killer: "Juno" });
   assert.deepEqual(changeBack(corrected, kill().key, { rejected: true }), { rejected: null });
+  // An undo is taken back by saying again what was said.
+  const read = { killer: "Dune", victim: "Quill", killer_role: "opponent", victim_role: "opponent" };
+  assert.deepEqual(changeBack(round(1, { kills: [kill({ corrected: true, read })] }), kill().key, null), { killer: "Juno", killer_role: "target_team" });
+  assert.deepEqual(changeBack(corrected, kill().key, null), { killer: "Juno", victim: "Quill", killer_role: "target_team", victim_role: "opponent" });
+  assert.deepEqual(changeBack(round(1, { kills: [], rejected_kills: [{ key: kill().key }] }), kill().key, null), { rejected: true });
+  assert.deepEqual(changeBack(round(1, { read: { side: "defense" }, reviewed: true }), "round:1", null), { side: "attack", complete: true });
+  assert.deepEqual(changeBack(round(1, { read: { side: "defense" } }), "round:1", { side: null }), { side: "attack" });
 });
 
 test("a form says what the report has now, also when its kill is gone", () => {
@@ -139,14 +148,20 @@ test("a form says what the report has now, also when its kill is gone", () => {
   assert.equal(now({ kills: [] }), "this kill is not in the round");
 });
 
-test("what only a newer app knows is left out and counted, and a badge about kills is about kills", () => {
+test("what only a newer app knows is left out and counted", () => {
   const known = { claims: [claim()], findings: { rounds: [], highlights: [], others: [{ unit: "rounds" }] } };
   assert.equal(withoutNewKinds(known).part, known);
   const { part, left } = withoutNewKinds({ claims: [claim(), { kind: "plants" }], findings: { highlights: [{ unit: "plants" }], others: [{ unit: "deaths" }] } });
   assert.deepEqual([left, part.claims.length, part.findings.highlights.length, part.findings.others.length], [2, 1, 0, 1]);
   assert.equal(withoutNewKinds({ rounds: [] }).left, 0);
-  assert.equal(mayMissKills({ notices: [{ line: "Winner unknown", text: "x" }] }), false);
-  assert.equal(mayMissKills({ notices: [{ line: null, text: "A kill may be missing." }] }), true);
+});
+
+test("the short reason why nothing stands out follows the numbers of the report", () => {
+  const says = (counted, maps, compared) => whyNothing({ counted, maps, compared }).split(": ")[1];
+  assert.equal(says(0, 0, 0), "no round can be counted yet.");
+  assert.equal(says(20, 1, 0), "all rounds that count are from one map.");
+  assert.equal(says(60, 3, 7), "luck could explain every result.");
+  assert.equal(says(6, 2, 0), "there is too little to tell a habit from luck.");
 });
 
 test("a time is read as it is written in the report, and only inside the round", () => {

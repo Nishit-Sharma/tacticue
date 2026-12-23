@@ -266,9 +266,12 @@ export function mapsToReadAgain(part) {
     .map(([map_game_id, map_label]) => ({ map_game_id, map_label }));
 }
 
-/** Whether a notice of this round is about its kills. */
-export function mayMissKills(round) {
-  return rows(round.notices).some((row) => /\bkill/i.test(row.line ?? row.text));
+/** Why nothing stands out, in one line. The report's own words, with the numbers, are longer. */
+export function whyNothing({ counted, maps, compared }) {
+  if (counted === 0) return "Nothing stands out: no round can be counted yet.";
+  if (maps === 1) return "Nothing stands out: all rounds that count are from one map.";
+  if (compared > 0) return "Nothing stands out: luck could explain every result.";
+  return "Nothing stands out: there is too little to tell a habit from luck.";
 }
 
 /** What a form for a kill holds: what was read or saved, with what was typed over it. A team follows its player's name
@@ -292,9 +295,23 @@ export function killChange(before, fields) {
   return Object.fromEntries(KILL_FIELDS.map((name) => [name, (fields[name] ?? "").trim()]).filter(([name, value]) => value !== (before[name] ?? "")));
 }
 
+/** Everything that a person had said about this round or kill, to say it again after an undo. */
+function whatWasSaid(round, key) {
+  if (key === round.key) {
+    return { ...Object.fromEntries(Object.keys(round.read ?? {}).map((name) => [name, round[name]])), ...(round.reviewed ? { complete: true } : {}) };
+  }
+  if (rows(round.rejected_kills).some((row) => row.key === key)) return { rejected: true };
+  const kill = round.kills.find((row) => row.key === key);
+  if (!kill?.corrected) return null;
+  const now = Object.entries(killValues(kill)).filter(([, value]) => value !== null);
+  const changed = killChanges(kill).map(({ name }) => name);
+  // A person can also have said just what the app had read.
+  return Object.fromEntries(now.filter(([name]) => !changed.length || changed.includes(name)));
+}
+
 /** The change that takes a change back, to what the round said before it. */
 export function changeBack(round, key, change) {
-  if (change === null) return null;
+  if (change === null) return whatWasSaid(round, key);
   if (key === round.key) {
     return Object.fromEntries(Object.keys(change).map((name) => [name, name === "complete" ? (round.reviewed || null) : name in (round.read ?? {}) ? round[name] : null]));
   }
@@ -314,6 +331,7 @@ export function onlyThisChange(before, after, key, change) {
   // A change can end a confirmation, but only a person can give one.
   if (after.reviewed && !before.reviewed && !(key === after.key && change?.complete)) return false;
   if (key === after.key) {
+    if (change?.complete && !after.reviewed) return false;
     return change ? ["winner", "side"].every((name) => !change[name] || after[name] === change[name]) : !Object.keys(after.read).length && !after.reviewed;
   }
   const kill = after.kills.find((row) => row.key === key);

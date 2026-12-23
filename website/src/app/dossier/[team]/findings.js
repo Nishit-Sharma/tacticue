@@ -2,6 +2,7 @@
 
 import React from "react";
 import { RoundRefs } from "./clip";
+import { whyNothing } from "./correction-state";
 import { RoundLink } from "./round-link";
 
 const TELL_STATUS = { candidate_tell: "unknown", confirmed_tell: "ready" };
@@ -57,6 +58,8 @@ function Group({ title, list, rounds }) {
 /** What stands out in these rounds, and everything else behind one click. */
 export function Findings({ findings }) {
   if (!findings || !(findings.highlights.length || findings.others.length || findings.why_none)) return null;
+  // What the report says in full about why nothing stands out, and what no round answers.
+  const more = [...(findings.highlights.length ? [] : [findings.why_none]), ...(findings.unanswered ?? []).map((row) => row.text)].filter(Boolean);
   const groups = new Map();
   for (const row of findings.others) {
     const title = row.official_map ?? (row.side ? `All maps, ${row.side}` : "All maps");
@@ -67,12 +70,14 @@ export function Findings({ findings }) {
       <h3 id="findings-heading">{findings.highlights.length ? "What stands out" : "Findings"}</h3>
       {findings.highlights.length ? (
         <ul className="finding-list">{findings.highlights.map((row) => <Finding key={row.id} finding={row} rounds={findings.rounds} highlight />)}</ul>
-      ) : <p className="muted">{findings.why_none}</p>}
-      {(findings.unanswered ?? []).filter((row) => row.text).map((row) => <p key={row.text} className="muted">{row.text}</p>)}
-      {findings.others.length ? (
+      ) : <p className="muted">{whyNothing(findings)}</p>}
+      {findings.others.length || more.length ? (
         <details className="claim">
           <summary><strong>{findings.highlights.length ? "Everything else" : "All findings"}</strong> <span className="muted">{findings.others.length} that {findings.others.length === 1 ? "does" : "do"} not stand out</span></summary>
-          <div className="detail-body stack">{[...groups].map(([title, list]) => <Group key={title} title={title} list={list} rounds={findings.rounds} />)}</div>
+          <div className="detail-body stack">
+            {more.map((text) => <p key={text} className="muted">{text}</p>)}
+            {[...groups].map(([title, list]) => <Group key={title} title={title} list={list} rounds={findings.rounds} />)}
+          </div>
         </details>
       ) : null}
       {findings.highlights.length && findings.rule ? <details className="small-print"><summary>What “stands out” means</summary><p className="muted">{findings.rule}</p></details> : null}
