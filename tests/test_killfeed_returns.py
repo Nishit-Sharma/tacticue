@@ -80,6 +80,14 @@ class ReturnTests(unittest.TestCase):
                     (_killer, _victim, found_ms), = found.starts()
                     self.assertLessEqual(abs(found_ms - death_ms), NEAR_MS)
 
+    def test_a_ring_row_that_lost_its_ring_above_the_real_death_is_no_second_kill(self):
+        found = scene(("Alpha", "Echo", 40_000, 44_900, 0, "ring"), ("Alpha", "Echo", 44_000, 48_900, 0),
+                      options={"washed": ((43_100, 44_950),)})
+        (_killer, _victim, found_ms), = found.starts()
+        self.assertLessEqual(abs(found_ms - 44_000), NEAR_MS)
+        notice, = row_notices(found)
+        self.assertIn("was left out", notice)
+
     def test_a_ring_that_stays_lost_is_no_kill_and_is_named(self):
         # The second row still shows when the next round begins at 67.0 seconds.
         for start_ms, washed in ((40_000, (43_100, 45_000)), (66_300, (67_100, 72_000))):

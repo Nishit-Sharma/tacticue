@@ -274,6 +274,9 @@ class KillfeedLookBack:
         doubtful = {id(look.sighting) for look in self._looks.values() if not proven(look)}
         for look in self._looks.values():
             before = looks.get(id(look.sighting.follows))
+            # The upper of two rows is the knockdown itself, so it says nothing about the row below it.
+            if look.sighting.upper:
+                continue
             if before and before.sighting.unclear and abs(before.matched_ms - look.matched_ms) <= MAX_DIP_MS:
                 # Both are one row, first read while it could still be the knockdown and then after that one was gone.
                 both = {id(look.sighting), id(before.sighting)}

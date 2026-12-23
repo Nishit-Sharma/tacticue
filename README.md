@@ -193,7 +193,8 @@ unknowns. Sometimes that is only a wall behind the killfeed.
   counts and the report asks a person to check it. The same goes for KAY/O and Phoenix when the ring
   only becomes clear more than about 1.5 seconds after the row was first read.
   If the ring is lost while the row still shows, the row is not counted. The report names it,
-  because it can also be a second kill.
+  because it can also be a second kill. When the real death already shows below it, the row can
+  still count as a second kill.
 - **Kill times:** after the first pass, the app takes a second look at the five
   seconds before each row was read, ten frames per second, and times the kill at the
   first frame from which the row stays on screen. If the killfeed is hidden for a
