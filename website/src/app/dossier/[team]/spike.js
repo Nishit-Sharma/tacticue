@@ -3,7 +3,7 @@ import { ClipToggle } from "./clip";
 
 export function PlantMark({ round }) {
   const mark = plantMark(round);
-  return mark ? <span className="status-badge">{mark}</span> : null;
+  return mark ? <> <span className="status-badge">{mark}</span></> : null;
 }
 
 /** Where, when and by whom the Spike was planted in a round, and how the round ended. */

@@ -14,7 +14,7 @@ pageTest("a round says what is known about its Spike, and its closed row has a s
   assert.equal(await said(1), "Spike planted on A by Kestrel at 0:00:05, about 1:36 left. It exploded.");
   assert.equal(await said(2), "No plant. Time ran out.");
   assert.equal(await said(3), "Spike planted at 0:00:22, about 1:37 left. It was defused. Not known: the site and the planter, because part of the screen was covered.");
-  assert.equal(await said(4), "Not known whether the Spike was planted, because the text on screen could not be read.");
+  assert.equal(await said(4), "The app could not tell whether the Spike was planted, because the text on screen could not be read.");
   assert.equal(await said(5), "The pictures show a plant on B by Juno at 0:00:41, about 1:36 left.");
   // The notice of the round is the only place that says what disagrees.
   const { unknowns } = (await report()).rounds[4];
@@ -44,7 +44,7 @@ pageTest("the clip of a plant opens with the keyboard and names its round", asyn
 pageTest("a map says once that most plants are unknown, and its rounds do not repeat it", async () => {
   await scene({ scene: "spikes unknown" });
   const page = await open();
-  const line = "Not known in 4 of 5 rounds whether the Spike was planted, most often because the scoreboard was not on screen.";
+  const line = "The app could not tell in 4 of 5 rounds whether the Spike was planted, most often because the scoreboard was not on screen.";
   assert.equal(await page.locator("article").getByText(line, { exact: true }).count(), 1);
   assert.equal(await page.getByText(/whether the Spike was planted/).count(), 1);
   assert.equal(await page.locator(".app-round ul[aria-label^='The Spike']").count(), 1);
@@ -60,7 +60,7 @@ pageTest("a report without Spike facts says nothing about it", async () => {
   const rest = (place) => place.locator("#app-rounds").evaluate((part) => {
     const copy = part.cloneNode(true);
     copy.querySelectorAll("ul[aria-label^='The Spike']").forEach((row) => row.remove());
-    copy.querySelectorAll("summary .status-badge").forEach((mark) => { if (/^Plant/.test(mark.textContent)) mark.remove(); });
+    copy.querySelectorAll("summary .status-badge").forEach((mark) => { if (/^Plant/.test(mark.textContent)) { mark.previousSibling.remove(); mark.remove(); } });
     return copy.textContent;
   });
   const without = await rest(page);

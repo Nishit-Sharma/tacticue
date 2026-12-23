@@ -52,13 +52,13 @@ test("what is missing is left out, and the reason is said once", () => {
 });
 
 test("a round where the plant is unknown says why, and still how it ended", () => {
-  const start = "Not known whether the Spike was planted, because";
+  const start = "The app could not tell whether the Spike was planted, because";
   assert.equal(said(notKnown("not_shown")), `${start} the scoreboard was not on screen.`);
   assert.equal(said(notKnown("text_failed")), `${start} the text on screen could not be read.`);
   assert.equal(said(notKnown("not_read")), `${start} the app did not read that moment.`);
   assert.equal(said(notKnown("unclear", { ending: known("elimination") })), `${start} the pictures do not settle it. Everybody on KOI was killed.`);
   // A reason that a newer app adds.
-  assert.equal(said(notKnown("something_new")), "Not known whether the Spike was planted.");
+  assert.equal(said(notKnown("something_new")), "The app could not tell whether the Spike was planted.");
 });
 
 test("what the pictures and the list of past rounds disagree about is neither repeated nor sure", () => {
@@ -97,10 +97,10 @@ test("a map says once that most plants are unknown, with the main reason", () =>
   const map = (...spikes) => unknownPlantsText(spikes.map((spike) => round(spike)));
   assert.equal(map(planted, notKnown("covered")), null);
   assert.equal(map(planted, notKnown("covered"), notKnown("covered")),
-    "Not known in 2 of 3 rounds whether the Spike was planted, because part of the screen was covered.");
+    "The app could not tell in 2 of 3 rounds whether the Spike was planted, because part of the screen was covered.");
   assert.equal(map(notKnown("covered"), notKnown("not_shown"), notKnown("not_shown")),
-    "Not known in 3 of 3 rounds whether the Spike was planted, most often because the scoreboard was not on screen.");
-  assert.equal(map(notKnown(undefined)), "Not known in 1 of 1 round whether the Spike was planted.");
+    "The app could not tell in 3 of 3 rounds whether the Spike was planted, most often because the scoreboard was not on screen.");
+  assert.equal(map(notKnown(undefined)), "The app could not tell in 1 of 1 round whether the Spike was planted.");
   assert.equal(spikeText(round(notKnown("covered")), true), null);
   assert.match(spikeText(round(planted), true), /^Spike planted/);
 });

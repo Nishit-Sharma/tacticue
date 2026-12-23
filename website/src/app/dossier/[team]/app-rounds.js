@@ -127,7 +127,6 @@ function RoundKills({ round, onSaved }) {
 function RoundBadges({ round }) {
   return (
     <span className="status-line">
-      <PlantMark round={round} />
       {round.official?.differences.length ? <span className="status-badge" data-status="failed">Differs</span> : null}
       {round.reviewed ? <span className="status-badge" data-status="ready">Confirmed</span> : round.corrected ? <span className="status-badge">Corrected</span> : null}
       {isPartlyRead(round) ? <span className="status-badge" data-status="unknown">Partly read</span> : null}
@@ -154,7 +153,7 @@ function AppRoundCard({ round, isSpikeSaidForMap }) {
           <span className="status-badge">{round.side || "Side unknown"}</span>
         </span>
         <span>{winnerText(round)}</span>
-        <span className="app-round-score">{scoreText(round)}</span>
+        <span className="app-round-score">{scoreText(round)}<PlantMark round={round} /></span>
         <span className="muted">{killCountText(round.kills)}</span>
         <RoundBadges round={round} />
       </summary>

@@ -70,7 +70,7 @@ export function spikeText(round, isSaidForMap = false) {
   if (planted === null) {
     // A notice of the round already says what disagrees.
     if (isSaidForMap) return null;
-    const unknown = spike.disagreement ? null : `Not known whether the Spike was planted${because(reasonsOf([spike.planted]))}.`;
+    const unknown = spike.disagreement ? null : `The app could not tell whether the Spike was planted${because(reasonsOf([spike.planted]))}.`;
     return [unknown, endingText(round)].filter(Boolean).join(" ") || null;
   }
   const missing = PARTS.filter(([name]) => valueOf(spike, name) === null && (planted || name === "ending")
@@ -103,5 +103,5 @@ export function unknownPlantsText(rounds) {
   const most = Math.max(...counts.values());
   const main = [...counts].filter(([, count]) => count === most).map(([reason]) => reason);
   const why = counts.size > 1 ? because(main).replace("because", "most often because") : because(main);
-  return `Not known in ${unknown.length} of ${read.length} ${read.length === 1 ? "round" : "rounds"} whether the Spike was planted${why}.`;
+  return `The app could not tell in ${unknown.length} of ${read.length} ${read.length === 1 ? "round" : "rounds"} whether the Spike was planted${why}.`;
 }
