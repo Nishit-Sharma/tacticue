@@ -298,10 +298,15 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
             self.assertEqual(service.recent_batches(9), before)
         with self.built.store.session() as session:
             path = self.built.artifacts.root / session.get(Artifact, self.published()).relative_path
-        path.write_bytes(path.read_bytes() + b" ")
+        content = path.read_bytes()
+        path.write_bytes(content.replace(b"Ascent", b"Ascend"))
         self.assertEqual(said(), text, "a damaged result proves nothing")
         listed = lambda: next(row["notes"] for row in service.recent_batches(9)["items"] if row["id"] == first["id"])
-        self.assertEqual(listed(), [text], "a file that changes is noticed while the app runs")
+        self.assertEqual(listed(), [text], "a file that changes is noticed while the app runs, also with the same size")
+        path.write_bytes(content)
+        with mock.patch.object(workflow, "_published_analysis", return_value=None):
+            self.assertEqual(listed(), [text])
+        self.assertEqual(listed(), [now], "a read that failed once is tried again")
 
     def test_a_kept_result_without_kills_never_leaves_nothing_to_do(self):
         with mock.patch.object(vision, "visit_selective", side_effect=vision.ContractError("cut off")):
@@ -435,6 +440,47 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
         self.assertNotIn("Not every map", " ".join(over_all()))
         self.assertNotIn("maps_not_read", part)
         self.assertTrue([row for row in part["unknowns"] if "Another map starts in this recording" in row], part["unknowns"])
+
+    def test_kills_that_a_later_run_looked_for_and_did_not_find_are_not_said_to_be_read(self):
+        read, recognized = vision.visit_selective, self.built.recognize
+
+        def cut_off(source, plan, *args, **options):
+            if self.built.place == 1:
+                raise vision.ContractError("cut off")
+            return read(source, plan, *args, **options)
+
+        with mock.patch.object(vision, "visit_selective", cut_off):
+            first = self.built.run()["id"]
+        self.built.recognize = lambda pixels, roster: (
+            () if roster and pixels.shape[:2] != _SHEET and self.built.place == 1 else recognized(pixels, roster))
+        self.addCleanup(setattr, self.built, "recognize", recognized)
+        self.assertEqual(self.built.run()["status"], "completed")
+        self.assertEqual([len(row["kills"]) for row in self.built.dossier()["machine_read_rounds"]["rounds"]], [1, 1, 0, 0])
+        text = self.built.service().batch(first)["sources"][0]["stopped"]["text"]
+        self.assertTrue(text.endswith("could not be read. A later run read the video, but found no kills of Bind."), text)
+
+    def test_the_counts_name_a_gap_that_no_recording_fills(self):
+        """One recording has Bind without its kills, and the other one does not have it."""
+
+        read = vision.visit_selective
+
+        def cut_off(source, plan, *args, **options):
+            if self.built.place == 1:
+                raise vision.ContractError("cut off")
+            return read(source, plan, *args, **options)
+
+        with mock.patch.object(vision, "visit_selective", cut_off):
+            self.built.run()
+        second, _digest = second_recording(self.built)
+        try:
+            with self.stop_at("start", 1):
+                self.built.run(second)
+        finally:
+            layout_file(self.built.layouts, self.built.digest)
+        claims = [row["text"] for row in self.built.dossier()["machine_read_rounds"]["claims"] if row["official_map"] is None]
+        self.assertTrue(claims)
+        for text in claims:
+            self.assertTrue(text.endswith("Not every map was read."), text)
 
     def test_a_map_is_read_again_when_one_of_its_clips_is_gone(self):
         with self.stop_at("start", 1):

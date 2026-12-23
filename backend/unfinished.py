@@ -54,8 +54,9 @@ class PublishedMap(NamedTuple):
     start_s: int
     end_s: int
     kills: bool
-    # It has no kills only because of something that another run can get past.
+    # Without kills: only because of something that another run can get past, or because the app looked and found none.
     read_again: bool
+    none_found: bool
 
 
 class Published(NamedTuple):
@@ -73,15 +74,16 @@ class Published(NamedTuple):
 def published(analysis: Mapping[str, Any], said: Iterable[tuple[int | None, str]], *, older: bool = False) -> Published:
     """said are the notices of the analysis, each with the map it is about."""
 
-    failed = {game_id for game_id, text in said if NO_KILLS in text and " Run it again." in text}
+    why = {game_id: text for game_id, text in said if NO_KILLS in text}
     missing = (analysis.get("stopped") or {}).get("missing", ())
     rounds: dict[int, list[Mapping[str, Any]]] = {}
     for row in analysis.get("machine_read_rounds") or ():
         rounds.setdefault(int(row["context"]["map_game_id"]), []).append(row)
-    amounts = _amounts(analysis)
+    has_kill = lambda row: any(fact.get("attributes", {}).get("vision_kind") == "kill" for fact in row.get("observations") or ())
     return Published(
         {game_id: PublishedMap(rows[0]["context"]["official_map"], rows[0]["start_ms"] // 1_000, rows[-1]["end_ms"] // 1_000,
-                               amounts.get(game_id) == 2, game_id in failed) for game_id, rows in rounds.items()},
+                               any(map(has_kill, rows)), " Run it again." in why.get(game_id, ""),
+                               "although the app looked at it" in why.get(game_id, "")) for game_id, rows in rounds.items()},
         frozenset({int(game_id) for game_id in analysis.get("baselines") or ()} - {row["map_game_id"] for row in missing}),
         tuple(missing), tuple(text for texts in not_in_report(analysis) for text in texts), older)
 
@@ -131,14 +133,26 @@ def stopped(read: Sequence[MapPart], missing: Sequence[MapPart]) -> dict[str, An
                          "rounds_shown": row.rounds_shown} for row in missing]}
 
 
-def now(stopped: Mapping[str, Any], report: Published, *, later: bool) -> dict[str, Any]:
-    """What an analysis says about the maps it lacks, once the published one of the same report has all of them."""
+def now(stopped: Mapping[str, Any], report: Published, kills_to_read: Collection[int] = (), *, later: bool) -> dict[str, Any]:
+    """What an analysis says about the maps it lacks, once the published one of the same report has read all of them.
 
-    whole = report.read - {game_id for game_id, row in report.maps.items() if not row.kills and row.read_again}
-    if not whole.issuperset(row["map_game_id"] for row in stopped["missing"]):
+    kills_to_read are the maps of the report whose kills wait for the next run."""
+
+    missing = {row["map_game_id"]: row for row in stopped["missing"]}
+    found = {game_id: report.maps.get(game_id) for game_id in missing}
+    without = [game_id for game_id, row in found.items() if row is None or not row.kills]
+    if not report.read.issuperset(missing) or any(
+            game_id in kills_to_read or found[game_id] and found[game_id].read_again for game_id in without):
         return dict(stopped)
-    return {**stopped, "text": f"{_ADVICE.sub('', stopped['text'])} {'A later' if later else 'Another'} run of this recording "
-                               "read the rest, and the report has it."}
+    run = "A later run" if later else "Another run"
+    if without:
+        names = _listed([_name(report, found[game_id]) if found[game_id] else missing[game_id]["official_map"] for game_id in without])
+        what = "the video" if len(without) == len(missing) and all(row["rounds_shown"] for row in missing.values()) else "the rest"
+        said = (f"{run} read {what}, but found no kills of {names}." if all(found[game_id] and found[game_id].none_found for game_id in without)
+                else f"{run} read {what}, but the report has no kills of {names}. Another run may not find them either.")
+    else:
+        said = f"{run} of this recording read the rest, and the report has it."
+    return {**stopped, "text": f"{_ADVICE.sub('', stopped['text'])} {said}"}
 
 
 def kept(error: str, report: Published | None, kills_to_read: Collection[int] = (), *, lost: str = "") -> str:
@@ -162,9 +176,7 @@ def kept(error: str, report: Published | None, kills_to_read: Collection[int] = 
     text = " ".join(["The report kept the earlier result, because it has more of this recording.", *said])
     if report is None:
         return text
-    alike = Counter(row.official_map for row in report.maps.values())
-    name = lambda row: row.official_map if alike[row.official_map] == 1 else (
-        f"{row.official_map} (from {_clock(row.start_s)} to {_clock(row.end_s)})")
+    name = lambda row: _name(report, row)
     fails_again = f" {_FAILS_AGAIN}" if FAILED in error else ""
     named = {row["map_game_id"] for row in report.missing}
     lacking = [f"{'the kills of ' if row['rounds_shown'] else ''}{row['official_map']} ({row['place']})" for row in report.missing]
@@ -184,6 +196,13 @@ def kept(error: str, report: Published | None, kills_to_read: Collection[int] = 
     if without := [name(row) for row in report.maps.values() if not row.kills]:
         return f"{text} T{has}, but no kills of {_listed(without)}. Another run may not find them either.{again}"
     return f"{text} Nothing is left to do, because t{has}.{again}"
+
+
+def _name(report: Published, shown: PublishedMap) -> str:
+    """The name of a map in the report, with its place where another one there has the same name."""
+
+    alone = sum(row.official_map == shown.official_map for row in report.maps.values()) == 1
+    return shown.official_map if alone else f"{shown.official_map} (from {_clock(shown.start_s)} to {_clock(shown.end_s)})"
 
 
 def _seconds(clock: str) -> int:

@@ -20,7 +20,7 @@ pageTest("a run that kept the earlier result names what the report has, and not 
   const batch = { id: "one", status: "partial", progress: 100, target_team: "Harbor Foxes", meta_window_id: "a&b@1", meta_window_name: "Stage 2", partial: true, map_games: [], error: null };
   const text = async (more) => (await openBatch({ ...batch, sources: [{ ...row, ...more }] })).locator("main").innerText();
   const kept = await text({ report_has: ["Ascent", "Bind"] });
-  assert.equal(kept.split("This run saved no map. The report has Ascent and Bind from an earlier run.").length, 3, "in the list and in the last line");
+  assert.equal(kept.split("This run saved no map. The report has Ascent and Bind from another run.").length, 3, "in the list and in the last line");
   assert.doesNotMatch(kept, /No Map Games|0 Map Games/);
   assert.match(await text({}), /No Map Games were indexed/);
 });

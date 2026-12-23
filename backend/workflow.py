@@ -1450,8 +1450,9 @@ class LocalWorkflowService:
         error = batch_run.error
         with self.store.session() as session:
             for run, row in zip(source_runs, sources):
-                if row["status"] == "failed" and (shown := self._shown_of(session, run.input_json, team, window)) and shown.result:
-                    row["report_has"] = list(dict.fromkeys(place.official_map for place in shown.result.maps.values()))
+                if row["status"] == "failed" and (shown := self._shown_of(session, run.input_json, team, window)):
+                    row["report_has"] = list(dict.fromkeys(place.official_map for place in shown.result.maps.values())) if shown.result else []
+                    row["results_missing"] = shown.gone
                 row["error"] = self._error_now(session, row["error"], run.input_json, team, window)
                 if row["absent"]:
                     row["absent"] = self._absent_now(session, row["absent"], row["source_id"], team, window)
@@ -1484,7 +1485,8 @@ class LocalWorkflowService:
 
         shown = self._in_report(session, source_id, target_team, meta_window_id)
         # Another run can also have published more before this one ended.
-        return unfinished.now(stopped, shown.result, later=shown.artifact_id > artifact_id) if shown and shown.result else stopped
+        return unfinished.now(stopped, shown.result, self._kills_to_read(session, shown.result),
+                              later=shown.artifact_id > artifact_id) if shown and shown.result else stopped
 
     def _absent_now(self, session: Any, texts: Sequence[str], source_id: int, target_team: str, meta_window_id: str) -> list[str]:
         """What a finished analysis says about other maps of its recording, in the words of the report's own result."""
@@ -1500,10 +1502,14 @@ class LocalWorkflowService:
         shown = self._shown_of(session, inputs, target_team, meta_window_id)
         if shown is None or shown.result is None:
             return unfinished.kept(error, None, lost="" if shown is None else unfinished.GONE if shown.gone else unfinished.UNREADABLE)
-        # The match of a map can be found at any time, and then its kills are read by the next run.
-        waiting = session.scalars(select(MapGame.id).where(
-            MapGame.id.in_(shown.result.maps), MapGame.metadata_json[unknown_match.NOT_READ_YET].as_boolean())) if shown.result.maps else ()
-        return unfinished.kept(error, shown.result, set(waiting))
+        return unfinished.kept(error, shown.result, self._kills_to_read(session, shown.result))
+
+    @staticmethod
+    def _kills_to_read(session: Any, result: unfinished.Published) -> set[int]:
+        """The maps whose match was found after they were read. It can be found at any time, and the next run reads their kills."""
+
+        return set(session.scalars(select(MapGame.id).where(
+            MapGame.id.in_(result.maps), MapGame.metadata_json[unknown_match.NOT_READ_YET].as_boolean()))) if result.maps else set()
 
     def _shown_of(self, session: Any, inputs: Mapping[str, Any], target_team: str, meta_window_id: str) -> "_Shown | None":
         """What the report has from the recording that a run was given, also when that run failed."""
@@ -1527,7 +1533,7 @@ class LocalWorkflowService:
         if row is None or row.result_artifact_id is None:
             return None
         known = self._in_reports.get(row.result_artifact_id)
-        if known is not None and known.state is not None and known.state == _file_state(known.path):
+        if known is not None and known.state == _file_state(known.path):
             return known
         publication = session.get(SourcePublication, row.id)
         path = result_file(session, publication)
@@ -1539,7 +1545,9 @@ class LocalWorkflowService:
         result = analysis and unfinished.published(
             analysis, [(notice.game_id, notice.text) for notice in saved_notices(analysis)],
             older=any(older_reader(session, analysis, int(game_id)) is not None for game_id in analysis.get("baselines") or ()))
-        shown = self._in_reports[row.result_artifact_id] = _Shown(row.result_artifact_id, path, state, result or None)
+        shown = _Shown(row.result_artifact_id, path, state, result or None)
+        if result:  # A read that failed can work the next time.
+            self._in_reports[row.result_artifact_id] = shown
         return shown
 
     def _batch_scope(self, inputs: Mapping[str, Any], matches: Sequence[Mapping[str, Any] | None],
@@ -4042,6 +4050,7 @@ class LocalWorkflowService:
             "error": run.error,
             "stopped": analysis.get("stopped") if isinstance(analysis, dict) else None,
             "no_rounds": no_rounds,
+            "results_missing": run.status == "completed" and result is None and self._file_is_gone(run.output_artifact_id),
             "absent": [text for texts in unfinished.not_in_report(analysis) for text in texts] if isinstance(analysis, dict) else [],
         }
 

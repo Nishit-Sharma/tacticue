@@ -46,7 +46,7 @@ def saved_analysis(maps, **more):
 
     return {"baselines": {str(part.game_id): {} for part, _kills in maps}, "unknowns": [], "machine_read_rounds": [
         {"context": {"map_game_id": str(part.game_id), "official_map": part.official_map}, "start_ms": 60_000 * part.game_id + 2_000,
-         "end_ms": 60_000 * part.game_id + 34_000, "observations": [{}] if kills is True else []} for part, kills in maps], **more}
+         "end_ms": 60_000 * part.game_id + 34_000, "observations": [{"attributes": {"vision_kind": "kill"}}] if kills is True else []} for part, kills in maps], **more}
 
 
 def in_report(maps, *, older=False, **more):
@@ -55,6 +55,7 @@ def in_report(maps, *, older=False, **more):
 
 
 UNREADABLE = "no kills were read, because the video could not be read to the end, or the app failed while reading it. Run it again. If"
+NONE_FOUND = "no kills were read in the killfeed, although the app looked at it. There may have been some."
 NO_NAMES = "no kills were read, because that needs the names of the players, which the app cannot read yet."
 
 
@@ -100,6 +101,25 @@ class KeptResultTests(unittest.TestCase):
                 self.assertEqual(unfinished.kept(*args), self.START + said)
         self.assertEqual(unfinished.kept(one, None, lost=unfinished.GONE), f"{at_bind} {unfinished.GONE}")
 
+    def test_a_stopped_run_says_what_a_later_one_found(self):
+        ascent, bind, lotus = map_part(1, "Ascent"), map_part(2, "Bind", rounds_shown=True), map_part(3, "Lotus")
+        kills = f"Ascent was read to its end. The kills of Bind ({bind.place}) were not read, because the video could not be read."
+        both = f"{kills} Lotus ({lotus.place}) was not read, because the video could not be read."
+        for missing, maps, waiting, said in (
+            ([bind], [(bind, True)], (), f"{kills} A later run of this recording read the rest, and the report has it."),
+            ([bind], [(bind, NONE_FOUND)], (), f"{kills} A later run read the video, but found no kills of Bind."),
+            ([bind, lotus], [(bind, NONE_FOUND), (lotus, True)], (), f"{both} A later run read the rest, but found no kills of Bind."),
+            ([bind, lotus], [(bind, True), (lotus, NO_NAMES)], (),
+             f"{both} A later run read the rest, but the report has no kills of Lotus. Another run may not find them either."),
+            # Another run can still help, so the advice stays.
+            ([bind], [(bind, UNREADABLE)], (), unfinished.stopped([ascent], [bind])["text"]),
+            ([bind], [(bind, NO_NAMES)], {2}, unfinished.stopped([ascent], [bind])["text"]),
+            ([bind, lotus], [(bind, True)], (), unfinished.stopped([ascent], [bind, lotus])["text"]),
+        ):
+            with self.subTest(said):
+                now = unfinished.now(unfinished.stopped([ascent], missing), in_report([(ascent, True), *maps]), waiting, later=True)
+                self.assertEqual(now["text"], said)
+
     def test_no_sentence_says_more_than_the_published_result_after_any_history(self):
         """Runs that read a map, find it without kills or stop at it, one after another, by the app's own rules."""
 
@@ -107,7 +127,8 @@ class KeptResultTests(unittest.TestCase):
         for seed in range(3_000):
             rng = random.Random(seed)
             parts = [map_part(place, rng.choice(("Ascent", "Bind"))) for place in range(1, rng.randint(1, 3) + 1)]
-            nameless = {part.game_id for part in parts if rng.random() < .15}
+            # Maps whose kills no run ever finds, each with its reason.
+            never = {part.game_id: rng.choice((NO_NAMES, NONE_FOUND)) for part in parts if rng.random() < .3}
             published, report, stops, saved = {}, None, [], set()
             for _run in range(4):
                 saved = set() if rng.random() < .3 else saved  # Another reader or a lost clip: nothing is used again.
@@ -116,7 +137,7 @@ class KeptResultTests(unittest.TestCase):
                 saved |= {part.game_id for part in read}
                 missing = [part._replace(rounds_shown=end == "no kills", reason=rng.choice((unfinished.VIDEO, unfinished.DISK)))
                            for part, end in ends.items() if end != "read"]
-                maps = [(part, NO_NAMES if part.game_id in nameless else end == "read" or UNREADABLE)
+                maps = [(part, UNREADABLE if end == "no kills" else never.get(part.game_id, True))
                         for part, end in ends.items() if end != "not read"]
                 new = saved_analysis(maps, **({"stopped": unfinished.stopped(read, missing)} if missing and read else {}))
                 if missing and not read and any(not part.rounds_shown for part in missing):
@@ -135,11 +156,18 @@ class KeptResultTests(unittest.TestCase):
                 report = in_report(maps, **({"stopped": new["stopped"]} if "stopped" in new else {}))
                 stops += [(new["stopped"], missing)] if "stopped" in new else []
                 for stop, its_missing in stops:
-                    if "read the rest" in unfinished.now(stop, report, later=True)["text"]:
-                        said["read the rest"] += 1
-                        whole = {part.game_id for part, why in shown if why is not UNREADABLE}
-                        self.assertLessEqual({part.game_id for part in its_missing}, whole, seed)
-        self.assertGreater(min(said[kind] for kind in ("nothing left", "something left", "read the rest")), 100, said)
+                    text = unfinished.now(stop, report, later=True)["text"]
+                    has = {part.game_id: why for part, why in shown}
+                    lacks = {why for part in its_missing if (why := has.get(part.game_id, "not read")) is not True}
+                    kind = ("read the rest" if text.endswith("read the rest, and the report has it.") else "found none" if "but found no kills" in text
+                            else "never" if "may not find them either" in text else "run again")
+                    said[kind] += 1
+                    fits = {"read the rest": not lacks, "found none": lacks == {NONE_FOUND},
+                            "never": NO_NAMES in lacks and lacks <= {NO_NAMES, NONE_FOUND},
+                            "run again": bool(lacks & {"not read", UNREADABLE})}
+                    self.assertEqual([name for name, true in fits.items() if true], [kind], (seed, text, lacks))
+        kinds = ("nothing left", "something left", "read the rest", "found none", "never", "run again")
+        self.assertGreater(min(said[kind] for kind in kinds), 100, said)
 
 
 class ReasonTests(unittest.TestCase):

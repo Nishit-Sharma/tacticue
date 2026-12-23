@@ -13,11 +13,12 @@ export function sourceNote(source) {
   return source.stopped?.text || source.no_rounds || null;
 }
 
-/** The maps that a report still has from an earlier run, by name, when the runs of this batch ended without saving one. */
+/** Why a finished batch lists no map although one was read: the report has them from another run, or the saved results are gone. */
 export function keptMapsText(batch) {
   if (!isFinished(batch.status) || batch.map_games.length) return null;
   const names = [...new Set(batch.sources.flatMap((row) => row.report_has || []))];
-  return names.length ? `This run saved no map. The report has ${new Intl.ListFormat("en-GB").format(names)} from an earlier run.` : null;
+  return names.length ? `This run saved no map. The report has ${new Intl.ListFormat("en-GB").format(names)} from another run.`
+    : batch.sources.some((row) => row.results_missing) ? "The saved results are missing from the app's data folder." : null;
 }
 
 /** The state of one recording in plain words. */
