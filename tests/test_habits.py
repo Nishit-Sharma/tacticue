@@ -111,7 +111,7 @@ class CountingTests(unittest.TestCase):
 
     def test_who_answers_and_who_dies_unanswered(self):
         rows = [round_(1, "10 A>a, 12 b>A, 30 B>b"), round_(2, "10 A>c, 12 b>A, 30 B>b")]
-        self.assertEqual(found(rows, "answers_by").sentence, "b gave 2 of the 2 answers of Owls to a teammate's death.")
+        self.assertEqual(found(rows, "answers_by").sentence, "Owls got 2 of its 2 answers to a teammate's death from b.")
         self.assertEqual(found(rows, "unanswered_death_of").scope.player, "b")
         self.assertEqual(pair(rows, "deaths_answered"), (2, 4))
 
@@ -155,9 +155,8 @@ class GapTests(unittest.TestCase):
         self.assertIsNone(pair(seen(10), "first_kill"))
         self.assertIsNone(pair(seen(15), "first_death_answered"))  # An earlier answer could be missing at second 15.
         self.assertEqual(pair(seen(15.1), "first_death_answered"), (1, 1))
-        self.assertEqual(pair(seen(34), "deaths_answered"), (1, 1))
-        self.assertEqual(out(seen(34), "deaths_answered"), {NOT_COMPLETE: 1})
-        self.assertEqual(pair(seen(35.1), "deaths_answered"), (2, 2))
+        self.assertIsNone(pair(seen(34), "deaths_answered"))  # All deaths need the whole round.
+        self.assertEqual(pair(seen(100.1), "deaths_answered"), (2, 2))
         self.assertEqual(pair(seen(30.1), "won_with_one_fewer"), (1, 1))
         late = [round_(1, "10 A>a", kills_known_until_ms=90_000), round_(2, "10 a>A, 20 B>a, 30 b>B")]
         self.assertEqual(out(late, "won_with_one_more"), {NOT_COMPLETE: 1})
@@ -221,7 +220,7 @@ class MatchTests(unittest.TestCase):
         named = [replace(row, kills=tuple(replace(kill, killer=name) for kill in row.kills))
                  for row, name in zip(rows, ("小 明", " 小  明 "))]
         row = found(named, "first_kill_by")
-        self.assertEqual(row.sentence, "小 明 got 2 of the 2 first kills of 夜 鹰 {战队}.")
+        self.assertEqual(row.sentence, "夜 鹰 {战队} got 2 of its 2 first kills from 小 明.")
 
     def test_overtime_swaps_and_a_map_cut_short(self):
         rng = random.Random(5)
@@ -335,6 +334,41 @@ class LuckTests(unittest.TestCase):
     def test_teams_without_habits_get_a_highlight_in_at_most_one_of_twenty_reports(self):
         wrong = sum(bool(find_habits(play_series(seed, missed=0.03)).highlights) for seed in range(100))
         self.assertLessEqual(wrong, 5)
+
+    def test_a_player_who_opens_as_often_as_the_opponents_opener_is_no_highlight(self):
+        style = Style(opener_share=0.4)
+        wrong = sum(any(row.scope.player for row in find_habits(play_series(seed, 3, style)).highlights) for seed in range(40))
+        self.assertLessEqual(wrong, 2)
+
+    def test_few_complete_rounds_are_no_comparison(self):
+        """Seen in a real series: 12 of 67 rounds complete, and one player the first to die in 7 of 10 of them."""
+
+        rows = []
+        for n in range(67):
+            victim = "a" if n < 7 else "b"
+            text = f"10 A>{victim}" if n < 10 else "10 a>A" if n == 10 else "10 a>B"
+            rows.append(round_(n % 24 + 1, text, won=n % 2 == 0, game=f"g{n // 24}", side="attack" if n % 24 < 12 else "defense",
+                               kills_known_until_ms=None if n < 12 else 0))
+        row = found(rows, "first_death_of")
+        self.assertEqual((row.count, row.total, row.opponent), (7, 10, (1, 2)))
+        self.assertEqual((row.stands_out, row.tell), (None, None))
+        self.assertIn("More than half of the rounds that could count were left out", row.sureness)
+
+    def test_the_limits_for_a_comparison(self):
+        def report(lost, theirs):
+            """`theirs` rounds in which the opponent loses the first player, 20 in which the Target Team does, `lost` unknown."""
+
+            rows = [round_(n % 24 + 1, "10 A>a" if n < 20 else f"10 a>{'ABCDE'[n % 5]}", game=f"g{n // 24}",
+                           side="attack" if n % 24 < 12 else "defense") for n in range(20 + theirs)]
+            rows += [round_(n + 1, "10 A>a", game="h", side="attack" if n < 12 else "defense", kills_known_until_ms=0)
+                     for n in range(24)][:lost]
+            return found(rows, "first_death_of")
+
+        self.assertEqual(report(0, 10).stands_out, "often")
+        self.assertIsNone(report(0, 9).stands_out)
+        self.assertIn("fewer than 10 cases", report(0, 9).sureness)
+        self.assertEqual(report(20, 20).stands_out, "often")  # Exactly half left out.
+        self.assertIsNone(report(20, 19).stands_out)
 
     def test_a_planted_habit_is_found(self):
         style = Style(attack_wait_s=20.0)

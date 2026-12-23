@@ -40,6 +40,7 @@ class Style:
     # Not habits: both teams have these alike.
     defense_edge: float = 1.12
     streak_edge: float = 1.15  # For the winner of the round before, as money gives it.
+    opener_share: float | None = None  # Share of the first kills, and of the first deaths, of one player in each team.
 
 
 NO_HABIT = Style()
@@ -61,9 +62,14 @@ def play_round(rng: random.Random, start: int, attacker: str, style: Style, last
     kills: list[HabitKill] = []
     now = start + 1000 * min(85.0, rng.lognormvariate(3.1, 0.55) + (style.attack_wait_s if attacker == TARGET else 0))
 
+    def one_of(names: list[str], share: float | None) -> str:
+        if kills or share is None:
+            return rng.choice(names)
+        return names[0] if rng.random() < share else rng.choice(names[1:])
+
     def kill(killer_role: str, killer: str, at: float) -> str:
         victim_role = OPPONENT if killer_role == TARGET else TARGET
-        victim = rng.choice(alive[victim_role])
+        victim = one_of(alive[victim_role], style.opener_share)
         return add(killer_role, killer, victim_role, victim, at)
 
     def add(killer_role: str, killer: str, victim_role: str, victim: str, at: float) -> str:
@@ -79,9 +85,7 @@ def play_round(rng: random.Random, start: int, attacker: str, style: Style, last
         if not kills and attacker == TARGET and style.attack_first_kill is not None:
             chance = style.attack_first_kill
         role = TARGET if rng.random() < chance else OPPONENT
-        killer = rng.choice(alive[role])
-        if not kills and role == TARGET and style.first_kill_player is not None:
-            killer = alive[role][0] if rng.random() < style.first_kill_player else rng.choice(alive[role][1:])
+        killer = one_of(alive[role], style.first_kill_player if role == TARGET and style.first_kill_player else style.opener_share)
         kill(role, killer, now)
         other = OPPONENT if role == TARGET else TARGET
         if alive[other] and rng.random() < (style.answers if other == TARGET else NO_HABIT.answers):
@@ -95,11 +99,13 @@ def play_round(rng: random.Random, start: int, attacker: str, style: Style, last
 
 
 def play_map(rng: random.Random, game: str, official_map: str, attacks_first: bool, style: Style = NO_HABIT, *,
-             missed: float = 0.0, hidden_end: float = 0.0, reviewed: float = 1.0, last_round: int | None = None) -> list[HabitRound]:
+             missed: float = 0.0, hidden_end: float = 0.0, busy_lost: float = 0.0, reviewed: float = 1.0,
+             last_round: int | None = None) -> list[HabitRound]:
     """One made-up Map Game to 13, with overtime when it is level at 12.
 
     `missed` is the share of kills lost, nobody knows where. `hidden_end` is the share of rounds whose picture leaves
-    up to 6 seconds before the end.
+    up to 6 seconds before the end. `busy_lost` is the chance, for each kill of a round, that the round's kills are not
+    known, so a round in which many die is seldom complete.
     """
 
     rounds: list[HabitRound] = []
@@ -120,6 +126,8 @@ def play_map(rng: random.Random, game: str, official_map: str, attacks_first: bo
         if known is None and hidden_end and rng.random() < hidden_end:
             known = end - rng.randrange(6000)
             kept = tuple(kill for kill in kept if kill.time_ms < known)
+        if busy_lost and rng.random() < 1 - (1 - busy_lost) ** len(kills):
+            known = 0
         checked = rng.random() < reviewed
         rounds.append(HabitRound(
             RoundContext("made-up", game, number, end, official_map, TEAM, OTHER, "attack" if first_side else "defense",
@@ -148,14 +156,25 @@ def _all(jobs: list[tuple[int, int, Style, dict[str, float]]]) -> list[tuple[lis
 
 
 def luck(reports: int) -> None:
-    uneven = Style(defense_edge=1.4, streak_edge=1.4)
-    for maps, style, options in ((1, NO_HABIT, {}), (3, NO_HABIT, {}), (3, NO_HABIT, {"missed": 0.03}),
-                                 (3, NO_HABIT, {"hidden_end": 0.9}), (1, uneven, {}),
-                                 (3, uneven, {}), (10, NO_HABIT, {})):
+    uneven, openers = Style(defense_edge=1.4, streak_edge=1.4), Style(opener_share=0.4)
+    cases = (
+        ("1 map", 1, NO_HABIT, {}),
+        ("3 maps", 3, NO_HABIT, {}),
+        ("10 maps", 10, NO_HABIT, {}),
+        ("3 maps, 3 % of kills missing", 3, NO_HABIT, {"missed": 0.03}),
+        ("3 maps, last seconds unseen in 9 of 10 rounds", 3, NO_HABIT, {"hidden_end": 0.9}),
+        ("3 maps, about 6 of 10 rounds complete, fewer when many die", 3, NO_HABIT, {"busy_lost": 0.08}),
+        ("3 maps, about 1 of 4 rounds complete, fewer when many die", 3, NO_HABIT, {"busy_lost": 0.2}),
+        ("10 maps, about 1 of 4 rounds complete, fewer when many die", 10, NO_HABIT, {"busy_lost": 0.2}),
+        ("1 map, strong defence and long streaks", 1, uneven, {}),
+        ("3 maps, strong defence and long streaks", 3, uneven, {}),
+        ("3 maps, one player of each team opens 40 % of the fights", 3, openers, {}),
+        ("3 maps, the same with about 1 of 4 rounds complete", 3, openers, {"busy_lost": 0.2}),
+    )
+    for name, maps, style, options in cases:
         found = _all([(seed, maps, style, options) for seed in range(reports)])
         wrong = [kinds for kinds, _ in found if kinds]
-        name = "strong defence and long streaks" if style is uneven else options or "every kill read"
-        print(f"{maps:2} maps, {name}: {len(wrong)} of {reports} reports highlight something",
+        print(f"{name}: {len(wrong)} of {reports} reports highlight something",
               dict(Counter(kind for kinds in wrong for kind, _ in kinds).most_common(4)), flush=True)
 
 
@@ -242,7 +261,7 @@ def page(report: HabitReport, rounds: list[HabitRound]) -> str:
 
 def sample(out: Path) -> None:
     style = Style(answers=0.8, attack_wait_s=14.0, first_kill_player=0.5)
-    rounds = play_series(26, 3, style, missed=0.03, reviewed=0.2)
+    rounds = play_series(17, 3, style, missed=0.03, reviewed=0.2)
     out.write_text(page(find_habits(rounds), rounds), encoding="utf-8")
 
 

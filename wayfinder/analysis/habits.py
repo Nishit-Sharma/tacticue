@@ -25,7 +25,7 @@ ROUNDS_PER_HALF = 12
 REGULAR_ROUNDS = 2 * ROUNDS_PER_HALF
 MAX_HIGHLIGHTS = 5
 LUCK_LIMIT = 0.05
-SMALL_SAMPLE = 10
+SMALL_SAMPLE = 10  # Fewer cases than this are never highlighted, and nothing is compared with fewer.
 
 RULE = (
     "A finding stands out when the team differs from its own other rounds and from the opponent by more than luck "
@@ -41,6 +41,8 @@ OTHER_DEATH = "the first death was not a kill by the other team"
 NO_START = "the start of live play is not known"
 NO_END = "the moment the round was decided is not known"
 CAME_BACK = "a player died twice, so the number of players left is not certain"
+MOSTLY_LEFT_OUT = "More than half of the rounds that could count were left out"
+TOO_FEW = f"There are fewer than {SMALL_SAMPLE} cases to compare it with"
 CUT_SHORT = "the round was over before 5 seconds had passed"
 
 
@@ -319,6 +321,12 @@ class _View:
         if not self.row.knows(self.row.end_ms):
             rows.append((None, NOT_COMPLETE))
         return tuple(rows)
+
+    @property
+    def all_deaths(self) -> Union[Tuple[Tuple[Optional[HabitKill], Union[HabitKill, None, str]], ...], str]:
+        """The same, only when no death of the round can be missing."""
+
+        return self.never if self.never and not isinstance(self.deaths, str) else self.deaths
 
     @cached_property
     def counts(self) -> Union[Tuple[Tuple[int, int], ...], str]:
@@ -611,9 +619,22 @@ class _Tested:
     chance: float = 1.0
     smallest: float = 1.0
     direction: Optional[str] = None
+    not_compared: str = ""  # Why a finding that is meant to be compared was not.
 
     def passes(self, limit: float) -> bool:
         return self.smallest <= limit and self.chance <= limit
+
+
+def _too_thin(cases: Iterable[Tuple[int, int]]) -> str:
+    """Why these cannot be compared, if so. Each is the number of cases and of rounds left out.
+
+    Rounds whose kills are all known are not a fair pick of all rounds: a busy round is read whole less often.
+    """
+
+    cases = tuple(cases)
+    if any(left_out > total for total, left_out in cases):
+        return MOSTLY_LEFT_OUT
+    return TOO_FEW if any(total < SMALL_SAMPLE for total, _ in cases) else ""
 
 
 def _judge(finding: Finding, tests: Sequence[Optional[_Tails]]) -> _Tested:
@@ -769,10 +790,14 @@ def _finding(kind: _Kind, scope: Scope, ours: Sequence[_View], theirs: Sequence[
     one_story = finding.maps < 2 and (scope.side or not kind.behavior)
     if not kind.compared or one_story or (scope.official_map and scope.side) or (kind.mirrors and not scope.side):
         return _Tested(finding)
+    # The first kill when the other team attacks is the opponent's pace, so there is no other side to hold it to.
+    alone = scope == Scope() or (kind.sides == ("attack",) and not scope.official_map)
+    held = (mine, other) if alone else (mine, other, elsewhere)
+    if thin := _too_thin((row.total, row.left_out.total()) for row in held):
+        return _Tested(finding, not_compared=thin)
     if scope.side:
         opponent = _against(mine, other, lambda view: view.ref.map_game_id)
-        # The first kill when the other team attacks is the opponent's pace, so there is no other side to hold it to.
-        own = [] if kind.sides == ("attack",) else [_against(mine, elsewhere, lambda view: view.ref.map_game_id)]
+        own = [] if alone else [_against(mine, elsewhere, lambda view: view.ref.map_game_id)]
         return _judge(finding, [*own, opponent])
     opponent = _paired(mine, other) if kind.shared or kind.paired else _against(mine, other, lambda view: view.side)
     own = [_against(mine, elsewhere, lambda view: view.side)] if scope.official_map else []
@@ -806,10 +831,11 @@ def _second_half(ours: Sequence[_View], theirs: Sequence[_View], words: _Words) 
     other = _count(filter(late, theirs), _won)
     text = f"First halves: {before.pair[0]} of {before.pair[1]}." if before.total else ""
     own = _against(mine, before, lambda view: view.side)
+    thin = _too_thin((row.total, row.left_out.total()) for row in (mine, before, other))
     finding = _make("second_half", "second_half", Scope(), mine, words, behavior=False,
                     sentence=words.fill("{team} won {n} of {of} rounds in second halves.", mine.pair, Scope()),
                     comparison=text, elsewhere=before.pair, opponent=other.pair)
-    return [_judge(finding, [own, _paired(mine, other)])]
+    return [_Tested(finding, not_compared=thin) if thin else _judge(finding, [own, _paired(mine, other)])]
 
 
 def _death_findings(scope: Scope, ours: Sequence[_View], theirs: Sequence[_View], words: _Words) -> list[_Tested]:
@@ -819,11 +845,11 @@ def _death_findings(scope: Scope, ours: Sequence[_View], theirs: Sequence[_View]
     for views in (ours, theirs):
         answered, rows, left_out = 0, [], Counter()
         for view in (view for view in views if _inside(view, scope)):
-            if isinstance(view.deaths, str):
-                left_out[view.deaths] += 1
+            if isinstance(view.all_deaths, str):
+                left_out[view.all_deaths] += 1
                 continue
-            known = [(view, death, answer) for death, answer in view.deaths if death and not isinstance(answer, str)]
-            left_out.update({answer for _, answer in view.deaths if isinstance(answer, str)})
+            known = [(view, death, answer) for death, answer in view.all_deaths if death and not isinstance(answer, str)]
+            left_out.update({answer for _, answer in view.all_deaths if isinstance(answer, str)})
             answered += sum(answer is not None for _, _, answer in known)
             rows.extend(known)
         totals.append((answered, rows, left_out))
@@ -844,12 +870,12 @@ def _death_findings(scope: Scope, ours: Sequence[_View], theirs: Sequence[_View]
 
 
 _PLAYER_KINDS = (
-    ("first_kill_by", "{player} got {n} of the {of} first kills of {team}{when}{where}.",
+    ("first_kill_by", "{team} got {n} of its {of} first kills{when}{where} from {player}.",
      "Consider making sure every player knows that {player} is the one who most often gets their first kill."),
-    ("first_death_of", "{player} was the first to die in {n} of the {of} {rounds}{where} in which {team} lost the first player.",
+    ("first_death_of", "In {n} of the {of} {rounds}{where} in which {team} lost the first player, that was {player}.",
      "Consider watching these rounds to see how {player} is caught first."),
-    ("answers_by", "{player} gave {n} of the {of} answers of {team} to a teammate's death{when}{where}.", ""),
-    ("unanswered_death_of", "{player} had {n} of the {of} deaths of {team} that nobody answered{when}{where}.", ""),
+    ("answers_by", "{team} got {n} of its {of} answers to a teammate's death{when}{where} from {player}.", ""),
+    ("unanswered_death_of", "Of the {of} deaths of {team} that nobody answered{when}{where}, {n} were of {player}.", ""),
 )
 
 
@@ -859,7 +885,7 @@ def _player_findings(scope: Scope, ours: Sequence[_View], theirs: Sequence[_View
     result = []
     for name, sentence, advice in _PLAYER_KINDS:
         kills, left_out = _named(name, (view for view in ours if _inside(view, scope)))
-        other, _ = _named(name, (view for view in theirs if _inside(view, scope)))
+        other, other_left_out = _named(name, (view for view in theirs if _inside(view, scope)))
         if not kills:
             continue
         if scope.side:
@@ -878,14 +904,20 @@ def _player_findings(scope: Scope, ours: Sequence[_View], theirs: Sequence[_View
             comparison=_sentence(f"The top player of {words.opponent_inside}: {most} of {len(other)}") if other else "",
             opponent=(most, len(other)), behavior=True, suggestion=advice.replace("{player}", shown),
         )
-        tie = list(shares.values()).count(count) > 1
         # The answers of one round can hang together, so only what happens once per round is compared.
-        if scope != Scope() or not advice or tie or not other or count * len(other) <= most * total:
-            result.append(_Tested(finding, 1.0, TEAM_SIZE * 0.2**total if scope == Scope() and advice and other else 1.0))
+        if scope != Scope() or not advice:
+            result.append(_Tested(finding))
             continue
+        if thin := _too_thin(((total, left_out.total()), (len(other), other_left_out.total()))):
+            result.append(_Tested(finding, not_compared=thin))
+            continue
+        # Every team has somebody who opens more fights than the others. So an equal share is not enough to hold it to.
         high, _, highest, _ = _even(count, total, 1 / TEAM_SIZE)
+        above, _, most_above, _ = _same_rate(((total, len(other), count + most),), count)
+        tie = list(shares.values()).count(count) > 1
         # Five players could have been the top one.
-        result.append(_Tested(finding, min(1.0, TEAM_SIZE * high), min(1.0, TEAM_SIZE * highest), "often"))
+        result.append(_Tested(finding, 1.0 if tie else min(1.0, max(TEAM_SIZE * high, above)),
+                              min(1.0, max(TEAM_SIZE * highest, most_above)), "often"))
     return result
 
 
@@ -906,11 +938,11 @@ def _named(name: str, views: Iterable[_View]) -> tuple[list[tuple[_View, HabitKi
                 else:
                     left_out[UNSURE_KILL] += 1
             continue
-        if isinstance(view.deaths, str):
-            left_out[view.deaths] += 1
+        if isinstance(view.all_deaths, str):
+            left_out[view.all_deaths] += 1
             continue
-        left_out.update({answer for _, answer in view.deaths if isinstance(answer, str)})
-        for death, answer in view.deaths:
+        left_out.update({answer for _, answer in view.all_deaths if isinstance(answer, str)})
+        for death, answer in view.all_deaths:
             if isinstance(answer, HabitKill) and name == "answers_by":
                 rows.append((view, answer, answer.killer or ""))
             elif death and answer is None and name == "unanswered_death_of":
@@ -1066,6 +1098,8 @@ def _finish(row: _Tested, passed: bool, chosen: bool, without: Optional[Tuple[_T
         sureness = f"Unlikely to be luck ({size}). {fits}"
     elif finding.total < SMALL_SAMPLE:
         sureness = f"Small sample ({size}): this says little yet."
+    elif row.not_compared:
+        sureness = f"{row.not_compared}, so this was not checked against luck ({size}). {fits}"
     else:
         sureness = f"Could be luck ({size}). {fits}"
     # A pattern is what stands out. How it is named then follows CONTEXT.md: Rounds and Map Games that show it.
