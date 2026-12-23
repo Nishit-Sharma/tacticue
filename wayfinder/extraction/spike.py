@@ -567,8 +567,22 @@ class Fact:
 
 
 @dataclass(frozen=True)
+class Disagreement:
+    """What the pictures of a Round show, against what the next buy phase's bar of past rounds says about it."""
+
+    about: str
+    pictures_say: bool | str
+    pictures_ms: int | None
+    past_says: str
+    past_ms: int
+
+
+@dataclass(frozen=True)
 class SpikeFacts:
-    """What is known about one Round. When the Spike was not planted, the plant's facts have neither value nor `why`."""
+    """What is known about one Round. When the Spike was not planted, the plant's facts have neither value nor `why`.
+
+    With a `disagreement`, only the facts that hold whichever side is right have a value.
+    """
 
     number: int
     planted: Fact
@@ -576,6 +590,7 @@ class SpikeFacts:
     site: Fact
     planter: Fact
     ending: Fact
+    disagreement: Disagreement | None = None
 
 
 # Whether the Spike was planted, by how a round ended and whether the attackers won it.
@@ -695,23 +710,32 @@ class _RoundReadings:
 
     def facts(self, letters: Mapping[str, tuple[float, float]], players: tuple[RosterPlayer, ...]) -> SpikeFacts:
         planted = self.planted()
-        plant = self.plant_seen() or self.plant_from_its_end() if planted.value else Fact(why=planted.why)
+        seen = self.plant_seen() if planted.value else None
+        plant = Fact(why=planted.why) if not planted.value else seen or self.plant_from_its_end()
         ending = (self.ending(plant) if planted.value else self.ending_without_plant() if planted.value is False
                   else Fact(why=planted.why))
+        disagreement = None
         if self.past:
             says = _PLANTED_BY_ENDING.get((self.past.past, self.past.past_attackers_won))
-            if ending.value not in (None, self.past.past) or None not in (says, planted.value) and says != planted.value:
-                nothing = Fact(why=UNCLEAR)
-                return SpikeFacts(self.number, nothing, nothing, nothing, nothing, nothing)
-            if ending.value is None:
+            other_plant = None not in (says, planted.value) and says != planted.value
+            if other_plant or ending.value not in (None, self.past.past):
+                about, shown = ("planted", planted) if other_plant else ("ending", ending)
+                disagreement = Disagreement(about, shown.value, shown.picture_ms, self.past.past, self.past.time_ms)
+                ending = Fact(why=UNCLEAR)
+                # The clock that gives way to the Spike shows a plant, whatever came after it.
+                if other_plant and not seen:
+                    planted = Fact(why=UNCLEAR)
+                plant = seen or Fact(why=UNCLEAR)
+            elif ending.value is None:
                 ending = Fact(self.past.past, self.past.time_ms)
-            if planted.value is None and says is not None:
+            if planted.value is None and says is not None and not disagreement:
                 planted = Fact(says, self.past.time_ms)
                 plant = Fact(why=self.why(0, self.limit_ms)) if says else Fact()
         if not planted.value:
             nothing = Fact(why=planted.why)
-            return SpikeFacts(self.number, planted, nothing, nothing, nothing, ending)
-        return SpikeFacts(self.number, planted, plant, self.site(letters), self.planter(plant, players), ending)
+            return SpikeFacts(self.number, planted, nothing, nothing, nothing, ending, disagreement)
+        return SpikeFacts(
+            self.number, planted, plant, self.site(letters), self.planter(plant, players), ending, disagreement)
 
     def planted(self) -> Fact:
         spikes = [row for row in self.played if row.clock == SPIKE]

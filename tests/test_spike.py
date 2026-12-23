@@ -536,15 +536,33 @@ class SpikeFactsTest(unittest.TestCase):
             with self.subTest(signs=signs):
                 self.assertIsNone(hidden(**defended).then_shows(*signs).facts().ending.value)
 
-    def test_nothing_is_said_when_the_bar_of_past_rounds_says_something_else(self):
-        for sign in (("elimination", False), ("time", False)):
-            facts = Round(60, plant_s=30, attackers_won=False, after="stopped", fuse_left=15.0).then_shows(sign, sign).facts()
-            self.assertEqual((None,) * 5, self.values(facts))
-        # Too little time is left to tell a win by elimination from one by time, but nothing was planted.
-        facts = Round(99.4, attackers_won=False).then_shows(("defuse", False), ("defuse", False)).facts()
-        self.assertEqual((None,) * 5, self.values(facts))
-        facts = Round(40).then_shows(("detonation", True), ("detonation", True)).facts()
-        self.assertEqual((None,) * 5, self.values(facts))
+    def test_when_the_bar_of_past_rounds_disagrees_only_what_holds_either_way_is_said(self):
+        defused = {"attackers_won": False, "after": "stopped", "fuse_left": 15.0}
+        hidden = {"hidden": [(25, 40)]}
+        for name, round_, sign, expected, about, pictures_say in (
+            ("another ending", Round(75, plant_s=30), ("elimination", True),
+             (True, 130_000, "A", "Zed", None), "ending", "detonation"),
+            ("another ending, which alone timed the plant", Round(75, plant_s=30, **hidden), ("elimination", True),
+             (True, None, "A", None, None), "ending", "detonation"),
+            ("no plant, though it is seen", Round(60, plant_s=30, **defused), ("elimination", False),
+             (True, 130_000, "A", "Zed", None), "planted", True),
+            ("no plant, and it is not seen", Round(60, plant_s=30, **defused, **hidden), ("time", False),
+             (None,) * 5, "planted", True),
+            ("a plant that no picture shows", Round(40), ("detonation", True), (None,) * 5, "planted", False),
+            # Too little time is left to tell a win by elimination from one by time, but nothing was planted.
+            ("a plant, and the ending is unclear", Round(99.4, attackers_won=False), ("defuse", False),
+             (None,) * 5, "planted", False),
+            ("another ending without a plant", Round(40, attackers_won=False), ("time", False),
+             (False, None, None, None, None), "ending", "elimination"),
+        ):
+            with self.subTest(name):
+                facts = round_.then_shows(sign, sign).facts()
+                self.assertEqual(expected, self.values(facts))
+                self.assertEqual("unclear", facts.ending.why)
+                says = facts.disagreement
+                self.assertEqual((about, pictures_say, sign[0]), (says.about, says.pictures_say, says.past_says))
+                self.assertLess(says.pictures_ms, says.past_ms)
+        self.assertIsNone(Round(75, plant_s=30).then_shows(*[("detonation", True)] * 2).facts().disagreement)
 
     def test_a_plant_in_the_last_moment_of_a_round_is_unclear(self):
         facts = Round(40, plant_s=39.6, after="spike").change(
