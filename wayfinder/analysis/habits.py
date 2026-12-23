@@ -35,7 +35,7 @@ RULE = (
 DISAGREES_WITH_RECORD = "the round differs from the official record and nobody reviewed it"
 NO_WINNER = "the winner is not known"
 NO_SIDE = "the side is not known"
-NOT_COMPLETE = "not every kill of the round is known"
+NOT_COMPLETE = "a kill that matters here may be missing"
 UNSURE_KILL = "a kill that matters here has no name or is not certain"
 OTHER_DEATH = "the first death was not a kill by the other team"
 NO_START = "the start of live play is not known"
@@ -81,11 +81,15 @@ class HabitKill:
 
 @dataclass(frozen=True)
 class HabitRound:
-    """One Round, read by the app or reviewed. `kills_complete` says that no kill is missing from `kills`."""
+    """One Round, read by the app or reviewed.
+
+    Every kill before `kills_known_until_ms` is in `kills`. None says that no kill of the round is missing; the
+    default says that nothing is known.
+    """
 
     context: RoundContext
     kills: Tuple[HabitKill, ...] = ()
-    kills_complete: bool = False
+    kills_known_until_ms: Optional[int] = 0
     live_start_ms: Optional[int] = None
     end_ms: Optional[int] = None
     reviewed: bool = False
@@ -97,6 +101,11 @@ class HabitRound:
         if len({kill.id for kill in self.kills}) != len(self.kills):
             raise ValueError("kill ids must be unique within a round")
         object.__setattr__(self, "kills", tuple(sorted(self.kills, key=lambda kill: kill.time_ms)))
+
+    def knows(self, time_ms: int) -> bool:
+        """Whether every kill up to and including this moment is known."""
+
+        return self.kills_known_until_ms is None or time_ms < self.kills_known_until_ms
 
 
 @dataclass(frozen=True)
@@ -255,11 +264,11 @@ class _View:
     def opening(self) -> Union[HabitKill, None, str]:
         """The first kill, None in a round without deaths, or why it is not known."""
 
-        if not self.row.kills_complete:
-            return NOT_COMPLETE
         if not self.row.kills:
-            return None
+            return self.never
         first = self.row.kills[0]
+        if not self.row.knows(first.time_ms):
+            return NOT_COMPLETE
         # Two deaths in the same moment have no first one, unless the same team got both.
         level = [kill for kill in self.row.kills if kill.time_ms == first.time_ms]
         if any(not kill.certain or kill.victim_role is None for kill in level):
@@ -271,17 +280,18 @@ class _View:
         return first if len({kill.killer_role for kill in level}) == 1 else UNSURE_KILL
 
     @cached_property
-    def deaths(self) -> Union[Tuple[Tuple[HabitKill, Union[HabitKill, None, str]], ...], str]:
-        """Each death of this team that could be answered, with its answer, None, or why that is not known."""
+    def deaths(self) -> Union[Tuple[Tuple[Optional[HabitKill], Union[HabitKill, None, str]], ...], str]:
+        """Each death of this team that could be answered, with its answer, None, or why that is not known.
 
-        if not self.row.kills_complete:
-            return NOT_COMPLETE
+        The last row has no death when some of the round's last deaths may be missing.
+        """
+
         if self.row.end_ms is None:
             return NO_END
-        rows: list[Tuple[HabitKill, Union[HabitKill, None, str]]] = []
+        rows: list[Tuple[Optional[HabitKill], Union[HabitKill, None, str]]] = []
         kills = self.row.kills
         for index, death in enumerate(kills):
-            if death.time_ms > self.row.end_ms:
+            if death.time_ms > self.row.end_ms or not self.row.knows(min(death.time_ms + ANSWER_MS, self.row.end_ms)):
                 break
             near = [kill for kill in kills if kill.time_ms <= death.time_ms + ANSWER_MS]
             if death.victim_role is None or not death.certain or any(not kill.sure for kill in near):
@@ -306,17 +316,17 @@ class _View:
                 rows.append((death, CUT_SHORT))
             else:
                 rows.append((death, answer))
+        if not self.row.knows(self.row.end_ms):
+            rows.append((None, NOT_COMPLETE))
         return tuple(rows)
 
     @cached_property
     def counts(self) -> Union[Tuple[Tuple[int, int], ...], str]:
-        """Players left (ours, theirs) after each death until the round was decided."""
+        """Players left (ours, theirs) after each death until the round was decided, as far as the kills are known."""
 
-        if not self.row.kills_complete:
-            return NOT_COMPLETE
         if self.row.end_ms is None:
             return NO_END
-        kills = [kill for kill in self.row.kills if kill.time_ms <= self.row.end_ms]
+        kills = [kill for kill in self.row.kills if kill.time_ms <= self.row.end_ms and self.row.knows(kill.time_ms)]
         if any(not kill.certain or kill.victim_role is None or not _key(kill.victim) for kill in kills):
             return UNSURE_KILL
         victims = [(kill.victim_role, _key(kill.victim)) for kill in kills]
@@ -330,6 +340,13 @@ class _View:
             if index + 1 == len(kills) or kills[index + 1].time_ms != kills[index].time_ms:
                 states.append((left[self.us], left[_other(self.us)]))
         return tuple(states)
+
+    @property
+    def never(self) -> Optional[str]:
+        """The answer when nothing fits: it did not happen, or it may have happened unseen."""
+
+        until, end = self.row.kills_known_until_ms, self.row.end_ms
+        return None if until is None or (end is not None and self.row.knows(end)) else NOT_COMPLETE
 
 
 def _won(view: _View) -> Answer:
@@ -399,7 +416,7 @@ def _one_more(view: _View) -> Answer:
     for ours, theirs in view.counts:
         if max(ours, theirs) < TEAM_SIZE and min(ours, theirs) > 0 and abs(ours - theirs) == 1:
             return ours > theirs
-    return None
+    return view.never
 
 
 def _last_player_first(view: _View) -> Answer:
@@ -410,7 +427,7 @@ def _last_player_first(view: _View) -> Answer:
             return ours == 1
         if min(ours, theirs) <= 1:
             return None
-    return None
+    return view.never
 
 
 @dataclass(frozen=True)
@@ -805,7 +822,7 @@ def _death_findings(scope: Scope, ours: Sequence[_View], theirs: Sequence[_View]
             if isinstance(view.deaths, str):
                 left_out[view.deaths] += 1
                 continue
-            known = [(view, death, answer) for death, answer in view.deaths if not isinstance(answer, str)]
+            known = [(view, death, answer) for death, answer in view.deaths if death and not isinstance(answer, str)]
             left_out.update({answer for _, answer in view.deaths if isinstance(answer, str)})
             answered += sum(answer is not None for _, _, answer in known)
             rows.extend(known)
@@ -896,7 +913,7 @@ def _named(name: str, views: Iterable[_View]) -> tuple[list[tuple[_View, HabitKi
         for death, answer in view.deaths:
             if isinstance(answer, HabitKill) and name == "answers_by":
                 rows.append((view, answer, answer.killer or ""))
-            elif answer is None and name == "unanswered_death_of":
+            elif death and answer is None and name == "unanswered_death_of":
                 rows.append((view, death, death.victim or ""))
     return rows, left_out
 

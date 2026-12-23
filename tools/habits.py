@@ -95,8 +95,12 @@ def play_round(rng: random.Random, start: int, attacker: str, style: Style, last
 
 
 def play_map(rng: random.Random, game: str, official_map: str, attacks_first: bool, style: Style = NO_HABIT, *,
-             missed: float = 0.0, reviewed: float = 1.0, last_round: int | None = None) -> list[HabitRound]:
-    """One made-up Map Game to 13, with overtime when it is level at 12. `missed` is the share of kills lost."""
+             missed: float = 0.0, hidden_end: float = 0.0, reviewed: float = 1.0, last_round: int | None = None) -> list[HabitRound]:
+    """One made-up Map Game to 13, with overtime when it is level at 12.
+
+    `missed` is the share of kills lost, nobody knows where. `hidden_end` is the share of rounds whose picture leaves
+    up to 6 seconds before the end.
+    """
 
     rounds: list[HabitRound] = []
     score, last = [0, 0], None
@@ -112,11 +116,15 @@ def play_map(rng: random.Random, game: str, official_map: str, attacks_first: bo
         score[0 if won else 1] += 1
         last = TARGET if won else OPPONENT
         kept = tuple(kill for kill in kills if rng.random() >= missed)
+        known = None if len(kept) == len(kills) else 0
+        if known is None and hidden_end and rng.random() < hidden_end:
+            known = end - rng.randrange(6000)
+            kept = tuple(kill for kill in kept if kill.time_ms < known)
         checked = rng.random() < reviewed
         rounds.append(HabitRound(
             RoundContext("made-up", game, number, end, official_map, TEAM, OTHER, "attack" if first_side else "defense",
                          won=won, evidence_ids=(f"score-{game}-{number}",)),
-            kept, len(kept) == len(kills), start, end, checked, "agrees" if rng.random() < 0.9 else "not_compared",
+            kept, known, start, end, checked, "agrees" if rng.random() < 0.9 else "not_compared",
         ))
     return rounds
 
@@ -141,7 +149,8 @@ def _all(jobs: list[tuple[int, int, Style, dict[str, float]]]) -> list[tuple[lis
 
 def luck(reports: int) -> None:
     uneven = Style(defense_edge=1.4, streak_edge=1.4)
-    for maps, style, options in ((1, NO_HABIT, {}), (3, NO_HABIT, {}), (3, NO_HABIT, {"missed": 0.03}), (1, uneven, {}),
+    for maps, style, options in ((1, NO_HABIT, {}), (3, NO_HABIT, {}), (3, NO_HABIT, {"missed": 0.03}),
+                                 (3, NO_HABIT, {"hidden_end": 0.9}), (1, uneven, {}),
                                  (3, uneven, {}), (10, NO_HABIT, {})):
         found = _all([(seed, maps, style, options) for seed in range(reports)])
         wrong = [kinds for kinds, _ in found if kinds]

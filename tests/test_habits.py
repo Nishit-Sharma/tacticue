@@ -29,7 +29,7 @@ def round_(number, text="", won=True, *, game="g1", map_="Ascent", side="attack"
     context = RoundContext("window", game, number, number, map_, options.pop("team", "Owls"),
                            options.pop("opponent", "Rivers"), side, won=won, evidence_ids=(f"score-{game}-{number}",))
     rows = tuple(replace(kill, id=f"{game}-{number}-{kill.id}") for kill in kills(text))
-    options = {"kills_complete": True, "live_start_ms": 0, "reviewed": True, **options}
+    options = {"kills_known_until_ms": None, "live_start_ms": 0, "reviewed": True, **options}
     return HabitRound(context, rows, end_ms=None if end is None else end * 1000, **options)
 
 
@@ -141,12 +141,31 @@ class CountingTests(unittest.TestCase):
 
 class GapTests(unittest.TestCase):
     def test_a_missing_kill_is_never_an_unanswered_death(self):
-        rows = [round_(1, "10 A>a", kills_complete=False), round_(2, "10 A>a, 12 b>A")]
+        rows = [round_(1, "10 A>a", kills_known_until_ms=0), round_(2, "10 A>a, 12 b>A")]
         self.assertEqual(pair(rows, "deaths_answered"), (1, 1))
         self.assertIsNone(found(rows, "unanswered_death_of"))
         for kind in ("first_kill", "first_death_answered", "deaths_answered"):
             self.assertEqual(out(rows, kind), {NOT_COMPLETE: 1}, kind)
         self.assertEqual(pair(rows, "rounds_won"), (2, 2))
+
+    def test_kills_known_up_to_a_moment_count_up_to_that_moment(self):
+        text = "10 A>a, 12 b>A, 30 B>b, 33 c>B"
+        seen = lambda until: [round_(1, text, kills_known_until_ms=int(until * 1000)), round_(2)]
+        self.assertEqual(pair(seen(10.5), "first_kill"), (0, 1))
+        self.assertIsNone(pair(seen(10), "first_kill"))
+        self.assertIsNone(pair(seen(15), "first_death_answered"))  # An earlier answer could be missing at second 15.
+        self.assertEqual(pair(seen(15.1), "first_death_answered"), (1, 1))
+        self.assertEqual(pair(seen(34), "deaths_answered"), (1, 1))
+        self.assertEqual(out(seen(34), "deaths_answered"), {NOT_COMPLETE: 1})
+        self.assertEqual(pair(seen(35.1), "deaths_answered"), (2, 2))
+        self.assertEqual(pair(seen(30.1), "won_with_one_fewer"), (1, 1))
+        late = [round_(1, "10 A>a", kills_known_until_ms=90_000), round_(2, "10 a>A, 20 B>a, 30 b>B")]
+        self.assertEqual(out(late, "won_with_one_more"), {NOT_COMPLETE: 1})
+        # Known until the round was decided is as good as complete.
+        self.assertEqual(out([replace(late[0], kills_known_until_ms=100_001), late[1]], "won_with_one_more"), {})
+        self.assertEqual(out([round_(1, kills_known_until_ms=100_001), late[1]], "first_kill"), {})
+        self.assertEqual(out([round_(1, kills_known_until_ms=90_000), late[1]], "first_kill"), {NOT_COMPLETE: 1})
+        self.assertIsNone(found([HabitRound(late[0].context, late[0].kills, end_ms=100_000)], "first_kill"))
 
     def test_a_nameless_kill_counts_only_against_findings_it_could_change(self):
         late = [round_(1, "10 A>a, 40 ?>B")]
