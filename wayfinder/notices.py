@@ -41,6 +41,8 @@ class NoticeKind(Enum):
     TEXT_FAILED = "killfeed_text_failed", "Text recognition failed on part of the killfeed, kills may be missing"
     ROW_UNREAD = "killfeed_row_unread", "A kill line could not be read"
     ROW_LEFT_OUT = "killfeed_row_left_out", "A kill line was left out, the round says why"
+    TEAMMATES_IN_ROW = "killfeed_teammates_in_row", "A kill line shows two teammates", "a kill may be missing"
+    MAY_HAVE_COME_BACK = "killed_player_may_have_come_back", "A killed player may have come back", "one kill may be too many"
     KILL_TIME_LATE = "kill_time_late", "The time of a kill can be some seconds late"
     WITHOUT_CLIP = "left_out_without_clip", "A kill or another event was left out, because it has no clip"
 

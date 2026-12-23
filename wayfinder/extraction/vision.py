@@ -30,6 +30,7 @@ from .decode import DecodePlan, DecodeStopped, visit_selective
 from .killfeed import (
     KILLFEED_ROW_LIFE_MS,
     KILLFEED_RULE_VERSION,
+    MAY_COME_BACK,
     KillfeedReader,
     KillfeedSample,
     KillfeedTracker,
@@ -683,7 +684,9 @@ class UnnamedRows:
     def observe(self, sample: KillfeedSample, pixels: Any, round_number: int, live_from_ms: int) -> None:
         shortest, longest = (share * pixels.shape[0] / self.ROWS for share in self.BAND)
         bands = sum(shortest <= end - start <= longest for start, end in _localized_row_crops(pixels, self.ROWS)[1])
-        self._samples.append((sample.timestamp_ms, bands, len(sample.rows), (round_number, live_from_ms)))
+        # Two teammates share one color, so a band of two colors is never theirs.
+        read = sum(not row.teammates for row in sample.rows)
+        self._samples.append((sample.timestamp_ms, bands, read, (round_number, live_from_ms)))
 
     def notices(self, official_map: str, named: Iterable[tuple[int, int]]) -> tuple[Notice, ...]:
         """Name each time with more bands than rows. `named` holds when each row that was ever read was on screen."""
@@ -818,7 +821,7 @@ class VisionAccumulator:
         The look only refines times, so when it fails the kills already read stay as they are.
         """
 
-        self.facts.extend(self.killfeed.flush())
+        self._end_killfeed()
         look_back = KillfeedLookBack(
             {
                 detection_id: seen
@@ -830,7 +833,8 @@ class VisionAccumulator:
                 timestamp_ms >= (self.first_timestamp_ms or 0)
                 and round_at(self.game_state, timestamp_ms) is not None
             ),
-            rows_seen=self.killfeed.rows_seen,
+            # The revived player can be killed again while the row of the revive still shows.
+            rows_seen=(*self.killfeed.rows_seen, *(seen for seen in self.killfeed.teammate_rows if seen.revive)),
         )
         try:
             look_back.run(
@@ -845,6 +849,21 @@ class VisionAccumulator:
         self.shown_from = look_back.shown_from()
         self.facts = list(look_back.apply(self.facts))
         self.look_back = look_back
+
+    def _end_killfeed(self) -> None:
+        """End the rows still on screen, and mark each kill whose row showed that the victim may come back.
+
+        A failed text read makes the kill at once, and the sign can show after it, so this waits for the last sample.
+        """
+
+        self.facts.extend(self.killfeed.flush())
+        returns = {detection_id for detection_id, seen in self.killfeed.sightings.items() if seen.comes_back}
+        self.facts = [
+            replace(fact, evidence=tuple(dict.fromkeys((*fact.evidence, MAY_COME_BACK))))
+            if fact.detection_id in returns
+            else fact
+            for fact in self.facts
+        ]
 
     def _live_from(self, timestamp_ms: int) -> int:
         return next(
@@ -895,7 +914,7 @@ class VisionAccumulator:
     def _settle_kills(self) -> tuple[Notice, ...]:
         """Keep the kills of each Round, and name every other row that no counted kill explains."""
 
-        self.facts.extend(self.killfeed.flush())
+        self._end_killfeed()
         kept, left_out = settle_kills(
             self.facts,
             owner_at=lambda timestamp_ms: round_at(self.game_state, timestamp_ms),
@@ -936,6 +955,41 @@ class VisionAccumulator:
             else ()
         )
 
+    def _kills_to_check(self) -> tuple[Notice, ...]:
+        """Name the rows whose picture leaves open whether they are kills: a sign of a return, or two teammates."""
+
+        returns = [
+            Notice(
+                NoticeKind.MAY_HAVE_COME_BACK,
+                self.context.official_map,
+                f"the row that shows {fact.value.killer} killing {fact.value.victim} at {moment_text(fact.timestamp_ms)} "
+                f"has a sign that {fact.value.victim} may have come back. It is counted as a kill, so check whether it "
+                "was one",
+                round_at(self.game_state, fact.timestamp_ms).number,
+            )
+            for fact in self.facts
+            if MAY_COME_BACK in fact.evidence
+        ]
+        teammates: dict[tuple[int, str, str], Notice] = {}
+        for seen in sorted(self.killfeed.teammate_rows, key=lambda seen: seen.first_ms):
+            lasted_ms = seen.last_ms - seen.first_ms
+            if seen.comes_back or lasted_ms < UnnamedRows.MIN_MS or not self._can_count(seen.first_ms):
+                continue
+            number = round_at(self.game_state, seen.first_ms).number
+            killer, victim = seen.row.killer.player, seen.row.victim.player
+            teammates.setdefault(
+                (number, killer, victim),
+                Notice(
+                    NoticeKind.TEAMMATES_IN_ROW,
+                    self.context.official_map,
+                    f"a killfeed row shows two teammates, {killer} and {victim}, at {moment_text(seen.first_ms)}, without "
+                    f"a sign that {killer} brought {victim} back. It is not counted, so check whether {killer} killed "
+                    f"{victim}",
+                    number,
+                ),
+            )
+        return (*returns, *teammates.values())
+
     def finish(self) -> VisionExtractionResult:
         left_out, late = self._settle_kills(), self._late_kills()
         if self.ability_samples and self.ability_rules and self.patch_window_id:
@@ -958,6 +1012,7 @@ class VisionAccumulator:
                 *self.unnamed_rows.notices(self.context.official_map, self._named_rows()),
                 *late,
                 *left_out,
+                *self._kills_to_check(),
             ),
         )
 
