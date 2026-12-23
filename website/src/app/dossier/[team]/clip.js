@@ -63,6 +63,8 @@ function MadeClip({ stretch, say, ...video }) {
     make();
     return () => { isOpen = false; say(""); };
   }, [source_id, start_ms, end_ms, turn, say]);
+  // The video is taller than the words before it, and it must not play off screen.
+  React.useEffect(() => { if (made) boxRef.current.closest("li")?.scrollIntoView({ block: "nearest", behavior: "instant" }); }, [made]);
   function again() {
     setMade(null);
     setProblem("");

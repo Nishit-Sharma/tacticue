@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import { plantStretch } from "@/lib/spike-facts";
 import {
   clipsByRound, hasClipTimes, isAddedKill, killChange, killChanges, killFields, killNow, killText, killValues, knownPlayers, momentInClip, onlyThisChange,
   refusalText, roundId, roundNow, roundsById, savedText, sendCorrection, teamName, timeFromText, timeProblem, timeText,
@@ -412,7 +413,7 @@ export function KillForm({ round, kill, isGone = false, autoFocus = true, onSave
           <small id={`${id}-time-help`}>From {clock(round.start_ms)} to {clock(round.end_ms)}. Two kills in one second? Add tenths, such as {clock(round.start_ms)}.5.</small>
         </label>
       )}
-      {!kill && hasClipTimes(round) ? (
+      {!kill && (hasClipTimes(round) || plantStretch(round)) ? (
         <div className="form-actions">
           <button type="button" className="secondary-button" aria-describedby={`${id}-moment-help`} onClick={takeMoment}>Use this moment</button>
           <small id={`${id}-moment-help`} className="muted">Pause a clip of this round when the kill line appears, then press this. It gives the time of that picture to about a tenth of a second.</small>
