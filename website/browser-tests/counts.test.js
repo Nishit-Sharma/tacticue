@@ -35,6 +35,33 @@ pageTest("a count opens its rounds and clips, by the team that had the first kil
   assert.deepEqual(page.errors, []);
 });
 
+pageTest("maps without an official match are a group with its own counts, questions, clips and corrections", async () => {
+  await scene({ scene: "match not known" });
+  const part = await report();
+  const [id] = part.unknown_match.map_game_ids;
+  const page = await open();
+  const group = page.getByRole("region", { name: "Match not known", exact: true });
+  assert.match(await group.textContent(), /The match is not known\. Teams are named as on the scoreboard\./);
+  assert.deepEqual(await group.locator("article h3").allTextContents(), ["unknown map 2: FXS vs River City"]);
+  assert.equal(await group.locator(".app-round").count(), part.rounds.filter((row) => row.map_game_id === id).length);
+  // Its counts have only its own rounds, and the counts above have none of them.
+  const captions = (place) => place.locator(".count-table caption").allTextContents();
+  assert.deepEqual(await captions(group), ["Rounds won and first kills on unknown map 2"]);
+  assert.deepEqual(await captions(page), ["Rounds won and first kills on Ascent", "Rounds won and first kills on unknown map 2"]);
+  assert.equal((await page.locator("#maps").textContent()).includes("unknown map 2"), false);
+  await group.getByRole("button", { name: /rounds won on attack/ }).first().click();
+  await group.locator(".count-panel").getByRole("button", { name: /^Play clip/ }).first().click();
+  await page.waitForFunction(() => document.querySelector(".count-panel video")?.readyState >= 2);
+  // Every round of the official map counts, so the first question is about this one, and its answer changes its own counts.
+  const question = page.locator(".question");
+  assert.match(await question.locator("h3").textContent(), /Round 5 on unknown map 2/);
+  await question.getByLabel("Attack").check();
+  await save(question);
+  await saved(page, "Round 5 on unknown map 2 is in every count");
+  assert.equal(await page.getByRole("button", { name: "Look for the match again" }).count(), 1);
+  assert.deepEqual(page.errors, []);
+});
+
 pageTest("an answer to a question counts, leads on and can be taken back, with the keyboard", async () => {
   await scene({ scene: "small" });
   const before = JSON.stringify(await report());

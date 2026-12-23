@@ -266,7 +266,7 @@ class OfficialWorkflowTests(unittest.TestCase):
             reason = batch["sources"][0]["official_match"]["reason"]
             self.assertRegex(reason, r"^Text recognition failed in \d+ pictures of the killfeed from 0:00:\d\d to 0:00:\d\d, "
                                      r"so player names there were not read\. The scores fit one official map, but")
-            self.assertIn("Text recognition failed in", batch["error"])
+            self.assertIn("Text recognition failed in", json.dumps(rounds(built, batch)["unknowns"]))
 
     def test_without_the_service_the_result_is_the_same_as_before_with_a_plain_reason(self):
         with app() as built:

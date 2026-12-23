@@ -28,7 +28,7 @@ function SourceProgress({ row, batch, onChosen }) {
   const finished = isFinished(batch.status);
   const search = searchStep(row);
   return (
-    <details className="source-row" open={finished && (asksForTeam(row) || needsChoice(row.official_match)) ? true : undefined}>
+    <details className="source-row" open={finished && (row.team_questions?.length || needsChoice(row.official_match)) ? true : undefined}>
       <summary>
         <span className="status-line">
           {sourceNote(row) ? <span className="status-badge" data-status="partial">{sourceStateText(row)}</span> : <StatusBadge status={search ? "running" : row.status} />}
@@ -191,6 +191,7 @@ function UploadWorkflow() {
     router.push("/upload", { scroll: false });
   }
 
+  const refetch = React.useCallback(() => setRetryKey((value) => value + 1), []);
   const availableGames = Array.isArray(batch?.map_games) ? batch.map_games : [];
   const recordings = countRecordings(batch?.sources || []);
 
@@ -306,7 +307,7 @@ function UploadWorkflow() {
               <div role="status">
                 {notice.text && notice.batch === batch.id ? <div className="alert" data-tone="warning">{notice.text}</div> : null}
               </div>
-              {isFinished(batch.status) && batch.meta_window_id ? <MatchSearch team={batch.target_team} window={batch.meta_window_id} /> : null}
+              {isFinished(batch.status) && batch.meta_window_id ? <MatchSearch team={batch.target_team} window={batch.meta_window_id} onFound={refetch} /> : null}
               {(batch.sources || []).filter(sourceNote).map((row) => <div key={row.index} className="alert" data-tone="warning">Source {row.index + 1}: {sourceNote(row)}</div>)}
               {batch.status === "partial" && recordings.failed ? <div className="alert" data-tone="warning">Some sources failed. Available Map Games and dossiers remain usable.</div> : null}
               {batch.error ? <div role="alert" className="alert" data-tone="error">{batch.error}</div> : null}

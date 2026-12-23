@@ -426,7 +426,7 @@ export default function DossierPage() {
             {appRounds === "after_reviewed" ? appRoundsLink : null}
             <a href="#veto">Veto Forecast</a><a href="#veto-trends">Veto trends</a>
           </nav>
-          <MatchSearch team={dossier.target_team} window={metaWindow} />
+          <MatchSearch team={dossier.target_team} window={metaWindow} onFound={load} />
           {onlyUnmatched(dossier.machine_read_rounds) ? <div className="alert" data-tone="warning"><strong>{dossier.machine_read_rounds.unknown_match.text}</strong></div> : null}
           {reportState(dossier).alerts.map((text) => <div key={text} className="alert" data-tone="warning">{text}</div>)}
           {dossier.saved_elsewhere ? <div className="alert" data-tone="warning">{dossier.saved_elsewhere}</div> : null}

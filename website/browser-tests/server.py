@@ -25,7 +25,8 @@ from backend import machine_read
 from backend.workflow import _KEPT_FOR_CORRECTION
 from tests.parts import OPPONENT, TARGET, round_, save_rounds
 from tests.scoreboard_video import app as recording
-from wayfinder.domain import Artifact, GroundTruthCorrection, SourcePublication
+from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Series, SourcePublication
+from wayfinder.unknown_match import SERIES
 
 US, THEM = ["Kestrel", "Juno", "Tamsin", "Bramble", "Oslo"], ["Quill", "Vesper", "Marrow", "Pike", "Dune"]
 PLAYERS = [*zip(TARGET, US), *zip(OPPONENT, THEM)]
@@ -94,10 +95,20 @@ class Scenes:
             "small": lambda: [("Ascent", small())], "big": lambda: many(24, 5), "habit": lambda: many(24, 9),
             "wins after": lambda: many(24, 5, True),
             "one name": lambda: [("Ascent", same), ("Ascent", other)], "two recordings": lambda: [("Ascent", same), ("Ascent", other)],
+            "match not known": lambda: [("Ascent", same), ("unknown map 2", small())],
             "one moment": lambda: [("Ascent", [round_(1, kills=((3, TARGET[0], OPPONENT[0]), (3, OPPONENT[1], TARGET[1])))])],
         }[name]()
         self.twins = name == "two recordings"
         self.ids = save_rounds(self.built, *maps)
+        with self.built.store.session() as session:
+            first, second = (session.get(MapGame, int(self.ids[place])) for place in (0, len(self.ids) - 1))
+            if name == "match not known":
+                second.series = Series(external_id=f"{SERIES}test:2", target_team=first.series.target_team, opponent="KOI",
+                                       segment=first.series.segment, metadata_json={})
+                second.metadata_json = {**second.metadata_json, "identity_evidence": ["provider_game_id:FXS"]}
+            else:
+                for game in session.scalars(select(MapGame)):
+                    game.series = first.series
 
     def read_again(self) -> None:
         """Another reading of the small scene, in which corrected kills have other names or are gone."""

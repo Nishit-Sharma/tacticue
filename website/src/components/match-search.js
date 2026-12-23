@@ -8,9 +8,10 @@ const sentence = (text) => (text ? ` ${text.replace(/\.$/, "")}.` : "");
 
 /**
  * The recordings of a report whose match is not known yet. Opening the page lets the app look again when it has not done so
- * for an hour, and while it looks the page asks how far it is.
+ * for an hour, and while it looks the page asks how far it is. onFound loads the page's own content again, because the
+ * rounds have left it.
  */
-export function MatchSearch({ team, window: metaWindow }) {
+export function MatchSearch({ team, window: metaWindow, onFound }) {
   const [items, setItems] = React.useState([]);
   const [error, setError] = React.useState("");
   const ask = React.useCallback(async (again) => {
@@ -22,6 +23,11 @@ export function MatchSearch({ team, window: metaWindow }) {
     return payload.items;
   }, [team, metaWindow]);
   const looking = items.some((row) => row.looking);
+  const waited = React.useRef(false);
+  React.useEffect(() => {
+    if (waited.current && !looking && items.some((row) => row.batch_id)) onFound();
+    waited.current = looking;
+  }, [items, looking, onFound]);
   // Without an official match there is nothing to say about most reports, so an answer that does not come is not an error.
   React.useEffect(() => {
     let cancelled = false;

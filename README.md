@@ -252,12 +252,16 @@ it does not know.
   run looks for its match again. A map whose match is from another event is left out. One report covers one event: the one you choose, or else the one with the
   most maps. When two events have as many, the app asks you.
 - **No match:** for a scrim, choose "No official match (scrim)" on the Ingest page. The
-  same happens when you choose no event and no match is found. The report then names the
-  teams as the scoreboard does and the maps "unknown map 1, 2, 3". When the name you typed
-  does not settle which team you scout, the page asks once. Kills are not read, because that
-  needs the names of the players. When the match is found later, run the recording again:
-  its rounds move to the report of that event under their official names, and a map you
-  corrected keeps its corrections.
+  report then names the teams as the scoreboard does and the maps "unknown map 1, 2, 3", in
+  a group with its own counts. When the name you typed does not settle which team you scout,
+  the page asks, and you can change the answer later. Kills are not read, because that needs
+  the names of the players.
+- **Match not known yet:** without an event and a match, the rounds are saved in the same
+  way under this name, and the page gives the reason. The app looks for the match again when
+  it starts and when you open the batch or the report, at most once an hour, or when you
+  press "Look for the match again". When it finds the match, the rounds move to the report
+  of its event and the recording is analyzed again with it. Corrections stay. A scrim is
+  never looked for.
 - **Changing the match:** open the batch, expand its source and use "Change match". The
   reports then hold only the match you chose, for that map when the recording has several.
   Your newest choice counts: another map that had the same official map loses it, and the
@@ -287,8 +291,9 @@ The API and the website answer only when they are opened as `localhost`, `127.0.
 | --- | --- | --- |
 | `GET` | `/health` | Check local SQLite connectivity and execution mode. |
 | `GET` | `/workflow/meta-windows` | List exact recorded Patch Window x Competition Phase choices and roster revisions. |
-| `POST` | `/workflow/batches` | Submit `sources`, `target_team`, and `meta_window_id`; returns a batch immediately. An empty `meta_window_id` means the event of the match the app finds, or no event when it finds none. `no-official-match` means a scrim. |
-| `POST` | `/workflow/batches/{batch_id}/scouted-team` | Say which of the two `team` names on the scoreboard of recording number `source` is the scouted one, and start the batch again. |
+| `POST` | `/workflow/batches` | Submit `sources`, `target_team`, and `meta_window_id`; returns a batch immediately. An empty `meta_window_id` means the event of the match the app finds, or `match-not-known` when it finds none. `no-official-match` means a scrim. |
+| `POST` | `/workflow/batches/{batch_id}/scouted-team` | Say which `team` of the two `names` on the scoreboard of recording number `source` is the scouted one, and start the batch again. |
+| `POST` | `/workflow/match-search` | List the recordings of one report (`target_team`, `meta_window_id`) without their match, and look again for those that are due, or for all with `again`. |
 | `POST` | `/workflow/batches/{id}/official-match` | Choose the official map (`series_id`, `ordinal`) for the recording `source`, and `start_ms` of the map when it has several, and start its batch again. |
 | `GET` | `/workflow/official-data` | Say whether a GRID key is saved. |
 | `GET` | `/workflow/official-data/credit` | Say whether anything from GRID is saved, so that a page must show its credit. |
