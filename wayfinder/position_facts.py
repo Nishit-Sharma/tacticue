@@ -18,7 +18,7 @@ import numpy as np
 
 from wayfinder.map_areas import NOWHERE, MapAreas
 from wayfinder.positions import (
-    KILLS_DISAGREE, LIST_DISAGREES, MAX_SPEED, NO_MINIMAP, NOT_LIVE, NOT_SEEN, SEEN, SIDES, Reading, fill_gaps, roster_doubts,
+    KILLS_DISAGREE, LIST_DISAGREES, MAX_SPEED, NO_MINIMAP, NOT_LIVE, NOT_SEEN, SEEN, SIDES, Reading, roster_doubts,
 )
 
 READER, VERSION = "positions", 1
@@ -32,6 +32,7 @@ STRAIGHT = 2  # a kept line may be this many thousandths off the places it stand
 BLIP = 0.06  # one picture that puts a player this far from where they are before and after is a wrong reading
 BLIP_MS = 1500
 NEAR_MS = 750  # how far in time a place may be from the moment asked for
+STAYED_MS = 1500  # in a site in two pictures no further apart: they did not leave it in between
 UNREAD_MS = 1000  # a longer time without any picture was not read
 BACK_MS, BACK_PICTURES = 1000, 3  # seen this often, this long after their death, a player is alive
 BEFORE_KILL_MS = 1500  # the victim's icon goes before the killfeed shows the row
@@ -58,7 +59,6 @@ def save_readings(tracks: Sequence[Sequence[tuple[int, Reading]]], step_ms: int 
     for track in tracks:
         if not track:
             continue
-        track = fill_gaps(track)
         times = [at for at, _ in track]
         paths, whys = _paths(track)
         kept.append({
@@ -407,7 +407,8 @@ def _sites(row, stretch, died, why, players, areas) -> dict:
         if earlier and earlier[0].since_ms < seen.at_ms:
             fact["maybe_since_ms"] = earlier[0].since_ms
         if len(anybody := sorted({e.player for e in earlier})) > 1:
-            fact |= {"player": None, "either": anybody, "seen": told}
+            # Somebody who is not on the list has no name, so then no list of names is complete.
+            fact |= {"player": None, "either": None if anybody[0].startswith(UNLISTED) else anybody, "seen": told}
         return fact
 
     return {
@@ -444,8 +445,11 @@ def site_entries(stretch: Stretch, name: str, start_ms: int, end_ms: float, area
     before_ms, before = start_ms, None
     known = [(at, place) for at, place in zip(stretch.times_ms, stretch.places.get(name, ())) if place]
     for at_ms, place in (*known, (int(end_ms), None)):
-        if at_ms - before_ms > (NEAR_MS if before else 0):
+        if at_ms > before_ms:
+            stayed = surely_in if place and at_ms - before_ms <= STAYED_MS and areas.on_site(*place) == (surely_in, True) else ""
             for site in areas.sites:
+                if site == stayed:
+                    continue  # in it in two pictures next to each other
                 since = before_ms + (areas.walk(site, *before) / RUN if before else 0)
                 until = at_ms - (areas.walk(site, *place) / RUN if place else 0)
                 if since <= until:

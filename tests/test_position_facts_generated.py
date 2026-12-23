@@ -187,6 +187,24 @@ class Generated(unittest.TestCase):
         first, _ = self.check({"Ana": walk([(0.4, 14), (0.1, 5)], 60), "Ben": walk([(0.4, 14), (0.1, 5)], 60)})
         self.assertEqual(("A Site", None, ["Ana", "Ben"]), (first["site"], first["player"], first["either"]))
 
+    def test_a_step_over_the_border_that_no_picture_shows(self):
+        out = LEFT + 0.005
+        for missed in ((), (11,), (11, 12)):  # half a second between pictures, or one or two in which Ana was not found
+            ana = [out] * 11 + [SURE - 0.01] * len(missed) + [out] * (49 - len(missed))
+            said, _ = said_and_true({"Ana": ana, "Ben": walk([(0.6, 20), (0.9, 5)], 60)}, {"Ana": missed})
+            self.assertEqual((None, "Ana", "B Site"), (said[0]["site"], said[0]["who"], said[0]["seen"]["site"]), missed)
+
+    def test_an_attacker_without_a_name_is_not_in_the_list_of_names(self):
+        paths = {"Ana": walk([(0.4, 20), (0.1, 5)], 60), "Ben": walk([(0.4, 22), (0.1, 5)], 60)}
+        said, _ = said_and_true(paths, players={name: team for name, team in TEAMS.items() if name != "Fay"})
+        self.assertEqual(("A Site", None, None), tuple(said[1][key] for key in ("site", "player", "either")))
+
+    def test_standing_in_a_site_is_not_coming_in_again(self):
+        paths = {"Ana": [0.4] * 10 + [0.1] * 20, "Ben": [0.4] * 24 + [0.1] * 6}
+        track = [(START + k * 1000, reading({"Dan": (0.5, LANE), "Eve": (0.5, LANE), "Fay": (0.5, LANE)} | {n: (p[k], LANE) for n, p in paths.items()})) for k in range(30)]
+        said = facts(save_readings([track], 1000), [RoundPlay(1, START, START + 29_000, "Red")], TEAMS, KNOWN)[0]
+        self.assertEqual({"site": "none"}, said["commitment"], "fourteen seconds apart, one picture a second")
+
     @settings(max_examples=250, deadline=None, derandomize=True)
     @given(made=rounds)
     def test_whatever_is_said_is_true(self, made):
