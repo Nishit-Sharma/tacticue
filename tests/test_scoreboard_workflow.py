@@ -1,7 +1,6 @@
 """A recording without reviewed round data, taken through the app's batch path."""
 from __future__ import annotations
 
-import hashlib
 import subprocess
 import unittest
 from unittest import mock
@@ -20,7 +19,7 @@ from wayfinder.domain import (
     StageRun,
     StateInterval,
 )
-from wayfinder.extraction import decode
+from wayfinder.extraction import decode, scoreboard, vision
 from wayfinder.extraction.killfeed import TextRecognitionUnavailable
 
 
@@ -140,11 +139,10 @@ class ScoreboardWorkflowTests(unittest.TestCase):
             side_effect=AssertionError("the one frame a second identity pass ran"),
         ), mock.patch.object(decode, "_videotoolbox_gate", return_value=(True, None)), mock.patch.object(
             decode, "_HARDWARE_CODECS", {"mpeg4"}
-        ), mock.patch.object(decode.subprocess, "Popen", without_hardware):
-            # Tests share the pictures of equal recordings. An empty box at the end makes this one different.
-            built.source.write_bytes(built.source.read_bytes() + b"\0\0\0\x08free")
-            built.digest = hashlib.sha256(built.source.read_bytes()).hexdigest()
-            layout_file(built.layouts, built.digest)
+        ), mock.patch.object(decode.subprocess, "Popen", without_hardware), mock.patch.object(
+            # The tests share the pictures of a recording, but these have to come from this decoder and stay here.
+            scoreboard, "visit_selective", decode.visit_selective
+        ), mock.patch.object(vision, "visit_selective", decode.visit_selective):
             analysis = built.analysis()
             self.assertEqual(len(analysis["machine_read_rounds"]), 2)
             self.assertGreaterEqual(analysis["decode"]["decoded_frames"], 36)
