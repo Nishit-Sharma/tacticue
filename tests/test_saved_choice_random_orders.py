@@ -25,14 +25,16 @@ from wayfinder.extraction.vision import clock_text
 APPS, PARTS = st.integers(0, 1), st.integers(0, len(STARTS) - 1)
 MATCHES = st.sampled_from(("listed", "twin", "elsewhere", "unreadable"))
 EVENTS = st.sampled_from(("none", "nowhere", "elsewhere"))
-# Without these starts, few orders would restart or search while a choice waits for a report of its own event.
-BEGINNINGS = st.sampled_from(("nothing chosen", "one chosen", "one waits", "all chosen"))
+# Left to luck, few orders choose a map's match again for another map, restart or search while a choice waits for a report of
+# its own event, or lose two choices at once.
+BEGINNINGS = st.sampled_from(("nothing chosen", "one chosen", "one moves", "one waits", "two lost"))
 # The seconds in which a reader version sees no scoreboard. The last one loses two maps in one step.
 HIDDEN = {"every map": (), "not the third map": ((119, 170),), "only the first map": ((60, 170),)}
 READINGS = st.sampled_from(tuple(HIDDEN))
-# How many steps of one whole run have to get through. An app that refuses them loses nothing, and would pass.
-LEAST = {"choice": 1, "choice beside another": 1, "search": 1, "search with a result": 1, "search while one waits": 1,
-         "restart with a choice": 1, "restart while one waits": 1}
+# How many steps of one whole run have to get through. An app that refuses them loses nothing, and would pass. The numbers are
+# far below the usual ones, because every change in the class SavedChoices makes Hypothesis try other orders.
+LEAST = {"choice": 25, "choice beside another": 10, "search": 20, "search with a result": 10, "search while one waits": 2,
+         "restart with a choice": 15, "restart while one waits": 2}
 
 
 class World:
@@ -103,12 +105,17 @@ class SavedChoices(RuleBasedStateMachine):
         self.apps = [self.world.built.service(), self.world.built.service()]
         if beginning != "nothing chosen":
             self.pick(0, "nowhere", part, "twin", part + 1, "every map")
-        for other in {"one waits": (1,), "all chosen": (1, 2)}.get(beginning, ()):
+        if beginning == "one moves":
+            self.pick(1, "nowhere", (part + 1) % len(STARTS), "twin", part + 1, "every map")
+        for other in {"one waits": (1,), "two lost": (1, 2)}.get(beginning, ()):
             other = (part + other) % len(STARTS)
             event, match = ("elsewhere", "elsewhere") if beginning == "one waits" else ("nowhere", "twin")
             self.pick(0, event, other, match, other + 1, "every map")
         if beginning == "one waits":
+            self.restart(0)
             self.search(1, "none", "every map")
+        if beginning == "two lost":
+            self.search(1, "nowhere", "only the first map")
 
     def step(self, kind, act, reading="every map", picked=None):
         """Do one thing in one app, and compare the saved file before and after it with what the app said."""
@@ -181,7 +188,7 @@ class SavedChoiceRandomOrderTests(unittest.TestCase):
             world = World(built)
             machine = type("SavedChoices", (SavedChoices,), {"world": world})
             run_state_machine_as_test(machine, settings=settings(
-                max_examples=40, stateful_step_count=10, deadline=None, database=None, derandomize=True,
+                max_examples=34, stateful_step_count=10, deadline=None, database=None, derandomize=True,
                 report_multiple_bugs=False, suppress_health_check=list(HealthCheck)))
         # Only a whole run without a fault comes here, never an order that Hypothesis is shortening.
         few = {kind: world.done[kind] for kind, least in LEAST.items() if world.done[kind] < least}
