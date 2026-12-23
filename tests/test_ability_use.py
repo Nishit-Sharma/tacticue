@@ -154,6 +154,18 @@ class AbilityUseTests(unittest.TestCase):
         for ability in found["abilities"].values():
             self.assertEqual(self.unseen(ability["not_seen"]), [(2, 7, NOT_SHOWN)])
 
+    def test_a_card_that_is_missing_beside_the_others_was_not_shown(self):
+        pictures = [(at, [card("omen", (2, 1, 2))] + [card("sova", (1, 2, 1))] * (at < 3)) for at in range(10)]
+        people = [player("Ann", "omen"), player("Bob", "sova")]
+        (row,) = facts(saved(pictures), [RoundSpan(1, START, START + 10_000)], people)
+        self.assertEqual(self.states(row["players"][0]), [NOT_USED] * 3)
+        for ability in row["players"][1]["abilities"].values():
+            self.assertEqual(self.unseen(ability["not_seen"]), [(2, 10, NOT_SHOWN)])
+
+    def test_stretches_that_overlap_are_told_once(self):
+        found = self.one("sova", [(1, 2, 1)] * 3 + [(0, 0, 0)] + [None] * 6)
+        self.assertEqual(self.unseen(found["abilities"]["grenade"]["not_seen"]), [(2, 10, UNCLEAR)])
+
     def test_a_card_that_is_unclear_for_long_is_not_seen(self):
         found = self.one("sova", [(1, 2, 1)] * 2 + [None] * 5 + [(1, 1, 1)] * 3)
         self.assertEqual(self.uses(found, "ability1"), [(7, 1)])

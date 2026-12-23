@@ -172,7 +172,7 @@ class _Player:
 
         steps, unseen, first = [], [], None
         for since, until in self.lives:
-            looks = [look for look in self.looks if since <= look.at_ms < until and look.card["alive"]]
+            looks = [look for look in self.looks if since <= look.at_ms < until]
             clear = [(look.at_ms, look.card["charges"][number], _whole(look.card)) for look in looks]
             clear = [one for one in clear if one[1] is not None]
             # The first count has no picture before it, so it has to come from a whole card.
