@@ -673,10 +673,12 @@ def check_rounds(rows: Iterable[Mapping[str, Any]], record: Mapping[str, Any], t
                 if read is None:
                     taken[field] = dict(zip(keys, score))
                 elif tuple(read) != (score if left == 0 else score[::-1]) and (left is not None or sorted(read) != sorted(score)):
-                    shown = score if left == 0 else score[::-1]
                     when = "before" if field == "score_before" else "after"
-                    differences.append(f"The app read the score {read[0]}:{read[1]} {when} this round, but in the official "
-                                       f"record it is {shown[0]}:{shown[1]}")
+                    # The official record knows whose score is whose. The scoreboard's order is known only with its left team.
+                    named = f"{read[0]}:{read[1]}, in the order on screen," if left is None else _named_score(
+                        read if left == 0 else read[::-1], keys, target_key, name_of)
+                    differences.append(f"The app read the score {named} {when} this round, but in the official "
+                                       f"record it is {_named_score(score, keys, target_key, name_of)}")
             if kills_read:
                 hidden = any(gap["code"] in _HIDDEN_PLAY for gap in row["critical_ambiguities"])
                 different, unread = _kill_differences(row["observations"], official, hidden=hidden)
@@ -690,6 +692,13 @@ def check_rounds(rows: Iterable[Mapping[str, Any]], record: Mapping[str, Any], t
         "chosen_by": record["chosen_by"], "rounds": len(rounds), "kills_compared": kills_read, **numbers,
         "not_read": [number for number in range(1, len(rounds) + 1) if number not in found],
     }
+
+
+def _named_score(score: Sequence[int], keys: Sequence[str], target_key: str, name_of: Mapping[str, str]) -> str:
+    """A score in the order of the teams' keys, with the target team first."""
+
+    rows = sorted(zip(keys, score), key=lambda row: row[0] != target_key)
+    return ", ".join(f"{name_of[key]} {number}" for key, number in rows)
 
 
 def _side_difference(row: Mapping[str, Any], official: Mapping[str, Any], keys: Sequence[str], target_key: str,

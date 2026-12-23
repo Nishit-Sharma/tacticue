@@ -26,11 +26,12 @@ def games(built):
         return {game.series.external_id: game.id for game in session.scalars(select(MapGame))}
 
 
-def add_reviewed_recording(built, *, series=OTHER_SERIES, opponent="giantx"):
+def add_reviewed_recording(built, *, series=OTHER_SERIES, opponent="giantx", unknowns=()):
     """Analyze a second recording of the same report whose rounds a person reviewed."""
     source = built.root / "reviewed.mp4"
     _video(source)
-    manifest = json.dumps(_reviewed_manifest(hashlib.sha256(source.read_bytes()).hexdigest()))
+    manifest = _reviewed_manifest(hashlib.sha256(source.read_bytes()).hexdigest())
+    manifest = json.dumps({**manifest, "unknowns": [*manifest.get("unknowns", ()), *unknowns]})
     manifest = manifest.replace(OTHER_SERIES, series).replace("giantx", opponent).replace("GiantX", opponent)
     source.with_name(f"{source.name}.wayfinder.json").write_text(manifest)
     row = built.run(source)["sources"][0]
@@ -227,7 +228,7 @@ class CorrectedReportTests(unittest.TestCase):
             correct(built, "map_revision", game_id, game_id, {"official_map": "Bind"})
             report = built.dossier()
             self.assertIn(str(game_id), report["effective_ground_truth"])
-            self.assertEqual(report["machine_read_rounds"]["rounds"], [{**row, "official_map": "Bind"} for row in before])
+            self.assertEqual(report["machine_read_rounds"]["rounds"], [{**row, "official_map": "Bind", "map_label": "Bind"} for row in before])
             readiness = ReviewService(built.store, built.artifacts).readiness(game_id)
             self.assertEqual((readiness.ready, readiness.blocking_review_item_keys), (False, ()))
             opponent = correct(built, "identity", game_id, game_id, {"opponent": "KOI Academy"})["id"]
