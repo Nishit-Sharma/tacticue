@@ -49,7 +49,7 @@ class MachineReadCorrectionTests(unittest.TestCase):
         saved = self.saved()
         for kind, target_id, replacement in cases:
             with self.subTest(kind=kind):
-                with self.assertRaisesRegex(ValueError, "The app read this round itself and nobody has reviewed it"):
+                with self.assertRaisesRegex(ValueError, "The app read this round itself. Correct it in the report"):
                     self.correct(kind, target_id, replacement)
                 self.assertEqual(self.saved(), saved)
 
