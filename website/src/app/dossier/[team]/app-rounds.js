@@ -10,7 +10,7 @@ import {
 import { Counts } from "./counts";
 import { Findings } from "./findings";
 import {
-  clipStartSeconds, clock, isPartlyRead, killCountText, missingLines, noKillsReason, roundsByMap, roundTimesText, scoreText, winnerText,
+  clipStartSeconds, clock, isPartlyRead, killCountText, mapGroups, missingLines, noKillsReason, roundTimesText, scoreText, winnerText,
 } from "./page-state";
 import { CorrectionsToCheck, Questions } from "./questions";
 import { roundAnchorId, RoundLink } from "./round-link";
@@ -254,11 +254,37 @@ function CorrectedBy() {
 export function AppRounds({ part: whole, reload }) {
   const { part, left } = React.useMemo(() => withoutNewKinds(whole), [whole]);
   const again = mapsToReadAgain(part);
-  const maps = roundsByMap(part.rounds).map((rounds) => ({ rounds, noKills: noKillsReason(part, rounds) }));
+  const { matched, unmatched } = mapGroups(part);
+  const maps = [...matched, ...unmatched].map((rounds) => ({ rounds, noKills: noKillsReason(part, rounds) }));
   const countsRef = React.useRef(null);
   const headingRef = React.useRef(null);
   const toCheck = list(part.corrections_to_check).map((row) => `${row.map_label}: ${row.text}`);
   const notices = list(part.unknowns).filter((text) => !maps.some((map) => map.noKills === text) && !toCheck.includes(text));
+  const showMap = ({ rounds, noKills }) => {
+    const [first] = rounds;
+    const kills = rounds.reduce((total, round) => total + round.kills.length, 0);
+    const official = list(part.official_record).find((row) => row.map_game_id === first.map_game_id);
+    return (
+      <article key={first.map_game_id} className="stack">
+        <div>
+          <h3>{first.map_label}: {first.target_team} vs {first.opponent}</h3>
+          <p className="muted">{rounds.length} {rounds.length === 1 ? "round" : "rounds"}, {killCountText(Array(kills).fill(null)).toLowerCase()}. Times are positions in {first.recording}.</p>
+        </div>
+        {noKills ? <div className="alert" data-tone="warning">{noKills}</div> : null}
+        {official ? (
+          <div className="alert" data-tone={official.complete ? undefined : "warning"}>
+            <strong>{official.text}</strong>
+            <div>{official.teams.join(" vs ")}, {official.event}, {official.date}</div>
+          </div>
+        ) : null}
+        {again.filter((map) => map.map_game_id === first.map_game_id).map((map) => <ReadAgain key={map.map_game_id} map={map} />)}
+        <MissingOnMap rounds={rounds} />
+        <div className="app-round-list">
+          {rounds.map((round) => <AppRoundCard key={round.round_number} round={round} />)}
+        </div>
+      </article>
+    );
+  };
   return (
     <section id="app-rounds" className="panel dossier-section" aria-labelledby="app-rounds-heading">
       <div className="panel-header"><div className="section-label">Read from the recording</div><h2 id="app-rounds-heading" ref={headingRef} tabIndex={-1}>Rounds read by the app</h2></div>
@@ -268,37 +294,23 @@ export function AppRounds({ part: whole, reload }) {
             <div className="alert" data-tone="warning">The app read these rounds from the recording. Nobody has checked them, except where it says so. Watch the clip before you rely on a kill. Only this part of the report counts them.</div>
           ) : null}
           {left ? <div className="alert" data-tone="warning">{left === 1 ? "One count or finding is" : `${left} counts or findings are`} from a newer version of the app and not shown here. Update this app to see {left === 1 ? "it" : "them"}.</div> : null}
-          <Counts claims={part.claims} team={part.rounds[0]?.target_team} headingRef={countsRef} />
+          <Counts claims={part.claims} team={matched[0]?.[0].target_team} headingRef={countsRef} />
           <Questions kills={RoundKills} />
           <CorrectionsToCheck elsewhere={() => countsRef.current ?? headingRef.current} />
           <Findings findings={part.findings} />
           <Notices values={notices} />
           {again.filter((map) => !maps.some(({ rounds: [first] }) => first.map_game_id === map.map_game_id)).map((map) => <ReadAgain key={map.map_game_id} map={map} />)}
-          {maps.map(({ rounds, noKills }) => {
-            const [first] = rounds;
-            const kills = rounds.reduce((total, round) => total + round.kills.length, 0);
-            const official = list(part.official_record).find((row) => row.map_game_id === first.map_game_id);
-            return (
-              <article key={first.map_game_id} className="stack">
-                <div>
-                  <h3>{first.map_label}: {first.target_team} vs {first.opponent}</h3>
-                  <p className="muted">{rounds.length} {rounds.length === 1 ? "round" : "rounds"}, {killCountText(Array(kills).fill(null)).toLowerCase()}. Times are positions in {first.recording}.</p>
-                </div>
-                {noKills ? <div className="alert" data-tone="warning">{noKills}</div> : null}
-                {official ? (
-                  <div className="alert" data-tone={official.complete ? undefined : "warning"}>
-                    <strong>{official.text}</strong>
-                    <div>{official.teams.join(" vs ")}, {official.event}, {official.date}</div>
-                  </div>
-                ) : null}
-                {again.filter((map) => map.map_game_id === first.map_game_id).map((map) => <ReadAgain key={map.map_game_id} map={map} />)}
-                <MissingOnMap rounds={rounds} />
-                <div className="app-round-list">
-                  {rounds.map((round) => <AppRoundCard key={round.round_number} round={round} />)}
-                </div>
-              </article>
-            );
-          })}
+          {maps.slice(0, matched.length).map(showMap)}
+          {unmatched.length ? (
+            <section className="stack" aria-labelledby="unmatched-heading">
+              <div>
+                <h3 id="unmatched-heading">Match not known</h3>
+                <p className="muted">{matched.length ? `${part.unknown_match.text} ` : ""}These maps are not counted together with official ones.</p>
+              </div>
+              <Counts claims={part.unknown_match.claims} team={unmatched[0][0].target_team} headingRef={matched.length ? undefined : countsRef} />
+              {maps.slice(matched.length).map(showMap)}
+            </section>
+          ) : null}
           <CorrectedBy />
         </div>
       </CorrectionsProvider>

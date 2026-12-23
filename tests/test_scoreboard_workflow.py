@@ -336,14 +336,6 @@ class UnreadableScoreboardTests(unittest.TestCase):
                 "and analyze it again."
             ))
 
-    def test_a_readable_scoreboard_of_an_unknown_match(self):
-        with app() as built:
-            built.match_known = False
-            self.assert_unread(built, (
-                "The scoreboard was read, but the app does not know which match this recording shows, "
-                "so no rounds or kills were saved."
-            ))
-
     def test_a_readable_scoreboard_of_a_match_between_other_teams(self):
         with app() as built:
             analysis = built.run(team="NRG")["sources"][0]["result"]["analysis"]

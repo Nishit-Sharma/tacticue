@@ -264,8 +264,8 @@ class WorkflowApiTests(unittest.TestCase):
             store = WayfinderStore(root / "wayfinder.sqlite3")
             service = LocalWorkflowService(store, ArtifactStore(root / "artifacts"))
             try:
-                choices = service.meta_windows()
-                self.assertEqual(len(choices), 2)
+                *choices, scrim = service.meta_windows()
+                self.assertEqual((len(choices), scrim["id"]), (2, "no-official-match"))
                 self.assertTrue(all(choice["roster_revisions"] for choice in choices))
                 self.assertEqual(
                     {choice["competition_phase_id"] for choice in choices},

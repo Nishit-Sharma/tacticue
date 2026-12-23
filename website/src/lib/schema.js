@@ -13,6 +13,7 @@ export function isWorkflowBatch(value) {
     typeof value.partial === "boolean" &&
     Array.isArray(value.sources) &&
     value.sources.every((row) => row?.official_match == null || isOfficialMatch(row.official_match)) &&
+    value.sources.every((row) => row?.team_questions == null || (Array.isArray(row.team_questions) && row.team_questions.every(isTeamQuestion))) &&
     Array.isArray(value.map_games)
   );
 }
@@ -131,6 +132,10 @@ export function isDossier(value) {
   );
 }
 
+function isTeamQuestion(value) {
+  return isRecord(value) && isPair(value.names, isFilled) && (value.chosen === null || value.names.includes(value.chosen));
+}
+
 const orNull = (check) => (value) => value === null || check(value);
 const orAbsent = (check) => (value) => value === undefined || check(value);
 const isText = (value) => typeof value === "string";
@@ -215,7 +220,7 @@ function namesShownRounds(part) {
   const shown = new Set(part.rounds.map(roundId));
   const known = (row) => shown.has(roundId(row)) || (row.clip === null &&
     part.unknowns.some((text) => isText(text) && text.includes(` round ${row.round_number} is not shown`)));
-  return (part.claims ?? []).every((claim) => !Array.isArray(claim.rounds) || [claim.rounds, claim.against, claim.left_out].every(
+  return [...(part.claims ?? []), ...(part.unknown_match?.claims ?? [])].every((claim) => !Array.isArray(claim.rounds) || [claim.rounds, claim.against, claim.left_out].every(
     (list) => !Array.isArray(list) || list.every((row) => isRecord(row) && known(row)))) && (part.findings?.rounds ?? []).every(known);
 }
 
@@ -259,9 +264,20 @@ function isFindings(value) {
   );
 }
 
+/** The maps without an official match. Their rounds are in the list, and no count of the official maps has one of them. */
+function isUnknownMatch({ unknown_match: value, claims, rounds }) {
+  if (!isRecord(value) || !isFilled(value.text) || !Array.isArray(value.map_game_ids) || !value.map_game_ids.every(isFilled) ||
+    !Array.isArray(value.claims) || !value.claims.every(isClaim) || !Array.isArray(rounds)) return false;
+  const ids = new Set(value.map_game_ids);
+  const areAll = (list, own) => list.every((claim) => [claim.rounds, claim.against, claim.left_out].every(
+    (part) => !Array.isArray(part) || part.every((row) => ids.has(row.map_game_id) === own)));
+  return areAll(value.claims, true) && areAll(claims ?? [], false);
+}
+
 function isMachineReadPart(value) {
   return isRecord(value) && Array.isArray(value.unknowns) &&
     (value.claims === undefined || (Array.isArray(value.claims) && value.claims.every(isClaim))) &&
+    (value.unknown_match === undefined || isUnknownMatch(value)) &&
     (value.corrections_to_check === undefined || (Array.isArray(value.corrections_to_check) && value.corrections_to_check.every(isCorrectionToCheck))) &&
     (value.findings === undefined || isFindings(value.findings)) &&
     (value.read_again === undefined || (Array.isArray(value.read_again) && value.read_again.every((row) => (

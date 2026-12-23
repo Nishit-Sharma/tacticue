@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPartlyRead, isPlainClick, killCountText, missingLines, noKillsReason,
+  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPartlyRead, isPlainClick, killCountText, mapGroups, missingLines, noKillsReason,
   followRoundLink, patternState, placeAfterMove, reportState, resultState, roundIdFromHash, roundsByMap, roundTimesText, scoreText, winnerText,
 } from "../app/dossier/[team]/page-state.js";
 
@@ -46,6 +46,14 @@ test("only a plain left click on a round link stays in the page", () => {
   for (const change of [{ metaKey: true }, { ctrlKey: true }, { shiftKey: true }, { altKey: true }, { button: 1 }]) {
     assert.equal(isPlainClick({ ...click, ...change }), false, JSON.stringify(change));
   }
+});
+
+test("maps without an official match are a group after the others", () => {
+  const rounds = [appRound({ map_game_id: "2" }), appRound({ map_game_id: "1" }), appRound({ map_game_id: "2", round_number: 5 })];
+  const ids = (part) => Object.values(mapGroups(part)).map((maps) => maps.map(([first]) => first.map_game_id));
+  assert.deepEqual(ids({ rounds, unknown_match: { text: "Not known.", map_game_ids: ["2"] } }), [["1"], ["2"]]);
+  // A report from before this group has only maps with a match.
+  assert.deepEqual(ids({ rounds }), [["2", "1"], []]);
 });
 
 const appRound = (change = {}) => ({

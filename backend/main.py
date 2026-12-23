@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import re
+import time
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Optional
@@ -16,9 +17,11 @@ from sqlalchemy import text
 from starlette.datastructures import Headers
 
 try:
+    from . import match_search
     from .database import DATABASE_PATH, artifact_store, engine, store
     from .workflow import LocalWorkflowService
 except ImportError:  # Support running the backend directory as a script.
+    import match_search
     from database import DATABASE_PATH, artifact_store, engine, store
     from workflow import LocalWorkflowService
 
@@ -55,6 +58,9 @@ def _observe_startup_task(task: asyncio.Task[None]) -> None:
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     workflow.finish_match_changes()
+    again = asyncio.create_task(asyncio.to_thread(match_search.look, workflow), name="look-for-matches-again")
+    _startup_tasks.add(again)
+    again.add_done_callback(_observe_startup_task)
     for batch_id in workflow.recoverable_batch_ids():
         workflow.prepare_batch_recovery(batch_id)
         task = asyncio.create_task(
@@ -144,7 +150,7 @@ Number = Annotated[int, Field(ge=-_LARGEST, le=_LARGEST)]
 class BatchSubmit(BaseModel):
     sources: list[str] = Field(min_length=1, max_length=100)
     target_team: str = Field(min_length=1, max_length=128)
-    # Empty means: the event of the match that the app finds.
+    # Empty means: the event of the match that the app finds, or none when it finds no match.
     meta_window_id: str = Field(default="", max_length=256)
 
 
@@ -154,6 +160,20 @@ class MatchChoice(BaseModel):
     ordinal: int = Field(ge=1, le=9)
     # Where the map starts in a recording with several.
     start_ms: int | None = Field(default=None, ge=0, le=_LARGEST)
+
+
+class TeamChoice(BaseModel):
+    source: int = Field(ge=0, le=_LARGEST)
+    # The two names that the scoreboard shows, and the one that is the scouted team.
+    names: list[str] = Field(min_length=2, max_length=2)
+    team: str = Field(min_length=1, max_length=128)
+
+
+class MatchSearch(BaseModel):
+    target_team: str = Field(min_length=1, max_length=128)
+    meta_window_id: str = Field(min_length=1, max_length=256)
+    # A person pressed the button, so it does not matter when the app looked last.
+    again: bool = False
 
 
 class CorrectionSubmit(BaseModel):
@@ -204,6 +224,17 @@ def submit_batch(payload: BatchSubmit, background_tasks: BackgroundTasks):
     return batch
 
 
+@app.post("/workflow/match-search")
+def search_match_again(payload: MatchSearch, background_tasks: BackgroundTasks):
+    """What the app knows about the missing matches of one report. Opening its page looks again for those that are due."""
+
+    jobs = match_search.due(workflow, (payload.target_team, payload.meta_window_id), at_once=payload.again)
+    if payload.again and jobs:
+        workflow.official.newer_than = time.time()
+    background_tasks.add_task(match_search.look, workflow, jobs)
+    return {"items": match_search.state(workflow, payload.target_team, payload.meta_window_id)}
+
+
 @app.get("/workflow/meta-windows")
 def workflow_meta_windows():
     return {"items": workflow.meta_windows()}
@@ -226,6 +257,16 @@ def get_batch(batch_id: str):
 def choose_official_match(batch_id: str, payload: MatchChoice, background_tasks: BackgroundTasks):
     try:
         batch = workflow.pick_match(batch_id, payload.source, payload.series_id, payload.ordinal, payload.start_ms)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    background_tasks.add_task(workflow.run_batch, batch["id"])
+    return batch
+
+
+@app.post("/workflow/batches/{batch_id}/scouted-team", status_code=202)
+def choose_scouted_team(batch_id: str, payload: TeamChoice, background_tasks: BackgroundTasks):
+    try:
+        batch = workflow.choose_team(batch_id, payload.source, payload.names, payload.team)
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
     background_tasks.add_task(workflow.run_batch, batch["id"])

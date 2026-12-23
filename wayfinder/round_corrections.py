@@ -56,6 +56,28 @@ def changes_for(session: Any, map_game_id: int) -> dict[str, dict[str, Any]]:
     return changes
 
 
+def change_teams(session: Any, map_game_id: int) -> None:
+    """Keep what people said about this map when the other one of its two teams is the scouted one from now on.
+
+    Corrections name the teams by their role and the side of the scouted team, so both turn around."""
+
+    turned = {TARGET: OPPONENT, OPPONENT: TARGET, **dict(zip(SIDES, reversed(SIDES)))}
+
+    def turn(value: Any, name: str = "") -> Any:
+        if isinstance(value, Mapping):
+            return {key: turn(one, key) for key, one in value.items()}
+        if isinstance(value, (list, tuple)):  # A kill of a confirmed round: its moment, both players and both roles.
+            return [turn(one, "killer" if name == "kill" and place < 3 else "kill") for place, one in enumerate(value)]
+        return turned.get(value, value) if isinstance(value, str) and name not in ("killer", "victim", "others") else value
+
+    if changes := changes_for(session, map_game_id):
+        last = _history(session, map_game_id)[-1]
+        session.add(GroundTruthCorrection(
+            correction_kind=READING_CORRECTION, map_game_id=map_game_id, target_type=last.target_type, target_id=last.target_id,
+            reason="The other team is the scouted one now.", reviewer=last.reviewer, stale_stage_keys=[], supersedes_id=last.id,
+            replacement_json={key: turn({name: one for name, one in change.items() if name != "id"}) for key, change in changes.items()}))
+
+
 def _history(session: Any, map_game_id: int) -> list[GroundTruthCorrection]:
     return list(session.scalars(select(GroundTruthCorrection).where(
         GroundTruthCorrection.map_game_id == map_game_id, GroundTruthCorrection.correction_kind == READING_CORRECTION)

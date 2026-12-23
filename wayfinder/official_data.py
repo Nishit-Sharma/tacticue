@@ -146,6 +146,8 @@ class OfficialData:
         self._lock = threading.Lock()
         self._gaps = dict(MIN_GAP_S)
         self._last_request: dict[str, float] = {}
+        # A person asked to look again, so lists from before are asked for once more.
+        self.newer_than = 0.0
 
     def has_key(self) -> bool:
         return bool(self._key())
@@ -219,7 +221,7 @@ class OfficialData:
         saved = read_json(path)
         if not fits(saved, shape):
             saved = None
-        if saved is not None and (final(saved) or time.time() - path.stat().st_mtime < LIST_AGE_S):
+        if saved is not None and (final(saved) or path.stat().st_mtime > max(time.time() - LIST_AGE_S, self.newer_than)):
             return saved
         try:
             key = self._key()

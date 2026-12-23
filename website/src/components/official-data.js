@@ -103,7 +103,7 @@ export function OfficialDataPanel() {
     <section className="panel official-data" aria-labelledby="official-heading">
       <div className="panel-header"><h2 id="official-heading">Official match data</h2></div>
       <div className="panel-body stack">
-        <p className="muted">With your own free GRID key, the app finds the match in a recording and compares its readings with the official record. Without a key, the app still reads the scoreboard, but it cannot save rounds or kills for a match it does not know.</p>
+        <p className="muted">With your own free GRID key, the app finds the match in a recording and compares its readings with the official record. Without a key, the app saves the rounds under the team names on the scoreboard, without kills.</p>
         {saved !== null && fromFile ? (
           <p><strong>{saved ? "The GRID key comes from a file." : "No GRID key could be read from its file."}</strong> The setting GRID_KEY_FILE names that file. The app only reads it, so change or remove the key there.</p>
         ) : null}

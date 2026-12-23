@@ -5,9 +5,11 @@ import { useParams, useSearchParams } from "next/navigation";
 import React from "react";
 import { flushSync } from "react-dom";
 import { evidenceArtifactHref, isDossier } from "@/lib/schema";
+import { MatchSearch } from "@/components/match-search";
+import { NO_MATCH_WINDOWS } from "@/lib/batch-state";
 import { AppRounds } from "./app-rounds";
 import {
-  appRoundsPlace, emptyPatternText, patternState, placeAfterMove, reportState, resultState, roundIdFromHash, teamFromAddress,
+  appRoundsPlace, emptyPatternText, onlyUnmatched, patternState, placeAfterMove, reportState, resultState, roundIdFromHash, teamFromAddress,
 } from "./page-state";
 import { openRoundCard, roundAnchorId, roundKey, RoundLink } from "./round-link";
 
@@ -406,7 +408,7 @@ export default function DossierPage() {
         <div>
           <div className="eyebrow">Dossier</div>
           <h1>{team || "Target Team unknown"}</h1>
-          <p>{metaWindow || "Choose one exact Meta Window from an ingest batch."}</p>
+          <p>{NO_MATCH_WINDOWS[metaWindow] || metaWindow || "Choose one exact Meta Window from an ingest batch."}</p>
         </div>
         {dossier ? <span className="status-badge" data-status={reportState(dossier).tone}>{reportState(dossier).text}</span> : null}
       </header>
@@ -424,6 +426,8 @@ export default function DossierPage() {
             {appRounds === "after_reviewed" ? appRoundsLink : null}
             <a href="#veto">Veto Forecast</a><a href="#veto-trends">Veto trends</a>
           </nav>
+          <MatchSearch team={dossier.target_team} window={metaWindow} onFound={load} />
+          {onlyUnmatched(dossier.machine_read_rounds) ? <div className="alert" data-tone="warning"><strong>{dossier.machine_read_rounds.unknown_match.text}</strong></div> : null}
           {reportState(dossier).alerts.map((text) => <div key={text} className="alert" data-tone="warning">{text}</div>)}
           {dossier.saved_elsewhere ? <div className="alert" data-tone="warning">{dossier.saved_elsewhere}</div> : null}
           {nothingToShow ? <Unknowns values={dossier.unknowns} /> : null}

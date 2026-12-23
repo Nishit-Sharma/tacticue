@@ -94,7 +94,7 @@ from wayfinder.jobs import JobRunner
 from wayfinder.indexer import IndexSample, MetadataCatalog, build_broadcast_index
 from wayfinder.notices import Notice, NoticeKind
 from wayfinder.pipeline import BroadcastIndexPipeline
-from wayfinder.round_corrections import READING_CORRECTION
+from wayfinder.round_corrections import READING_CORRECTION, changes_for
 from wayfinder.reviewed_manifest import (
     NO_COMPANION,
     index_samples,
@@ -148,11 +148,13 @@ from wayfinder.official_match import (
     shown_again,
     shown_maps,
 )
-from wayfinder.recorded_context import RecordedContext, default_recorded_context, waiting_choices
+from wayfinder import unknown_match
+from wayfinder.recorded_context import NO_MATCH_WINDOWS, RecordedContext, default_recorded_context, waiting_choices
+from backend.later_match import KEPT_WITHOUT_MATCH, came_later, give_match, maps_to_move
 from backend.machine_read import has_other_corrections, map_place, older_reader, opponent_name, saved_notices, team_keys
 from backend.recompute import recompute_correction, saved_observation
 from backend.report import Report, dossier_map_game_ids
-from backend import unfinished
+from backend import match_search, unfinished
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
 from wayfinder.stage_input import StageInput
@@ -266,6 +268,8 @@ class LocalWorkflowService:
         self.artifacts = artifacts
         self.runner = JobRunner(store)
         self.ingestor = Ingestor(store=store, artifacts=artifacts)
+        # The recordings whose match is being looked for again right now.
+        self.looking: set[str] = set()
         self._evidence_clip_cache: dict[str, EvidenceClip] = {}
         self._evidence_files: dict[str, VerifiedFile] = {}
         self._result_summaries: dict[int, _ResultSummary] = {}
@@ -306,7 +310,7 @@ class LocalWorkflowService:
         )
 
     def meta_windows(self) -> list[dict[str, Any]]:
-        return self.recorded_context.choices()
+        return [*self.recorded_context.choices(), unknown_match.CHOICE]
 
     def submit_batch(
         self, *, sources: Iterable[str], target_team: str, meta_window_id: str, match_known: bool = False,
@@ -331,12 +335,12 @@ class LocalWorkflowService:
         if len(window) > 256:
             raise ValueError("Meta Window must be 256 characters or fewer")
         # Without a window, the match that the app finds gives it.
-        if window:
+        if window == unknown_match.NOT_KNOWN_WINDOW:
+            window = ""  # The next run looks for the match again.
+        if window and window != unknown_match.SCRIM_WINDOW:
             self.recorded_context.resolve_window(window)
-        elif not match_known and not self.official.has_key():
-            if self.official.key_saved():
-                raise ValueError("The saved GRID key cannot be read. Unlock the Keychain, or choose the event in Meta Window")
-            raise ValueError("Choose the event in Meta Window, or save a GRID key so that the app can find it")
+        elif not window and not match_known and not self.official.has_key() and self.official.key_saved():
+            raise ValueError("The saved GRID key cannot be read. Unlock the Keychain, or choose the event in Meta Window")
         if len(self.recorded_context.metadata.teams_named(team)) > 1:
             raise ValueError(self.recorded_context.team_doubt(team))
         team = self.recorded_context.report_team(team)
@@ -411,7 +415,8 @@ class LocalWorkflowService:
                 saved = game.series.segment
                 same = next((row for row in others
                              if (row.series_key, row.ordinal or 1) == (game.series.external_id, game.ordinal)
-                             and max(abs(row.start_ms - saved.start_ms), abs(row.end_ms - saved.end_ms)) <= _SAME_MAP_MS), None)
+                             and (came_later(game) or max(abs(row.start_ms - saved.start_ms), abs(row.end_ms - saved.end_ms))
+                                  <= _SAME_MAP_MS)), None)
                 if same is None:
                     raise RuntimeError(_CORRECTED_MAP_LOST.format(_KEPT.format(game.official_map)))
                 others.remove(same)
@@ -444,6 +449,11 @@ class LocalWorkflowService:
         _refuse_changed_corrected_baseline(session, baselines)
         for game_id in baselines:
             game = session.get(MapGame, game_id)
+            if game is not None and game.metadata_json.get("teams_changed"):
+                round_corrections.change_teams(session, game_id)
+                game.metadata_json = {**game.metadata_json, "teams_changed": False}
+            if game is not None and game.metadata_json.get(unknown_match.NOT_READ_YET):
+                game.metadata_json = {**game.metadata_json, unknown_match.NOT_READ_YET: False}
             if game is not None and (state := game.metadata_json.get("machine_state")):
                 # Kept beside the result, so that it still counts when the file of the result is damaged.
                 game.metadata_json = {**game.metadata_json, "machine_state": {
@@ -551,6 +561,11 @@ class LocalWorkflowService:
         elif known and not self.recorded_context.is_official(sha256):
             with self.store.process_lock("source", sha256):
                 result = self._kept(sha256, self.recorded_context)
+        elif self.recorded_context.is_official(sha256) and str(inputs["meta_window_id"]) == unknown_match.SCRIM_WINDOW:
+            with self.store.process_lock("source", sha256):
+                result = _nothing_found(self._forget_match(sha256) or unknown_match.SCRIM)
+        elif not known and str(inputs["meta_window_id"]) == unknown_match.SCRIM_WINDOW:
+            result = _nothing_found(unknown_match.SCRIM)
         else:
             path = self._source_artifact_path(sha256)
             with self.store.process_lock("source", sha256):
@@ -573,6 +588,9 @@ class LocalWorkflowService:
                             path, sha256, scoreboard, team, str(inputs["meta_window_id"]), checked=checked)
                 except OfficialDataUnavailable as error:
                     result = _nothing_found(str(error))
+                match_search.note(self, sha256, team, str(inputs["meta_window_id"]), _why_missing(result))
+                # A recording whose saved matches were refused is not one without a match.
+                result["scoreboard_read"] = not result.get("refused")
             elif known:
                 with self.store.process_lock("source", sha256):
                     result = self._kept(sha256, self.recorded_context)
@@ -586,6 +604,24 @@ class LocalWorkflowService:
         official = _closest(result) or self.recorded_context.has_official(sha256)
         return self.artifacts.put_bytes(json.dumps(found, sort_keys=True).encode(),
                                         _FROM_GRID if official else "application/json")
+
+    def find_match_again(self, sha256: str, team: str, window_id: str) -> str:
+        """Look once more for the match of a recording from its saved readings. Returns why one is still missing, or nothing."""
+
+        path = self._source_artifact_path(sha256)
+        with self.store.session() as session:
+            source_id = session.scalar(select(Source.id).where(Source.content_sha256 == sha256))
+        with self.store.process_lock("source", sha256):
+            scoreboard = self._read_scoreboard(
+                source_path=path, source_id=source_id, source_sha256=sha256, job_key=f"recording:{sha256}",
+                readable_end_ms=probe_readable_end_ms(path, duration_ms=probe_duration_ms(path)))
+            if not scoreboard.seen:
+                return " ".join(scoreboard.unknowns)
+            try:
+                result = self._save_match(path, sha256, scoreboard, team, window_id)
+            except OfficialDataUnavailable as error:
+                return str(error)
+        return _why_missing(result)
 
     def _save_match(self, path: Path, sha256: str, scoreboard: _Scoreboard, team: str, window_id: str, *,
                     choice: tuple[str, int, int | None] | None = None, before: Mapping[str, Any] | None = None,
@@ -604,7 +640,7 @@ class LocalWorkflowService:
         file, record = context.several_official(sha256), context.official_record(sha256)
         saved, lost, refused = [None] * len(shown), [], None
         # The app can know the chosen event only from the matches that are refused now.
-        window = context.resolve_window(window_id) if window_id else None
+        window = context.resolve_window(window_id) if window_id not in ("", *NO_MATCH_WINDOWS) else None
         if file:
             again = shown_again(shown, file["maps"])
             chosen, gone = chosen_again(shown, (*file["maps"], *waiting_choices(file)))
@@ -639,7 +675,7 @@ class LocalWorkflowService:
 
         try:
             self._keep_matches(sha256, context, saved)
-        except _MatchInUse as error:
+        except (_MatchInUse, ValueError) as error:
             return _nothing_found(str(error))
         return _nothing_found(None)
 
@@ -737,13 +773,15 @@ class LocalWorkflowService:
                     match = NoMatch(trouble := str(error))
             found.append(match)
         segments = [next((row for row in reviewed if same_part(shown, row.start_ms, row.end_ms)), None) for shown in maps]
-        found = settle(maps, found)
+        found, elsewhere = settle(maps, found), [False] * len(maps)
         if reviewed:
             found = [left_out(row, "The official match that fits the scores is not the match recorded for this part")
                      if isinstance(row, Match) and not (segment and self._is_recorded_as(row, segment)) else row
                      for row, segment in zip(found, segments)]
         else:
+            matched_before = [not isinstance(row, NoMatch) for row in found]
             found = self._of_one_event(found, saved, window, place)
+            elsewhere = [before and isinstance(row, NoMatch) for before, row in zip(matched_before, found)]
         if choice and isinstance(found[place], NoMatch):
             return _nothing_found(found[place].reason)
 
@@ -774,7 +812,8 @@ class LocalWorkflowService:
                 kept = {"choice": {name: old[name] for name in ("binding", "record")}} if (
                     old and number != place and old["record"]["chosen_by"] == "person") else {}
                 parts.append({"start_ms": shown.start_ms, "end_ms": shown.end_ms, "reason": row.reason,
-                              "closest": [match.to_dict() for match in row.closest] or list(offered), **kept})
+                              "closest": [match.to_dict() for match in row.closest] or list(offered), **kept,
+                              **({"other_event": True} if elsewhere[number] else {})})
         matched, others = ([row for row in parts if ("record" in row) == wanted] for wanted in (True, False))
         taken = {_official_id(row) for row in matched}
         for row in others:
@@ -839,8 +878,11 @@ class LocalWorkflowService:
         keys = [context.metadata.resolve_team(name) for name in official.teams]
         return (game.get("official_map"), game.get("scores")) == (official.official_map, dict(zip(keys, official.scores[-1])))
 
-    def _keep_matches(self, sha256: str, context: RecordedContext, saved: Mapping[str, Any] | None = None) -> None:
+    def _keep_matches(self, sha256: str, context: RecordedContext, saved: Mapping[str, Any] | None = None,
+                      without: tuple[str, str] | None = None) -> None:
         """Take every other match of this recording out of all reports, and save the new ones, all of it or nothing.
+
+        without is the team and the report that a recording without a match belongs to now.
 
         Raises _MatchInUse, and changes nothing, when a person has corrected or reviewed a map of another match."""
 
@@ -849,14 +891,21 @@ class LocalWorkflowService:
             session.execute(text("BEGIN IMMEDIATE"))
             source_id = session.scalar(select(Source.id).where(Source.content_sha256 == sha256))
             window, maps = context.source_window(sha256), context.source_maps(sha256)
-            if context.is_official(sha256):
-                games = list(session.scalars(select(MapGame).join(Series).join(Segment).where(Segment.source_id == source_id)))
+            official = context.is_official(sha256)
+            games = list(session.scalars(select(MapGame).join(Series).join(Segment).where(Segment.source_id == source_id)))
+            if without and not official:
+                games = [game for game in games if unknown_match.is_unknown(game.series.external_id)
+                         and game.series.target_team.casefold() == without[0].casefold()]
+            if official or without and games:
+                window_id = window.id if official else without[1]
                 report = lambda game: (game.series.target_team.casefold(), str(game.metadata_json.get("meta_window_id", "")))
-                others = [game for game in games
-                          if (game.series.external_id, game.ordinal) not in maps]
+                # Maps without a match go along, so that their rounds stay in a report until they are read again.
+                moving, staying = maps_to_move(context, games, sha256, window_id)
+                others = [game for game in games if (game.series.external_id, game.ordinal) not in maps
+                          and game not in staying and game not in moving]
                 parts = {(row.series_key, row.map_ordinal): row for row in context.source_segments(sha256)}
                 # The new analysis would read the rounds of such a map from another part of the recording.
-                moved = [game for game in games if (part := parts.get((game.series.external_id, game.ordinal)))
+                moved = [game for game in games if game not in moving and (part := parts.get((game.series.external_id, game.ordinal)))
                          and not same_part(part, game.series.segment.start_ms, game.series.segment.end_ms)]
                 for game in (*others, *moved):
                     try:
@@ -864,19 +913,27 @@ class LocalWorkflowService:
                     except RuntimeError:
                         raise _MatchInUse(f"The match was not changed, because a person has corrected or reviewed "
                                           f"{game.official_map} in the match this recording had until now") from None
-                reports.update({report(game): game.series.target_team for game in others})
-                kept = {report(game) for game in games if game not in others}
+                reports.update({report(game): game.series.target_team for game in (*others, *moving)})
+                kept = {report(game) for game in games if game not in others and game not in moving}
+                carried = give_match(session, self.artifacts, context, moving, sha256, window_id)
                 for row in list(session.scalars(select(SourcePublication).where(SourcePublication.source_id == source_id))):
                     scope = row.target_team, row.meta_window_id
-                    if scope in reports or (row.meta_window_id != window.id and scope not in kept):
+                    if scope in reports or official and row.meta_window_id != window_id and scope not in kept:
                         session.delete(row)
+                session.flush()
+                for row in carried:
+                    if (row.target_team, row.meta_window_id) in kept - reports.keys():
+                        continue  # That report has its own result of this recording, which the next analysis replaces.
+                    session.add(row)
+                    reports[row.target_team, row.meta_window_id] = next(
+                        game.series.target_team for game in moving if game.series.target_team.casefold() == row.target_team)
                 removed = [game.id for game in others]
-                if removed:
+                if removed or moving:
                     # Saved reports name the removed maps, and their ids can be given to other maps.
                     for run in list(session.scalars(select(StageRun).where(StageRun.stage_key == "dossier"))):
                         inputs = run.input_json or {}
                         scope = str(inputs.get("target_team", "")).casefold(), inputs.get("meta_window_id")
-                        if scope in reports and not set(removed).isdisjoint(self._reported_maps(run)):
+                        if scope in reports and not {*removed, *(game.id for game in moving)}.isdisjoint(self._reported_maps(run)):
                             session.delete(run)
                     session.flush()
                     self._delete_games(session, removed, sha256)
@@ -887,6 +944,57 @@ class LocalWorkflowService:
             with self._context_lock:
                 # Another recording can have got its match since context was made, so all of them are read again.
                 self.recorded_context = context.reloaded()
+        self._rebuild_reports(reports)
+
+    def _forget_match(self, sha256: str) -> str | None:
+        """Take a recording that a person calls a scrim out of every official report, or say why it has to stay there.
+
+        Its rounds are read again without a match. Maps that never had one go along with what a person said about them."""
+
+        with self.store.session() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
+            source_id = session.scalar(select(Source.id).where(Source.content_sha256 == sha256))
+            saved = list(session.scalars(select(MapGame).join(Series).join(Segment).where(Segment.source_id == source_id)))
+            games = [game for game in saved if not unknown_match.is_unknown(game.series.external_id)]
+            for game in games:
+                if changes_for(session, game.id):
+                    return (f"A person corrected rounds of {game.official_map} in the official match of this recording. Take those "
+                            "corrections back first, then run it again as a scrim")
+                if has_other_corrections(session, game.id):
+                    return (f"A person corrected the name of {game.official_map} or of a team in the official match of this "
+                            "recording, and that cannot be taken back. So the recording stays in that match")
+            for game in games:
+                # What is left was taken back, and the map it was about goes.
+                for row in session.scalars(select(GroundTruthCorrection).where(GroundTruthCorrection.map_game_id == game.id)
+                                           .order_by(GroundTruthCorrection.id.desc())):
+                    session.delete(row)
+                    session.flush()
+                try:
+                    _refuse_reviewed(session, game)
+                except (RuntimeError, ValueError) as error:
+                    session.rollback()
+                    return str(error).rstrip(".")
+            scopes = {(game.series.target_team.casefold(), game.metadata_json.get("meta_window_id")): game.series.target_team for game in games}
+            along = [game for game in saved if game not in games and game.metadata_json.get("meta_window_id") != unknown_match.SCRIM_WINDOW]
+            carried = give_match(session, self.artifacts, self.recorded_context, along, sha256, unknown_match.SCRIM_WINDOW)
+            for row in list(session.scalars(select(SourcePublication).where(SourcePublication.source_id == source_id))):
+                session.delete(row)
+            session.flush()
+            session.add_all(carried)
+            gone = {game.id for game in (*games, *along)}
+            for run in list(session.scalars(select(StageRun).where(StageRun.stage_key == "dossier"))):
+                if not gone.isdisjoint(self._reported_maps(run)):
+                    session.delete(run)
+            session.flush()
+            self._delete_games(session, [game.id for game in games], sha256)
+        # Last, so that the next run does the same again when the app ends before this.
+        (self.official.matches / f"{sha256}.json").unlink(missing_ok=True)
+        with self._context_lock:
+            self.recorded_context = self.recorded_context.reloaded()
+        self._rebuild_reports(scopes)
+        return None
+
+    def _rebuild_reports(self, reports: Mapping[tuple[str, str], str]) -> None:
         for (_key, event), team in reports.items():
             try:
                 self._rebuild_report(team, event)
@@ -955,6 +1063,8 @@ class LocalWorkflowService:
             raise ValueError("Wait until this batch has finished, and then choose the match")
         if match is None:
             raise ValueError("This recording could not be read, so no match can be chosen for it")
+        if inputs["meta_window_id"] == unknown_match.SCRIM_WINDOW:
+            raise ValueError("This batch is a scrim. Start a new batch without that choice, and the app looks for the match")
         raw_source = str(inputs["source"])
         if any(run.stage_key.startswith("source:") and run.input_json.get("source") == raw_source
                for other in self.recoverable_batch_ids() for run in self.store.stage_runs_for_job(self._batch_key(other))):
@@ -981,6 +1091,55 @@ class LocalWorkflowService:
         return {**batch, "notice": " ".join(f"{text}." + (
             " The app now looks for another one, and you can choose it yourself when this batch has finished." if again else "")
             for text, again in lost) or None}
+
+    def choose_team(self, batch_id: str, index: int, names: Sequence[str], team: str) -> dict[str, Any]:
+        """Take the scouted team that a person chose between two names on the scoreboard, and start the batch again.
+
+        The newest answer counts, so a wrong one can be changed."""
+
+        batch, inputs = self.batch(batch_id, include_results=False), self._source_inputs(batch_id, index)
+        if batch["status"] in {"pending", "processing"}:
+            raise ValueError("Wait until this batch has finished, and then choose the team")
+        source = next(row for row in batch["sources"] if row["index"] == index)
+        if team not in names or not any(set(names) == set(row["names"]) for row in source["team_questions"] or ()):
+            raise ValueError("Choose one of the teams that the scoreboard of this recording shows")
+        with self.store.session() as session:
+            sha256 = session.scalar(select(Source.content_sha256).where(Source.id == source["source_id"]))
+            for game in session.scalars(select(MapGame).join(Series).join(Segment).where(Segment.source_id == source["source_id"])):
+                if (unknown_match.is_unknown(game.series.external_id) and game.series.target_team.casefold() == batch["target_team"].casefold()
+                        and has_other_corrections(session, game.id) and unknown_match.scouted_name(
+                            game.metadata_json.get("identity_evidence") or ()) in set(names) - {team}):
+                    raise ValueError("A person has corrected the name of this map or of a team, and that belongs to the team chosen "
+                                     f"before. To scout the other team, start a new batch with {team} as the team")
+        saved = {"target_team": batch["target_team"], "team": team, "names": list(names)}
+        self.runner.run_stage(
+            job_key=f"recording:{sha256}", stage_key="scouted_team", idempotency_key=f"scouted-team:{uuid.uuid4()}", input_json=saved,
+            operation=lambda: self.artifacts.put_bytes(json.dumps(saved, sort_keys=True).encode(), "application/json"))
+        return self.submit_batch(sources=[row["source"] for row in batch["sources"]], target_team=str(inputs["target_team"]),
+                                 meta_window_id=str(inputs["meta_window_id"]), match_known=True)
+
+    def _chosen_teams(self, source_sha256: str, target_team: str) -> dict[frozenset[str], str]:
+        """The newest answers to which team on this recording's scoreboard is the typed one, by the names it was asked for."""
+
+        return {frozenset(row["names"]): row["team"] for run in self.store.stage_runs_for_job(f"recording:{source_sha256}")
+                if run.stage_key == "scouted_team" and (row := run.input_json)["target_team"].casefold() == target_team.casefold()}
+
+    def _maps_without_match(self, source_sha256: str, catalog: MetadataCatalog, scoreboard: _Scoreboard, end_ms: int,
+                            target_team: str, earlier: Collection[str]) -> unknown_match.UnknownMaps | None:
+        """The maps of a recording that no official match is known for. None: its match, or every one of them, is known.
+
+        earlier are the series of the rounds that are saved from this recording."""
+
+        known = catalog.source_binding or catalog.source_segments
+        # A reviewed file lists every part of its recording that counts.
+        saved = self.recorded_context.several_official(source_sha256) if self.recorded_context.is_official(source_sha256) else None
+        if not scoreboard.seen or known and not unknown_match.still_unknown(saved):
+            return None
+        if saved is None and not all(map(unknown_match.is_unknown, earlier)):
+            return None  # An earlier run knew the match, and its rounds stay.
+        return unknown_match.unknown_maps(
+            scoreboard.readings, catalog, source_sha256=source_sha256, end_ms=end_ms, target_team=target_team,
+            answers=self._chosen_teams(source_sha256, target_team), saved=saved)
 
     def shows_official_data(self) -> bool:
         """Whether a page can show something from GRID, which then needs its credit and notice.
@@ -1058,8 +1217,11 @@ class LocalWorkflowService:
                     with self.store.process_lock("source", result.content_sha256):
                         # A person can choose another match until this recording is locked.
                         window = self.recorded_context.source_window(result.content_sha256)
-                        if (self.recorded_context.is_official(result.content_sha256) and window is not None
-                                and window.id != batch["meta_window_id"]):
+                        if (window is not None and window.id != batch["meta_window_id"] and (
+                                self.recorded_context.is_official(result.content_sha256)
+                                or batch["meta_window_id"] in NO_MATCH_WINDOWS)):
+                            if batch["meta_window_id"] == unknown_match.SCRIM_WINDOW and source["official_match"]:
+                                raise ContractError(f"{source['official_match']['reason']}.")
                             raise ContractError("This recording is from another event than the one of this report. "
                                                 "Analyze it in its own batch.")
                         if names := self._report.other_spellings(batch["target_team"], batch["meta_window_id"], result.source_id):
@@ -1067,6 +1229,9 @@ class LocalWorkflowService:
                                 "A person has already corrected this recording's map. That work is saved under another "
                                 f"name of the team: {names}. This version does not open it. The recording was not "
                                 "analyzed again, and nothing was changed.")
+                        if window is None:
+                            self._keep_matches(result.content_sha256, self.recorded_context,
+                                               without=(batch["target_team"], batch["meta_window_id"]))
                         self._begin_source_publication(result.source_id, batch["target_team"], batch["meta_window_id"])
                         self._recover_source_analysis(result.source_id, result.content_sha256)
                         analysis = self._analyze_source(
@@ -1255,7 +1420,8 @@ class LocalWorkflowService:
         terminal = sum(row["status"] in {"completed", "failed"} for row in sources)
         status = _batch_status(batch_run.status, [row["status"] for row in sources], bool(searches),
                                any(row["stopped"] for row in sources))
-        team, window = self._batch_scope(batch_run.input_json, (row["official_match"] for row in sources))
+        team, window = self._batch_scope(batch_run.input_json, [row["official_match"] for row in sources],
+                                         [run.status for run in searches.values()])
         return {
             "id": batch_id,
             "status": status,
@@ -1275,13 +1441,19 @@ class LocalWorkflowService:
             "error": batch_run.error,
         }
 
-    def _batch_scope(self, inputs: Mapping[str, Any], matches: Iterable[Mapping[str, Any] | None]) -> tuple[str, str]:
-        """The team and Meta Window of a batch. Without a chosen window, the first official match with one gives it."""
+    def _batch_scope(self, inputs: Mapping[str, Any], matches: Sequence[Mapping[str, Any] | None],
+                     searches: Sequence[str]) -> tuple[str, str]:
+        """The team and Meta Window of a batch. Without a chosen window, the first official match with one gives it.
+
+        When every search has ended without one, what was read belongs to the recordings without an official match."""
 
         team, window = str(inputs.get("target_team", "")), str(inputs.get("meta_window_id", ""))
         if window:
             return team, window
         window = next((match["meta_window_id"] for match in matches if match and match["meta_window_id"]), "")
+        if not window and len(searches) == len(matches) and {*searches} <= {"completed", "failed"} and any(
+                match and match.get("scoreboard_read") for match in matches):
+            window = unknown_match.NOT_KNOWN_WINDOW
         return self.recorded_context.report_team(team), window
 
     def recent_batches(self, limit: int) -> dict[str, Any]:
@@ -1316,7 +1488,8 @@ class LocalWorkflowService:
                 states = [part.status for part in recordings]
                 searches = sorted((part for part in parts[row.job_key] if part.stage_key.startswith("official_match:")),
                                   key=lambda part: int(part.stage_key.split(":", 1)[1]))
-                team, window = self._batch_scope(inputs, map(self._official_match, searches))
+                matches = [*map(self._official_match, searches), *[None] * (len(recordings) - len(searches))]
+                team, window = self._batch_scope(inputs, matches, [part.status for part in searches])
                 results = [result for part in recordings if part.status == "completed" and part.output_artifact_id
                            and (result := self._result_summary(part.output_artifact_id))]
                 stopped, no_rounds = ([text for result in results if (text := getattr(result, name))] for name in ("stopped", "no_rounds"))
@@ -1399,10 +1572,11 @@ class LocalWorkflowService:
             maps = [{**part, "match": None} for part in found.get("maps") or ()]
         if maps:
             fields = ("start_ms", "end_ms", "reason", "match", "closest")
-            # Without a reviewed file, only the official match tells which map a part shows, so no other one is in a report.
-            in_report = bool(unused) or not self.recorded_context.is_official(found["source_sha256"])
-            return {**found, "match": None, "closest": [], "in_report": in_report, "maps": [
-                {name: part[name] for name in fields} for part in sorted(maps, key=lambda part: part["start_ms"])]}
+            # A map whose match is of another event is not in this report. One without a match is, in a group of its own.
+            elsewhere = [bool(part.get("choice") or part.get("other_event")) for part in maps]
+            return {**found, "match": None, "closest": [], "in_report": not any(elsewhere), "maps": [
+                {**{name: part[name] for name in fields}, "in_report": not other}
+                for part, other in sorted(zip(maps, elsewhere), key=lambda row: row[0]["start_ms"])]}
         record = self.recorded_context.official_record(found["source_sha256"])
         if record is None or unused:
             return {**found, "match": None}
@@ -1417,9 +1591,9 @@ class LocalWorkflowService:
         if match["reason"]:
             return {**notes,
                     f"The app did not compare this recording with the official record: {match['reason'].rstrip('.')}.": ""}
-        text = ("The app did not compare the map {} with the official record: {}." if match.get("in_report", True) else
-                "The map {} is not in this report: {}.")
-        return notes | {text.format(_part_text(part), part["reason"].rstrip(".")): _part_text(part)
+        text = lambda part: ("The app did not compare the map {} with the official record: {}." if part.get("in_report", True)
+                             else "The map {} is not in this report: {}.")
+        return notes | {text(part).format(_part_text(part), part["reason"].rstrip(".")): _part_text(part)
                         for part in match.get("maps") or () if part["reason"]}
 
     def _search_text(self, batch_id: str, index: int) -> str | None:
@@ -1850,6 +2024,7 @@ class LocalWorkflowService:
             self._refuse_newer_result(session, source_id, target_team, meta_window_id)
             published = self._published(session, source_id, target_team, meta_window_id)
             keep = _maps_to_keep(session, existing_games, published, newer_reader=newer_reader)
+            earlier_series = {game.series.external_id for game in existing_games if game.rounds}
         if existing_games:
             if file_sha256(source_path) != source_sha256:
                 raise ContractError("reviewed companion revision requires correction-aware reconciliation: source bytes changed")
@@ -2004,8 +2179,13 @@ class LocalWorkflowService:
             )
             if not scoreboard.seen and self._report.has_machine_read_rounds([game.id for game in existing_games]):
                 raise RuntimeError(" ".join((*scoreboard.unknowns, "The rounds from the earlier run were kept.")))
-        # The scoreboard names no map, so it can only index a recording whose match is already known.
-        indexed_by_scoreboard = scoreboard.seen and bool(catalog.source_binding or catalog.source_segments)
+        nameless = None
+        if reviewed_override is None:
+            nameless = self._maps_without_match(source_sha256, catalog, scoreboard, duration_ms, target_team, earlier_series)
+        if nameless is not None:
+            catalog, scoreboard = nameless.added_to(catalog), replace(scoreboard, readings=nameless.readings)
+        # The scoreboard names no map, so it can only index a recording whose match, or whose two teams, are already known.
+        indexed_by_scoreboard = scoreboard.seen and bool(catalog.source_binding or catalog.source_segments or nameless)
         automatic_stream = AutomaticCandidateStream(
             source_path,
             source_sha256=source_sha256,
@@ -2034,16 +2214,17 @@ class LocalWorkflowService:
                 if prepared_candidate != candidate:
                     raise RuntimeError("reviewed index changed after validation")
             elif scoreboard.seen:
+                own = nameless and nameless.named(candidate.series_key)
                 names = catalog.among(candidate.team_keys) if catalog.source_segments else catalog
                 timeline = read_timeline(
                     scoreboard.readings,
                     start_ms=candidate.start_ms,
                     end_ms=candidate.end_ms,
                     side_colors=dict(scoreboard.layout.side_colors),
-                    resolve_team=names.resolve_team,
+                    resolve_team=own.resolve if own else names.resolve_team,
                     match_teams=candidate.team_keys,
                     target=catalog.resolve_team(target_team),
-                    team_name=self.recorded_context.team_name,
+                    team_name=own.name_of if own else self.recorded_context.team_name,
                 )
                 map_unknowns[candidate.deep_queue_key] = timeline.unknowns
                 state = reconstruct_game_state(timeline.intervals, timeline.signals, gaps=timeline.gaps)
@@ -2174,9 +2355,9 @@ class LocalWorkflowService:
         # What each notice is about, by its text, so that no report has to find that out from its words.
         notices: dict[str, dict[str, Any]] = {}
         if scoreboard.seen:
-            elsewhere = {**_unmatched_scoreboard(
-                index_result.index.map_games, scoreboard.readings, target_team, catalog.resolve_team(target_team)
-            ), **unchecked}
+            unsaved = nameless.left_out if nameless and not nameless.maps else _unmatched_scoreboard(
+                index_result.index.map_games, scoreboard.readings, target_team, catalog.resolve_team(target_team))
+            elsewhere = {**unsaved, **(nameless.left_out if nameless else {}), **unchecked}
             vision_unknowns.extend(elsewhere)
             notices.update({text: {"place": place} for text, place in elsewhere.items() if place})
         official_record: list[dict[str, Any]] = []
@@ -2201,7 +2382,9 @@ class LocalWorkflowService:
                 vision_observations.extend(kept.observations)
                 machine_read_rounds.extend(kept.rounds)
                 official_record.extend(kept.official_record)
-                notice = Notice(NoticeKind.MAP, candidate.official_map or "Unknown", _KEPT_FOR_CORRECTION)
+                later = any(game.id == game_id and came_later(game) for game in existing_games)
+                notice = Notice(NoticeKind.MAP, candidate.official_map or "Unknown",
+                                KEPT_WITHOUT_MATCH if later else _KEPT_FOR_CORRECTION)
                 place = map_place(kept.rounds or [{"start_ms": candidate.start_ms, "end_ms": candidate.end_ms}])
                 if named[candidate.official_map] > 1:
                     notice = notice.at(place)
@@ -2395,6 +2578,7 @@ class LocalWorkflowService:
             "observations": [row.to_dict() for row in observations],
             "notices": notices,
             **({"stopped": stopped} if stopped else {}),
+            **({"team_questions": list(nameless.questions)} if nameless and nameless.questions else {}),
             **({"machine_read_rounds": machine_read_rounds, "official_record": official_record}
                if reviewed_override is None else {}),
             "source_manifest_tactical_coverage": tactical_coverage,
@@ -2740,19 +2924,24 @@ class LocalWorkflowService:
         layout_path: Path | None,
         backends: list[str],
     ) -> tuple[tuple[AnalysisObservation, ...], dict[str, int], tuple[Notice, ...]]:
-        result = extract_vision_candidate(
-            source_path=source_path,
-            source_sha256=source_sha256,
-            readable_end_ms=readable_end_ms,
-            candidate=candidate,
-            game_state=game_state,
-            game_id=game_id,
-            target_team=target_team,
-            meta_window_id=meta_window_id,
-            recorded_context=self.recorded_context,
-            adapters=self.vision_adapters,
-            layout_path=layout_path,
-        )
+        if unknown_match.is_unknown(candidate.series_key):
+            result = unknown_match.without_kills(
+                candidate, source_sha256=source_sha256, adapters=self.vision_adapters,
+                layout_path=layout_path or _layout_path(Path(__file__).resolve().parents[1], source_sha256))
+        else:
+            result = extract_vision_candidate(
+                source_path=source_path,
+                source_sha256=source_sha256,
+                readable_end_ms=readable_end_ms,
+                candidate=candidate,
+                game_state=game_state,
+                game_id=game_id,
+                target_team=target_team,
+                meta_window_id=meta_window_id,
+                recorded_context=self.recorded_context,
+                adapters=self.vision_adapters,
+                layout_path=layout_path,
+            )
         backends.extend(result.backends)
         result = self._materialize_vision_crops(result, source_path, layout_path)
 
@@ -3200,7 +3389,11 @@ class LocalWorkflowService:
             game.metadata_json = {**game.metadata_json, "machine_state": {
                 "sha256": reference.sha256, "revision": _rounds_revision(game) + 1, "unread_frames": unread_frames,
                 "reader_version": reader_version.READER_VERSION}}
+            scouted = [unknown_match.scouted_name(row) for row in (game.metadata_json["identity_evidence"], candidate.identity_evidence)]
             self._write_game_state(session, game, old.source, candidate, state, target_team)
+            if unknown_match.is_unknown(candidate.series_key) and scouted[0] != scouted[1]:
+                # Changing the answer back before anything was published leaves the corrections as they are.
+                game.metadata_json = {**game.metadata_json, "teams_changed": not game.metadata_json.get("teams_changed")}
             _delete_unused_segment(session, old)
         self._save_canonical_state(game_id, source_id, candidate, reference)
 
@@ -3232,9 +3425,12 @@ class LocalWorkflowService:
             games = _scope_games(session, source_id, target_team, meta_window_id, manifest_artifact_id)
             found = {(game.series.external_id, game.ordinal) for game in games if game.id in claimed}
             leftovers = [game for game in games if game.id not in claimed]
+            known = any(not unknown_match.is_unknown(series_key) for series_key, _ordinal in found)
             for game in leftovers:
                 _refuse_reviewed(session, game)
-                if game.rounds and (game.series.external_id, game.ordinal) not in found:
+                # A map without a match gives way to the same map with its match.
+                if game.rounds and (game.series.external_id, game.ordinal) not in found and not (
+                        known and unknown_match.is_unknown(game.series.external_id)):
                     raise RuntimeError(f"{_KEPT.format(game.official_map)} this map was not found this time.")
             return [game.id for game in leftovers]
 
@@ -3701,6 +3897,7 @@ class LocalWorkflowService:
                 100 * sum(row["status"] == "completed" for row in stages) / len(stages)
             ),
             "stages": stages,
+            "team_questions": analysis.get("team_questions") if isinstance(analysis, Mapping) else None,
             **({"result": result} if include_result else {}),
             "error": run.error,
             "stopped": analysis.get("stopped") if isinstance(analysis, dict) else None,
@@ -3902,6 +4099,10 @@ def _refuse_newer(saved: Mapping[str, Any]) -> None:
         raise ValueError(_NEWER_READER)
 
 
+def _why_missing(result: Mapping[str, Any]) -> str:
+    return result["reason"] or next((part["reason"] for part in result.get("maps") or () if part.get("reason")), "")
+
+
 def _refuse_reviewed(session: Any, game: MapGame, *, replacing: bool = False) -> None:
     """Stop a new analysis from replacing rounds of a newer reader, or anything a person has corrected or reviewed.
 
@@ -4051,7 +4252,9 @@ def _maps_to_keep(session: Any, games: Iterable[MapGame], published: Mapping[str
         GroundTruthCorrection.correction_kind != READING_CORRECTION if newer_reader else true())))
     keep = {}
     for game in games:
-        if game.id in corrected and (version := older_reader(session, published, game.id)) is not None:
+        if game.id in corrected and came_later(game) and str(game.id) in (published.get("baselines") or {}):
+            keep[game.id] = reader_version.version_of(published)
+        elif game.id in corrected and (version := older_reader(session, published, game.id)) is not None:
             keep[game.id] = version
     return keep
 
@@ -4099,7 +4302,8 @@ def _kept_map(published: Mapping[str, Any], game_id: int, contexts: Mapping[int,
         # What was saved about a notice stays as it is. An analysis from before the kinds has only its words.
         {row.text: known.get(row.text) or {"map_game_id": str(game_id), "place": row.place, "kind": row.kind,
                     "round_number": row.round_number, "body": row.body}
-         for row in saved_notices(published) if row.game_id == game_id and row.body != _KEPT_FOR_CORRECTION},
+         for row in saved_notices(published) if row.game_id == game_id
+         and row.body not in {_KEPT_FOR_CORRECTION, KEPT_WITHOUT_MATCH}},
     )
 
 
