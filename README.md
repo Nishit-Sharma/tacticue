@@ -289,6 +289,8 @@ The API and the website answer only when they are opened as `localhost`, `127.0.
 | `GET` | `/workflow/batches/{batch_id}` | Read per-source/stage progress and progressively available Map Games. |
 | `GET` | `/workflow/review` | List unresolved ambiguities, facts the app read with their evidence, and stretches it could not read. Each kill is one item, and a correction may name any of its `keys`. Frames where nothing was found are left out. |
 | `POST` | `/workflow/review/corrections` | Record an audited correction and invalidate affected stages. |
+| `POST` | `/workflow/readings/corrections` | Correct one round or kill that the app read itself: `map_game_id`, the `key` from the report, `change`, `author`, `reason`, and `saw`, the round's `state` that the page showed. A `change` of `null` takes the correction back. |
+| `POST` | `/workflow/readings/newer-reader` | Read the recording of `map_game_id` again with the newest reader and keep the corrections of its rounds. |
 | `GET` | `/workflow/dossiers/{target_team}?meta_window_id=...` | Read the latest matching completed dossier or an explicit partial/unknown contract. |
 | `GET` | `/workflow/evidence/{sha256}` | Read a persisted evidence frame or clip by content hash. Original source media, unsafe MIME types, and paths outside the artifact root are rejected. |
 

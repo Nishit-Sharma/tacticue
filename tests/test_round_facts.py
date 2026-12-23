@@ -113,7 +113,9 @@ class CompletenessTests(FactCase):
             ("the first kill may have come later or earlier than the second", {"kills": [kill(30, "A", "v"), kill(34, "w", "B")]},
              [notice(kinds.KILL_TIME_LATE)], facts.LATE_TIME),
             ("a person corrected the names of the late second kill, not its time",
-             {"kills": [kill(30, "A", "v"), kill(34, "w", "B", person=True)]}, [notice(kinds.KILL_TIME_LATE)], facts.LATE_TIME),
+             {"kills": [kill(30, "A", "v"), kill(34, "w", "B", person=True)]}, [notice(kinds.KILL_TIME_LATE,
+                 f"these times can be up to 5 seconds late: w killing B at {moment_text(34_000)}")],
+             facts.LATE_TIME),
             ("the second kill can be late, but not so late", {}, [notice(kinds.KILL_TIME_LATE, late)], "A"),
             ("only the time of the first kill is late", {"kills": [kill(30, "A", "v"), kill(34, "w", "B")]},
              [notice(kinds.KILL_TIME_LATE, first_late, since=25, until=31)], "A"),
@@ -232,6 +234,22 @@ class OfficialRecordTests(FactCase):
         same, other, filled, fewer = read(*checked)
         self.assertEqual((same.won, dict(same.unknown)), (True, {}))
         self.assertEqual(dict(other.unknown), dict.fromkeys(("winner", "side", "first_kill"), facts.DIFFERS))
+        # Once a person has settled what differed, the rest of the round counts again.
+        settled, = read({**checked[1], "winner": "us", "person": {"winner": "them"}})
+        self.assertEqual((settled.won, settled.side, dict(settled.unknown)), (True, "attack", {}))
+        unsettled, = read({**checked[1], "side": "defense", "person": {"side": "attack"}})
+        self.assertEqual(dict(unsettled.unknown), dict.fromkeys(("winner", "first_kill"), facts.DIFFERS))
+        (sides, kills, scores), _summary = check_rounds(
+            [row(side="defense"), row(number=2, kills=[kill(30, "A", "v")]), row(number=3, score_before=(2, 0), score_after=(2, 1))],
+            record(*[played()] * 3), "us", kills_read=True, name_of=NAMES)
+        for name, checked_row, person, known in (
+                ("side", sides, {"side": "defense"}, True), ("side", sides, {"winner": "us"}, False),
+                ("kills", kills, {"complete": True}, True), ("kills", kills, {"winner": "us"}, False),
+                ("score", scores, {"winner": "us"}, True), ("score", scores, {"side": "attack"}, False)):
+            with self.subTest(name, person=person):
+                self.assertTrue(checked_row["official"]["differences"])
+                fact, = read({**checked_row, "person": person})
+                self.assertEqual("first_kill" not in fact.unknown, known)
         # The app read no winner, and the one that was filled in is from a match that nobody stands for any more.
         self.assertEqual((filled.won, dict(filled.unknown)), (None, {"winner": facts.OTHER_MATCH}))
         # The record had more kills than were read. Which of them came first was not known then either.
