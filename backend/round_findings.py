@@ -7,14 +7,17 @@ from __future__ import annotations
 from typing import Any, Iterable, Mapping, Sequence
 
 from wayfinder.analysis.aggregate import RoundContext, RoundRef
-from wayfinder.analysis.habits import KIND_ASKS, NO_SIDE, NO_WINNER, NOT_COMPLETE, Finding, HabitKill, HabitRound, find_habits
+from wayfinder.analysis.habits import (
+    KIND_ASKS, NO_SIDE, NO_WINNER, NOT_COMPLETE, PLANT_SITE, SPIKE_NOT_READ, Finding, HabitKill, HabitRound, find_habits,
+)
 from wayfinder.analysis.round_claims import NO_CLIP
-from wayfinder.round_facts import AFTER_THE_END, LATE_CONFIRMED, NO_KILL, RoundFact
+from wayfinder.round_facts import AFTER_THE_END, LATE_CONFIRMED, NO_KILL, RoundFact, Spike
 
 # Said by round_claims already, with the score that adds them up.
 SAID_IN_CLAIMS = frozenset({"rounds_won", "first_kill_by"})
 NAMES_DIFFER = "two recordings name different maps"
 ORDER_NOT_CERTAIN = "the time of a kill is not exact, so the order of the kills is not certain"
+NOT_COUNTED = "the round is not counted, so its Spike is not either"  # In a report the reason of the round stands here.
 NOTHING_COUNTS = "Nothing is highlighted. No round of these maps can be counted. The list of rounds says what is missing in each."
 
 
@@ -63,7 +66,8 @@ def _habit_round(fact: RoundFact, context: RoundContext, unusable: str | None) -
             kill.id, kill.time_ms, kill.killer, kill.victim, kill.killer_role, kill.victim_role, kill.certain, kill.cause,
             kill.evidence_ids, kill.exact) for kill in fact.kills),
         0 if nothing_known else fact.kills_known_until_ms, fact.live_start_ms, fact.end_ms, fact.reviewed,
-        _against_the_record(fact), first, None if first else fact.first_said)
+        _against_the_record(fact), first, None if first else fact.first_said,
+        Spike(None, unknown={"planted": NOT_COUNTED}) if fact.spike and unusable else fact.spike)
 
 
 def _only_after_the_end(fact: RoundFact) -> bool:
@@ -118,7 +122,10 @@ def _unanswered(asked: Iterable[tuple[str, Sequence[tuple[str, Sequence[RoundRef
         main = left_out[0]
         size = "1 round" if len(main["rounds"]) == 1 else f"{len(main['rounds'])} rounds"
         why = f"The reason: {main['reason']} ({size})." if len(left_out) == 1 else f"The main reason: {main['reason']} ({size})."
-        result.append({"kinds": kinds, "text": f"No round answers this: {', '.join(KIND_ASKS[kind] for kind in kinds)}. {why}",
+        # On which site they plant is asked of each map.
+        maps = " and ".join(sorted({facts[at].official_map for row in left_out for at in row["rounds"]}))
+        asks = ", ".join(KIND_ASKS[kind] + (f" on {maps}" if kind == PLANT_SITE else "") for kind in kinds)
+        result.append({"kinds": kinds, "text": f"No round answers this: {asks}. {why}",
                        "left_out": left_out})
     return result
 
@@ -126,6 +133,8 @@ def _unanswered(asked: Iterable[tuple[str, Sequence[tuple[str, Sequence[RoundRef
 def _in_words(reason: str, fact: RoundFact, unusable: str | None) -> str:
     """The reason of the round itself, where it has one for what the finding asked."""
 
+    if reason in (NOT_COUNTED, SPIKE_NOT_READ) and unusable:
+        return unusable
     if unusable:  # In the order of round_claims: what a person can look for comes before the missing clip.
         topic = {NO_WINNER: "winner", NO_SIDE: "side"}.get(reason, "first_kill")
         return unusable if unusable == NAMES_DIFFER else fact.unknown.get(topic, unusable)

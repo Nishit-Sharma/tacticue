@@ -18,6 +18,7 @@ from functools import cached_property, lru_cache, partial
 from math import comb, sqrt
 from typing import Callable, Collection, Iterable, Mapping, Optional, Sequence, Tuple, Union
 
+from ..round_facts import Spike
 from .aggregate import RoundContext, RoundRef, Scope
 
 TARGET, OPPONENT = "target_team", "opponent"
@@ -41,6 +42,13 @@ RULE = (
     "In made-up matches between equal teams, at most 1 of 20 reports had a highlight. That holds for maps as one-sided "
     "as 13 to 7 on average; more one-sided maps can give more."
 )
+# Only said where the Spike was read.
+PLANT_RULE = (
+    " Only the attackers can plant, so a finding about plants is held against the opponent alone, and only when both teams "
+    "have such rounds on two maps. How often they plant is held against its attack rounds, and when they plant and whether "
+    "they win afterwards against its plants. On which site they plant and how a round with a plant ended are only counted, "
+    "and so are the rounds in which the other team planted, because the finding about their own plants compares the same numbers."
+)
 
 NO_WINNER = "the winner is not known"
 NO_SIDE = "the side is not known"
@@ -53,8 +61,19 @@ NO_END = "the moment the round was decided is not known"
 NOT_ANSWERABLE = "no teammate could have answered the team's first death"
 CAME_BACK = "a player died twice, so the number of players left is not certain"
 ONE_MAP = "This was seen on one map only"
+ONE_MAP_OF_BOTH = "Fewer than two maps show a difference between the teams"
+ONLY_COUNTED = "This is only counted"
+SITES_ONLY_COUNTED = "This is only counted: a team can like one site on one day"
 CUT_SHORT = "the round was over before 5 seconds had passed"
 TIME_NOT_EXACT = "the time of a kill that matters here is not exact"
+SPIKE_NOT_READ = "the app has not read the Spike in this round"
+PLANT_UNKNOWN = "the app could not tell whether the Spike was planted"
+PLANT_TIME_UNKNOWN = "the app could not tell when the Spike was planted"
+SITE_UNKNOWN = "the app could not tell on which site the Spike was planted"
+ENDING_UNKNOWN = "the app could not tell how the round ended"
+ENDING_DOES_NOT_FIT = "how the round ended does not fit who won it"
+PLANT_BEFORE_START = "the Spike was planted before live play started, as far as the app could tell"
+PLANT_TOO_LATE = "the Spike was planted after the round was decided"
 
 
 @dataclass(frozen=True)
@@ -113,6 +132,7 @@ class HabitRound:
     official: str = "not_compared"
     first_kill_unknown: Optional[str] = None  # Why the first kill is not known, where the source of the round says so.
     first_kill_id: Optional[str] = None  # The first kill, where a person said which one it was. Its time can be late.
+    plant: Optional[Spike] = None  # None: this round was never read for the Spike.
 
     def __post_init__(self) -> None:
         if self.official not in {"agrees", "app_differs", "person_differs", "not_compared"}:
@@ -198,8 +218,9 @@ Answer = Union[bool, None, str]
 
 
 class _View:
-    def __init__(self, row: HabitRound, us: str, cuts: Optional[Tuple[int, int]]) -> None:
-        self.row, self.us, self.cuts = row, us, cuts
+    def __init__(self, row: HabitRound, us: str, cuts: Optional[Tuple[int, int]],
+                 plant_cuts: Optional[Tuple[int, int]] = None) -> None:
+        self.row, self.us, self.cuts, self.plant_cuts = row, us, cuts, plant_cuts
         self.number = row.context.round_number
         self.ref = row.context.ref
         won, side = row.context.won, row.context.side
@@ -399,6 +420,85 @@ def _last_player_first(view: _View) -> Answer:
     return view.never
 
 
+def _planted(view: _View) -> Union[bool, str]:
+    """Whether the attackers planted while the round was still open, whichever team they are.
+
+    A plant after that says nothing about the attack. To call it "no plant" would be wrong too, so the round is left out.
+    """
+
+    plant, end = view.row.plant, view.row.end_ms
+    if plant is None:
+        return SPIKE_NOT_READ
+    if plant.planted is None:
+        return plant.unknown.get("planted", PLANT_UNKNOWN)
+    if plant.planted and plant.plant_ms is not None and end is not None and plant.plant_ms > end:
+        return PLANT_TOO_LATE
+    return plant.planted
+
+
+def _plant_time(view: _View) -> Union[int, None, str]:
+    planted = _planted(view)
+    if planted is not True:
+        return planted or None
+    time, start = view.row.plant.plant_ms, view.row.live_start_ms
+    if time is None:
+        return view.row.plant.unknown.get("time", PLANT_TIME_UNKNOWN)
+    return NO_START if start is None else PLANT_BEFORE_START if start > time else time - start
+
+
+def _when(side: str, asked: Callable[[_View], Answer], *, plant: bool = True) -> Callable[[_View], Answer]:
+    """The answer in the rounds in which this team is on that side. With `plant`, only in those with a plant."""
+
+    def answer(view: _View) -> Answer:
+        planted = _planted(view) if plant else True
+        value = planted or None if planted is not True else asked(view)
+        if value is None or view.side is None:
+            return None if value is None else NO_SIDE
+        return value if view.side == side else None
+
+    return answer
+
+
+def _plant_pace(early: bool) -> Callable[[_View], Answer]:
+    def answer(view: _View) -> Answer:
+        time = _plant_time(view)
+        if not isinstance(time, int) or view.plant_cuts is None:
+            return time if isinstance(time, str) else None
+        return time <= view.plant_cuts[0] if early else time > view.plant_cuts[1]
+
+    return answer
+
+
+# How a round with a plant can end, and whether the attackers won it. It goes on when the attackers are dead: they lose
+# only by a defuse.
+_AFTER_A_PLANT = {("detonation", True), ("defuse", False), ("elimination", True)}
+
+
+def _ended_by(ending: str) -> Callable[[_View], Answer]:
+    def answer(view: _View) -> Answer:
+        plant = view.row.plant
+        if plant.ending is None:
+            return plant.unknown.get("ending", ENDING_UNKNOWN)
+        if isinstance(view.won, str):
+            return view.won
+        # Of the attackers, since only their rounds are asked.
+        return plant.ending == ending if (plant.ending, view.won) in _AFTER_A_PLANT else ENDING_DOES_NOT_FIT
+
+    return answer
+
+
+def _site(view: _View) -> str:
+    return view.row.plant.site or view.row.plant.unknown.get("site", SITE_UNKNOWN)
+
+
+_site_known = _when("attack", lambda view: True if view.row.plant.site else _site(view))
+
+
+@lru_cache(maxsize=None)
+def _planted_on(site: str) -> Callable[[_View], Answer]:
+    return _when("attack", lambda view: view.row.plant.site == site if view.row.plant.site else _site(view))
+
+
 @dataclass(frozen=True)
 class _Kind:
     name: str
@@ -413,6 +513,7 @@ class _Kind:
     sides: Tuple[Optional[str], ...] = (None, *SIDES)
     often: str = ""
     seldom: str = ""
+    only_counted: str = ""  # Why it is never held against luck.
 
 
 # Each suggestion follows from its finding alone: the app knows no positions, abilities, money or plans.
@@ -468,6 +569,42 @@ _KINDS = (
           seldom="Keep it simple against their last player: they seldom win from there."),
 )
 
+# Asked only where the Spike was read.
+_PLANT_KINDS = (
+    _Kind("planted", "plant", _when("attack", _planted, plant=False), "{team} planted the Spike in {n} of {of} {rounds}.",
+          behavior=True, sides=("attack",),
+          often="Consider practising rounds in which the Spike is already planted, since they often get it down.",
+          seldom="Consider watching how these attacks end before a plant, since they seldom get the Spike down."),
+    _Kind("won_after_plant", "after_plant", _when("attack", _won), "{team} won {n} of {of} rounds in which it planted the Spike.",
+          sides=("attack",),
+          often="Consider doing more to stop the plant itself, since they often win once the Spike is down.",
+          seldom="Remind your players that a plant by this team does not lose the round."),
+    _Kind("won_after_other_plant", "after_other_plant", _when("defense", _won),
+          "{team} won {n} of {of} rounds in which the other team planted the Spike.", sides=("defense",),
+          only_counted="The finding about their own plants compares the same numbers"),
+    _Kind("plant_early", "plant_time", _when("attack", _plant_pace(True)),
+          "The plant came early (within {plant_early}) in {n} of {of} rounds in which {team} planted the Spike.",
+          behavior=True, sides=("attack",),
+          often="Consider being ready for an early plant when they attack.",
+          seldom="Consider not expecting an early plant when they attack."),
+    _Kind("plant_late", "plant_time", _when("attack", _plant_pace(False)),
+          "The plant came late (after {plant_late}) in {n} of {of} rounds in which {team} planted the Spike.",
+          behavior=True, sides=("attack",),
+          often="Consider staying patient when they attack, since their plants tend to come late.",
+          seldom="Consider being ready before the late part of the round, since their plants seldom come late."),
+    _Kind("plant_exploded", "after_plant", _when("attack", _ended_by("detonation")),
+          "The Spike exploded in {n} of {of} rounds in which {team} planted it.", sides=("attack",), only_counted=ONLY_COUNTED),
+    _Kind("plant_defused", "after_plant", _when("attack", _ended_by("defuse")),
+          "The other team defused the Spike in {n} of {of} rounds in which {team} planted it.", sides=("attack",),
+          only_counted=ONLY_COUNTED),
+    _Kind("plant_won_by_kills", "after_plant", _when("attack", _ended_by("elimination")),
+          "{team} won by killing everybody in {n} of {of} rounds in which it planted the Spike.", sides=("attack",),
+          only_counted=ONLY_COUNTED),
+)
+PLANT_SITE = "plant_site"  # One finding for each site of a map, see _site_findings.
+# Nobody can check these yet: a person who confirms a round is not asked about the Spike, and the record is not compared.
+UNCHECKED_KINDS = frozenset({kind.name for kind in _PLANT_KINDS} | {PLANT_SITE})
+
 
 # What each kind asks, for when no round answers it.
 KIND_ASKS = {
@@ -479,6 +616,13 @@ KIND_ASKS = {
     "first_death_answered": "whether they answer their first death",
     "won_with_one_more": "how they do with one player more", "won_with_one_fewer": "how they do with one player fewer",
     "won_with_last_player": "how they do with their last player", "second_half": "how they do in second halves",
+    "planted": "how often they plant the Spike", "won_after_plant": "how they do after planting the Spike",
+    "won_after_other_plant": "how they do after the other team planted the Spike",
+    "plant_early": "how often they plant early", "plant_late": "how often they plant late",
+    "plant_exploded": "how often the Spike explodes after they planted it",
+    "plant_defused": "how often the other team defuses the Spike after they planted it",
+    "plant_won_by_kills": "how often they win by killing everybody after they planted the Spike",
+    PLANT_SITE: "on which site they plant",
 }
 
 
@@ -585,6 +729,14 @@ def _against(ours: _Count, theirs: _Count, group: Callable[[_View], object]) -> 
     return _same_rate(tables, sum(row[0] for row in both))
 
 
+def _maps_that_tell(ours: _Count, theirs: _Count) -> int:
+    """How many Map Games have such rounds of both teams, and not the same answer in all of them."""
+
+    mine, other, yes, no = ({view.ref.map_game_id for view in views} for views in (
+        (*ours.yes, *ours.no), (*theirs.yes, *theirs.no), (*ours.yes, *theirs.yes), (*ours.no, *theirs.no)))
+    return len(mine & other & yes & no)
+
+
 def _paired(ours: _Count, theirs: _Count) -> Optional[_Tails]:
     """Compare both teams in the same rounds: only rounds where one did it and the other did not say anything."""
 
@@ -661,12 +813,12 @@ def find_habits(rounds: Iterable[HabitRound], *, said_elsewhere: Collection[str]
     team = given[0].context.target_team
 
     times = sorted(time for row in used if isinstance(time := _opening_time(_View(row, TARGET, None)), int))
-    # Whole seconds, so that the second the page shows is the limit.
-    early, late = ((max(1, round(times[(part * len(times) - 1) // 3] / 1000)) * 1000 for part in (1, 2))
-                   if len(times) >= 3 else (0, 0))
-    cuts = (early, late) if late else None
+    cuts = _thirds(times)
+    plants = any(row.plant is not None for row in used)
+    plant_cuts = _thirds(sorted(time for row in used if isinstance(time := _plant_time(_View(row, TARGET, None)), int)))
     names = {_key(row.context.opponent): row.context.opponent for row in used}
-    words = _Words(team, next(iter(names.values())) if len(names) == 1 else "The opponents", cuts, used, disputed, frozenset(said_elsewhere))
+    words = _Words(team, next(iter(names.values())) if len(names) == 1 else "The opponents", cuts, used, disputed, frozenset(said_elsewhere),
+                   (*_KINDS, *(_PLANT_KINDS if plants else ())), plant_cuts)
     tested, limit, compared = _all_findings(used, words)
     reviewed = [row for row in used if row.reviewed]
     alone, alone_limit, _ = _all_findings(reviewed, words) if 0 < len(reviewed) < len(used) else ([], 0.0, 0)
@@ -692,17 +844,29 @@ def find_habits(rounds: Iterable[HabitRound], *, said_elsewhere: Collection[str]
         len(used),
         maps,
         compared,
-        _unanswered(used, cuts, words.said_elsewhere),
+        _unanswered(used, words),
         None if chosen else _why_none(len(with_facts), compared, used),
+        RULE + PLANT_RULE if plants else RULE,
     )
 
 
-def _unanswered(used: Sequence[HabitRound], cuts: Optional[Tuple[int, int]], said_elsewhere: Collection[str],
-                ) -> Tuple[Tuple[str, Tuple[Tuple[str, Tuple[RoundRef, ...]], ...]], ...]:
-    views = [_View(row, TARGET, cuts) for row in used]
+def _thirds(times: Sequence[int]) -> Optional[Tuple[int, int]]:
+    """Where the first and the second third of these times end, in whole seconds, so that the second the page shows is the limit."""
+
+    if len(times) < 3:
+        return None
+    early, late = (max(1, round(times[(part * len(times) - 1) // 3] / 1000)) * 1000 for part in (1, 2))
+    return early, late
+
+
+def _unanswered(used: Sequence[HabitRound], words: _Words) -> Tuple[Tuple[str, Tuple[Tuple[str, Tuple[RoundRef, ...]], ...]], ...]:
+    views = [_View(row, TARGET, words.cuts, words.plant_cuts) for row in used]
     late = [view for view in views if ROUNDS_PER_HALF < view.number <= REGULAR_ROUNDS]
-    counts = [(kind.name, _count(views, kind.answer)) for kind in _KINDS if kind.name not in said_elsewhere]
-    return tuple((name, _reasons(count.left_out)) for name, count in (*counts, ("second_half", _count(late, _won)))
+    counts = [(kind.name, _count(views, kind.answer)) for kind in words.kinds if kind.name not in words.said_elsewhere]
+    # A site is one of its map, so each map is a question of its own.
+    sites = [(PLANT_SITE, _count((view for view in views if _on_map(view, scope)), _site_known))
+             for scope in _scopes(used) if scope.official_map and words.asks_plants]
+    return tuple((name, _reasons(count.left_out)) for name, count in (*counts, ("second_half", _count(late, _won)), *sites)
                  if not count.total and count.left_out)
 
 
@@ -713,7 +877,8 @@ def _is_fragile(row: _Tested, limit: float, seen: Mapping[RoundRef, HabitRound])
     pattern = row.finding.rounds if row.direction == "often" else row.finding.other_rounds
     for _ in range(2):
         # Rounds of one half of a map all weigh the same, so one of each half is enough to try.
-        halves = {_half(seen[ref].context): ref for ref in pattern if not seen[ref].reviewed and ref not in turned}
+        halves = {_half(seen[ref].context): ref for ref in pattern
+                  if not (seen[ref].reviewed and row.finding.kind not in UNCHECKED_KINDS) and ref not in turned}
         if not row.turned or not halves:
             return False
         tried = [(row.turned([*turned, ref]), ref) for ref in halves.values()]
@@ -750,16 +915,18 @@ def _why_none(maps: int, compared: int, used: Sequence[HabitRound]) -> str:
 
 
 def _all_findings(used: Sequence[HabitRound], words: _Words) -> tuple[list[_Tested], float, int]:
-    ours = [_View(row, TARGET, words.cuts) for row in used]
-    theirs = [_View(row, OPPONENT, words.cuts) for row in used]
+    ours = [_View(row, TARGET, words.cuts, words.plant_cuts) for row in used]
+    theirs = [_View(row, OPPONENT, words.cuts, words.plant_cuts) for row in used]
     tested: list[_Tested] = []
     for scope in _scopes(used):
-        for kind in (kind for kind in _KINDS if kind.name not in words.said_elsewhere):
+        for kind in (kind for kind in words.kinds if kind.name not in words.said_elsewhere):
             row = _finding(kind, scope, ours, theirs, words)
             if row:
                 tested.append(row)
         tested.extend(_death_findings(scope, ours, theirs, words))
         tested.extend(_player_findings(scope, ours, theirs, words))
+        if scope.official_map and words.asks_plants:
+            tested.extend(_site_findings(scope, ours, theirs, words))
     tested.extend(_second_half(ours, theirs, words))
     return tested, *_limit([row.smallest for row in tested])
 
@@ -824,11 +991,16 @@ def _finding(kind: _Kind, scope: Scope, ours: Sequence[_View], theirs: Sequence[
     finding = _make(
         kind.name, kind.topic, scope, mine, behavior=kind.behavior,
         sentence=words.fill(kind.sentence, mine.pair, scope),
-        comparison=words.compare(mine.pair, elsewhere.pair, other.pair, scope),
+        comparison=words.compare(mine.pair, elsewhere.pair, other.pair, scope, same_rounds=kind.name not in UNCHECKED_KINDS),
         elsewhere=elsewhere.pair, opponent=other.pair,
     )
     if finding.maps < 2:
         return _Tested(finding, not_compared=ONE_MAP)
+    if kind.only_counted:
+        return _Tested(finding, not_compared=kind.only_counted)
+    # A map on which one team has no such round, or where every one was the same, says nothing about luck.
+    if kind.name in UNCHECKED_KINDS and _maps_that_tell(mine, other) < 2:
+        return _Tested(finding, not_compared=ONE_MAP_OF_BOTH)
     # The rounds won over all maps or on one of them are the score. One good day can decide it, and the coach knows it.
     score = kind.name == "rounds_won" and not scope.side
     if score or (kind.mirrors and not scope.side):
@@ -851,6 +1023,24 @@ def _finding(kind: _Kind, scope: Scope, ours: Sequence[_View], theirs: Sequence[
         return _judge(finding, [*own, opponent])
 
     return replace(judged(), turned=judged)
+
+
+def _site_findings(scope: Scope, ours: Sequence[_View], theirs: Sequence[_View], words: _Words) -> list[_Tested]:
+    """How often they planted on each site of this map on which either team planted. The plants of one day hang together."""
+
+    attacks = [[view for view in views if _on_map(view, scope) and view.side == "attack"] for views in (ours, theirs)]
+    result = []
+    for site in sorted({view.row.plant.site for views in attacks for view in _count(views, _site_known).yes}):
+        mine, other = (_count(views, _planted_on(site)) for views in attacks)
+        if not mine.total:
+            return []
+        words.without_side(mine.left_out, (view for view in ours if _on_map(view, scope) and _planted_on(site)(view) is not None))
+        finding = _make(
+            PLANT_SITE, PLANT_SITE, scope, mine, behavior=True, elsewhere=None, opponent=other.pair,
+            sentence=words.fill("{team} planted on {site} in {n} of {of} plants{where}.", mine.pair, scope, site=site),
+            comparison=words.compare(mine.pair, (0, 0), other.pair, scope, same_rounds=False))
+        result.append(_Tested(replace(finding, id=f"{finding.id}/site={site}"), not_compared=SITES_ONLY_COUNTED))
+    return result
 
 
 def _second_half(ours: Sequence[_View], theirs: Sequence[_View], words: _Words) -> list[_Tested]:
@@ -1017,6 +1207,12 @@ class _Words:
     used: Sequence[HabitRound]
     disputed: Collection[RoundRef] = frozenset()  # Rounds whose side the other rounds of the half deny.
     said_elsewhere: Collection[str] = frozenset()
+    kinds: Tuple[_Kind, ...] = _KINDS
+    plant_cuts: Optional[Tuple[int, int]] = None
+
+    @property
+    def asks_plants(self) -> bool:
+        return len(self.kinds) > len(_KINDS) and PLANT_SITE not in self.said_elsewhere
 
     def without_side(self, left_out: dict[str, list[RoundRef]], views: Iterable[_View]) -> None:
         for view in views:
@@ -1027,22 +1223,25 @@ class _Words:
     def opponent_inside(self) -> str:
         return "the opponents" if self.opponent == "The opponents" else self.opponent
 
-    def fill(self, sentence: str, pair: Tuple[int, int], scope: Scope, player: str = "") -> str:
+    def fill(self, sentence: str, pair: Tuple[int, int], scope: Scope, player: str = "", site: str = "") -> str:
         games = {row.context.map_game_id for row in self.used if row.context.official_map == scope.official_map}
         where = f" on {scope.official_map}" if scope.official_map else ""
         where += f" ({len(games)} maps)" if len(games) > 1 else ""
         rounds = f"{scope.side} rounds" if scope.side else "rounds"
-        early, late = (f"{cut // 1000} second{'s' * (cut != 1000)}" for cut in self.cuts or (0, 0))
+        early, late, plant_early, plant_late = (
+            f"{cut // 1000} second{'s' * (cut != 1000)}" for cut in (*(self.cuts or (0, 0)), *(self.plant_cuts or (0, 0))))
         return sentence.format(team=self.team, player=player, n=pair[0], of=pair[1], rounds=rounds, where=where, on=_on(scope),
-                               when=f" in {rounds}" if scope.side else "", early=early, late=late)
+                               when=f" in {rounds}" if scope.side else "", early=early, late=late,
+                               plant_early=plant_early, plant_late=plant_late, site=site)
 
-    def compare(self, mine: Tuple[int, int], elsewhere: Tuple[int, int], other: Tuple[int, int], scope: Scope) -> str:
+    def compare(self, mine: Tuple[int, int], elsewhere: Tuple[int, int], other: Tuple[int, int], scope: Scope, *,
+                same_rounds: bool = True) -> str:
         parts = []
         if elsewhere[1]:
             name = "Other maps" if scope.official_map else f"On {_other_side(scope.side or '')}"
             parts.append(f"{name}: {elsewhere[0]} of {elsewhere[1]}")
         # Over the same rounds the opponent's wins are just the rest of ours.
-        if other[1] and other != (mine[1] - mine[0], mine[1]):
+        if other[1] and not (same_rounds and other == (mine[1] - mine[0], mine[1])):
             parts.append(f"{self.opponent}{_on(scope)}: {other[0]} of {other[1]}")
         return " ".join(map(_sentence, parts))
 
@@ -1152,23 +1351,27 @@ def _finish(row: _Tested, passed: bool, chosen: bool, without: Optional[Tuple[_T
         sureness = f"Not checked against luck ({size}). {fits}"
     else:
         sureness = f"Could be luck ({size}). {fits}"
-    reviewed_only = _reviewed_only(finding, direction, without)
+    unchecked = finding.kind in UNCHECKED_KINDS
+    reviewed_only = None if unchecked else _reviewed_only(finding, direction, without)
     # A pattern is what stands out. How it is named then follows CONTEXT.md: Rounds and Map Games that show it.
     tell, to_confirm, shown = None, (), finding.pattern_rounds
     denied = reviewed_only in ("flips", "other_player")
-    if direction and not finding.behavior and not denied:
+    if direction and not finding.behavior and not denied and not unchecked:
         to_confirm = _to_confirm(shown, seen)  # A result is no Tell, and it can rest on misread rounds just the same.
     if direction and finding.behavior:
-        confirmed = [ref for ref in shown if seen[ref].reviewed]
+        confirmed = [ref for ref in shown if seen[ref].reviewed and not unchecked]
         enough = len(confirmed) >= 3 and len({ref.map_game_id for ref in confirmed}) >= 2
         if enough and not denied:
             tell = "confirmed_tell"
         elif len(shown) >= 2:
-            tell, to_confirm = "candidate_tell", () if denied else _to_confirm(shown, seen)
+            tell, to_confirm = "candidate_tell", () if denied or unchecked else _to_confirm(shown, seen)
     label = {"confirmed_tell": "Confirmed Tell", "candidate_tell": "Candidate Tell"}.get(tell or "", "")
     counted = finding.reviewed + finding.not_reviewed
     behind = "the 1 round" if counted == 1 else f"the {counted} rounds"
     checked = [f"A person reviewed {finding.reviewed} of {behind} behind this. {_with_the_record(finding, counted)}"]
+    if unchecked:
+        checked = ["The app read this about the Spike, and nobody has checked it: a person who confirms a round is not asked about the "
+                   "Spike, and the official record was not compared for it."]
     if reviewed_only == "fades" and tell == "confirmed_tell":
         label += ", but it would not stand out from the reviewed rounds alone"
     elif reviewed_only not in (None, "holds"):
@@ -1182,6 +1385,8 @@ def _finish(row: _Tested, passed: bool, chosen: bool, without: Optional[Tuple[_T
         if to_confirm:
             checked.append("The app read rounds behind this that nobody reviewed, so this stays a Candidate Tell until a "
                            f"person confirms {len(to_confirm)} more.")
+        elif unchecked:
+            checked.append("So this stays a Candidate Tell.")
         elif denied:
             checked.append("So this stays a Candidate Tell until more rounds are reviewed.")
         else:
@@ -1189,7 +1394,7 @@ def _finish(row: _Tested, passed: bool, chosen: bool, without: Optional[Tuple[_T
     elif to_confirm:
         checked.append(f"The app read rounds behind this that nobody reviewed. A person should confirm {len(to_confirm)} more "
                        "before you build on it.")
-    kind = next((kind for kind in _KINDS if kind.name == finding.kind), None)
+    kind = next((kind for kind in (*_KINDS, *_PLANT_KINDS) if kind.name == finding.kind), None)
     advice = finding.suggestion
     if finding.kind == "second_half":
         advice = {"often": "Consider that they get stronger after the change of sides, and keep something for it.",

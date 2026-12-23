@@ -11,6 +11,7 @@ from unittest import mock
 import cv2
 import numpy as np
 
+from backend import screen_readings
 from wayfinder.extraction import spike
 from wayfinder.extraction.contract import Frame
 from wayfinder.extraction.hud import HUDSignal
@@ -620,6 +621,43 @@ class SpikeFactsTest(unittest.TestCase):
         facts = Round(60, attackers_won=False, end_shown=True).change(
             lambda row: {"seconds": row.seconds - 21} if row.phase == "live" and row.time_ms >= 120_000 else None).facts()
         self.assertEqual((False, "elimination"), (facts.planted.value, facts.ending.value))
+
+    def test_the_time_left_at_a_plant_is_what_the_clock_showed(self):
+        def cut(since_ms, seconds=21):
+            return lambda row: {"seconds": row.seconds - seconds} if row.clock == "running" and since_ms <= row.time_ms < 150_000 else None
+
+        def paused(row):
+            # The clock stands on 1:20 for 20 seconds, and then goes on.
+            if row.clock == "running" and 120_000 <= row.time_ms < 150_000:
+                return {"seconds": 80.0 if row.time_ms < 140_000 else float(int(80 - (row.time_ms - 140_000) / 1_000))}
+            return None
+
+        for name, change, last, left_ms in (
+            ("nothing special", lambda row: None, 50.0, 50_000), ("a cut", cut(120_000), 29.0, 29_000),
+            ("a cut of one second", cut(149_600, 1), 49.0, 49_000), ("a pause", paused, 70.0, 70_000)):
+            with self.subTest(name):
+                round_ = Round(80, plant_s=50, after="spike").change(change)
+                clocks = [row.seconds for row in round_.readings.readings if row.clock == "running" and row.time_ms < 150_000]
+                self.assertEqual(last, clocks[-1])
+                facts = round_.facts()
+                self.assertEqual(150_000, facts.plant_ms.value)
+                self.assertAlmostEqual(left_ms, facts.left_ms, delta=1_000)
+        # Only one picture shows the clock after the cut.
+        self.assertIsNone(Round(80, plant_s=50, after="spike").change(cut(149_800)).facts().left_ms)
+
+    def test_the_time_left_is_unknown_where_no_clock_was_read_at_a_sure_plant(self):
+        defused = {"attackers_won": False, "after": "stopped", "fuse_left": 15.0}
+        from_its_end = Round(60, plant_s=30, hidden=[(25, 40)], **defused).facts()
+        self.assertEqual((130_000, None), (from_its_end.plant_ms.value, from_its_end.left_ms))
+        doubted = Round(60, plant_s=30, **defused).then_shows(*[("elimination", False)] * 2).facts()
+        self.assertEqual((True, "planted", None), (doubted.planted.value, doubted.disagreement.about, doubted.left_ms))
+        self.assertIsNone(Round(60, plant_s=30, hidden=[(25, 40)], after="spike").facts().left_ms)
+        self.assertIsNone(Round(40).facts().left_ms)
+
+    def test_the_time_left_arrives_in_the_report(self):
+        row = {"unknowns": []}
+        screen_readings._add_spike(row, Round(60, plant_s=30, after="spike").facts(), frozenset())
+        self.assertAlmostEqual(70_000, row["spike"]["left_ms"], delta=1_000)
 
     def test_one_picture_of_the_spike_is_not_enough(self):
         facts = Round(60, plant_s=30, after="spike").change(

@@ -6,11 +6,14 @@ from dataclasses import replace
 from tools.habits import NO_HABIT, Style, page, play_map, play_series
 from wayfinder.analysis.aggregate import RoundContext, RoundRef
 from wayfinder.analysis.habits import (
-    CAME_BACK, CUT_SHORT, NO_END, NO_SIDE, NO_START, NO_WINNER, NOT_COMPLETE, OPPONENT, OTHER_DEATH,
-    NOT_ANSWERABLE, RULE, SIDES_DISAGREE, TARGET, TIME_NOT_EXACT, UNSURE_KILL, HabitKill, HabitRound, find_habits,
+    CAME_BACK, CUT_SHORT, ENDING_DOES_NOT_FIT, ENDING_UNKNOWN, KIND_ASKS, NO_END, NO_SIDE, NO_START, NO_WINNER, NOT_COMPLETE,
+    OPPONENT, OTHER_DEATH, NOT_ANSWERABLE, ONE_MAP_OF_BOTH, PLANT_BEFORE_START, PLANT_RULE, PLANT_SITE, PLANT_TIME_UNKNOWN, PLANT_TOO_LATE, PLANT_UNKNOWN, RULE,
+    SIDES_DISAGREE, SITE_UNKNOWN, SPIKE_NOT_READ, TARGET, TIME_NOT_EXACT, UNCHECKED_KINDS, UNSURE_KILL, HabitKill, HabitRound,
+    find_habits,
 )
 from wayfinder.extraction.killfeed import add_trade_candidates
 from wayfinder.extraction.observations import CombatEvent, DetectedFact, DetectorVersion, ObservationKind, TeamRole
+from wayfinder.round_facts import Spike
 
 
 def kills(text):
@@ -630,6 +633,199 @@ class LuckTests(unittest.TestCase):
         text = page(find_habits(rows), rows)
         self.assertIn("&lt;b&gt;Owls", text)
         self.assertNotIn("<b>Owls", text)
+
+
+def plant(second=30, site="A", ending="detonation", **changes):
+    return Spike(**{"planted": True, "plant_ms": second and second * 1000, "site": site, "ending": ending, **changes})
+
+
+NO_PLANT = Spike(False, ending="time")
+
+
+def plants_on(ours, theirs, maps=2, **options):
+    """On each of these games of Ascent, the Target Team plants once for each letter of ours, and the opponent for each of theirs."""
+
+    return [round_(n, game=f"g{game}", side=side, plant=plant(site=site), **options)
+            for game in range(maps) for first, side, sites in ((1, "attack", ours), (13, "defense", theirs))
+            for n, site in enumerate(sites, first)]
+
+
+def about_plants(report):
+    return [row for row in (*report.highlights, *report.findings) if row.kind in UNCHECKED_KINDS]
+
+
+class PlantTests(unittest.TestCase):
+    def test_every_question_about_the_spike_counts_its_own_rounds(self):
+        rows = [
+            round_(1, plant=plant(20, "A", "detonation")),
+            round_(2, plant=plant(30, "B", "elimination")),
+            round_(3, plant=plant(40, "A", "defuse"), won=False),
+            round_(4, plant=NO_PLANT, won=False),
+            round_(5, plant=Spike(False, ending="elimination")),
+            round_(13, side="defense", plant=plant(50, "B", "defuse")),
+            round_(14, side="defense", plant=plant(60, "B", "detonation"), won=False),
+            round_(15, side="defense", plant=NO_PLANT),
+        ]
+        for kind, scope, count, theirs in (
+                ("planted", "side=attack", (3, 5), (2, 3)), ("won_after_plant", "side=attack", (2, 3), (1, 2)),
+                ("won_after_other_plant", "side=defense", (1, 2), (1, 3)), ("plant_exploded", "side=attack", (1, 3), (1, 2)),
+                ("plant_defused", "side=attack", (1, 3), (1, 2)), ("plant_won_by_kills", "side=attack", (1, 3), (0, 2)),
+                # The thirds of 20, 30, 40, 50 and 60 seconds end at 30 and 50.
+                ("plant_early", "side=attack", (2, 3), (0, 2)), ("plant_late", "side=attack", (0, 3), (1, 2))):
+            with self.subTest(kind):
+                row = found(rows, kind, scope)
+                self.assertEqual(((row.count, row.total), row.opponent, row.left_out), (count, theirs, ()))
+        sites = {row.id: (row.count, row.total, row.opponent) for row in find_habits(rows).findings if row.kind == PLANT_SITE}
+        self.assertEqual(sites, {"plant_site:official_map=Ascent/site=A": (2, 3, (0, 2)), "plant_site:official_map=Ascent/site=B": (1, 3, (2, 2))})
+        row = found(rows, "planted", "side=attack")
+        self.assertEqual((row.sentence, row.comparison), ("Owls planted the Spike in 3 of 5 attack rounds.", "Rivers on attack: 2 of 3."))
+        self.assertEqual([ref.round_number for ref in row.rounds], [1, 2, 3])
+        self.assertIn("(within 30 seconds)", found(rows, "plant_early", "side=attack").sentence)
+        self.assertEqual(found(rows, PLANT_SITE, "official_map=Ascent").sentence, "Owls planted on A in 2 of 3 plants on Ascent.")
+
+    def test_a_round_that_cannot_answer_is_left_out_with_its_reason_and_never_counted(self):
+        kinds = {"planted": 1, "won_after_plant": 1, "plant_early": 1, "plant_exploded": 1, PLANT_SITE: 1}
+        for name, line, reasons in (
+                ("never read", {"plant": None}, dict.fromkeys(kinds, SPIKE_NOT_READ)),
+                ("plant unknown", {"plant": Spike(None)}, dict.fromkeys(kinds, PLANT_UNKNOWN)),
+                ("reason of the source", {"plant": Spike(None, unknown={"planted": "why"})}, dict.fromkeys(kinds, "why")),
+                ("too late", {"plant": plant(101)}, dict.fromkeys(kinds, PLANT_TOO_LATE)),
+                ("time unknown", {"plant": plant(None)}, {"plant_early": PLANT_TIME_UNKNOWN}),
+                ("before the start", {"plant": plant(5), "live_start_ms": 6_000}, {"plant_early": PLANT_BEFORE_START}),
+                ("start unknown", {"plant": plant(), "live_start_ms": None}, {"plant_early": NO_START}),
+                ("site unknown", {"plant": plant(site=None)}, {PLANT_SITE: SITE_UNKNOWN}),
+                ("ending unknown", {"plant": plant(ending=None)}, {"plant_exploded": ENDING_UNKNOWN}),
+                ("winner unknown", {"plant": plant(), "won": None}, {"won_after_plant": NO_WINNER, "plant_exploded": NO_WINNER}),
+                ("attackers dead", {"plant": plant(ending="elimination"), "won": False}, {"plant_exploded": ENDING_DOES_NOT_FIT}),
+                ("exploded and lost", {"plant": plant(), "won": False}, {"plant_exploded": ENDING_DOES_NOT_FIT}),
+                ("side unknown", {"plant": plant(), "side": "unknown"}, dict.fromkeys(kinds, NO_SIDE)),
+                ("side unknown, no plant", {"plant": NO_PLANT, "side": "unknown"}, {"planted": NO_SIDE}),
+                ("no plant", {"plant": NO_PLANT}, {}),
+                ("at the last moment", {"plant": plant(100)}, {})):
+            rows = [round_(1, plant=plant()), round_(2, plant=plant()), round_(3, plant=plant()), round_(30, **line)]
+            for kind in kinds:
+                with self.subTest(name, kind=kind):
+                    row = found(rows, kind, "official_map=Ascent" if kind == PLANT_SITE else "side=attack")
+                    self.assertEqual(dict(row.left_out), {reasons[kind]: 1} if kind in reasons else {})
+                    self.assertEqual(30 in {ref.round_number for ref in (*row.rounds, *row.other_rounds)},
+                                     kind not in reasons and (kind == "planted" or line["plant"] is not NO_PLANT))
+
+    def test_a_site_never_stands_out(self):
+        rows = plants_on("AAAAAAAAAAAA", "BCBCBCBCBCBC", 5)
+        rows += [replace(row, context=replace(row.context, map_game_id="h", official_map="Haven")) for row in rows[:24]]
+        report = find_habits(rows)
+        sites = [row for row in about_plants(report) if row.kind == PLANT_SITE]
+        self.assertEqual({row.id.split("=", 1)[1]: (row.count, row.total, row.opponent) for row in sites}, {
+            "Ascent/site=A": (60, 60, (0, 60)), "Ascent/site=B": (0, 60, (30, 60)), "Ascent/site=C": (0, 60, (30, 60)),
+            "Haven/site=A": (12, 12, (0, 12)), "Haven/site=B": (0, 12, (6, 12)), "Haven/site=C": (0, 12, (6, 12))})
+        self.assertFalse({row.kind for row in report.highlights} & {PLANT_SITE})
+        for row in sites:
+            self.assertEqual((row.stands_out, row.chance, row.tell, row.suggestion, row.elsewhere), (None,) * 5)
+            self.assertIn("This is only counted: a team can like one site on one day", row.sureness)
+
+    def test_what_rests_on_one_map_of_both_teams_is_never_highlighted(self):
+        """On the first map only they plant. The second one adds a few attack rounds of theirs, or one half of each team."""
+
+        half = lambda game, side, count, site: [round_(n + (12 if side == "defense" else 0), game=game, side=side, won=side == "attack" or n % 2 == 0,
+                                                       plant=site) for n in range(1, count + 1)]
+        early, late = plant(10), plant(60, ending="elimination")
+        for name, ours, theirs, kind in (("how often", early, NO_PLANT, "planted"), ("when", early, late, "plant_early"),
+                                         ("who won", early, plant(10, ending="defuse"), "won_after_plant")):
+            with self.subTest(name):
+                one = [*half("g1", "attack", 12, ours), *half("g1", "defense", 12, theirs)]
+                if kind == "won_after_plant":  # The opponent loses each of its plants.
+                    one = [replace(row, context=replace(row.context, won=True)) for row in one]
+                first = [*one, *half("g2", "attack", 6, ours)]
+                row = found(first, kind, "side=attack")
+                self.assertEqual((row.maps, row.stands_out), (2, None))
+                self.assertIn(ONE_MAP_OF_BOTH, row.sureness)
+                both = [*first, *(replace(line, context=replace(line.context, map_game_id="g2")) for line in one[12:])]
+                self.assertEqual(found(both, kind, "side=attack").stands_out, "often")
+
+    def test_a_second_map_on_which_everybody_planted_does_not_carry_a_highlight(self):
+        half = lambda game, side, count, found_: [round_(n + 12 * (side == "defense"), game=game, side=side, plant=found_) for n in range(1, count + 1)]
+        one = [*half("g1", "attack", 12, plant()), *half("g1", "defense", 12, NO_PLANT)]
+        row = found([*one, *half("g2", "attack", 3, plant()), *half("g2", "defense", 3, plant())], "planted", "side=attack")
+        self.assertEqual((row.maps, row.stands_out), (2, None))
+        self.assertIn(ONE_MAP_OF_BOTH, row.sureness)
+
+    def test_both_winning_lines_are_one_question_and_what_followed_is_only_counted(self):
+        """They win every round with a plant, on both sides, and the opponent loses every one."""
+
+        rows = [round_(n, game=game, side="attack" if n <= 12 else "defense", won=True,
+                       plant=plant(ending="detonation" if n <= 12 else "defuse")) for game in ("g1", "g2") for n in range(1, 25)]
+        report = find_habits(rows)
+        self.assertEqual([row.stands_out for row in about_plants(report) if row.kind == "won_after_plant"], ["often"])
+        for row in about_plants(report):
+            if row.kind in ("won_after_other_plant", "plant_exploded", "plant_defused", "plant_won_by_kills"):
+                self.assertEqual((row.stands_out, row.chance, row.suggestion), (None, None, None))
+                self.assertIn("compares the same numbers" if row.kind == "won_after_other_plant" else "only counted", row.sureness)
+        self.assertEqual(found(rows, "won_after_other_plant", "side=defense").count, 24)
+
+    def test_the_plants_of_a_team_are_held_against_the_opponent(self):
+        rows = lambda ours, theirs: [round_(n, game=game, side="attack" if n <= 12 else "defense", won=n % 2 == 0,
+                                            plant=plant(ending=None) if (n <= ours if n <= 12 else n - 12 <= theirs) else NO_PLANT)
+                                     for game in ("g1", "g2", "g3") for n in range(1, 25)]
+        self.assertEqual(found(rows(12, 4), "planted", "side=attack").stands_out, "often")
+        self.assertEqual(found(rows(3, 11), "planted", "side=attack").stands_out, "seldom")
+        self.assertIsNone(found(rows(12, 12), "planted", "side=attack").stands_out)
+        # These are other rounds, so the opponent's number is shown also where it happens to be the rest of ours.
+        self.assertEqual(found(rows(4, 8), "planted", "side=attack").comparison, "Rivers on attack: 24 of 36.")
+        for words in ("held against the opponent alone", "rounds on two maps", "how a round with a plant ended are only counted"):
+            self.assertIn(words, PLANT_RULE)
+
+    def test_nobody_has_checked_the_spike_so_it_stays_a_candidate(self):
+        def rows(ours, theirs, **options):
+            """The teams plant in so many of their 12 attack rounds on each map."""
+
+            return [round_(n, game=game, side="attack" if n <= 12 else "defense", won=n % 2 == 0, reviewed=True,
+                           plant=plant() if (n <= ours if n <= 12 else n - 12 <= theirs) else NO_PLANT, **options)
+                    for game in ("g1", "g2", "g3") for n in range(1, 25)]
+
+        row = found(rows(11, 1, official="agrees"), "planted", "side=attack")
+        self.assertEqual((row.stands_out, row.tell, row.to_confirm, row.reviewed_only, row.reviewed), ("often", "candidate_tell", (), None, 36))
+        self.assertIn("nobody has checked it", row.checked)
+        self.assertTrue(row.checked.endswith("So this stays a Candidate Tell."))
+        self.assertNotIn("A person reviewed", row.checked)
+        # A round that a person confirmed can still have a misread plant.
+        close = [row for ours in range(1, 12) if (row := found(rows(ours, 1), "planted", "side=attack")).stands_out]
+        self.assertTrue(close[0].fragile and not close[-1].fragile)
+        result = next(row for row in about_plants(find_habits(
+            [round_(n, game=game, side="attack" if n <= 12 else "defense", plant=plant(), reviewed=False)
+             for game in ("g1", "g2") for n in range(1, 25)])) if row.kind == "won_after_plant")
+        self.assertEqual((result.stands_out, result.tell, result.to_confirm), ("often", None, ()))
+
+    def test_what_no_round_answers_about_the_spike_is_said_for_each_map(self):
+        rows = [round_(1, plant=plant(site=None)), round_(1, game="g2", map_="Haven", plant=plant())]
+        unanswered = find_habits(rows).unanswered
+        self.assertEqual([(kind, reasons) for kind, reasons in unanswered if kind == PLANT_SITE],
+                         [(PLANT_SITE, ((SITE_UNKNOWN, (RoundRef("g1", 1),)),))])
+        self.assertLessEqual(UNCHECKED_KINDS, set(KIND_ASKS))
+        self.assertIn("planted", dict(find_habits([round_(1, plant=Spike(None))]).unanswered))
+
+    def test_without_the_spike_nothing_about_it_is_asked_or_said(self):
+        rows = play_series(5, 3)
+        plain, read = find_habits(rows), find_habits(play_series(5, 3, plants=True))
+        self.assertEqual((plain.rule, about_plants(plain)), (RULE, []))
+        self.assertFalse(UNCHECKED_KINDS & {kind for kind, _ in plain.unanswered})
+        self.assertEqual(read.rule, RULE + PLANT_RULE)
+        # Beside the findings about the Spike, a report has the same ones.
+        without = lambda row: (row.id, row.sentence, row.comparison, row.rounds, row.other_rounds, row.left_out_rounds, row.chance)
+        self.assertEqual({without(row) for row in (*read.highlights, *read.findings) if row.kind not in UNCHECKED_KINDS},
+                         {without(row) for row in (*plain.highlights, *plain.findings)})
+
+    def test_the_words_say_planted_and_nothing_about_an_attack_that_was_not_seen(self):
+        for style in (Style(plants=0.95), Style(plants=0.1, plant_wait_s=20), Style(lost_plants=0.0)):
+            for row in about_plants(find_habits(play_series(2, 10, style, plants=True))):
+                text = " ".join(filter(None, (row.sentence, row.comparison, row.sureness, row.checked, row.suggestion)))
+                self.assertNotRegex(text.casefold(), r"%|percent|\benemy|\bhit\b|went to|execut|attacked|\bally|econom")
+
+    def test_equal_teams_seldom_get_a_highlight_with_the_spike_and_a_habit_is_found(self):
+        report = lambda seed, *options, **more: find_habits(play_series(seed, *options, plants=True, **more)).highlights
+        self.assertLessEqual(sum(bool(report(seed)) for seed in range(60)), 3)
+        self.assertLessEqual(sum(bool(report(seed, 2, half=True)) for seed in range(30)), 2)
+        found_ = sum(any(row.topic == "plant_time" for row in report(seed, 4, Style(plant_wait_s=30))) for seed in range(10))
+        self.assertGreaterEqual(found_, 8)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ PLAYERS = (RosterPlayer("Zed", TeamRole.TARGET), RosterPlayer("Boaster", TeamRol
 TROUBLES = ("none", "replay over a plant", "replay", "board away", "clock not read", "clock misread", "end moved",
             "no end", "no winner", "a round left out")
 NO_LABEL, SCORE_OF_NOW = "replay over a plant, its round label not read", "replay after an explosion, under the score of now"
+CUT = "a cut over the plant"
 # Numbers of worlds in which the replay gives a wrong fact as soon as the rule against it is gone.
 REPLAYS = {"replay over a plant": (9_000_002, 9_000_019, 9_000_036), NO_LABEL: (9_000_002, 9_000_019, 9_000_036, 9_000_175),
            SCORE_OF_NOW: (9_000_000, 9_000_001, 9_000_002)}
@@ -75,6 +76,9 @@ class World:
         self.rng = rng = random.Random(number)
         self.rounds, self.trouble = true_rounds(rng), trouble
         self.end_ms = self.rounds[-1].over + 9_000
+        self.clocks_known = 0
+        # Where the recording leaves something out, and how much.
+        self.cut = 0, 0
         self.away, self.lag_ms, self.unread, self.misread = (0, 0), 0, (0, 0), {}
         row = rng.choice([one for one in self.rounds if one.plant] or self.rounds)
         near = rng.choice((row.over, row.scored, row.plant or row.over)) + rng.randrange(-6_000, 6_000)
@@ -87,6 +91,10 @@ class World:
             self.unread = near, near + rng.randrange(400, 4_000)
         elif trouble == "clock misread":
             self.misread[near // 1_000 * 1_000] = float(rng.randrange(100))
+        elif trouble == CUT and row.plant:
+            left_out_ms = rng.randrange(2_000, 40_000)
+            self.cut = row.plant - rng.randrange(1, left_out_ms), left_out_ms
+            self.end_ms -= left_out_ms
         if trouble.startswith("replay"):
             self.lag_ms = rng.randrange(2_000, 15_000)
         if trouble == SCORE_OF_NOW:
@@ -94,6 +102,11 @@ class World:
             near = row.over + rng.randrange(1_000, 5_000)
             self.away = near, near + rng.randrange(1_500, 7_000)
             self.lag_ms = near - row.over + rng.randrange(1_000, 12_000)
+
+    def played(self, at_ms):
+        """The moment of the match that the recording shows at this time."""
+
+        return at_ms + self.cut[1] * (at_ms >= self.cut[0])
 
     def round_at(self, time_ms):
         return next((row for row in reversed(self.rounds) if row.buy <= time_ms), self.rounds[0])
@@ -118,7 +131,7 @@ class World:
         away = self.away[0] <= at_ms < self.away[1]
         if away and not self.lag_ms:
             return SpikeReading(at_ms)
-        time_ms = at_ms - self.lag_ms * away
+        time_ms = self.played(at_ms) - self.lag_ms * away
         row, (clock, seconds) = self.round_at(time_ms), self.clock(time_ms)
         if clock != "spike" and self.unread[0] <= at_ms < self.unread[1]:
             clock = seconds = None
@@ -139,8 +152,8 @@ class World:
     def board(self, at_ms):
         if self.away[0] <= at_ms < self.away[1] and self.trouble != SCORE_OF_NOW:
             return HUDSignal(at_ms, overlay_present=None if self.trouble == NO_LABEL else False)
-        row, read = self.round_at(at_ms), self.reading(at_ms)
-        won = at_ms >= row.scored
+        row, read = self.round_at(self.played(at_ms)), self.reading(at_ms)
+        won = self.played(at_ms) >= row.scored
         return HUDSignal(
             at_ms, overlay_present=True, timer_seconds=int(read.seconds) if read.clock == "running" else None,
             left_score=row.score[0] + (won and row.attackers_won),
@@ -192,20 +205,28 @@ class World:
                 right = said == true or name == "plant_ms" and None not in (said, true) and abs(said - true) <= 1_300
                 if said is not None and not right:
                     wrong.append((fact.number, name, said, true))
+            if fact.left_ms is not None:
+                self.clocks_known += 1
+                true = row.plant and row.live + 100_000 - row.plant
+                if true is None or abs(fact.left_ms - true) > 1_000:
+                    wrong.append((fact.number, "left_ms", fact.left_ms, true))
         return known, wrong
 
 
 class SpikeWorldsTest(unittest.TestCase):
     def test_every_fact_is_right_or_unknown(self):
-        known = 0
+        known = clocks_known = 0
         for number in range(1_300, 1_450):
             trouble = TROUBLES[number % len(TROUBLES)]
             with self.subTest(number=number, trouble=trouble):
-                found, wrong = World(number, trouble).compare()
+                world = World(number, trouble)
+                found, wrong = world.compare()
                 known += found
+                clocks_known += world.clocks_known
                 self.assertEqual([], wrong)
         # Saying nothing would be right as well.
         self.assertGreater(known, 1_500)
+        self.assertGreater(clocks_known, 200)
 
     def test_a_replay_gives_no_wrong_fact(self):
         for trouble, numbers in REPLAYS.items():
@@ -213,6 +234,15 @@ class SpikeWorldsTest(unittest.TestCase):
                 # The bar of past rounds, when it was read, corrects some of these.
                 with self.subTest(number=number, trouble=trouble):
                     self.assertEqual([], World(number, trouble).compare(bar=False)[1])
+
+    def test_a_cut_over_the_plant_gives_no_wrong_time_left(self):
+        clocks_known = 0
+        for number in range(70_000, 70_060):
+            with self.subTest(number=number):
+                world = World(number, CUT)
+                self.assertEqual([], [row for row in world.compare()[1] if row[1] == "left_ms"])
+                clocks_known += world.clocks_known
+        self.assertGreater(clocks_known, 40)
 
 
 if __name__ == "__main__":

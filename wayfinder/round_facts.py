@@ -39,6 +39,7 @@ KILLS_DIFFER = "its kills differ from the official record"
 KILL_MISSING = "a kill may be missing"
 DIFFERS = "it differs from the official record"
 RECORDINGS_DIFFER = "two recordings of it disagree"
+PLANTS_DIFFER = "two recordings of it disagree about the Spike"
 NEVER_SHOWN = "the scoreboard never shows it"
 OTHER_MATCH = "its winner came from a match that no longer counts for this map"
 HIDDEN_START = "its start is hidden"
@@ -102,6 +103,19 @@ class Kill:
 
 
 @dataclass(frozen=True)
+class Spike:
+    """What the pictures show about the Spike in one round. Nobody corrects it, and no record is held against it."""
+
+    planted: bool | None
+    # In the recording, as the times of the kills.
+    plant_ms: int | None = None
+    site: str | None = None
+    ending: str | None = None  # "elimination", "defuse", "detonation" or "time"
+    # Why planted, time, site or ending is not known, where it is not that the app could not tell.
+    unknown: Mapping[str, str] = field(default_factory=dict, hash=False)
+
+
+@dataclass(frozen=True)
 class RoundFact:
     key: str
     map_game_id: str
@@ -142,6 +156,8 @@ class RoundFact:
     # The keys of the kills that can have been first, and whether only a person can say which one was.
     can_be_first: tuple[str, ...] = ()
     asks_first: bool = False
+    # None: this round was never read for the Spike.
+    spike: Spike | None = None
 
     @property
     def first_kill(self) -> Kill | None:
@@ -515,6 +531,53 @@ def _name(player: str | None) -> str | None:
     return player and player.casefold()
 
 
+# The start of a round is read to about a second in each recording, so two times of one plant can be this far apart.
+_SAME_PLANT_MS = 3_000
+
+
+def with_spikes(facts: Iterable[RoundFact], shown: Iterable[Mapping[str, Any]]) -> list[RoundFact]:
+    """The facts with what was read about the Spike, which stands beside the rounds that a report shows."""
+
+    spikes = {(row["map_game_id"], row["round_number"], row["key"]): row["spike"] for row in shown if row.get("spike")}
+    return [replace(fact, spike=_spike(saved)) if (saved := spikes.get((fact.map_game_id, fact.number, fact.key))) else fact
+            for fact in facts]
+
+
+def _spike(saved: Mapping[str, Any]) -> Spike:
+    value = lambda name: (saved.get(name) or {}).get("value")
+    return Spike(value("planted"), value("plant_ms"), value("site"), value("ending"))
+
+
+def _merged_spike(base: RoundFact, rows: Sequence[RoundFact]) -> Spike | None:
+    """The Spike of a round that several recordings show, with its time as the recording of base has it.
+
+    What only one of them shows is taken from that one. Where they disagree about the plant itself, nothing about it is
+    known. Else only what they disagree about is not known.
+    """
+
+    read = [row for row in rows if row.spike]
+    if not read or read == [base]:
+        return base.spike
+    values: dict[str, Any] = {}
+    unknown: dict[str, str] = {}
+    for name in ("planted", "site", "ending"):
+        found = {value for row in read if (value := getattr(row.spike, name)) is not None}
+        values[name] = next(iter(found)) if len(found) == 1 else None
+        if len(found) > 1:
+            unknown[name] = PLANTS_DIFFER
+    if "planted" in unknown:
+        return Spike(None, unknown=unknown)
+    # Each recording has times of its own, so a plant is compared by how long after the start of the round it came.
+    after = {row.map_game_id: row.spike.plant_ms - row.live_start_ms for row in read
+             if row.spike.plant_ms is not None and row.live_start_ms is not None}
+    time = base.spike.plant_ms if base.spike else None
+    if after and max(after.values()) - min(after.values()) > _SAME_PLANT_MS:
+        time, unknown["time"] = None, PLANTS_DIFFER
+    elif time is None and after and base.live_start_ms is not None:
+        time = base.live_start_ms + min(after.values())
+    return Spike(values["planted"], time, values["site"], values["ending"], unknown)
+
+
 def one_per_round(facts: Iterable[RoundFact]) -> list[RoundFact]:
     """Each round of each map once, also when several recordings show it.
 
@@ -574,5 +637,5 @@ def _merged(rows: Sequence[RoundFact]) -> RoundFact:
         base, won=values.get("winner"), side=values.get("side"), unknown=unknown, notes=notes,
         kills_known_until_ms=0 if unknown.get("first_kill") == RECORDINGS_DIFFER else _known_until(base, rows),
         reviewed=base.reviewed, agrees=False if False in agrees else base.agrees,
-        by_person=frozenset().union(*(row.by_person for row in rows)),
+        by_person=frozenset().union(*(row.by_person for row in rows)), spike=_merged_spike(base, rows),
     )
