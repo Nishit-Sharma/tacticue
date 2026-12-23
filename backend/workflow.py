@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 import subprocess
 import threading
 import uuid
@@ -119,6 +120,7 @@ from wayfinder.review import (
     published_extraction,
     published_maps,
     report_scope_games,
+    result_file,
     tactical_baseline,
     tactical_baseline_runs,
 )
@@ -153,7 +155,7 @@ from wayfinder.recorded_context import NO_MATCH_WINDOWS, RecordedContext, defaul
 from backend.later_match import KEPT_WITHOUT_MATCH, came_later, give_match, maps_to_move
 from backend.machine_read import has_other_corrections, map_place, older_reader, opponent_name, saved_notices, team_keys
 from backend.recompute import recompute_correction, saved_observation
-from backend.report import Report, dossier_map_game_ids
+from backend.report import Report, _recording_names, dossier_map_game_ids
 from backend import match_search, unfinished
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
@@ -162,6 +164,10 @@ from wayfinder.store import WayfinderStore
 
 
 logger = logging.getLogger(__name__)
+# How a report says that a recording in it was not analyzed to its end.
+_NOT_FINISHED = re.compile("Recording .* is unknown: its analysis is incomplete or unverified")
+_ANALYSIS_INCOMPLETE = {"Analysis is incomplete or awaiting critical review",
+                        "Source analysis is incomplete; not all Map Games are published"}
 _EVIDENCE_MEDIA_TYPES = {
     "image/jpeg",
     "image/png",
@@ -224,7 +230,8 @@ class _Scoreboard:
 
 
 class _ResultSummary(NamedTuple):
-    source_id: int
+    # Nothing, when the file of the result is gone.
+    source_id: int | None
     # What the result says about maps that it lacks, and why it has no rounds.
     stopped: str | None
     no_rounds: str | None
@@ -266,6 +273,7 @@ class LocalWorkflowService:
         self._context_lock = threading.Lock()
         self.store = store
         self.artifacts = artifacts
+        store.artifact_root = artifacts.root
         self.runner = JobRunner(store)
         self.ingestor = Ingestor(store=store, artifacts=artifacts)
         # The recordings whose match is being looked for again right now.
@@ -465,8 +473,7 @@ class LocalWorkflowService:
         publication = session.scalar(select(SourcePublication).where(
             SourcePublication.source_id == source_id, SourcePublication.target_team == target_team.casefold(),
             SourcePublication.meta_window_id == meta_window_id))
-        if publication is not None and publication.result_artifact_id and publication.artifact_root:
-            path = Path(publication.artifact_root) / session.get(Artifact, publication.result_artifact_id).relative_path
+        if publication is not None and (path := result_file(session, publication)) is not None:
             try:
                 analysis = json.loads(path.read_bytes())["analysis"]
             except (OSError, ValueError, KeyError, TypeError):
@@ -1501,7 +1508,7 @@ class LocalWorkflowService:
                                    **({"partly_read": len(stopped)} if stopped else {}),
                                    **({"no_rounds": len(no_rounds)} if no_rounds else {})},
                     **({"notes": notes} if (notes := list(dict.fromkeys([*stopped, *no_rounds]))) else {}),
-                    "has_dossier": self._links_to_dossier({result.source_id for result in results}, team_name(team) or team, window),
+                    "has_dossier": self._links_to_dossier({result.source_id for result in results} - {None}, team_name(team) or team, window),
                 }
                 json.dumps(listed, ensure_ascii=False).encode()  # Half a character in a name cannot be sent.
                 items.append(listed)
@@ -1513,6 +1520,8 @@ class LocalWorkflowService:
         """What the list of batches needs of a saved result. A result never changes, so it is opened once."""
 
         if artifact_id not in self._result_summaries:
+            if self._file_is_gone(artifact_id):  # It can come back, so this is not kept.
+                return _ResultSummary(None, None, unfinished.results_missing(["this recording"]))
             result = self._artifact_json(artifact_id)
             source_id = result.get("source_id") if isinstance(result, dict) else None
             if type(source_id) is not int:
@@ -1617,7 +1626,27 @@ class LocalWorkflowService:
 
     def dossier(self, *, target_team: str, meta_window_id: str) -> dict[str, Any]:
         report = self._report.dossier(target_team=target_team, meta_window_id=meta_window_id)
-        return {**report, "meta_window_name": self.recorded_context.window_name(meta_window_id)}
+        report["meta_window_name"] = self.recorded_context.window_name(meta_window_id)
+        if names := self._results_missing(self.recorded_context.report_team(target_team), meta_window_id):
+            # These were analyzed to their end, so nothing says that they were not. Another recording can still be unfinished.
+            other = [text for text in report["unknowns"]
+                     if not text.startswith(tuple(f"Recording {name} is unknown: " for name in names))]
+            if not any(_NOT_FINISHED.fullmatch(text) for text in other):
+                other = [text for text in other if text not in _ANALYSIS_INCOMPLETE]
+            report["results_missing"] = unfinished.results_missing(names)
+            report["unknowns"] = [report["results_missing"], *other]
+        return report
+
+    def _results_missing(self, target_team: str, meta_window_id: str) -> list[str]:
+        """The recordings of a report whose published result is not in the data folder."""
+
+        with self.store.session() as session:
+            gone = [row.source_id for row in session.scalars(select(SourcePublication).where(
+                        SourcePublication.target_team == target_team.casefold(), SourcePublication.meta_window_id == meta_window_id,
+                        SourcePublication.status == "complete").order_by(SourcePublication.id))
+                    if (path := result_file(session, row)) is not None and not path.exists()]
+            names = _recording_names(session, target_team, meta_window_id) if gone else {}
+        return [names[source_id] for source_id in gone]
 
     def evidence_artifact(self, sha256: str) -> tuple[Path, str]:
         if not is_sha256(sha256):
@@ -3815,7 +3844,8 @@ class LocalWorkflowService:
         source_id = result.get("source_id") if isinstance(result, Mapping) else None
         analysis = result.get("analysis") if isinstance(result, Mapping) else None
         # Before the rounds of a corrected analysis are taken out below.
-        no_rounds = unfinished.why_no_rounds(analysis) if isinstance(analysis, dict) else None
+        no_rounds = (unfinished.why_no_rounds(analysis) if isinstance(analysis, dict)
+                     else unfinished.results_missing(["this recording"]) if self._file_is_gone(run.output_artifact_id) else None)
         if include_result and isinstance(analysis, dict):
             records = analysis.get("source_manifest_tactical_coverage")
             basis = analysis.get("tactical_coverage_basis")
@@ -4007,6 +4037,10 @@ class LocalWorkflowService:
                 artifact.media_type,
             )
         )
+
+    def _file_is_gone(self, artifact_id: int | None) -> bool:
+        artifact = self.store.artifact(artifact_id) if artifact_id is not None else None
+        return artifact is not None and not self._artifact_path(artifact).exists()
 
     def _artifact_json(self, artifact_id: int | None, *, verify: bool = False) -> Any:
         artifact = self.store.artifact(artifact_id) if artifact_id is not None else None

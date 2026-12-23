@@ -87,6 +87,12 @@ def left_out(analyses: Iterable[Mapping[str, Any] | None]) -> set[int]:
             if not row["rounds_shown"]}
 
 
+def results_missing(names: Sequence[str]) -> str:
+    """What to say about recordings whose saved results are not where the app keeps them."""
+
+    return f"The saved results of {_listed(names)} are missing from the app's data folder. They show again once the missing files are back."
+
+
 def why_no_rounds(analysis: Mapping[str, Any]) -> str | None:
     """Why this finished analysis has no round at all, or None when it has one."""
 

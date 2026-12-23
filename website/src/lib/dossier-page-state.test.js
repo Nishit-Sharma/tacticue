@@ -31,6 +31,9 @@ test("a report without any round says so, and one with missing maps names them f
   assert.equal(reportState(app([])).text, "No rounds saved");
   assert.equal(reportState({ ...app([]), partial: false }).tone, "partial");
   assert.equal(reportState(app([{}], { maps_not_read: ["Lotus was not read."] })).alerts[0], "Lotus was not read.");
+  const gone = { results_missing: "The saved results are missing." };
+  assert.deepEqual(reportState({ ...app([]), ...gone }).alerts, ["The saved results are missing."]);
+  assert.equal(reportState({ ...app([{}]), ...gone }).alerts[0], "The saved results are missing.");
   assert.equal(reportState(app([{}])).text, "Partial dossier");
   assert.deepEqual(reportState({ ...app([{}]), partial: false }), { text: "Ready", tone: "ready", alerts: [] });
 });
