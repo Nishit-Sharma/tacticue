@@ -15,7 +15,7 @@ from tools.habits import NO_HABIT, Style, play_series
 from wayfinder.analysis.round_claims import NO_CLIP
 from wayfinder.extraction.vision import moment_text
 from wayfinder.notices import NoticeKind
-from wayfinder.round_facts import NO_KILL, RECORDINGS_DIFFER, one_per_round, round_facts
+from wayfinder.round_facts import NO_KILL, NO_NAME, RECORDINGS_DIFFER, one_per_round, round_facts
 
 SIDE = {"attack": "defense", "defense": "attack"}
 
@@ -224,6 +224,8 @@ class RuleTests(unittest.TestCase):
                 ("unread line later", row(kills=self.KILLS), [notice(NoticeKind.ROW_UNREAD, since=45, until=46)], {}, {}),
                 ("answer in doubt", row(kills=self.KILLS), [notice(NoticeKind.ROW_UNREAD, since=24, until=25)], {},
                  {"a kill that matters here may be missing": [1]}),
+                ("nameless first killer", row(kills=(kill(20, None, "v", killer_role="target_team"), *self.KILLS[1:])), (), {NO_NAME: [1]},
+                 {"a kill that matters here has no name or is not certain": [1]}),
                 ("late time", row(kills=self.KILLS), [late], {"the time of a kill is not exact, so another one may have been first": [1]},
                  {"the time of a kill is not exact, so another one may have been first": [1]}),
                 ("late, and confirmed", row(kills=self.KILLS, person={"complete": True}), [late], {},

@@ -222,6 +222,7 @@
   "tests.test_saved_vision_rows.SavedVisionRowTests.test_review_items_and_report_are_the_same_for_rows_of_either_version": 12,
   "tests.test_saved_vision_rows.SavedVisionRowTests.test_saving_again_after_an_interrupted_stage_adds_no_rows": 9,
   "tests.test_saved_vision_rows.SavedVisionRowTests.test_the_review_items_change_only_when_a_new_extraction_is_published": 18,
+  "tests.test_round_findings.LuckTests.test_equal_teams_seldom_get_a_highlight_from_rounds_with_gaps": 8,
   "tests.test_scoreboard_maps.RandomBroadcastTests.test_random_broadcasts": 4,
   "tests.test_scoreboard_rounds.ScoreboardRoundsTest.test_every_hidden_moment_in_which_kills_count_is_reported_exactly_once": 5,
   "tests.test_scoreboard_workflow.ScoreboardWorkflowTests.test_a_kill_beside_a_hidden_scoreboard_has_its_true_time_or_is_said_to_be_missing": 27,

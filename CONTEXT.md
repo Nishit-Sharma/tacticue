@@ -69,10 +69,10 @@ The observable tactical footprint created by revealed or running players, utilit
 _Avoid_: Noise, Loudness
 
 **Candidate Tell**:
-A repeated behavioral pattern supported by at least two Observations but not yet enough independent Map Games to treat as stable.
+A repeated behavioral pattern supported by at least two Observations but not yet enough Reviewed Rounds on independent Map Games to treat as stable. A pattern found in Machine-read Rounds stays one until a person has confirmed enough of the Rounds that show it.
 
 **Confirmed Tell**:
-A behavioral pattern observed in at least three Rounds across at least two Map Games.
+A behavioral pattern observed in at least three Reviewed Rounds across at least two Map Games, and not denied by the other Reviewed Rounds.
 
 ## Competitive Context
 
@@ -98,8 +98,12 @@ _Avoid_: Veto Prediction
 **Ground Truth**:
 A human-reviewed correction or annotation accepted as the reference answer for evaluating later analyzer changes.
 
+**Reviewed Round**:
+A Round whose winner, side and kills a person confirmed: in a reviewed file, or in the report by saying that the Round is right and no kill is missing. Correcting one value, or agreeing with the official record, does not make a Round reviewed.
+_Avoid_: Checked Round, Verified Round
+
 **Machine-read Round**:
-A Round the app read from the scoreboard and killfeed itself and that nobody has reviewed. A report lists it apart from reviewed Rounds, and counts rounds won and first kills from it in that same part. No reviewed claim or count uses it.
+A Round the app read from the scoreboard and killfeed itself. A report lists it apart from the Rounds of a reviewed file, also after a person confirmed it, and counts rounds won, first kills and findings from it in that same part. Each value comes from its best source: a person, then the official record, then the app. No claim or count of a reviewed file uses it.
 _Avoid_: Ground Truth, Reviewed Round
 
 **Observation**:

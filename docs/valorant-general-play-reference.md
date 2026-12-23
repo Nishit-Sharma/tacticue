@@ -376,7 +376,7 @@ This is a documentation template, not a claim that the current analyzer has thes
 
 ### Repeated patterns require denominators
 
-The project's current convention calls a repeated pattern a Candidate Tell after at least two Observations, and a Confirmed Tell after at least three Rounds across at least two Map Games. Those are project labels, not statistical guarantees. Count unique official rounds, not replay appearances. Report the denominator, Meta Window, side, composition, buy conditions, exceptions and contradictory examples.
+The project's current convention calls a repeated pattern a Candidate Tell after at least two Observations, and a Confirmed Tell after at least three Reviewed Rounds across at least two Map Games. Those are project labels, not statistical guarantees. Count unique official rounds, not replay appearances. Report the denominator, Meta Window, side, composition, buy conditions, exceptions and contradictory examples.
 
 Prefer "in 4 of 7 reviewed defensive full-buy openings in this Meta Window" to "they always push." Seven arbitrary rounds without the situation in question are not seven valid opportunities. A small sample can suggest counterplay for review, but should not produce precise success probabilities or causal certainty. Keep footage quality and missing rounds visible in the report.
 
