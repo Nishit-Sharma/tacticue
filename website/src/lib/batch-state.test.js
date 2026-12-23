@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { GET } from "../app/api/workflow/batches/route.js";
-import { askAgainIn, asksForBatchAgain, batchHref, batchStateText, batchTone, countRecordings, dossierHref, finishedText, focusAfterList, isFinished, listedDossierHref, recordingsText, sourceNote, sourceStateText, windowText } from "./batch-state.js";
+import { askAgainIn, asksForBatchAgain, batchHref, batchStateText, batchTone, countRecordings, dossierHref, finishedText, focusAfterList, keptMapsText, isFinished, listedDossierHref, recordingsText, sourceNote, sourceStateText, windowText } from "./batch-state.js";
 import { isBatchList } from "./schema.js";
 
 const count = (...statuses) => countRecordings(statuses.map((status) => ({ status })));
@@ -37,8 +37,16 @@ test("a recording without saved rounds or with missing maps never reads as done"
   assert.deepEqual([whole, empty, part].map(sourceStateText), ["completed", "finished, no rounds saved", "read in part"]);
 });
 
+test("a run that saved no map names what the report has from another one", () => {
+  const batch = (row, more = {}) => ({ status: "partial", map_games: [], sources: [row], ...more });
+  const has = { report_has: ["Ascent", "Bind"] };
+  assert.equal(keptMapsText(batch(has)), "This run saved no map. The report has Ascent and Bind from another run.");
+  assert.equal(keptMapsText(batch({ report_has: [], results_missing: true })), "The saved results are missing from the app's data folder.");
+  for (const other of [batch({}), batch(has, { map_games: [{ id: 1 }] }), batch(has, { status: "processing" })]) assert.equal(keptMapsText(other), null);
+});
+
 test("the links and the patch and stage come out of the saved batch", () => {
-  assert.equal(windowText({ meta_window_id: "patch-a&stage-2@2025-07-16:fnatic:71" }), "patch-a × stage-2");
+  assert.equal(windowText({ meta_window_id: "patch-a&stage-2@2025-07-16:fnatic:71" }), "patch a × stage 2");
   assert.equal(windowText({ meta_window_id: "patch-a&stage-2@1", meta_window_name: "Stage 2, Patch A" }), "Stage 2, Patch A");
   assert.equal(windowText({ meta_window_id: "", meta_window_name: "" }), "");
   assert.equal(batchHref("a b"), "/upload?batch=a%20b");

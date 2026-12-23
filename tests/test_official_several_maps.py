@@ -199,6 +199,21 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
                 self.assertEqual([any("may be missing" in text for text in row["unknowns"]) for row in part["rounds"]],
                                  [True, True, False, False])
 
+    def test_a_map_of_another_event_is_named_in_the_counts_and_in_the_list_of_batches(self):
+        with recording(*STARTS, listed=(STARTS[:2],)) as built:
+            add(built, (0, 0), (0, 0), STARTS[2], **ELSEWHERE)
+            batch = built.run()
+            self.assertEqual((batch["status"], [row["in_report"] for row in maps_of(batch)]), ("completed", [True, True, False]))
+            text, = [row for row in notes(built, batch) if "is not in this report" in row]
+            self.assertRegex(text, r"^The map from [\d:]+ to [\d:]+ is not in this report: This map is from VCT Elsewhere")
+            self.assertEqual(built.service().recent_batches(1)["items"][0]["notes"], [text])
+            self.assertEqual(batch["sources"][0]["absent"], [text])
+            part = rounds(built, batch)
+            self.assertNotIn("maps_not_read", part, "it is no gap in the report of this event")
+            for claim in part["claims"]:
+                self.assertEqual(claim["official_map"] is None, claim["text"].endswith(" A map from another event is not counted."), claim)
+                self.assertNotIn("Not every map was read", claim["text"])
+
     def test_nothing_is_guessed_when_no_map_is_listed(self):
         with recording(*STARTS[:2]) as built:
             batch = built.run()

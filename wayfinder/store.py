@@ -114,11 +114,13 @@ class WayfinderStore:
         self.engine = create_engine(f"sqlite+pysqlite:///{self.database_path}")
         _configure_sqlite(self.engine)
         self.SessionLocal = sessionmaker(bind=self.engine, expire_on_commit=False)
+        # The folder of the saved files, once the app has opened it. Every session knows it.
+        self.artifact_root: Path | None = None
         Base.metadata.create_all(self.engine)
 
     @contextmanager
     def session(self) -> Iterator[Session]:
-        session = self.SessionLocal()
+        session = self.SessionLocal(info={"artifact_root": self.artifact_root})
         try:
             yield session
             session.commit()

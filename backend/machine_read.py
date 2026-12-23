@@ -13,6 +13,7 @@ from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Seq
 from sqlalchemy import select
 
 from wayfinder import reader_version
+from backend import unfinished
 from backend.round_findings import round_findings
 from wayfinder.analysis.round_claims import round_claims, rounds_text as _rounds
 from wayfinder.corrections import effective_replacement
@@ -104,11 +105,14 @@ def machine_read_report(
     read_again: list[dict[str, Any]] = []
     # Maps without an official match are a group of their own. Nothing counts them together with official ones.
     unmatched: list[RoundFact] = []
+    shown_of: dict[str, set[int]] = defaultdict(set)
     recorded_twice: dict[frozenset[str], set[str]] = defaultdict(set)
     # What the rounds of a map say about a side that could not be read.
     no_side: dict[tuple[str, int], set[str]] = {}
     for source in recordings:
         recording = source.name
+        # The maps of each recording that stand in the report, but not those that a stopped run left without kills.
+        lacking_kills = {row["map_game_id"] for row in (source.analysis.get("stopped") or {}).get("missing", ())}
         records = {str(row["map_game_id"]): row for row in source.analysis.get("official_record", ())}
         for game_id, teams in source.teams_of.items():
             game, rows = games[game_id], source.by_game.get(game_id, [])
@@ -165,6 +169,8 @@ def machine_read_report(
                     unknowns.append(f"{label}: {first_in_doubt(fact.key)}")
                     to_check.append({"map_game_id": str(game_id), "map_label": label, "key": fact.key, "text": first_in_doubt(fact.key),
                                      "state": str(changes[fact.key]["id"]), "about": "first"})
+            if shown and game_id not in lacking_kills:
+                shown_of[recording].add(game_id)
             no_side.update({(str(game_id), row["number"]): {
                 _renamed(gap["message"], teams) for gap in row["critical_ambiguities"] if gap["code"] == NoticeKind.SIDE_UNKNOWN.value}
                 for row in rows})
@@ -179,8 +185,19 @@ def machine_read_report(
             if row.game_id in source.teams_of:
                 continue
             unknowns.append(source.named(row, names, several))
-    not_read = [source.named(row, names, several) for source in recordings for row in source.said
-                if row.text == (source.analysis.get("stopped") or {}).get("text")]
+    unread, elsewhere = zip(*(unfinished.not_in_report(source.analysis) for source in recordings)) if recordings else ((), ())
+    not_read = [_with_its_map(source, row, names, several) for source, texts in zip(recordings, unread) for row in source.said
+                if row.text == (source.analysis.get("stopped") or {}).get("text")
+                or row.text in texts and not (several and unfinished.only_starts(row.text))]
+    # What the counts lack. A map that one recording lacks can stand in the report from another one of the same match.
+    whole = {source.name: {_map_key(games[game_id]) for game_id in shown_of[source.name]} - {None} for source in recordings}
+    every_map = True
+    for source, texts in zip(recordings, unread):
+        others = set().union(*(keys for name, keys in whole.items() if name != source.name))
+        missing = [session.get(MapGame, row["map_game_id"]) for row in (source.analysis.get("stopped") or {}).get("missing", ())]
+        if any(_map_key(game) not in others for game in missing) or any(
+                not (several and unfinished.only_starts(text)) for text in texts):
+            every_map = False
     facts, unmatched = with_sides_of_halves(facts), with_sides_of_halves(unmatched)
     not_read_there = {(fact.map_game_id, fact.number): fact for fact in (*facts, *unmatched) if fact.side_from in (HALF, RECORD)}
     for row in rounds:
@@ -190,7 +207,7 @@ def machine_read_report(
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns)), "read_again": read_again}
     if rounds:
         once = one_per_round(facts)
-        part["claims"] = round_claims(once, every_map=not not_read)
+        part["claims"] = round_claims(once, every_map=every_map, other_event=any(elsewhere))
     if facts:
         # As the notices say it: the team's full name where the match is known.
         shown_as = next(row["target_team"] for row in rounds if row["map_game_id"] == facts[0].map_game_id)
@@ -198,7 +215,7 @@ def machine_read_report(
     if unmatched:
         part["unknown_match"] = {
             "text": NOT_KNOWN, "map_game_ids": list(dict.fromkeys(fact.map_game_id for fact in unmatched)),
-            "claims": round_claims(one_per_round(unmatched), every_map=not not_read)}
+            "claims": round_claims(one_per_round(unmatched), every_map=every_map)}
         part["unknowns"] += [
             f"{' and '.join(sorted(names))} show the same two teams, and their matches are not known. If they show the same map, "
             "its rounds are in this report more than once." for names in recorded_twice.values() if len(names) > 1]
@@ -292,6 +309,14 @@ class _Recording:
         if about is None and row.game_id is None:
             return f"{self.name}: {row.text}"
         return row.text.replace(": ", f" in {self.name}: ", 1) if names[about] > 1 else row.text
+
+
+def _with_its_map(source: _Recording, row: _Said, names: Mapping[str, int], several: bool) -> str:
+    """A notice as the list of what is unknown has it, whether or not it is about a map of this report."""
+
+    if teams := source.teams_of.get(row.game_id):
+        return row.about(source.label(row.game_id, names), teams)
+    return source.named(row, names, several)
 
 
 def _rounds_by_game(analysis: Mapping[str, Any]) -> dict[int, list[Mapping[str, Any]]]:

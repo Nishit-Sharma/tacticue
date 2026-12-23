@@ -313,7 +313,7 @@ class RecordedContext:
         return names.pop() if len(names) == 1 else team_key
 
     def window_name(self, window_id: str) -> str:
-        """Event, stage and patch of a Meta Window by their recorded names. A part without one name keeps its id."""
+        """Event, stage and patch of a Meta Window by their recorded names. A part without one name gives the words of its id."""
 
         if window_id in NO_MATCH_WINDOWS:
             return NO_MATCH_WINDOWS[window_id]
@@ -328,13 +328,17 @@ class RecordedContext:
                     ("competition_phase", phase), ("patch_window", patch)} and fact.value != fact.entity_key:
                 found[fact.entity_type].add(str(fact.value))
         event, stage, version = (names.pop() if len(names) == 1 else fallback
-                                 for names, fallback in zip(found.values(), ("", phase, patch)))
+                                 for names, fallback in zip(found.values(), ("", _words(phase), _words(patch))))
         return ", ".join(dict.fromkeys(part for part in (event, stage, version) if part))
 
     def _validate_maps(self) -> None:
         unknown = _referenced_maps(self.context) - self.maps.map_ids
         if unknown:
             raise ValueError(f"recorded provider data contains unknown maps: {sorted(unknown)}")
+
+
+def _words(key: str) -> str:
+    return key[:1].upper() + key[1:].replace("-", " ")
 
 
 def default_recorded_context(root: Path, official: Path | None = None) -> RecordedContext:
