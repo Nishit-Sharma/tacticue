@@ -349,7 +349,7 @@ function UploadWorkflow() {
                   ))}
                 </ul>
               ) : (
-                <div className="empty-state">{isFinished(batch.status) && batch.sources.some(asksForTeam) ? "Choose the team you want to scout under its recording. Then the rounds are saved." : keptMapsText(batch) || isFinished(batch.status) ? "No Map Games were indexed. Expand each source to check its status and errors." : "No Map Games yet. This list updates while the batch runs."}</div>
+                <div className="empty-state">{isFinished(batch.status) && batch.sources.some(asksForTeam) ? "Choose the team you want to scout under its recording. Then the rounds are saved." : keptMapsText(batch) || (isFinished(batch.status) ? "No Map Games were indexed. Expand each source to check its status and errors." : "No Map Games yet. This list updates while the batch runs.")}</div>
               )}
               {batch.meta_window_id && (availableGames.length || !batch.sources.some(asksForTeam)) ? <Link href={dossierHref(batch)} className="primary-button">Open dossier</Link> : null}
               {availableGames.some((game) => !game.ready) ? <Link href="/review" className="secondary-button">Review ambiguities</Link> : null}
