@@ -395,7 +395,7 @@ class SearchAgainTests(unittest.TestCase):
                 map_game_id=int(row["map_game_id"]), key=row["key"], change=change, author="Dana", reason="Seen.")
             fix({"winner": "target_team"})
             error = upload(ask, built, "Fnatic", WINDOW)["sources"][0]["error"]
-            self.assertEqual(error, "You corrected rounds of Ascent in the official match of this recording. Take those corrections "
+            self.assertEqual(error, "A person corrected rounds of Ascent in the official match of this recording. Take those corrections "
                                     "back first, then run it again as a scrim.")
             self.assertEqual(len(report_of(ask, found)["machine_read_rounds"]["official_record"]), 1)
             fix(None)
@@ -472,6 +472,11 @@ class SearchAgainTests(unittest.TestCase):
                         part = report_of(ask, {"target_team": "Fnatic", "meta_window_id": window})["machine_read_rounds"]
                     self.assertEqual([(row["map_label"], row["target_team"], row["winner"]) for row in part["rounds"]],
                                      [("Haven" if renamed else "Ascent", "FNATIC", "target_team")] * 2)
+                    if renamed:  # The map keeps its saved rounds, and the Review page shows those.
+                        with built.store.session() as session:
+                            self.assertEqual([(row.winner.casefold(), row.metadata_json["winner"].casefold(), row.metadata_json["side"])
+                                              for row in session.get(MapGame, game_id).rounds],
+                                             [(team, team, "defense") for team in ("fnatic", "koi")])
 
     def test_a_moved_map_is_analyzed_at_the_next_start_once_and_a_failing_one_ends(self):
         with setup(key=None) as built, doors(built) as ask:

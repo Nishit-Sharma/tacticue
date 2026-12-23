@@ -67,8 +67,8 @@ def give_match(session: Any, artifacts: ArtifactStore, context: RecordedContext,
             raise ValueError("the saved result of a corrected map cannot be read, so its match was not changed")
         turned = {str(game.id) for game in own if analysis and analysis.get("team_questions")
                   and _was_the_wrong_team(session, context, game, analysis, source_sha256)}
-        renamed = {str(game.id): {**_rename(session, context, game, _binding(context, source_sha256, game), window_id),
-                                  "turned": str(game.id) in turned} for game in own}
+        renamed = {str(game.id): _rename(session, context, game, _binding(context, source_sha256, game), window_id, str(game.id) in turned)
+                   for game in own}
         # An answer about the scouted team can be wrong or just changed. The match knows better, so its analysis comes first.
         answered = analysis and analysis.get("team_questions") and any(row["matched"] for row in renamed.values())
         if not analysis or answered and not any(map(came_later, own)):
@@ -122,11 +122,14 @@ def _other_team(context: RecordedContext, binding: SourceBinding, game: MapGame)
     return others[0] if len(others) == 1 else None
 
 
-def _rename(session: Any, context: RecordedContext, game: MapGame, binding: SourceBinding | None, window_id: str) -> dict[str, Any]:
+def _rename(session: Any, context: RecordedContext, game: MapGame, binding: SourceBinding | None, window_id: str,
+            turned: bool) -> dict[str, Any]:
     """Give one map its report and, with a match, its official names. Returns them, with the team that had no name yet."""
 
     series, before = game.series, game.series.opponent
     if binding is not None:
+        # The saved rounds have the new answer already when it was changed and not published yet.
+        rows_turned = turned != bool(game.metadata_json.get("teams_changed"))
         facts, other = context.map_game_context(binding.series_key, binding.map_ordinal), _other_team(context, binding, game)
         series.external_id, series.opponent = binding.series_key, other
         game.ordinal, game.official_map = binding.map_ordinal, facts["official_map"]
@@ -135,12 +138,21 @@ def _rename(session: Any, context: RecordedContext, game: MapGame, binding: Sour
                               "teams_changed": False,
                               **({_MARK: True} if has_other_corrections(session, game.id) else {})}
         for row in game.rounds:
-            if (row.winner or "").casefold() == before.casefold():
-                row.winner = other
-                row.metadata_json = {**row.metadata_json, "winner": other}
+            row.winner = _winner(row.winner, before, other, series.target_team, rows_turned)
+            row.metadata_json = {**row.metadata_json, "winner": row.winner, "side": _side(row.metadata_json.get("side"), rows_turned)}
     game.metadata_json = {**game.metadata_json, "meta_window_id": window_id}
     return {"map": game.official_map, "team": series.target_team, "opponent": series.opponent, "before": before, "window": window_id,
-            "matched": binding is not None}
+            "matched": binding is not None, "turned": turned}
+
+
+def _winner(winner: str | None, before: str, opponent: str, team: str, turned: bool) -> str | None:
+    if not winner:
+        return winner
+    return opponent if (winner.casefold() == before.casefold()) != turned else team if turned else winner
+
+
+def _side(side: str | None, turned: bool) -> str | None:
+    return next(other for other in SIDES if other != side) if turned and side else side
 
 
 def _analysis(saved: Mapping[str, Any], renamed: Mapping[str, Mapping[str, Any]], *, only_these: bool) -> dict[str, Any]:
@@ -151,11 +163,8 @@ def _analysis(saved: Mapping[str, Any], renamed: Mapping[str, Mapping[str, Any]]
     for row in analysis["machine_read_rounds"]:
         if new := renamed.get(row["context"]["map_game_id"]):
             row["context"].update(meta_window_id=new["window"], official_map=new["map"], opponent=new["opponent"])
-            if row["winner"]:
-                other_won = (row["winner"].casefold() == new["before"].casefold()) != new["turned"]
-                row["winner"] = new["opponent"] if other_won else new["team"]
-            if new["turned"] and row["side"]:
-                row["side"] = next(side for side in SIDES if side != row["side"])
+            row["winner"] = _winner(row["winner"], new["before"], new["opponent"], new["team"], new["turned"])
+            row["side"] = _side(row["side"], new["turned"])
     gone = {text for text, about in analysis["notices"].items() if renamed.get(str(about.get("map_game_id")), {}).get("matched")
             or not kept(about.get("map_game_id"))}
     if all(new["matched"] for new in renamed.values()):  # Why there was no match then is not true any more.

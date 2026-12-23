@@ -958,7 +958,7 @@ class LocalWorkflowService:
             games = [game for game in saved if not unknown_match.is_unknown(game.series.external_id)]
             for game in games:
                 if changes_for(session, game.id):
-                    return (f"You corrected rounds of {game.official_map} in the official match of this recording. Take those "
+                    return (f"A person corrected rounds of {game.official_map} in the official match of this recording. Take those "
                             "corrections back first, then run it again as a scrim")
                 if has_other_corrections(session, game.id):
                     return (f"A person corrected the name of {game.official_map} or of a team in the official match of this "

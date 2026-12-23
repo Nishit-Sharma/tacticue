@@ -54,7 +54,7 @@ def _without_match(service: Any, report: tuple[str, str] | None) -> list[Job]:
                        StageRun.stage_key.like("source:%"), StageRun.status.in_(("pending", "running"))))
                    # The saved place of a recording is its real path, and a person can have given a linked one.
                    for source in [str(row.input_json.get("source"))]
-                   for name in (row.input_json.get("recording"), source, os.path.realpath(source))}
+                   for name in (row.input_json.get("recording"), source, os.path.realpath(os.path.expanduser(source)))}
     jobs = dict.fromkeys(Job(sha, locator, team, str(data.get("meta_window_id")), bool(data.get(NOT_READ_YET))) for sha, locator, team, data in rows
                          if not (data.get(NOT_READ_YET) and not waiting.isdisjoint({(sha, team.casefold()), (locator, team.casefold())})))
     return [job for job in jobs if job.window != SCRIM_WINDOW and (
