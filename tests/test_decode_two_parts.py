@@ -103,38 +103,6 @@ class TwoPartDecodeTests(unittest.TestCase):
         self.assertEqual([process.poll() is None for process in self.processes], [False] * len(self.processes))
         self.assertEqual(threading.active_count(), threads)
 
-    def outcome(self):
-        """What the caller of a decode gets. A caller that is still waiting after 20 s counts as waiting forever."""
-        result = ["still waiting"]
-
-        def call():
-            try:
-                self.visit(1_000, lambda _frame: None)
-                result[0] = "finished"
-            except Exception as error:
-                result[0] = error
-
-        caller = threading.Thread(target=call, daemon=True)
-        caller.start()
-        caller.join(20)
-        return result[0]
-
-    def test_an_unexpected_error_on_a_decoder_thread_reaches_the_caller(self):
-        for failing_read in (0, 5, 60):
-            with self.subTest(failing_read=failing_read):
-                self.processes.clear()
-                threads, reads, real = threading.active_count(), itertools.count(), decode._read_exact
-
-                def read(stream, size):
-                    if next(reads) == failing_read:
-                        raise MemoryError("no room for a frame")
-                    return real(stream, size)
-
-                with mock.patch.object(decode, "_read_exact", read):
-                    self.assertIsInstance(self.outcome(), MemoryError)
-                self.assertNotIn(None, [process.poll() for process in self.processes])
-                self.assertEqual(threading.active_count(), threads)
-
     def test_a_decoder_whose_thread_cannot_start_leaves_no_process(self):
         with mock.patch.object(decode.threading, "Thread", side_effect=RuntimeError("can't start new thread")):
             with self.assertRaisesRegex(RuntimeError, "can't start new thread"):
@@ -192,6 +160,22 @@ class TroubledDecoderTests(unittest.TestCase):
             caller.join(20)
         return seen, result[0]
 
+    def test_an_unexpected_error_on_a_decoder_thread_reaches_the_caller(self):
+        for failing_read in (0, 5, 60):
+            with self.subTest(failing_read=failing_read):
+                threads, reads, real = threading.active_count(), itertools.count(), decode._read_exact
+
+                def read(stream, size):
+                    if next(reads) == failing_read:
+                        raise MemoryError("no room for a frame")
+                    return real(stream, size)
+
+                with mock.patch.object(decode, "_read_exact", read):
+                    _seen, result = self.outcome("for _ in range(count): picture()", silent_s=60)
+                self.assertEqual(result, "no room for a frame")
+                self.assertNotIn(None, [process.poll() for process in self.processes])
+                self.assertEqual(threading.active_count(), threads)
+
     def test_more_errors_than_a_pipe_holds_do_not_stop_the_decode(self):
         seen, result = self.outcome("sys.stderr.write('a bad picture\\n' * 50_000)\nfor _ in range(count): picture()", silent_s=60)
         self.assertEqual((len(seen), result), (SECONDS - 1, "finished"))
@@ -199,7 +183,7 @@ class TroubledDecoderTests(unittest.TestCase):
     def test_a_decoder_that_fails_loudly_gives_its_first_errors(self):
         seen, result = self.outcome("sys.stderr.write('the cause\\n' + 'more\\n' * 200_000)\nsys.exit(1)", silent_s=60)
         self.assertEqual(seen, [])
-        self.assertIn("the cause", result)
+        self.assertIn("at 0:00 of the recording: the cause", result)
         self.assertLess(len(result), 3_000)
 
     def test_a_silent_decoder_ends_in_an_error_that_names_the_moment(self):

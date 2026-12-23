@@ -599,6 +599,7 @@ class _PartDecoder:
     def frame(self, shown_ms: int) -> memoryview:
         """The next picture. The caller is never left waiting for a decoder that will not give one."""
 
+        moment = f"at {shown_ms // 60_000}:{shown_ms // 1_000 % 60:02d} of the recording"
         asked = alive = time.monotonic()
         used = 0.0
         while True:
@@ -611,9 +612,10 @@ class _PartDecoder:
                 if now - alive < _SILENT_S and now - asked < self._busy_s:
                     continue
                 raise ContractError(
-                    f"the video decoder stopped answering at {shown_ms // 60_000}:{shown_ms // 1_000 % 60:02d} of the "
-                    f"recording: it gave no picture for {now - asked:.0f} s"
+                    f"the video decoder stopped answering {moment}: it gave no picture for {now - asked:.0f} s"
                 )
+            if isinstance(value, ContractError):
+                raise ContractError(f"{moment}: {value}")
             if isinstance(value, Exception):
                 raise value
             return value
