@@ -238,7 +238,7 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
         with mock.patch.object(workflow, "regenerate_clip", side_effect=subprocess.CalledProcessError(1, "ffmpeg")):
             batch = self.built.run()
         self.assertEqual((batch["sources"][0]["status"], self.published()), ("failed", None))
-        self.assertIn("ffmpeg", batch["sources"][0]["error"])
+        self.assertIn("video tool", batch["sources"][0]["error"])
 
     def test_an_earlier_result_with_every_map_is_kept(self):
         for how in ("start", "clip"):
