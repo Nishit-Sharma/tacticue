@@ -56,6 +56,18 @@ def as_last_release(inputs: Mapping[str, Any], fields: Iterable[str]) -> dict[st
     return {**{key: value for key, value in inputs.items() if key != "reader_version"}, **hashes}
 
 
+def same_data_files(one: Mapping[str, Any], other: Mapping[str, Any]) -> bool:
+    """Whether two saved kill readings used the same layouts, models and templates, whichever source files read them."""
+
+    return _data_files(one) == _data_files(other)
+
+
+def _data_files(saved: Mapping[str, Any]) -> tuple[Any, ...]:
+    templates = {name: digest for name, digest in (saved.get("template_hashes") or {}).items()
+                 if name not in {"killfeed_reader", "killfeed_base"}}
+    return saved.get("layout_registry_hash"), saved.get("model_hashes") or {}, templates
+
+
 def same_readings(one: Any, other: Any) -> bool:
     """Whether two saved results say the same, apart from the words that explain it."""
 

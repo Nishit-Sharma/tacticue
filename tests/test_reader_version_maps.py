@@ -1,0 +1,146 @@
+"""A new version of the readers, a recording with two maps, and a person who corrected one of them."""
+from __future__ import annotations
+
+import json
+import shutil
+import sqlite3
+import unittest
+from contextlib import contextmanager
+from unittest import mock
+
+from sqlalchemy import func, select
+
+from backend import workflow
+from tests.scoreboard_video import KILL_ROWS, maps_board, recognize
+from tests.test_machine_read_report import correct
+from tests.test_official_several_maps import STARTS, recap, recording
+from wayfinder import reader_version, scoreboard_rounds
+from wayfinder.domain import (
+    Detection, GroundTruthCorrection, MapGame, Observation, RawSample, Round, SourcePublication, StageRun,
+)
+from wayfinder.extraction import vision
+from wayfinder.store import WayfinderStore
+
+BOARD = maps_board(*STARTS[:2], other=recap)
+# A reader that no longer sees the kill of every second round, and where the first round of each map starts.
+OTHER_READER = recognize(KILL_ROWS[:1], board=BOARD, hidden=((4, 7.5), (64, 67.5)))
+UPDATE = "A newer version of the app has read this recording, so its result was kept. Update this app"
+
+
+class TwoMaps(unittest.TestCase):
+    """Every test starts from the same analysis, by version 1, of a recording that shows Ascent and Bind."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.built = built = cls.enterClassContext(recording(*STARTS[:2], listed=(STARTS[:2],)))
+        batch = built.run()
+        assert batch["status"] == "completed", batch
+        built.window = batch["meta_window_id"]
+        built.store.close()
+        cls.saved = built.root.with_name(f"{built.root.name}-saved")
+        shutil.copytree(built.root, cls.saved)
+        cls.addClassCleanup(shutil.rmtree, cls.saved)
+
+    def setUp(self):
+        self.built.store.close()
+        for path in self.built.root.iterdir():
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+        shutil.copytree(self.saved, self.built.root, dirs_exist_ok=True)
+        self.built.store = WayfinderStore(self.built.root / "wayfinder.sqlite3")
+        self.built.recognize = recognize(KILL_ROWS, board=BOARD)
+        with self.built.store.session() as session:
+            self.ascent, self.bind = session.scalars(select(MapGame.id).order_by(MapGame.ordinal))
+
+    @contextmanager
+    def version(self, number, reader=None):
+        before = self.built.recognize
+        self.built.recognize = reader or before
+        try:
+            with mock.patch.object(reader_version, "READER_VERSION", number):
+                yield
+        finally:
+            self.built.recognize = before
+
+    def analyze(self):
+        source, = self.built.run()["sources"]
+        return source
+
+    def correct_ascent(self):
+        correct(self.built, "identity", self.ascent, self.ascent, {"opponent": "KOI Reviewed"})
+
+    def readings(self, game_id):
+        """The saved Rounds of one map, and what the report shows of it."""
+        with self.built.store.session() as session:
+            saved = [(row.id, row.number, row.live_start_ms, row.winner, json.dumps(row.metadata_json)) for row in session.scalars(
+                select(Round).where(Round.map_game_id == game_id).order_by(Round.number))]
+        shown = [(row["round_number"], row["live_start_ms"], [kill["victim"] for kill in row["kills"]])
+                 for row in self.report()["machine_read_rounds"]["rounds"] if row["map_game_id"] == str(game_id)]
+        return saved, shown
+
+    def report(self):
+        return self.built.dossier()
+
+    def notes(self):
+        report = self.report()
+        return [*report["unknowns"], *report["machine_read_rounds"]["unknowns"]]
+
+    def rows(self):
+        with self.built.store.session() as session:
+            return [session.scalar(select(func.count()).select_from(model)) for model in (
+                MapGame, Round, RawSample, Detection, Observation, GroundTruthCorrection)] + [
+                session.scalar(select(func.count()).where(StageRun.map_game_id.is_not(None), StageRun.stage_key.in_(
+                    ("canonical_game_state", "vision_detections", "vision_observations"))))]
+
+    def published(self):
+        with self.built.store.session() as session:
+            row = session.scalar(select(SourcePublication))
+            return row.result_artifact_id, dict(workflow._published_analysis(session, row))
+
+    def publish(self, **changed):
+        """Publish the saved result with other values, or without those that are None. Another app would do it this way."""
+        artifact_id, _analysis = self.published()
+        result = self.built.service()._artifact_json(artifact_id)
+        analysis = {**result["analysis"], **changed}
+        result["analysis"] = {key: value for key, value in analysis.items() if value is not None}
+        stored = self.built.store.register_artifact(self.built.artifacts.put_bytes(
+            json.dumps(result, sort_keys=True).encode(), "application/json"))
+        with self.built.store.session() as session:
+            session.scalar(select(SourcePublication)).result_artifact_id = stored.id
+        return stored.id
+
+
+class SameReadingsTests(TwoMaps):
+    def test_another_wording_of_a_notice_refuses_nothing_and_saves_nothing_twice(self):
+        for corrected in (False, True):
+            with self.subTest(corrected=corrected):
+                if corrected:
+                    self.correct_ascent()
+                rows, before = self.rows(), (self.readings(self.ascent), self.readings(self.bind))
+                with mock.patch.object(scoreboard_rounds, "KILLS_MISSING", f"Other words {corrected}."):
+                    source = self.analyze()
+                self.assertEqual((source["status"], source["error"]), ("completed", None))
+                self.assertEqual((self.rows(), (self.readings(self.ascent), self.readings(self.bind))), (rows, before))
+                shown = json.dumps(self.report()["machine_read_rounds"])
+                self.assertIn(f"Other words {corrected}.", shown)
+
+    def test_an_edited_source_file_refuses_nothing_and_saves_nothing_twice(self):
+        real = vision.provenance
+        edited = lambda *args: {**real(*args), "contract_hash": "e" * 64}
+        for corrected in (False, True):
+            with self.subTest(corrected=corrected), mock.patch.object(vision, "provenance", edited):
+                if corrected:
+                    self.correct_ascent()
+                rows, before = self.rows(), (self.readings(self.ascent), self.readings(self.bind))
+                source = self.analyze()
+                self.assertEqual((source["status"], source["error"]), ("completed", None))
+                self.assertEqual((self.rows(), (self.readings(self.ascent), self.readings(self.bind))), (rows, before))
+
+    def test_a_new_version_that_reads_the_same_saves_nothing_twice(self):
+        rows = self.rows()
+        with self.version(2):
+            self.assertIsNone(self.analyze()["error"])
+        self.assertEqual(self.rows(), rows)
+
+
+if __name__ == "__main__":
+    unittest.main()

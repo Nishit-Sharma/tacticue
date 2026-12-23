@@ -124,10 +124,14 @@ class History:
         return [f'{name[:-4]}-{number and release}-{number}'
                 for number in range([1, 2, 0, 1][(len(name) + release + self.salt) % 4])]
 
+    def alike(self, name, release):
+        """One name for all releases that find the same kills in a recording. Whichever came first, its rows serve them all."""
+        return min(other for other in (OLD_RELEASE, 1, 2) if self.read_kills(name, other) == self.read_kills(name, release))
+
     def kills(self, game):
         """The kills of the published analysis of a Map Game, each with the extractor release that read it."""
         name = self.maps()[game]
-        return [(kill, self.reader[name]) for kill in self.read_kills(name, self.reader[name])] if game in self.current_maps() else []
+        return [(kill, self.alike(name, self.reader[name])) for kill in self.read_kills(name, self.reader[name])] if game in self.current_maps() else []
 
     def decisions(self, game):
         """Victims the report must show for a Map Game, and its published kills nobody has decided on."""
@@ -148,8 +152,10 @@ class History:
 
     def stored_kills(self, game):
         """Every kill in the database, published or not: (correction kind, row id) -> (name, extractor release)."""
+        name = self.maps()[game]
+
         def release(row):
-            return int(row.raw_sample.payload_json['provenance']['contract_hash'][0], 16)
+            return self.alike(name, int(row.raw_sample.payload_json['provenance']['contract_hash'][0], 16))
         with self.store.session() as session:
             rows = [row for row in session.scalars(select(Detection))
                     if row.raw_sample.state_interval.round.map_game_id == game]
@@ -205,7 +211,7 @@ class History:
         variant, (companion, release) = self.companions[name], self.basis.get(name, (None, None))
         found = name in self.maps().values()
         return not found or ({'noted': 'reviewed'}.get(variant, variant) == companion
-                             and (release == self.release or not any(
+                             and (self.alike(name, release) == self.alike(name, self.release) or not any(
                                  self.maps()[game] == name for game in self.corrected())))
 
     @contextlib.contextmanager
@@ -238,7 +244,7 @@ class History:
         result = json.loads(path.read_bytes())
         name = next(name for name in self.companions if self.sha(name) == result['content_sha256'])
         games = {game for game, owner in self.maps().items() if owner == name} if result['analysis']['rounds'] else set()
-        if games & self.corrected() and self.reader.get(name, self.release) != self.release:
+        if games & self.corrected() and self.alike(name, self.reader.get(name, self.release)) != self.alike(name, self.release):
             self.replaced.append(f'{name}, reviewed on extractor release {self.reader[name]}, by release {self.release}')
         self.published[name] = (games, path)
         self.basis[name] = (self.basis.get(name, (None,))[0], self.release)
@@ -272,7 +278,7 @@ class History:
             for source in self.service.batch(batch['id'])['sources']:
                 name = Path(source['source']).name
                 companion, release = self.basis.get(name, (None, None))
-                if name not in expected and release != self.release and self.companions[name] == companion:
+                if name not in expected and self.companions[name] == companion:
                     assert 'this recording has saved corrections' in source['error'], source
             self.unfinished -= {game for game, name in self.maps().items() if name in expected}
             self.withheld = self.withheld and not expected
@@ -667,7 +673,7 @@ class PublicationSequenceTests(unittest.TestCase):
         # The second analysis finishes, or stops after its kills are saved.
         for action in (None, fail):
             with self.subTest(second_analysis_stops=bool(action)), opened(random.Random(0), lambda _step: None) as history:
-                history.read_kills = lambda _name, _release: ['same-kill']
+                history.read_kills = lambda _name, release: ['same-kill', 'other-kill'][:release]
                 history.set_companion('first.mp4', 'reviewed')
                 history.analyze(['first.mp4'])
                 history.other_release()
@@ -676,8 +682,8 @@ class PublicationSequenceTests(unittest.TestCase):
                 history.other_release()
                 history.analyze(['first.mp4'])
                 history.check()
-                self.assertEqual(sorted(history.stored_kills(1).values()),
-                                 [('same-kill', 1), ('same-kill', 1), ('same-kill', 2), ('same-kill', 2)])
+                self.assertEqual(sorted(history.stored_kills(1).values()), [('other-kill', 2), ('other-kill', 2), (
+                    'same-kill', 1), ('same-kill', 1), ('same-kill', 2), ('same-kill', 2)])
                 for target, offered in sorted(history.queue(1).items()):
                     history.edit(1, payload=history.kill_payload(1, target, offered, 'accept'))
                     history.check()

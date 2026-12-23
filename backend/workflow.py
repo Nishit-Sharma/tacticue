@@ -1761,10 +1761,10 @@ class LocalWorkflowService:
         fact_payload = [detected_fact_dict(row) for row in result.facts]
         observation_payload = [row.to_dict() for row in result.observations]
         # Replaced Rounds hold no kills yet, so the same kills have to be saved again for them.
-        saved_for = {"rounds_revision": revision} if revision else {}
+        if revision:
+            provenance["rounds_revision"] = revision
         stage_input = StageInput({
             **provenance,
-            **saved_for,
             "map_game_id": map_game_id,
             "coverage": list(result.coverage),
             "result_hash": stable_digest(
@@ -1797,8 +1797,23 @@ class LocalWorkflowService:
                 extraction = published_extraction(published, self.store.stage_runs_for_job(job_key))
             except ValueError:
                 extraction = None
-            if extraction is None or extraction.idempotency_key != detection_key:
-                raise RuntimeError(_CORRECTED_ANALYSIS_KEPT)
+            candidates = [extraction] if extraction is not None else []
+        else:
+            candidates = sorted((run for run in self.store.stage_runs_for_job(job_key) if run.stage_key == "vision_detections"
+                                 and run.status == "completed" and not run.stale),
+                                key=lambda run: (run.idempotency_key == detection_key, run.id), reverse=True)
+        readings = {"facts": fact_payload, "coverage": list(result.coverage)}
+        saved = next((run for run in candidates if run.idempotency_key == detection_key
+                      or (run.input_json or {}).get("rounds_revision", 0) == revision
+                      and (corrections or reader_version.same_data_files(run.input_json or {}, provenance))
+                      and reader_version.same_readings(self._artifact_json(run.output_artifact_id, verify=True), readings)), None)
+        if saved is not None:
+            # The same readings are saved once, under the names of the files or the version that read them first.
+            detection_key, stage_input = saved.idempotency_key, StageInput(saved.input_json)
+            provenance = {key: value for key, value in stage_input.value.items()
+                          if key not in {"map_game_id", "coverage", "result_hash"}}
+        elif corrections:
+            raise RuntimeError(_CORRECTED_ANALYSIS_KEPT)
         detection_stage = self.runner.run_stage(
             job_key=job_key,
             stage_key="vision_detections",
@@ -1809,7 +1824,6 @@ class LocalWorkflowService:
         )
         observation_input = {
             **provenance,
-            **saved_for,
             "map_game_id": map_game_id,
             "vision_detections_artifact_sha256": detection_stage.artifact.sha256,
             "result_hash": stable_digest(observation_payload),
@@ -3032,11 +3046,12 @@ class LocalWorkflowService:
                 # Without a readable scoreboard a rerun reuses the index and reads no frames, so its state is always empty.
                 still_empty = (not existing.rounds and not state.rounds
                                and existing.metadata_json.get("deep_queue_key") == candidate.deep_queue_key)
-                if reviewed_override or still_empty or _saved_state_sha256(session, existing) == reference.sha256:
+                saved_state = self._same_state(_saved_state_sha256(session, existing), reference)
+                if reviewed_override or still_empty or saved_state is not None:
                     if unread_frames < _unread_frames(existing):
                         existing.metadata_json = {**existing.metadata_json, "machine_state": {
                             **existing.metadata_json["machine_state"], "unread_frames": unread_frames}}
-                    return reference, existing.id, True
+                    return saved_state or reference, existing.id, True
                 _refuse_reviewed(session, existing)
                 if existing.rounds and unread_frames > _unread_frames(existing):
                     raise RuntimeError(
@@ -3066,6 +3081,18 @@ class LocalWorkflowService:
             )
             self._write_game_state(session, game, source, candidate, state, target_team)
             return reference, game.id, True
+
+    def _same_state(self, saved_sha256: str | None, new: ArtifactReference) -> ArtifactReference | None:
+        """The saved game state, when the new one reads the same and differs from it only in words."""
+
+        if saved_sha256 == new.sha256:
+            return new
+        with self.store.session() as session:
+            saved = session.scalar(select(Artifact).where(Artifact.sha256 == saved_sha256)) if saved_sha256 else None
+        payload = self._artifact_json(saved.id, verify=True) if saved is not None else None
+        if payload is None or not reader_version.same_readings(payload, json.loads(self.artifacts.resolve(new).read_bytes())):
+            return None
+        return ArtifactReference(saved.sha256, saved.relative_path, saved.size_bytes, saved.media_type)
 
     def _write_game_state(
         self, session: Any, game: MapGame, source: Source, candidate: Any, state: MapGameState, target_team: str
