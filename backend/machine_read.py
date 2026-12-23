@@ -19,6 +19,7 @@ from wayfinder.notices import NoticeKind, line_of
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
+from wayfinder.round_facts import kill_key, round_key
 from wayfinder.scoreboard_rounds import KILLS_MISSING
 
 _ROLES = ("target_team", "opponent")
@@ -409,6 +410,7 @@ def _map_rounds(
             notices["The recording does not show the whole score of this round. What is missing is from the official "
                     "record."] = NoticeKind.OFFICIAL_SCORE.value
         shown.append({
+            "key": round_key(row),
             "map_game_id": str(game.id),
             "official_map": teams["official_map"],
             # With its recording and place, where the report has another map with that name.
@@ -456,6 +458,7 @@ def _kills(row: Mapping[str, Any]) -> list[dict[str, Any]]:
             continue
         value = observation["attributes"]["vision_value"]
         kills.append({
+            "key": kill_key(observation),
             "id": observation["id"],
             "timestamp_ms": observation["timestamp_ms"],
             "killer": value.get("killer"),

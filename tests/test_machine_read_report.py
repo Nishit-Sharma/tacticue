@@ -73,6 +73,10 @@ class ReportTests(unittest.TestCase):
                 for name, (target, opponent) in (("score_before", before), ("score_after", after)):
                     self.assertEqual(row[name], {"target_team": target, "opponent": opponent})
                 self.assertAlmostEqual(row["live_start_ms"], live, delta=250)
+                # What a correction calls the round and its kill.
+                self.assertEqual(row["key"], f"round:{(row['start_ms'] + row['end_ms']) // 2}")
+                self.assertEqual([kill["key"] for kill in row["kills"]], [
+                    f"kill:{kill['timestamp_ms']}:{kill['victim']}" for kill in row["kills"]])
                 self.assertAlmostEqual(row["resolution_ms"], end, delta=250)
                 self.assertEqual(row["recording"], "map.mp4")
                 # The scoreboard leaves about 4 s after the round, while kills still count.
