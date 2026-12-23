@@ -88,14 +88,56 @@ class SavedVisionRowTests(unittest.TestCase):
     def test_a_row_is_no_larger_when_the_map_has_more_coverage(self):
         with self.saved(older=False) as (service, batch, _dossier, game_id, _before):
             result = self.last_result(service, batch)
-            coverage = tuple({"timestamp_ms": 2_300 + row, "end_ms": 2_301 + row, "lane": "minimap", "coverage": "visible"}
-                             for row in range(2_000))
+            coverage = tuple({"timestamp_ms": 2_300 + row, "end_ms": 2_301 + row, "lane": "minimap",
+                              "coverage": ("visible", "unreadable")[row % 2]} for row in range(2_000))
             service.persist_vision_result(game_id, replace(result, coverage=coverage))
             samples, observations = saved_rows(service)
         sizes = [len(json.dumps(value["provenance"])) for value in samples if "provenance" in value]
         sizes += [len(json.dumps(value["vision_provenance"])) for value in observations]
         self.assertGreater(len(sizes), 2_000)
         self.assertLess(max(sizes), 2_500)
+
+    def test_neighbouring_samples_where_nothing_was_found_are_one_row(self):
+        step = 500
+        times = [*range(2_500, 11_500, step), *range(15_500, 23_500, step)]
+        coverage = tuple({"timestamp_ms": time, "end_ms": time + 1, "lane": "minimap", "layout_id": "generated-720p",
+                          "coverage": "unreadable" if time == 6_500 else "visible"} for time in times)
+
+        def spans(service):
+            rows = [row for row in saved_rows(service)[0] if row.get("lane") == "minimap"]
+            self.assertTrue(all(row["layout_id"] == "generated-720p" for row in rows))
+            return sorted((row["timestamp_ms"], row["end_ms"], row["coverage"]) for row in rows)
+
+        # One stretch for each part of a Round, and none over a sample that says something else.
+        expected = [(2_500, 6_001, "visible"), (6_500, 6_501, "unreadable"), (7_000, 11_001, "visible"),
+                    (15_500, 23_001, "visible")]
+        with self.saved(older=False) as (service, batch, _dossier, game_id, _before):
+            result = replace(self.last_result(service, batch), coverage=coverage)
+            service.persist_vision_result(game_id, result)
+            self.assertEqual(spans(service), expected)
+            with service.store.session() as session:
+                run = list(session.scalars(select(StageRun).where(StageRun.stage_key == "vision_detections")))[-1]
+                self.assertEqual(len(run.input_json["coverage"]), len(coverage), "the stage still names every sample")
+                # An app that stopped right after it saved the rows saves them again only if they are missing.
+                run.status = "failed"
+            service.persist_vision_result(game_id, result)
+            self.assertEqual(spans(service), expected)
+            # An older version saved a row for each sample.
+            with service.store.session() as session:
+                kept = {}
+                for row in list(session.scalars(select(RawSample))):
+                    if row.payload_json.get("lane") == "minimap":
+                        kept.setdefault(row.payload_json["coverage"], (row.state_interval_id, dict(row.payload_json)))
+                        session.delete(row)
+                for sample in coverage:
+                    interval, payload = kept[sample["coverage"]]
+                    session.add(RawSample(state_interval_id=interval, timestamp_ms=sample["timestamp_ms"],
+                                          payload_json={**payload, **sample}))
+            before, items = saved_rows(service), vision_items(service, game_id)
+            with service.store.session() as session:
+                list(session.scalars(select(StageRun).where(StageRun.stage_key == "vision_detections")))[-1].status = "failed"
+            service.persist_vision_result(game_id, result)
+            self.assertEqual((saved_rows(service), vision_items(service, game_id)), (before, items))
 
     def test_review_items_and_report_are_the_same_for_rows_of_either_version(self):
         for older in (False, True):

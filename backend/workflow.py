@@ -13,7 +13,7 @@ from dataclasses import asdict, dataclass, field, replace
 from functools import cache
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 from sqlalchemy import Integer, LargeBinary, cast, delete, func, select, text, update
 from sqlalchemy.exc import OperationalError
@@ -122,6 +122,7 @@ from wayfinder.review import (
     _extracted_by,
     _published_analysis,
     _round_clip_bounds,
+    coverage_spans,
     games_of_teams,
     published_extraction,
     published_maps,
@@ -1928,22 +1929,10 @@ class LocalWorkflowService:
                         detector_confidence=fact.confidence,
                     )
                 )
-            for row in result.coverage:
-                timestamp_ms = row.get("timestamp_ms")
-                lane = row.get("lane")
-                if (
-                    not isinstance(timestamp_ms, int)
-                    or isinstance(timestamp_ms, bool)
-                    or not isinstance(lane, str)
-                    or (timestamp_ms, lane) in samples
-                    or (timestamp_ms, lane) in existing_samples
-                ):
-                    continue
-                end_ms = row.get("end_ms", timestamp_ms + 1)
-                interval = _fact_interval(
-                    intervals, timestamp_ms, end_ms if isinstance(end_ms, int) else None
-                )
-                if interval is None:
+            found = {(fact.timestamp_ms, fact.channel) for fact in result.facts}
+            for interval, row in _empty_stretches(result.coverage, found, intervals):
+                timestamp_ms, lane = row["timestamp_ms"], row["lane"]
+                if (timestamp_ms, lane) in existing_samples:
                     continue
                 session.add(
                     RawSample(
@@ -1954,7 +1943,7 @@ class LocalWorkflowService:
                                 [map_game_id, timestamp_ms, lane, stage_input.sha256]
                             ),
                             "type": "vision_coverage",
-                            **dict(row),
+                            **row,
                             "provenance": stage_input.reference,
                         },
                     )
@@ -4212,6 +4201,33 @@ def _fact_interval(
             if stop <= covered_until:
                 return owner
     return None
+
+
+def _empty_stretches(
+    coverage: Iterable[Mapping[str, Any]], found: Collection[tuple[int, str]], intervals: Iterable[StateInterval]
+) -> Iterator[tuple[StateInterval, dict[str, Any]]]:
+    """The stretches where nothing was found, each with the part of the Round it is in.
+
+    Neighbouring samples that say the same are one stretch, from the start of the first to the end of the last. Older
+    versions saved a row for each. The list in the stage input still has them all.
+    """
+    intervals = tuple(intervals)
+    said = lambda row: {key: value for key, value in row.items() if key not in {"timestamp_ms", "end_ms"}}
+    for span, _frames in coverage_spans(coverage):
+        owner = stretch = None
+        for row in span:
+            timestamp_ms, lane, end_ms = row.get("timestamp_ms"), row.get("lane"), row.get("end_ms")
+            interval = None
+            if type(timestamp_ms) is int and isinstance(lane, str) and (timestamp_ms, lane) not in found:
+                interval = _fact_interval(intervals, timestamp_ms, end_ms if isinstance(end_ms, int) else None)
+            if interval is not None and interval is owner and type(end_ms) is int and said(row) == said(stretch):
+                stretch["end_ms"] = end_ms
+                continue
+            if stretch is not None:
+                yield owner, stretch
+            owner, stretch = interval, None if interval is None else dict(row)
+        if stretch is not None:
+            yield owner, stretch
 
 
 def _actionable_round_ambiguity(value: Mapping[str, Any], round_id: int) -> dict[str, Any]:
