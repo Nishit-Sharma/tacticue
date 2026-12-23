@@ -61,10 +61,7 @@ def machine_read_report(
         if analysis is None:
             continue
         app_read = isinstance(analysis.get("machine_read_rounds"), list)
-        by_game: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
-        for row in analysis["machine_read_rounds"] if app_read else (
-                {**row, "start_ms": row["live_start_ms"]} for row in analysis.get("rounds") or ()):
-            by_game[int(row["context"]["map_game_id"])].append(row)
+        by_game = _rounds_by_game(analysis)
         said = _said(analysis, by_game)
         if not app_read:
             notes, known = persons_notes(analysis), analysis.get("notices") or {}
@@ -196,6 +193,21 @@ class _Recording:
         if about is None and row.game_id is None:
             return f"{self.name}: {row.text}"
         return row.text.replace(": ", f" in {self.name}: ", 1) if names[about] > 1 else row.text
+
+
+def _rounds_by_game(analysis: Mapping[str, Any]) -> dict[int, list[Mapping[str, Any]]]:
+    by_game: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
+    rows = analysis.get("machine_read_rounds")
+    for row in rows if isinstance(rows, list) else (
+            {**row, "start_ms": row["live_start_ms"]} for row in analysis.get("rounds") or ()):
+        by_game[int(row["context"]["map_game_id"])].append(row)
+    return by_game
+
+
+def saved_notices(analysis: Mapping[str, Any]) -> list[_Said]:
+    """The notices of a saved analysis, each with the map it is about."""
+
+    return _said(analysis, _rounds_by_game(analysis))
 
 
 def _said(analysis: Mapping[str, Any], by_game: Mapping[int, list[Mapping[str, Any]]]) -> list[_Said]:

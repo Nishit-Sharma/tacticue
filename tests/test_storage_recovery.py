@@ -9,12 +9,14 @@ import sys
 import tempfile
 import threading
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
 from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
+from backend import workflow
 from backend.workflow import LocalWorkflowService
 from tests.generated import decoded_once
 from tests.test_end_to_end import _reviewed_manifest, _video
@@ -92,10 +94,19 @@ class RecoveryCase(unittest.TestCase):
 
 
 class LegacyUpgradeTests(RecoveryCase):
-    def ingest_legacy(self):
-        """Leave the rows a pre-publication release leaves: another vision contract, no saved outcome, no bindings."""
-        provenance, to_dict = vision.provenance, TacticalRound.to_dict
-        with mock.patch.object(vision, 'provenance', lambda *args: {**provenance(*args), 'contract_hash': 'a' * 64}), \
+    def ingest_legacy(self, *, read_the_same=False):
+        """Leave the rows a pre-publication release leaves: another vision contract, no saved outcome, no bindings.
+
+        Its reader knew one lane less, unless it read the same."""
+        provenance, to_dict, extract = vision.provenance, TacticalRound.to_dict, workflow.extract_vision_candidate
+
+        def extract_less(**options):
+            result = extract(**options)
+            return result if read_the_same else replace(result, coverage=result.coverage[:-1])
+
+        with mock.patch.object(vision, 'provenance', lambda *args: {
+                    **provenance(*args), 'temporal_rule_versions': {'killfeed': 'earlier'}}), \
+                mock.patch.object(workflow, 'extract_vision_candidate', extract_less), \
                 mock.patch.object(TacticalRound, 'to_dict',
                                   lambda row: {key: value for key, value in to_dict(row).items() if key != 'outcome'}):
             result = self.run_sources(self.first)
@@ -144,6 +155,20 @@ class LegacyUpgradeTests(RecoveryCase):
         self.assertFalse(self.readiness().ready)
         self.assertEqual(self.dossier()['round_explorer']['rounds'], [])
         self.assertEqual(self.correction_ids(), [1])
+
+    def test_a_corrected_legacy_source_whose_readings_did_not_change_is_published_with_its_correction(self):
+        self.ingest_legacy(read_the_same=True)
+        with self.store.session() as session:
+            session.add(GroundTruthCorrection(correction_kind='side', map_game_id=1, target_type='rounds', target_id=1,
+                replacement_json={'side': 'defense'}, reason='legacy review', reviewer='analyst',
+                stale_stage_keys=['canonical_game_state', 'tactical_claims', 'dossier']))
+        detections = self.baselines('vision_detections')
+        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+        self.reopen()
+        self.assertEqual(self.publication_statuses(), ['complete'])
+        self.assertTrue(self.readiness().ready)
+        self.assertEqual([row['side'] for row in self.dossier()['round_explorer']['rounds']], ['defense', 'attack'])
+        self.assertEqual((self.correction_ids(), self.baselines('vision_detections')), ([1], detections))
 
     def baselines(self, stage_key='tactical_claims'):
         with self.store.session() as session:

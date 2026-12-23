@@ -139,7 +139,7 @@ class ProductionVisionConstructionTests(unittest.TestCase):
             )
             self.assertIn("killfeed_reader", adapters)
             self.assertEqual(adapters["ability_rules"].rule_version, "reviewed-test@1")
-            self.assertIn("killfeed_reader", adapters["template_hashes"])
+            self.assertNotIn("killfeed_reader", adapters["template_hashes"], "a source file is no reviewed asset")
             self.assertEqual(
                 adapters["template_hashes"]["runtime_manifest"], manifest_digest
             )
@@ -264,9 +264,8 @@ class ReviewDecisionTests(unittest.TestCase):
                 {
                     "source_sha256": source_digest,
                     "contract_version": "1.0",
-                    "contract_hash": "a" * 64,
+                    "reader_version": 1,
                     "layout_registry_hash": "b" * 64,
-                    "detector_hashes": {"scenario": "c" * 64},
                     "template_hashes": {},
                     "model_hashes": {},
                     "temporal_rule_versions": {"scenario": "1.0"},

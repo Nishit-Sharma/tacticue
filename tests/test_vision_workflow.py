@@ -70,8 +70,8 @@ def _coverage_row(timestamp_ms, lane, coverage, reason, **extra):
 def _map_with_coverage(rows, metadata=None, round_metadata=None):
     """Save a map whose detector found nothing and left these coverage rows. It has a Round if round_metadata is given."""
     provenance = {
-        "source_sha256": "a" * 64, "contract_version": "1.0", "contract_hash": "c" * 64,
-        "layout_registry_hash": "d" * 64, "detector_hashes": {}, "template_hashes": {},
+        "source_sha256": "a" * 64, "contract_version": "1.0", "reader_version": 1,
+        "layout_registry_hash": "d" * 64, "template_hashes": {},
         "model_hashes": {}, "temporal_rule_versions": {},
     }
     with tempfile.TemporaryDirectory() as directory:
@@ -290,9 +290,8 @@ class VisionWorkflowTests(unittest.TestCase):
         provenance = {
             "source_sha256": source_sha256,
             "contract_version": "1.0",
-            "contract_hash": "c" * 64,
+            "reader_version": 1,
             "layout_registry_hash": "d" * 64,
-            "detector_hashes": {},
             "template_hashes": {},
             "model_hashes": {},
             "temporal_rule_versions": {},
@@ -420,9 +419,8 @@ class VisionWorkflowTests(unittest.TestCase):
             provenance = {
                 "source_sha256": "a" * 64,
                 "contract_version": "1.0",
-                "contract_hash": "c" * 64,
+                "reader_version": 1,
                 "layout_registry_hash": "d" * 64,
-                "detector_hashes": {"killfeed": "e" * 64},
                 "template_hashes": {},
                 "model_hashes": {},
                 "temporal_rule_versions": {"killfeed": "killfeed-row@1.0"},
@@ -500,9 +498,8 @@ class VisionWorkflowTests(unittest.TestCase):
             )
             for run in runs:
                 self.assertEqual(run.input_json["source_sha256"], "a" * 64)
-                self.assertEqual(run.input_json["contract_hash"], "c" * 64)
+                self.assertEqual(run.input_json["reader_version"], 1)
                 self.assertEqual(run.input_json["layout_registry_hash"], "d" * 64)
-                self.assertIn("detector_hashes", run.input_json)
                 self.assertIn("template_hashes", run.input_json)
                 self.assertIn("model_hashes", run.input_json)
                 self.assertIn("temporal_rule_versions", run.input_json)
@@ -627,9 +624,8 @@ class VisionWorkflowTests(unittest.TestCase):
                 {
                     "source_sha256": source_sha256,
                     "contract_version": "1.0",
-                    "contract_hash": "c" * 64,
+                    "reader_version": 1,
                     "layout_registry_hash": file_sha256(Path(__file__).resolve().parents[1] / "data/vision/layouts.json"),
-                    "detector_hashes": {},
                     "template_hashes": {},
                     "model_hashes": {},
                     "temporal_rule_versions": {},
@@ -689,9 +685,8 @@ class VisionWorkflowTests(unittest.TestCase):
                 {
                     "source_sha256": source_sha256,
                     "contract_version": "1.0",
-                    "contract_hash": "c" * 64,
+                    "reader_version": 1,
                     "layout_registry_hash": file_sha256(Path(__file__).resolve().parents[1] / "data/vision/layouts.json"),
-                    "detector_hashes": {},
                     "template_hashes": {},
                     "model_hashes": {},
                     "temporal_rule_versions": {},

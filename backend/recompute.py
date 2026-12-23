@@ -174,7 +174,7 @@ def _recompute_locked(
                 ),
             )
             observations = tuple(
-                _observation(row, context)
+                saved_observation(row, context)
                 for row in stored.get("observations", [])
                 if isinstance(row, Mapping)
             )
@@ -407,7 +407,7 @@ def _context(
     )
 
 
-def _observation(value: Mapping[str, Any], context: RoundContext) -> AnalysisObservation:
+def saved_observation(value: Mapping[str, Any], context: RoundContext) -> AnalysisObservation:
     return AnalysisObservation(
         id=str(value["id"]),
         local_id=value.get("local_id"),

@@ -164,8 +164,8 @@ class Scene:
         accumulator = VisionAccumulator(
             ObservationContext(SOURCE, SOURCE, "1", "Ascent", "ascent-2025-01", "Target", "Opponent"),
             self.state, tuple(self.players.values()), LayoutRegistry((LAYOUT,)),
-            {"source_sha256": SOURCE, "contract_version": "1.0", "contract_hash": "c" * 64,
-             "layout_registry_hash": "d" * 64, "detector_hashes": {}, "template_hashes": {},
+            {"source_sha256": SOURCE, "contract_version": "1.0", "reader_version": 1,
+             "layout_registry_hash": "d" * 64, "template_hashes": {},
              "model_hashes": {}, "temporal_rule_versions": {}},
             reader, None, None, None, None, None,
         )
