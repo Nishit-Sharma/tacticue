@@ -201,7 +201,7 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         if refused or compared and not same or record is None and compared_before.get("unread"):
             until, why = 0, refused or KILLS_DIFFER
         else:
-            late = _late(kills, [*_bodies(said, NoticeKind.KILL_TIME_LATE), *vague], corrected)
+            late = _late(kills, [*_bodies(said, NoticeKind.KILL_TIME_LATE), *vague])
             until, why = min([*([] if same else _missing(row, said)), *late], key=lambda item: item[0], default=(None, ""))
     if reason := not complete and refused or _first_kill_unknown(kills, until, why, row["resolution_ms"]):
         unknown["first_kill"] = reason
@@ -262,11 +262,11 @@ def _missing(row: Mapping[str, Any], said: Sequence[Said]) -> list[tuple[int, st
     return [(max(since_ms, 0), _REASONS.get(kind, NOT_READ)) for kind, since_ms in found if kind not in _NO_KILL_MISSING]
 
 
-def _late(kills: Sequence[Kill], notices: Sequence[str], corrected: set[str]) -> list[tuple[int, str]]:
+def _late(kills: Sequence[Kill], notices: Sequence[str]) -> list[tuple[int, str]]:
     """From when on another kill than the first one may have happened, when its time is too late."""
 
     late = [kill for text in notices for kill in ([kill for kill in kills if moment_text(kill.time_ms) in text] or kills)]
-    return [(max(kill.time_ms - LOOK_BACK_MS, 0), LATE_TIME) for kill in late if kill is not kills[0] and kill.id not in corrected]
+    return [(max(kill.time_ms - LOOK_BACK_MS, 0), LATE_TIME) for kill in late if kill is not kills[0]]
 
 
 def _first_kill_unknown(kills: Sequence[Kill], until: int | None, why: str, end_ms: int | None) -> str | None:

@@ -112,6 +112,8 @@ class CompletenessTests(FactCase):
             ("no clip of the end", {}, [SimpleNamespace(kind="round_without_clip", body="", round_number=1, since_ms=None, until_ms=None)], "A"),
             ("the first kill may have come later or earlier than the second", {"kills": [kill(30, "A", "v"), kill(34, "w", "B")]},
              [notice(kinds.KILL_TIME_LATE)], facts.LATE_TIME),
+            ("a person corrected the names of the late second kill, not its time",
+             {"kills": [kill(30, "A", "v"), kill(34, "w", "B", person=True)]}, [notice(kinds.KILL_TIME_LATE)], facts.LATE_TIME),
             ("the second kill can be late, but not so late", {}, [notice(kinds.KILL_TIME_LATE, late)], "A"),
             ("only the time of the first kill is late", {"kills": [kill(30, "A", "v"), kill(34, "w", "B")]},
              [notice(kinds.KILL_TIME_LATE, first_late, since=25, until=31)], "A"),
