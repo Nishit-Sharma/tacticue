@@ -149,9 +149,17 @@ class ScoreboardWorkflowTests(unittest.TestCase):
             self.assertTrue(said[0].startswith("Ascent round 1: "))
             self.assertIn("so the moment this round went live is unknown.", said[0])
 
+    # Two tests, so that they can run at the same time.
     def test_a_kill_beside_a_hidden_scoreboard_has_its_true_time_or_is_said_to_be_missing(self):
+        self.check_edges(list(EDGE_ROWS)[::2])
+
+    def test_a_kill_beside_another_hidden_part_has_its_true_time_or_is_said_to_be_missing(self):
+        self.check_edges(list(EDGE_ROWS)[1::2])
+
+    def check_edges(self, names):
         pairs = list(zip(*players()))
-        for name, (hidden, rows, listed) in EDGE_ROWS.items():
+        for name in names:
+            hidden, rows, listed = EDGE_ROWS[name]
             with self.subTest(name=name), app() as built:
                 show_rows(built, rows, hidden=hidden)
                 round_ = built.analysis()["machine_read_rounds"][0]

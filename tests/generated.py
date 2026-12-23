@@ -68,11 +68,22 @@ def made_once(write):
 
 @functools.lru_cache(maxsize=64)
 def _digest(path, _state):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    data, digest, start = Path(path).read_bytes(), hashlib.sha256(), 0
+    while start < len(data):
+        size, kind = int.from_bytes(data[start : start + 4]), data[start + 4 : start + 8]
+        if not 8 <= size <= len(data) - start:  # The last box, a large one, or no MP4 at all.
+            kind, size = b"", len(data) - start
+        if kind != b"free":
+            digest.update(data[start : start + size])
+        start += size
+    return digest.hexdigest()
 
 
 def _content(path):
-    """The SHA-256 of a file, read again after any change to it."""
+    """The SHA-256 of an MP4 file without its empty boxes, read again after any change to the file.
+
+    Tests add an empty box to get another file with the same pictures.
+    """
 
     state = Path(path).stat()
     return _digest(str(path), (state.st_ino, state.st_size, state.st_mtime_ns, state.st_ctime_ns))
