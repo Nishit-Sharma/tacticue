@@ -354,9 +354,11 @@ export function KillForm({ round, kill, isGone = false, autoFocus = true, onSave
     formRef.current.querySelector(`[name="${name}"]`)?.focus();
   }
   function takeMoment() {
-    const { sha, video } = usedClip.current ?? {};
+    const { sha, video, round: of, shownFrom } = usedClip.current ?? {};
+    // The report does not know where a clip starts that was cut after it was made.
+    const known = of && roundId(of) === roundId(round) ? { clip_starts: { [sha]: shownFrom } } : round;
     // Without a picture on screen, nobody has seen this moment. Then readyState is below 2.
-    const ms = video?.isConnected && video.readyState >= 2 ? momentInClip(round, sha, video.currentTime) : null;
+    const ms = video?.isConnected && video.readyState >= 2 ? momentInClip(known, sha, video.currentTime) : null;
     if (ms === null) return refuse("time", "Play a clip of this round and pause it at the kill first.");
     video.pause();
     choose("time", timeText(ms));
