@@ -64,7 +64,9 @@ def give_match(session: Any, artifacts: ArtifactStore, context: RecordedContext,
                 GroundTruthCorrection.map_game_id.in_([game.id for game in own])).limit(1)):
             raise ValueError("the saved result of a corrected map cannot be read, so its match was not changed")
         renamed = {str(game.id): _rename(session, context, game, _binding(context, source_sha256, game), window_id) for game in own}
-        if not analysis:
+        # An answer about the scouted team can be wrong or just changed. The match knows better, so its analysis comes first.
+        answered = analysis and analysis.get("team_questions") and any(row["matched"] for row in renamed.values())
+        if not analysis or answered and not any(map(came_later, own)):
             continue
         payload = {"source_id": publication.source_id, "meta_window_id": window_id,
                    "analysis": _analysis(analysis, renamed, only_these=old_window != window_id)}

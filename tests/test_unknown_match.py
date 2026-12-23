@@ -170,6 +170,44 @@ class TeamQuestionTests(unittest.TestCase):
             upload(ask, built, "Wolves", WINDOW)
             self.assertEqual(results(report_of(ask, first)["machine_read_rounds"]), rounds_of("WLV", "RVN"))
 
+    def test_corrections_and_answers_while_the_changed_team_is_not_published_yet(self):
+        with app() as built, doors(built) as ask:
+            built.match_known, built.recognize = False, tagged("RVN", "WLV")
+            batch = answer(ask, upload(ask, built, "Wolves", WINDOW), ["RVN", "WLV"], "RVN")
+            stop = lambda: mock.patch.object(WayfinderStore, "set_source_publication", side_effect=RuntimeError("the disk is full"))
+
+            def unpublished(team):
+                again = built.service().choose_team(batch["id"], 0, ["RVN", "WLV"], team)
+                with stop():
+                    built.service().run_batch(again["id"])
+                return report_of(ask, batch)["machine_read_rounds"]["rounds"]
+
+            row = unpublished("WLV")[0]
+            self.assertEqual((row["target_team"], row[row["winner"]]), ("RVN", "WLV"))
+            # In this state a person says that RVN won round 1. The map itself cannot be corrected now.
+            built.service().correct_reading(map_game_id=int(row["map_game_id"]), key=row["key"], change={"winner": "target_team"},
+                                            author="Dana", reason="Seen.")
+            with self.assertRaisesRegex(ValueError, "being analyzed again"):
+                correct(built, "map_revision", int(row["map_game_id"]), int(row["map_game_id"]), {"official_map": "Haven"})
+            for team in ("RVN", "WLV", "RVN", "WLV"):  # Changed again and again, and nothing of it was published.
+                shown = unpublished(team)
+                self.assertEqual([(row["target_team"], row[row["winner"]]) for row in shown], [("RVN", "RVN")] * 2, team)
+            part = report_of(ask, upload(ask, built, "Wolves", WINDOW))["machine_read_rounds"]
+            self.assertEqual([(row["target_team"], row[row["winner"]], row["side"]) for row in part["rounds"]],
+                             [("WLV", "RVN", "defense")] * 2)
+
+    def test_after_a_corrected_map_name_the_other_team_gets_a_report_under_its_own_name(self):
+        with app() as built, doors(built) as ask:
+            built.match_known, built.recognize = False, tagged("RVN", "WLV")
+            batch = answer(ask, upload(ask, built, "Wolves", WINDOW), ["RVN", "WLV"], "RVN")
+            game_id, = games(built).values()
+            correct(built, "map_revision", game_id, game_id, {"official_map": "Haven"})
+            with self.assertRaisesRegex(ValueError, "start a new batch with WLV as the team"):
+                built.service().choose_team(batch["id"], 0, ["RVN", "WLV"], "WLV")
+            self.assertIsNone(upload(ask, built, "Wolves", WINDOW)["sources"][0]["error"])
+            part = report_of(ask, upload(ask, built, "WLV", WINDOW))["machine_read_rounds"]
+            self.assertEqual({row["target_team"] for row in part["rounds"]}, {"WLV"})
+
     def test_a_name_fits_only_when_it_is_the_same_or_recorded_for_that_team(self):
         catalog = MetadataCatalog({"fnatic": ("fnatic",), "fnc": ("fnatic", "other"), "": ("",)}, ())
         for typed, tag, same in (("Fnatic", "FNC", True), ("fnc", "FNC", True), ("Wolves", "WLV", False), ("Wolves", "WOLVE", False),
@@ -348,6 +386,90 @@ class SearchAgainTests(unittest.TestCase):
             scrim = upload(ask, built, "Fnatic", WINDOW)
             self.assertEqual((scrim["status"], len(report_of(ask, scrim)["machine_read_rounds"]["rounds"])), ("completed", 2))
             self.assertEqual(report_of(ask, found)["machine_read_rounds"]["rounds"], [])
+
+    def test_a_scrim_can_leave_the_found_match_once_its_corrections_are_taken_back_and_is_found_again_only_on_request(self):
+        with setup() as built, doors(built) as ask:
+            found = upload(ask, built, "Fnatic")
+            row = report_of(ask, found)["machine_read_rounds"]["rounds"][1]
+            fix = lambda change: built.service().correct_reading(
+                map_game_id=int(row["map_game_id"]), key=row["key"], change=change, author="Dana", reason="Seen.")
+            fix({"winner": "target_team"})
+            error = upload(ask, built, "Fnatic", WINDOW)["sources"][0]["error"]
+            self.assertEqual(error, "You corrected rounds of Ascent in the official match of this recording. Take those corrections "
+                                    "back first, then run it again as a scrim.")
+            self.assertEqual(len(report_of(ask, found)["machine_read_rounds"]["official_record"]), 1)
+            fix(None)
+            scrim = upload(ask, built, "Fnatic", WINDOW)
+            self.assertIsNone(scrim["sources"][0]["error"])
+            part = report_of(ask, scrim)["machine_read_rounds"]
+            self.assertEqual([(row["map_label"], len(row["kills"])) for row in part["rounds"]], [("unknown map 1", 0)] * 2)
+            left = report_of(ask, found)
+            self.assertEqual((left["machine_read_rounds"]["rounds"], left["machine_read_rounds"].get("claims"),
+                              left["machine_read_rounds"].get("official_record"), left["map_playbooks"]), ([], None, None, []))
+            self.assertEqual((len(games(built)), match_search.due(built.service())), (1, []))
+            self.assertEqual(len(report_of(ask, upload(ask, built, "Fnatic", WINDOW))["machine_read_rounds"]["rounds"]), 2)
+            self.assertFalse(list((built.root / "official" / "matches").glob("*.json")), "a scrim is not looked for")
+            again = upload(ask, built, "Fnatic")
+            self.assertEqual([len(row["kills"]) for row in report_of(ask, again)["machine_read_rounds"]["rounds"]], [1, 1])
+            self.assertEqual(len(games(built)), 1)
+
+    def test_a_scrim_with_a_known_and_an_unknown_map_keeps_what_a_person_said_about_the_unknown_one(self):
+        with recording(*STARTS[:2], listed=((STARTS[0],),)) as built, doors(built) as ask:
+            row = report_of(ask, upload(ask, built, "Fnatic"))["machine_read_rounds"]["rounds"][3]
+            self.assertEqual(row["map_label"], "unknown map 2")
+            built.service().correct_reading(map_game_id=int(row["map_game_id"]), key=row["key"], change={"side": "defense"},
+                                            author="Dana", reason="Seen.")
+            scrim = upload(ask, built, "Fnatic", WINDOW)
+            self.assertIsNone(scrim["sources"][0]["error"])
+            self.assertEqual([(row["map_label"], row["corrected"]) for row in report_of(ask, scrim)["machine_read_rounds"]["rounds"]],
+                             [("unknown map 1", False)] * 2 + [("unknown map 2", False), ("unknown map 2", True)])
+
+    def test_a_match_that_was_taken_back_is_not_named_as_found_on_the_old_page(self):
+        with setup() as built, doors(built) as ask:
+            built.grid.fault = "timeout"
+            old = upload(ask, built, "Fnatic")
+            built.grid.fault, body = None, {"target_team": "Fnatic", "meta_window_id": NOT_KNOWN_WINDOW}
+            ask("POST", "/workflow/match-search", json={**body, "again": True})
+            self.assertTrue(ask("POST", "/workflow/match-search", json=body)["items"][0]["batch_id"], old["id"])
+            upload(ask, built, "Fnatic", WINDOW)
+            self.assertEqual(ask("POST", "/workflow/match-search", json=body)["items"], [])
+
+    def test_rounds_of_a_wrong_answer_never_stand_under_the_official_names(self):
+        # The scoreboard shows no team tags, so the names in the killfeed tell which match it is.
+        with setup(key=None) as built, doors(built) as ask, mock.patch("wayfinder.official_match.MIN_PLAYERS_NAMED", 1):
+            built.recognize = tagged(None, None)
+            batch = answer(ask, upload(ask, built, "Fnatic"), [LEFT, RIGHT], LEFT)
+            self.assertEqual(report_of(ask, batch)["machine_read_rounds"]["rounds"][0]["winner"], "opponent")
+            built.key = KEY
+            service = built.service()
+            self.assertEqual(service.find_match_again(built.digest, "Fnatic", ""), "")
+            scope = {"target_team": "Fnatic", "meta_window_id": service.recorded_context.source_window(built.digest).id}
+            with doors(built) as ask:
+                self.assertEqual(report_of(ask, scope)["machine_read_rounds"]["rounds"], [])
+                match_search.look(built.service())
+                self.assertEqual(report_of(ask, scope)["machine_read_rounds"]["rounds"][0]["winner"], "target_team")
+
+    def test_a_moved_map_is_analyzed_at_the_next_start_once_and_a_failing_one_ends(self):
+        with setup(key=None) as built, doors(built) as ask:
+            upload(ask, built, "Fnatic")
+            built.key, batches = KEY, lambda: built.service().recent_batches(50)["total"]
+            service = built.service()
+            service.find_match_again(built.digest, "Fnatic", "")  # The app ends here, before a batch is started.
+            window, before = service.recorded_context.source_window(built.digest).id, batches()
+            broken = mock.patch.object(LocalWorkflowService, "_extract_candidate_vision", side_effect=RuntimeError("broken"))
+            for start in (1, 2):
+                with broken:
+                    match_search.look(built.service())
+                self.assertEqual(batches(), before + start, "one try at each start")
+            # A batch that was not finished is recovered at the start, so nothing else is started for the recording.
+            waiting = built.service().submit_batch(sources=[str(built.source)], target_team="Fnatic", meta_window_id="", match_known=True)
+            match_search.look(built.service())
+            self.assertEqual(batches(), before + 3)
+            built.service().run_batch(waiting["id"])
+            part = report_of(ask, {"target_team": "Fnatic", "meta_window_id": window})["machine_read_rounds"]
+            self.assertEqual([len(row["kills"]) for row in part["rounds"]], [1, 1])
+            match_search.look(built.service())
+            self.assertEqual(batches(), before + 3)
 
     def test_grid_without_an_answer_is_asked_again_by_itself_once_an_hour_and_a_scrim_never(self):
         with setup() as built, doors(built) as ask:

@@ -47,10 +47,12 @@ def _without_match(service: Any, report: tuple[str, str] | None) -> list[Job]:
                                .join(Segment, Segment.source_id == Source.id).join(Series, Series.segment_id == Segment.id)
                                .join(MapGame, MapGame.series_id == Series.id).where(
                                    Series.external_id.startswith(SERIES) | MapGame.metadata_json[NOT_READ_YET].as_boolean().is_(True))).all()
-        waiting = {str(row.input_json.get("recording")) for row in session.scalars(select(StageRun).where(
-            StageRun.stage_key.like("source:%"), StageRun.status.in_(("pending", "running"))))}
+        # A batch that a person started names only the place of the recording, and is recovered at the start.
+        waiting = {(row.input_json.get(name), str(row.input_json["target_team"]).casefold()) for name in ("recording", "source")
+                   for row in session.scalars(select(StageRun).where(
+                       StageRun.stage_key.like("source:%"), StageRun.status.in_(("pending", "running"))))}
     jobs = dict.fromkeys(Job(sha, locator, team, str(data.get("meta_window_id")), bool(data.get(NOT_READ_YET))) for sha, locator, team, data in rows
-                         if not (data.get(NOT_READ_YET) and sha in waiting))
+                         if not (data.get(NOT_READ_YET) and not waiting.isdisjoint({(sha, team.casefold()), (locator, team.casefold())})))
     return [job for job in jobs if job.window != SCRIM_WINDOW and (
         report is None or (job.team.casefold(), job.window) == (service.recorded_context.report_team(report[0]).casefold(), report[1]))]
 
@@ -106,7 +108,9 @@ def state(service: Any, target_team: str, window: str) -> list[dict[str, Any]]:
     with service.store.session() as session:
         found = [run for run in session.scalars(select(StageRun).where(StageRun.stage_key == _STAGE).order_by(StageRun.id))
                  if run.input_json["batch_id"] and run.input_json["meta_window_id"] == window
-                 and run.input_json["target_team"].casefold() == team and window == NOT_KNOWN_WINDOW]
+                 and run.input_json["target_team"].casefold() == team and window == NOT_KNOWN_WINDOW
+                 # A person can have said since then that it is a scrim.
+                 and service.recorded_context.source_maps(run.job_key.partition(":")[2])]
         names = dict(session.execute(select(Source.content_sha256, Source.locator)).tuples().all())
     items = {run.job_key.partition(":")[2]: {"batch_id": run.input_json["batch_id"], "looking": False, "reason": ""} for run in found}
     for sha256 in waiting:
