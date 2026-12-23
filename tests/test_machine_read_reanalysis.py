@@ -11,6 +11,7 @@ from unittest import mock
 from sqlalchemy import func, select
 
 from backend import workflow
+from backend.report import Report
 from tests.scoreboard_video import KILL_ROWS, app, board_at, layout_file, recognize
 from tests.test_end_to_end import _reviewed_manifest
 from wayfinder import domain
@@ -267,7 +268,7 @@ class ReanalysisTests(ReanalysisCase):
     def test_no_notice_of_a_new_analysis_is_in_the_earlier_report(self):
         built = self.recording.built
         # The new analysis is saved, and then its report too, but it is not published.
-        for owner, moment in ((workflow.LocalWorkflowService, "_build_dossier"), (WayfinderStore, "set_source_publication")):
+        for owner, moment in ((Report, "_build_dossier"), (WayfinderStore, "set_source_publication")):
             for earlier, new in (("plain", "late"), ("late", "plain")):
                 with self.subTest(moment=moment, earlier=earlier):
                     self.recording.start()

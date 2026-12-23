@@ -16,7 +16,7 @@ from unittest import mock
 
 from sqlalchemy import select
 
-from backend import machine_read, workflow
+from backend import machine_read, report, workflow
 from tests.scoreboard_video import KILL_ROWS, app, maps_board, recognize, write_video
 from tests.test_killfeed_returns import row_notices, scene
 from tests.test_machine_read_report import OTHER_SERIES, SERIES, add_reviewed_recording, correct, games
@@ -265,8 +265,8 @@ class TwoMapsWithOneNameTests(unittest.TestCase):
             self.assertEqual(self.part(), plain(part))
 
     def test_a_reviewed_map_is_named_with_its_place(self):
-        real = workflow.machine_read_report
-        with mock.patch.object(workflow, "machine_read_report", lambda *args, **options: real(
+        real = report.machine_read_report
+        with mock.patch.object(report, "machine_read_report", lambda *args, **options: real(
                 *args, **{**options, "reviewed_game_ids": {self.first}})):
             part = self.part()
         self.assertEqual(part["rounds"], [])

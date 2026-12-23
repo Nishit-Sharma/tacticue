@@ -239,7 +239,7 @@ class EvidenceSourceBindingTests(unittest.TestCase):
         clip = self.clip()
         payload = {'round_explorer': {'rounds': [{'map_game_id': str(self.games[0]), 'round_number': 2,
             'observations': [{'timestamp_ms': 6500, 'evidence_ids': [clip.sha256]}]}]}}
-        self.assertTrue(self.service._has_unbound_round_evidence(payload))
+        self.assertTrue(self.service._report._has_unbound_round_evidence(payload))
 
     def test_legacy_round_evidence_is_explicitly_unknown(self):
         from wayfinder.domain import Artifact, SourceEvidence

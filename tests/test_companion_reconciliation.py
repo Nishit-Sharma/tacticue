@@ -10,6 +10,7 @@ from unittest import mock
 
 from sqlalchemy import select
 
+from backend.report import Report
 from backend.workflow import LocalWorkflowService
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
@@ -171,7 +172,7 @@ class CompanionReconciliationTests(unittest.TestCase):
         before = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)
         self.manifest['unknowns'] = ['Later analyst note']
         self.write_manifest()
-        for owner, moment in ((LocalWorkflowService, '_build_dossier'), (WayfinderStore, 'set_source_publication')):
+        for owner, moment in ((Report, '_build_dossier'), (WayfinderStore, 'set_source_publication')):
             with self.subTest(moment=moment):
                 with mock.patch.object(owner, moment, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
                     self.run_batch()
