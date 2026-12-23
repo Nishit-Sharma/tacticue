@@ -276,7 +276,9 @@ class CardReader:
                 line[6 : 6 + cell.shape[0], 20 : 20 + cell.shape[1]] = cell
             lines.append(line)
         sheet = np.vstack([np.hstack([lines[place], lines[place + 5]]) for place in range(5)])
-        boxes: Iterable[OCRBox] = self._ocr(cv2.cvtColor(sheet, cv2.COLOR_GRAY2BGR)) or ()
+        boxes: Iterable[OCRBox] | None = self._ocr(cv2.cvtColor(sheet, cv2.COLOR_GRAY2BGR))
+        if boxes is None:
+            raise _UnreadableOCR("text recognition gave no answer")
         words: dict[tuple[str, int], list[OCRBox]] = defaultdict(list)
         for box in boxes:
             side = LEFT if box.x + box.width / 2 < 0.5 else RIGHT
@@ -395,56 +397,106 @@ class CardTrack:
     def __init__(self, layout_id: str, icons: Icons, *, ocr: Callable[..., Any] | None = None) -> None:
         self._reader = CardReader(layout_id, icons, ocr=ocr) if layout_id in STYLES else None
         self._readings: list[dict[str, Any]] = []
-        self._not_read: list[dict[str, Any]] = []
+        self._why: dict[int, str | None] = {}  # by the time of the picture, None for one that was read
         self._named_ms: int | None = None
 
     def read(self, picture: np.ndarray, time_ms: int) -> None:
-        if self._reader is None:
-            return self._missing(time_ms, NOT_READ)
-        cards = self._reader.read(picture)
+        self._why[time_ms] = self._read(picture, time_ms)
+
+    def _read(self, picture: np.ndarray, time_ms: int) -> str | None:
+        height, width = picture.shape[:2]
+        # The places are those of a 16:9 picture. Some sizes, such as 854x480, are that only almost.
+        if self._reader is None or abs(width / height - 16 / 9) > 0.01:
+            return NOT_READ
+        why, cards = None, self._reader.read(picture)
         if not any(card.shown for card in cards):
-            return self._missing(time_ms, NOT_SHOWN)
+            return NOT_SHOWN
         if self._named_ms is None or time_ms - self._named_ms >= NAMES_EVERY_MS:
             try:
                 cards = self._reader.read(picture, names=True)
                 self._named_ms = time_ms
             except _UnreadableOCR:
-                self._missing(time_ms, TEXT_FAILED)
+                why = TEXT_FAILED
         rows = [{key: value for key, value in asdict(card).items() if key != "shown"} for card in cards if card.shown]
         self._readings.append({"at_ms": time_ms, "phase": LIVE, "cards": rows})
+        return why
 
-    def _missing(self, time_ms: int, why: str) -> None:
-        last = self._not_read[-1] if self._not_read else None
-        if last and last["why"] == why and (not self._readings or self._readings[-1]["at_ms"] < last["since_ms"]):
-            last["until_ms"] = time_ms
-        else:
-            self._not_read.append({"since_ms": time_ms, "until_ms": time_ms, "why": why, "who": None})
+    def saved(self, step_ms: int = STEP_MS, asked: Sequence[Sequence[int]] | None = None) -> dict[str, Any]:
+        """What to save. `asked` has the moments asked for in order, one row for each stretch without a break.
 
-    def saved(self, step_ms: int = STEP_MS) -> dict[str, Any]:
+        Without it the pictures count as asked for, with a break where one is missing between two. In `not_read`,
+        `until_ms` is the last moment asked for without a reading.
+        """
+
+        seen = sorted(self._why)
+        if asked is None:
+            breaks = [at for at in range(1, len(seen)) if seen[at] - seen[at - 1] >= 2 * step_ms]
+            asked = [seen[start:end] for start, end in zip([0, *breaks], [*breaks, len(seen)])]
+        missing: list[dict[str, Any]] = []
+        for stretch in asked:
+            before = None
+            for time_ms in stretch:
+                near = _nearest(seen, time_ms, step_ms)
+                why = NOT_READ if near is None else self._why[near]
+                if why and why == before:
+                    missing[-1]["until_ms"] = time_ms
+                elif why:
+                    missing.append({"since_ms": time_ms, "until_ms": time_ms, "why": why, "who": None})
+                before = why
         return {
             "reader": "player_cards", "version": VERSION, "step_ms": step_ms, "readings": self._readings,
-            "not_read": self._not_read, "doubts": [] if self._reader else [{"what": NO_PLACES}],
+            "not_read": missing, "doubts": [] if self._reader else [{"what": NO_PLACES}],
         }
+
+
+def _nearest(times: Sequence[int], time_ms: int, step_ms: int) -> int | None:
+    """The nearest of these ordered times, or None when it is more than half a step away."""
+
+    at = bisect_left(times, time_ms)
+    near = min(times[max(0, at - 1) : at + 1], key=lambda other: abs(other - time_ms), default=None)
+    return near if near is not None and 2 * abs(near - time_ms) <= step_ms else None
+
+
+def _asked(live: Iterable[tuple[int, int]]) -> list[list[int]]:
+    """The moments to read, one row for each stretch. Stretches that touch or overlap are one."""
+
+    rows: list[set[int]] = []
+    until = -1
+    for start, end in sorted(live):
+        if start < end:
+            if not rows or start > until:
+                rows.append(set())
+            rows[-1].update(range(start, end, STEP_MS))
+            until = max(until, end)
+    return [sorted(row) for row in rows]
 
 
 def read_cards(
     source: str | Path, live: Sequence[tuple[int, int]], *, source_sha256: str, layout_id: str, icons: Icons,
     ocr: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Read the cards once a second in the stretches of live play, given as (from, until) in milliseconds."""
+    """Read the cards once a second in the stretches of live play, given as (from, until) in milliseconds.
+
+    Raises TextRecognitionUnavailable, before the recording is opened, when this computer cannot read text.
+    """
 
     track = CardTrack(layout_id, icons, ocr=ocr)
-    times = [time_ms for start, end in live for time_ms in range(start, end, STEP_MS)]
+    asked = _asked(live)
+    times = [time_ms for stretch in asked for time_ms in stretch]
     if layout_id in STYLES and times:
+        if ocr is None:
+            prove_text_recognition()
+
         def visit(frame: Frame) -> None:
+            # Where pictures are missing, the nearest one can be far away, even outside live play.
+            if _nearest(times, frame.timestamp_ms, STEP_MS) is None:
+                return
             picture = frame_pixel_array(frame)
             # The Mac's own decoder gives red first, OpenCV blue first.
             track.read(picture[..., ::-1] if frame.pixel_format == "rgb24" else picture, frame.timestamp_ms)
 
         visit_selective(source, DecodePlan.requested(timestamps_ms=times), visit, source_id=source_sha256)
-        return track.saved()
-    missing = [{"since_ms": start, "until_ms": end, "why": NOT_READ, "who": None} for start, end in live]
-    return {**track.saved(), "not_read": missing}
+    return track.saved(asked=asked)
 
 
 @dataclass(frozen=True)

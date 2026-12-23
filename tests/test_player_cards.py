@@ -202,11 +202,72 @@ class Track(unittest.TestCase):
         # The cards count without their names.
         self.assertEqual([(row["at_ms"], len(row["cards"])) for row in saved["readings"]], [(3_000, 10)])
 
+    def test_no_answer_from_text_recognition_is_not_a_picture_without_names(self) -> None:
+        track = CardTrack(self.layout, ICONS, ocr=lambda _pixels: None)
+        track.read(draw(self.layout, TEAMS), 0)
+        self.assertEqual([row["why"] for row in track.saved()["not_read"]], [TEXT_FAILED])
+
+    def test_text_recognition_is_proved_before_the_video_is_opened(self) -> None:
+        with (mock.patch.object(player_cards, "prove_text_recognition", side_effect=TextRecognitionUnavailable("no")),
+              mock.patch.object(player_cards, "visit_selective") as opened,
+              self.assertRaises(TextRecognitionUnavailable)):
+            read_cards("video", [(0, 1_000)], source_sha256="0" * 64, layout_id=self.layout, icons=ICONS)
+        opened.assert_not_called()
+
+    def test_a_picture_of_another_shape_is_not_read(self) -> None:
+        track, picture = CardTrack(self.layout, ICONS, ocr=lambda _pixels: ()), draw(self.layout, TEAMS)
+        for second, (wide, tall) in enumerate(((1440, 1080), (1920, 1200), (854, 480), (1281, 719))):
+            track.read(cv2.resize(picture, (wide, tall)), second * 1_000)
+        self.assertEqual([(row["since_ms"], row["until_ms"], row["why"]) for row in track.saved()["not_read"]],
+                         [(0, 1_000, NOT_READ)])
+
+    def test_two_stretches_of_pictures_do_not_become_one(self) -> None:
+        track, blank = CardTrack(self.layout, ICONS), draw(self.layout, ())
+        for at_ms in (99_000, 100_000, 140_000, 141_000):
+            track.read(blank, at_ms)
+        self.assertEqual([(row["since_ms"], row["until_ms"], row["why"]) for row in track.saved()["not_read"]],
+                         [(99_000, 100_000, NOT_SHOWN), (140_000, 141_000, NOT_SHOWN)])
+
+    @settings(max_examples=150, deadline=None, derandomize=True)
+    @given(
+        layout=st.sampled_from([layout, layout, "other"]),
+        live=st.lists(st.tuples(st.integers(0, 120), st.integers(-10, 80)), max_size=4),
+        shown=st.sets(st.integers(0, 200), min_size=1, max_size=60), blank=st.sets(st.integers(0, 200)),
+    )
+    def test_every_asked_moment_is_in_a_reading_or_has_a_reason(self, layout, live, shown, blank) -> None:
+        """Stretches that are empty, reversed or overlap, in a recording with missing pictures. In tenths of seconds."""
+
+        live = [(start * 100, (start + wide) * 100) for start, wide in live]
+        shown = sorted(at * 100 for at in shown)
+
+        def visit(source, plan, visitor, source_id):
+            for at_ms in sorted({min(shown, key=lambda at: abs(at - asked)) for asked in plan.timestamps_ms}):
+                visitor(Frame(source_id, at_ms, 0, 16, 9, memoryview(bytes([at_ms // 100 in blank] * 16 * 9 * 3))))
+
+        def read(_reader, picture, names=False):
+            return (Card(LEFT, 0, shown=not picture.any()),)
+
+        with (mock.patch.object(player_cards, "visit_selective", visit), mock.patch.object(CardReader, "read", read)):
+            saved = read_cards("video", live, source_sha256="0" * 64, layout_id=layout, icons=ICONS, ocr=lambda _: ())
+        asked = {at_ms for start, end in live for at_ms in range(start, end, 1_000)}
+        readings = [row["at_ms"] for row in saved["readings"]]
+        for at_ms in asked:
+            near = any(abs(at_ms - other) <= 500 for other in readings)
+            missing = any(row["since_ms"] <= at_ms <= row["until_ms"] for row in saved["not_read"])
+            self.assertTrue(near or missing, at_ms)
+        for other in readings:
+            self.assertTrue(any(abs(at_ms - other) <= 500 for at_ms in asked), other)
+        for row in saved["not_read"]:
+            self.assertLessEqual({row["since_ms"], row["until_ms"]}, asked)
+            for at_ms in range(row["since_ms"], row["until_ms"], 100):  # nothing between was left out of the question
+                self.assertTrue(any(start <= at_ms < end for start, end in live), row)
+
     def test_names_are_asked_for_again_only_after_some_seconds(self) -> None:
         asked = []
         track = CardTrack(self.layout, ICONS, ocr=lambda pixels: asked.append(pixels) or ())
+        picture = draw(self.layout, TEAMS[:1])
         for second in range(12):
-            track.read(draw(self.layout, TEAMS[:1]), second * 1_000)
+            track.read(picture, second * 1_000)
         self.assertEqual(len(asked), 2)
 
     def test_the_colors_of_both_decoders(self) -> None:
@@ -222,7 +283,7 @@ class Track(unittest.TestCase):
     def test_an_unknown_scoreboard_is_one_plain_answer(self) -> None:
         saved = read_cards("no-such-video", [(0, 5_000)], source_sha256="0" * 64, layout_id="other", icons=ICONS)
         self.assertEqual((saved["readings"], saved["doubts"]), ([], [{"what": NO_PLACES}]))
-        self.assertEqual(saved["not_read"], [{"since_ms": 0, "until_ms": 5_000, "why": NOT_READ, "who": None}])
+        self.assertEqual(saved["not_read"], [{"since_ms": 0, "until_ms": 4_000, "why": NOT_READ, "who": None}])
 
 
 def _seen(*rows):
