@@ -126,7 +126,7 @@ def _note(counted: Sequence[RoundFact], about: Sequence[str], *, with_map: bool)
         return f"{fact.official_map}: {text}" if with_map else text
     if not notes:
         return ""
-    return (f"The sources disagree about {len(notes)} of these rounds. A person counts first, then the official record, "
+    return (f"The sources disagree about {len(notes) if len(notes) > 1 else 'one'} of these rounds. A person counts first, then the official record, "
             "then what the app read.")
 
 

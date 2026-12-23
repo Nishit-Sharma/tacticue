@@ -5,6 +5,7 @@ Every fact comes from its best source: a person, then the official record, then 
 """
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Protocol, Sequence
@@ -162,7 +163,7 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         refused = NEVER_SHOWN
     elif record is not None and played is None:
         refused = f"the official record has only {len(record['rounds'])} rounds"
-    elif record is None and compared_before.get("differences"):
+    elif record is None and not _settled(compared_before.get("differences") or (), person):
         refused = DIFFERS  # Without the record itself, nothing says what the difference means.
     unknown: dict[str, str] = {}
     notes: dict[str, str] = {}
@@ -221,6 +222,17 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
     )
 
 
+def _settled(differences: Iterable[str], person: Mapping[str, Any]) -> bool:
+    """Whether a person has said something about all that differs. The words are those of official_match.check_rounds.
+
+    A wrong winner makes the score after the round wrong too, so who gives the winner settles both.
+    """
+
+    said = {"winner": "winner" in person, "side": "side" in person, "kills": bool(person.get("complete"))}
+    return all(said["winner" if re.search(r" as the winner, but in | this round, but in ", text) else
+                    "side" if text.endswith((" on attack", " on defense")) else "kills"] for text in differences)
+
+
 def _bodies(said: Iterable[Said], kind: NoticeKind) -> list[str]:
     return [notice.body for notice in said if notice.kind == kind.value]
 
@@ -263,7 +275,10 @@ def _missing(row: Mapping[str, Any], said: Sequence[Said]) -> list[tuple[int, st
 
 
 def _late(kills: Sequence[Kill], notices: Sequence[str]) -> list[tuple[int, str]]:
-    """From when on another kill than the first one may have happened, when its time is too late."""
+    """From when on another kill than the first one may have happened, when its time is too late.
+
+    That a person corrected its names does not make its time exact.
+    """
 
     late = [kill for text in notices for kill in ([kill for kill in kills if moment_text(kill.time_ms) in text] or kills)]
     return [(max(kill.time_ms - LOOK_BACK_MS, 0), LATE_TIME) for kill in late if kill is not kills[0]]
