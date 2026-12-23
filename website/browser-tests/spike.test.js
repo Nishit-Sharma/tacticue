@@ -58,10 +58,10 @@ pageTest("a report without Spike facts says nothing about it", async () => {
   assert.ok((await report()).rounds.every((round) => !("spike" in round)));
   const page = await open({ change: (part) => { delete part.screen_readings; } });
   assert.doesNotMatch(await page.locator("#app-rounds").textContent(), /Spike|plant/i);
-  // The rest of the page is as it is with Spike facts.
+  // The rest of the page is as it is with Spike facts. The findings say more with them, and test_round_findings.py has those.
   const rest = (place) => place.locator("#app-rounds").evaluate((part) => {
     const copy = part.cloneNode(true);
-    copy.querySelectorAll("ul[aria-label^='The Spike']").forEach((row) => row.remove());
+    copy.querySelectorAll("ul[aria-label^='The Spike'], section[aria-labelledby='findings-heading']").forEach((row) => row.remove());
     copy.querySelectorAll("summary .status-badge").forEach((mark) => { if (/^Plant/.test(mark.textContent)) { mark.previousSibling.remove(); mark.remove(); } });
     return copy.textContent;
   });
