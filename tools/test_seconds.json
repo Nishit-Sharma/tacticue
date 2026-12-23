@@ -159,6 +159,8 @@
   "tests.test_part_facts.SavedRoundTests": 8,
   "tests.test_part_facts.SideTests.test_overtime_changes_sides_and_counts_like_any_other_round": 9,
   "tests.test_part_facts.SideTests.test_the_side_changes_at_half_time": 9,
+  "tests.test_part_reanalysis.AnalyzedAgainTests": 20,
+  "tests.test_part_reanalysis.ReadDifferentlyTests": 8,
   "tests.test_partial_corrected_dossier.PartialCorrectedDossierTests.test_reviewed_rounds_survive_incomplete_map_but_not_stale_or_critical_gates": 4,
   "tests.test_picture_times.PictureTimeTests.test_recordings_that_start_late": 10,
   "tests.test_picture_times.PictureTimeTests.test_recordings_with_dropped_pictures": 6,
