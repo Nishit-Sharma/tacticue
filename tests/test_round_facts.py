@@ -97,6 +97,8 @@ class CompletenessTests(FactCase):
             ("a round that is never shown", {"gaps": [gap(kinds.ROUND_NOT_SHOWN, 0, 99)], "kills": ()}, (), facts.NO_KILL),
             ("a restart", {"gaps": [gap(kinds.ROUND_RESTARTED, 0, 10)]}, (), "A"),
             ("a gap of a kind that is not known here", {"gaps": [gap("new_kind", 5, 6)]}, (), facts.NOT_READ),
+            ("a correction that fits two kills", {"gaps": [gap("correction_unclear", 20, 21)]}, (),
+             "a correction of it fits more than one kill"),
             ("winner and side", {"gaps": [gap(kinds.WINNER_UNKNOWN, 0, 9), gap(kinds.SIDE_UNKNOWN, 0, 9)]}, (), "A"),
             *((f"{kind.name} without a time", {}, [notice(kind)], reason) for kind, reason in (
                 (kinds.ROW_UNREAD, "a kill line could not be read"), (kinds.ROW_LEFT_OUT, "a kill line was left out"),

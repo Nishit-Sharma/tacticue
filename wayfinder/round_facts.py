@@ -54,6 +54,7 @@ _REASONS = {
     **{kind.value: HIDDEN_PLAY for kind in (
         NoticeKind.ROUND_NOT_SHOWN, NoticeKind.PLAY_NOT_SHOWN, NoticeKind.END_UNKNOWN, NoticeKind.AFTER_END,
         NoticeKind.VIEW_INTERRUPTED)},
+    "correction_unclear": "a correction of it fits more than one kill",
 }
 
 
