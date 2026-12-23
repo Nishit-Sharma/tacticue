@@ -240,7 +240,7 @@ def _planted_spikes(minimap: Any) -> tuple[tuple[float, float], ...]:
     import numpy as np
 
     hue, strength, light = cv2.split(cv2.cvtColor(minimap, cv2.COLOR_BGR2HSV))
-    yellow = ((hue >= 17) & (hue <= 31) & (strength > 170) & (light > 140)).astype(np.uint8)
+    yellow = ((hue >= 16) & (hue <= 32) & (strength > 140) & (light > 110)).astype(np.uint8)
     joined = cv2.morphologyEx(yellow, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
     count, labels, boxes, _ = cv2.connectedComponentsWithStats(joined)
     found = []
@@ -439,7 +439,8 @@ def _phases(scoreboard: Iterable[HUDSignal], rows: Mapping[int, SpikeReading]) -
         row = rows.get(time_ms)
         if row is None:
             continue
-        if row.clock == RUNNING and row.seconds > _BUY_CLOCK_S:
+        # Only a round shows more time, hundredths of a second or a planted Spike. The Spike stays after its end.
+        if row.clock == RUNNING and row.seconds > _BUY_CLOCK_S or row.clock in (LOW, SPIKE) and phase == BUY:
             phase = LIVE
         elif row.clock == RUNNING and phase == AFTER_ROUND and row.seconds > _AFTER_CLOCK_S:
             phase = BUY
@@ -478,6 +479,9 @@ _STILL_SHOWN_MS, _TOLERANCE_MS = 600, 700
 _RAN_OUT_S, _LEFT_S = 0.35, 1.0
 # Largest distance between a planted Spike and its site's letter, and how much further the next letter must be.
 _SITE_WITHIN, _NEXT_SITE = 75, 1.8
+# Places on the minimap this close together are the same. Players hide the Spike and can look like it, so it must be seen
+# in several pictures.
+_SAME_PLACE, _SPIKE_PICTURES = 5, 3
 
 
 def facts(
@@ -503,9 +507,9 @@ class _RoundReadings:
             (row.winner == target) == (row.side == RoundSide.ATTACK) if row.winner and row.side else None
         )
         live_ms = next((at for at in (row.live_play_ms, row.live_start_ms) if at is not None), row.start_ms)
-        limit = row.end_ms if self.end_ms is None else self.end_ms
-        # Where the end is not shown, the next Round's first picture shows who won.
+        # Where the end is not shown, the next Round's first picture shows who won, and the Round ended before it.
         self.scored_ms = following.start_ms if following else row.end_ms
+        self.limit_ms = limit = self.scored_ms if self.end_ms is None else self.end_ms
         until = min(limit + _AFTER_MS, following.start_ms if following else limit + _AFTER_MS)
         rows = [one for one in readings.readings if live_ms <= one.time_ms < max(until, limit)]
         self.played = [one for one in rows if one.time_ms < limit and one.phase == LIVE]
@@ -538,13 +542,10 @@ class _RoundReadings:
                 return Fact(why=UNCLEAR)
             return Fact(True, spikes[0].time_ms)
         if not clocks:
-            return Fact(why=NOT_READ if not self.played and not self.not_read else self.why(0, self._limit()))
+            return Fact(why=NOT_READ if not self.played and not self.not_read else self.why(0, self.limit_ms))
         if self.end_ms is None or self.end_ms - clocks[-1].time_ms > _NEXT_MS:
-            return Fact(why=self.why(clocks[-1].time_ms, self._limit()))
+            return Fact(why=self.why(clocks[-1].time_ms, self.limit_ms))
         return Fact(False, clocks[-1].time_ms)
-
-    def _limit(self) -> int:
-        return self.end_ms if self.end_ms is not None else self.played[-1].time_ms if self.played else 0
 
     def plant(self) -> Fact:
         first = next(row for row in self.played if row.clock == SPIKE)
@@ -608,7 +609,7 @@ class _RoundReadings:
             return Fact(DETONATION, gone.time_ms)
         if not shown and not gone and lay_ms is not None and lay_ms < _FUSE_MS - 2 * _TOLERANCE_MS:
             return Fact(ELIMINATION, self.end_ms)
-        return Fact(why=self.why(self._limit(), self._limit() + _AFTER_MS))
+        return Fact(why=self.why(self.limit_ms, self.limit_ms + _AFTER_MS))
 
     def ending_without_plant(self) -> Fact:
         if self.attackers_won is None:
@@ -624,12 +625,14 @@ class _RoundReadings:
     def site(self, letters: Mapping[str, tuple[float, float]]) -> Fact:
         seen = [(place, row.time_ms) for row in (*self.played, *self.after) if row.clock == SPIKE for place in row.spike_at]
         spike, times = _most_seen(seen)
-        if len(times) < 2:
+        if len(times) < _SPIKE_PICTURES:
             return Fact(why=COVERED)
-        near = sorted((_apart(spike, place), letter) for letter, place in letters.items())
-        if len(near) < 2 or near[0][0] > _SITE_WITHIN or near[1][0] < _NEXT_SITE * near[0][0]:
+        other, others = _most_seen([(place, at) for place, at in seen if _apart(place, spike) > 2 * _SAME_PLACE])
+        # When something else looks like the Spike about as often, both must be on the same site.
+        sites = {_nearest_site(spike, letters)} | ({_nearest_site(other, letters)} if 2 * len(others) > len(times) else set())
+        if len(sites) > 1 or None in sites:
             return Fact(why=UNCLEAR)
-        return Fact(near[0][1], times[0])
+        return Fact(sites.pop(), times[0])
 
     def planter(self, plant: Fact, players: tuple[RosterPlayer, ...]) -> Fact:
         if plant.value is None:
@@ -643,6 +646,13 @@ class _RoundReadings:
         if len({name for name, _ in named}) != 1:
             return Fact(why=UNCLEAR if named else self.why(plant.value - _PLANT_MS, plant.value))
         return Fact(*named[0])
+
+
+def _nearest_site(place: tuple[float, float], letters: Mapping[str, tuple[float, float]]) -> str | None:
+    near = sorted((_apart(place, there), letter) for letter, there in letters.items())
+    if len(near) < 2 or near[0][0] > _SITE_WITHIN or near[1][0] < _NEXT_SITE * near[0][0]:
+        return None
+    return near[0][1]
 
 
 def _letters(readings: Iterable[SpikeReading]) -> dict[str, tuple[float, float]]:
@@ -661,7 +671,7 @@ def _most_seen(places: Sequence[tuple[tuple[float, float], int]]) -> tuple[tuple
 
     best, times = None, []
     for place, _ in places:
-        near = sorted({time_ms for other, time_ms in places if _apart(place, other) <= 5})
+        near = sorted({time_ms for other, time_ms in places if _apart(place, other) <= _SAME_PLACE})
         if len(near) > len(times):
             best, times = place, near
     return best, times
