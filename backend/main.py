@@ -17,11 +17,12 @@ from sqlalchemy import text
 from starlette.datastructures import Headers
 
 try:
-    from . import match_search
+    from . import match_search, screen_readings
     from .database import DATABASE_PATH, artifact_store, engine, store
     from .workflow import LocalWorkflowService
 except ImportError:  # Support running the backend directory as a script.
     import match_search
+    import screen_readings
     from database import DATABASE_PATH, artifact_store, engine, store
     from workflow import LocalWorkflowService
 
@@ -41,6 +42,7 @@ workflow = LocalWorkflowService.production(
         Path(value) if (value := os.getenv("WAYFINDER_VISION_CACHE")) else None
     ),
     official=OfficialData(DATABASE_PATH.parent / "official"),
+    screen=screen_readings.ScreenReaders(DATABASE_PATH.parent / "riot"),
 )
 logger = logging.getLogger(__name__)
 _startup_tasks: set[asyncio.Task[None]] = set()
