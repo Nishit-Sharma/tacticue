@@ -1283,7 +1283,7 @@ class LocalWorkflowService:
                             unchecked=unchecked,
                             newer_reader=bool(self._source_inputs(batch_id, index).get("newer_reader")),
                         )
-                        reference = self.artifacts.put_bytes(json.dumps({
+                        reference = self.artifacts.replace_damaged(json.dumps({
                             **asdict(result), "meta_window_id": batch["meta_window_id"], "analysis": analysis,
                         }, sort_keys=True).encode(), "application/json")
                         return reference

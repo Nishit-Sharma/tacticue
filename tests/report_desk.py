@@ -94,7 +94,7 @@ class Desk:
                 kills = [self._clip(source, start_ms + 3_000 + 100 * kill, clip_bytes) for kill in range(clips)]
                 analysis["machine_read_rounds"].append(_app_round(ids[-1], official_map, number, winner, start_ms, kills, window))
                 start_ms += ROUND_MS
-        result = self.store.register_artifact(self.artifacts.put_bytes(json.dumps(
+        result = self.store.register_artifact(self.artifacts.replace_damaged(json.dumps(
             {"source_id": source.id, "content_sha256": source.content_sha256, "meta_window_id": window, "analysis": analysis},
             sort_keys=True).encode(), "application/json"))
         self.store.set_source_publication(source.id, TEAM, window, "complete", result.id, str(self.artifacts.root))

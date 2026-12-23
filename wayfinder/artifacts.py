@@ -18,10 +18,6 @@ class ArtifactReference:
     media_type: Optional[str] = None
 
 
-# Results, clips and pictures are smaller than this, and recordings are larger.
-_READ_AGAIN_BYTES = 64 * 1024 * 1024
-
-
 class ArtifactStore:
     def __init__(self, root: Path | str):
         self.root = Path(root).expanduser().resolve()
@@ -40,6 +36,16 @@ class ArtifactStore:
             raise ValueError("artifact path escapes the artifact root")
         return path
 
+    def replace_damaged(self, data: bytes, media_type: Optional[str] = None) -> ArtifactReference:
+        """Save this content, also where its file exists and was changed since. put_bytes trusts a file that is there."""
+
+        reference = self.put_bytes(data, media_type)
+        path = self.resolve(reference)
+        if file_sha256(path) != reference.sha256:
+            path.unlink()
+            reference = self.put_bytes(data, media_type)
+        return reference
+
     def _put_stream(self, stream: BinaryIO, media_type: Optional[str]) -> ArtifactReference:
         digest = hashlib.sha256()
         size = 0
@@ -56,7 +62,7 @@ class ArtifactStore:
             relative = Path(sha256[:2]) / sha256[2:4] / sha256
             destination = self.root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if _holds(destination, sha256, size):
+            if destination.exists():
                 temp_path.unlink()
             else:
                 os.replace(temp_path, destination)
@@ -65,14 +71,6 @@ class ArtifactStore:
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
-
-
-def _holds(path: Path, sha256: str, size: int) -> bool:
-    """Whether this file has the content that its name promises. One that was damaged is written again.
-
-    A whole recording is only compared by its size, because reading it again takes too long."""
-
-    return path.exists() and path.stat().st_size == size and (size > _READ_AGAIN_BYTES or file_sha256(path) == sha256)
 
 
 def file_sha256(path: Path | str) -> str:

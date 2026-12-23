@@ -252,9 +252,9 @@ class ReanalysisTests(ReanalysisCase):
             with self.subTest(stopped_after=sessions):
                 self.recording.start()
                 self.recording.analyze()
-                before, first = self.recording.built.dossier(), published()
+                before, first = self.recording.built.counted(), published()
                 stopped = self.recording.crash("late", sessions)
-                shown, finished = self.recording.built.dossier(), published() != first
+                shown, finished = self.recording.built.counted(), published() != first
                 self.assertEqual([row["round_number"] for row in before["machine_read_rounds"]["rounds"]], [1, 2])
                 if finished:
                     self.assertEqual([row["round_number"] for row in shown["machine_read_rounds"]["rounds"]], [2])
@@ -367,13 +367,13 @@ class ReanalysisTests(ReanalysisCase):
 
     def test_failed_text_reads_do_not_replace_a_full_result(self):
         self.recording.analyze("other winner")
-        before = self.recording.rounds(), self.recording.kills(), self.recording.rows(), self.recording.built.dossier()
+        before = self.recording.rounds(), self.recording.kills(), self.recording.rows(), self.recording.built.counted()
         source = self.recording.analyze("failed text")
         self.assertEqual((source["status"], source["error"]), (
             "failed", "Ascent: the result of the earlier run was kept, because text recognition failed in 14 frames "
             "of the scoreboard this time. Run the analysis again."))
         self.assertEqual(before, (self.recording.rounds(), self.recording.kills(), self.recording.rows(),
-                                  self.recording.built.dossier()))
+                                  self.recording.built.counted()))
         self.assert_finished(self.recording.analyze("plain"), "plain")
 
 
@@ -422,10 +422,10 @@ class GeneratedReanalysisTests(ReanalysisCase):
                     with self.subTest(seed=seed, trace=trace):
                         self.assert_finished(source, reader)
                     # A rerun of a corrected map rebuilds its report, which must come out the same.
-                    rows, report = recording.rows(rebuilt_reports=False), recording.built.dossier()
+                    rows, report = recording.rows(rebuilt_reports=False), recording.built.counted()
                     recording.analyze(chosen)
                     self.assertEqual(recording.rows(rebuilt_reports=False), rows, trace)
-                    self.assertEqual(recording.built.dossier(), report, trace)
+                    self.assertEqual(recording.built.counted(), report, trace)
                     finished, crashed = reader, None
             elif action == "crash":
                 sessions, published = choice.randrange(20, 240), recording.published()
