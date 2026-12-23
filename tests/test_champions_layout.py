@@ -164,6 +164,21 @@ class ChampionsLayoutTests(unittest.TestCase):
                 self.assertEqual(len(sample.rows), 2)
                 self.assertEqual(sample.incomplete, incomplete, 'collapsed duplicate rows cannot establish complete coverage')
 
+    def test_a_band_of_two_colors_read_as_two_teammates_is_incomplete(self):
+        profile = self.registry.layouts[0]
+        roster = (RosterPlayer('Alpha', 'target_team'), RosterPlayer('Bravo', 'opponent'),
+                  RosterPlayer('Charlie', 'target_team'))
+        for victim, incomplete in (('Bravo', False), ('Charlie', True)):
+            with self.subTest(victim=victim), patch(
+                'wayfinder.extraction.killfeed._localized_row_crops',
+                side_effect=lambda pixels, _: ((pixels[:25],), ((0, 25),)),
+            ):
+                reads = (OCRBox('Alpha', .99, .1, .06, .15, .05), OCRBox(victim, .99, .7, .06, .15, .05))
+                reader = ChampionsKillfeedReader(roi_ocr=lambda *_: reads, row_presence=lambda _: 1.0)
+                sample = reader.read(frame(NRG), profile, roster, round_id='1')
+                self.assertEqual([(row.killer.player, row.victim.player) for row in sample.rows], [('Alpha', victim)])
+                self.assertEqual(sample.incomplete, incomplete)
+
     def test_local_row_retry_resolves_missing_name_and_abstains_on_conflict(self):
         profile = self.registry.layouts[0]
         roster = (RosterPlayer('Alpha', 'target_team'), RosterPlayer('Bravo', 'opponent'),

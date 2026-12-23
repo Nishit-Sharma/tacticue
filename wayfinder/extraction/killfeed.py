@@ -634,6 +634,8 @@ class RowSighting:
     upper: bool = False
     # Whether any picture of the row showed that the victim may come back, also one from after its kill was made.
     comes_back: bool = False
+    # Height of the row where it was last seen. A row only ever moves up, so one below that place is another.
+    top: int = 0
 
     @property
     def unclear(self) -> bool:
@@ -749,7 +751,7 @@ class KillfeedTracker:
                     follows = self._start(above, sample, follows, upper=True)
                     emitted.extend(self._finalize(row.key))
             if blocked is not None:
-                blocked.last_ms = sample.timestamp_ms
+                blocked.last_ms, blocked.top = sample.timestamp_ms, row.top
                 blocked.comes_back |= row.comes_back
                 continue
             if active is None:
@@ -760,6 +762,7 @@ class KillfeedTracker:
                 if active.sighting.unclear and knockdown is None:
                     active.sighting.follows = None
                 active.last_ms = active.sighting.last_ms = sample.timestamp_ms
+                active.sighting.top = row.top
                 active.sighting.comes_back |= row.comes_back
                 active.confidence = min(active.confidence, row.confidence)
                 active.evidence = _bounded_evidence(active.evidence, row.evidence)
@@ -797,13 +800,14 @@ class KillfeedTracker:
     def _is_another(earlier: RowSighting | None, timestamp_ms: int, beside: bool) -> bool:
         """Say whether a row must be another one than the earlier row with the same names.
 
-        No row lasts longer than its life, and `beside` means that two are on screen at once.
+        No row lasts longer than its life, and `beside` means that two are on screen at once. A kill that may be a
+        knockdown without its ring is as old as that knockdown.
         """
 
         def expired(row: RowSighting) -> bool:
             return timestamp_ms - row.first_ms > KILLFEED_ROW_LIFE_MS
 
-        if earlier is None or expired(earlier):
+        if earlier is None or expired(earlier.follows if earlier.unclear else earlier):
             return True
         return beside and not (earlier.beside and earlier.follows and not expired(earlier.follows))
 
@@ -817,7 +821,7 @@ class KillfeedTracker:
     ) -> RowSighting:
         read_ms = sample.timestamp_ms
         sighting = RowSighting(
-            row, sample.round_id, first_ms, read_ms, read_ms, follows, comes_back=row.comes_back, **seen
+            row, sample.round_id, first_ms, read_ms, read_ms, follows, comes_back=row.comes_back, top=row.top, **seen
         )
         if row.image is not None and not row.teammates:
             self.rows_seen.append(sighting)
@@ -843,9 +847,19 @@ class KillfeedTracker:
             kill = twin.sighting if twin else self._blocked.get(twin_key)
             if kill is not None and timestamp_ms - kill.first_ms <= KILLFEED_ROW_LIFE_MS:
                 kill.comes_back = True
+        if not row.knockdown and row.image is not None and twin_key not in keys:
+            # The ring can stay lost for as long as the row shows. The second look tells whether this is that row.
+            ring = twin.sighting if twin else self._blocked.get(twin_key)
+            shown = ring is not None and timestamp_ms - ring.first_ms <= KILLFEED_ROW_LIFE_MS
+            return ring if shown and row.top <= ring.top + len(row.image) / 2 else None
         if twin is None or twin_key in keys:
             return None
         if row.knockdown:
+            if row.image is not None and timestamp_ms - twin.sighting.read_ms > KNOCKDOWN_MISREAD_MS and (
+                row.top < twin.sighting.top - len(row.image) / 2
+            ):
+                # The knockdown shows above that kill, so the kill can be a row of its own that is not read now.
+                return None
             if twin.sighting.unclear or (
                 row.key not in self._active
                 and timestamp_ms - twin.sighting.read_ms <= KNOCKDOWN_MISREAD_MS

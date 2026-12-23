@@ -68,6 +68,50 @@ class ReturnTests(unittest.TestCase):
         self.assertEqual([row[:2] for row in found.starts()], [("Alpha", "Echo")])
         self.assertEqual(found.unknowns, ())
 
+    def test_a_ring_that_is_lost_later_never_costs_the_real_death(self):
+        """The row loses its ring and stays, and the same opponent kills the player soon after."""
+
+        for agent in ("Phoenix", "KAY/O"):
+            for death_ms in (45_050, 47_000):
+                with self.subTest(agent=agent, death_ms=death_ms):
+                    found = scene(("Alpha", "Delta", 40_000, 44_900, 0, "ring"),
+                                  ("Alpha", "Delta", death_ms, death_ms + 4_900, 0),
+                                  Delta=agent, options={"washed": ((43_100, 44_950),) if death_ms > 46_000 else ()})
+                    (_killer, _victim, found_ms), = found.starts()
+                    self.assertLessEqual(abs(found_ms - death_ms), NEAR_MS)
+
+    def test_a_ring_that_stays_lost_is_no_kill_and_is_named(self):
+        # The second row still shows when the next round begins at 67.0 seconds.
+        for start_ms, washed in ((40_000, (43_100, 45_000)), (66_300, (67_100, 72_000))):
+            with self.subTest(start_ms=start_ms):
+                found = scene(("Alpha", "Delta", start_ms, start_ms + 4_900, 0, "ring"), Delta="Phoenix",
+                              options={"washed": (washed,), "until_ms": 76_000})
+                self.assertEqual(found.starts(), [])
+                notice, = row_notices(found)
+                self.assertIn("Alpha killing Delta at", notice)
+                self.assertIn("was left out", notice)
+
+    def test_a_death_that_takes_the_place_of_an_unread_ring_row_is_counted(self):
+        """The rows move up, so the death stands where the ring row was, whose names are not read any more."""
+
+        ring = ("Alpha", "Delta", 40_000, 44_900, 0, "ring")
+        for cut_ms in (43_900, 46_600):
+            with self.subTest(cut_ms=cut_ms):
+                found = scene(("Bravo", "Charlie", 36_500, 41_400, 0), ring, ("Alpha", "Delta", 41_700, cut_ms, 0),
+                              Delta="Phoenix", options={"missed": {(ring, time) for time in range(42_000, 45_000, 800)}})
+                (_killer, _victim, found_ms), = [row for row in found.starts() if row[1] == "Delta"]
+                self.assertLessEqual(abs(found_ms - 41_700), NEAR_MS)
+
+    def test_a_knockdown_read_once_on_a_blank_picture_is_no_kill(self):
+        found = scene(("Alpha", "Echo", 37_850, 42_650, 0, "ring"), options={"spoiled": ((42_000, 42_100),)})
+        self.assertEqual(found.starts(), [])
+
+    def test_a_ring_row_first_read_beside_the_real_death_asks_for_no_check(self):
+        found = scene(("Alpha", "Delta", 40_000, 45_000, 42_700, "ring"), ("Alpha", "Delta", 41_000, 46_000, 0), Delta="Phoenix")
+        (_killer, _victim, found_ms), = found.starts()
+        self.assertLessEqual(abs(found_ms - 41_000), NEAR_MS)
+        self.assertEqual([text for text in found.unknowns if "may have come back" in text], [])
+
 
 class TeammateTests(unittest.TestCase):
     def test_a_revive_does_not_hide_an_unread_row(self):
@@ -115,6 +159,11 @@ class TeammateTests(unittest.TestCase):
         found = scene(("Charlie", "Delta", 40_000, 52_000, 0))
         self.assertEqual(found.starts(), [])
         self.assertEqual(len(row_notices(found)), 1)
+
+    def test_two_pairs_of_teammates_are_both_named(self):
+        found = scene(("Charlie", "Delta", 40_000, 45_000, 0), ("Alpha", "Bravo", 40_300, 45_300, 0))
+        self.assertEqual(found.starts(), [])
+        self.assertEqual(len(row_notices(found)), 2)
 
     def test_a_teammate_killed_by_an_ability_is_named(self):
         found = scene(("Charlie", "Delta", 40_000, 45_000, 0), ("Alpha", "Charlie", 41_600, 46_600, 0))
