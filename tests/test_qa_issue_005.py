@@ -7,11 +7,11 @@ from unittest.mock import patch
 import cv2
 import numpy as np
 
-from wayfinder.extraction.decode import DecodeStopped
 from wayfinder.extraction.automatic_broadcast import BroadcastCandidateDetector
 from wayfinder.extraction import BroadcastInterval, BroadcastState
 from wayfinder.extraction.abilities import AbilityRuleSet, AbilityTransitionRule
 from wayfinder.extraction.contract import Frame
+from wayfinder.extraction.decode import DecodeStopped
 from wayfinder.extraction.observations import TeamRole
 from wayfinder.extraction.vision import extract_candidate, roster
 from wayfinder.game_state import reconstruct_game_state
