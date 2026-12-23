@@ -1616,7 +1616,8 @@ class LocalWorkflowService:
         return Report(self.store, self.artifacts, self.recorded_context, self.evidence_artifact, self._artifact_json)
 
     def dossier(self, *, target_team: str, meta_window_id: str) -> dict[str, Any]:
-        return self._report.dossier(target_team=target_team, meta_window_id=meta_window_id)
+        report = self._report.dossier(target_team=target_team, meta_window_id=meta_window_id)
+        return {**report, "meta_window_name": self.recorded_context.window_name(meta_window_id)}
 
     def evidence_artifact(self, sha256: str) -> tuple[Path, str]:
         if not is_sha256(sha256):

@@ -49,9 +49,9 @@ export function recordingsText({ total, done, failed, partly_read = 0, no_rounds
   return parts.join(", ");
 }
 
-/** Event, stage and patch, or "" when the batch has none yet. An older analyzer sends no name, only the id. */
-export function windowText(batch) {
-  return batch.meta_window_name || batch.meta_window_id.split("@")[0].replace("&", " × ");
+/** Event, stage and patch of a batch or a report, or "" when it has none yet. An older analyzer sends no name, only the id. */
+export function windowText({ meta_window_name: name, meta_window_id: id }) {
+  return name || NO_MATCH_WINDOWS[id] || id.split("@")[0].replaceAll("-", " ").replace("&", " × ");
 }
 
 /** In how many milliseconds to ask for the list again, or null for not at all. After a failure the analyzer can come back. */

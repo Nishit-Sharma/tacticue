@@ -38,7 +38,7 @@ test("a recording without saved rounds or with missing maps never reads as done"
 });
 
 test("the links and the patch and stage come out of the saved batch", () => {
-  assert.equal(windowText({ meta_window_id: "patch-a&stage-2@2025-07-16:fnatic:71" }), "patch-a × stage-2");
+  assert.equal(windowText({ meta_window_id: "patch-a&stage-2@2025-07-16:fnatic:71" }), "patch a × stage 2");
   assert.equal(windowText({ meta_window_id: "patch-a&stage-2@1", meta_window_name: "Stage 2, Patch A" }), "Stage 2, Patch A");
   assert.equal(windowText({ meta_window_id: "", meta_window_name: "" }), "");
   assert.equal(batchHref("a b"), "/upload?batch=a%20b");
