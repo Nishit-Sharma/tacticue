@@ -26,6 +26,8 @@ class MapPart(NamedTuple):
     place: str
     # The rounds of this map are in the result, and only its kills are missing.
     rounds_shown: bool = False
+    # Why it was not read.
+    reason: str = VIDEO
 
 
 def reason_of(error: BaseException) -> str:
@@ -44,18 +46,25 @@ def reason_of(error: BaseException) -> str:
     return VIDEO if isinstance(error, ContractError) else "the app failed while reading"
 
 
-def stopped(read: Sequence[MapPart], missing: Sequence[MapPart], reason: str) -> dict[str, Any]:
+def stops_every_map(error: BaseException) -> bool:
+    return isinstance(error, TextRecognitionUnavailable) or reason_of(error) == DISK
+
+
+def stopped(read: Sequence[MapPart], missing: Sequence[MapPart]) -> dict[str, Any]:
     """What an analysis saves about the maps it lacks."""
 
     names = Counter(row.official_map for row in (*read, *missing))
     done = _listed([f"{row.official_map} {row.place}" if names[row.official_map] > 1 else row.official_map for row in read])
-    unread, killless = ([f"{row.official_map} ({row.place})" for row in missing if row.rounds_shown == shown] for shown in (False, True))
+    killless = [f"{row.official_map} ({row.place})" for row in missing if row.rounds_shown]
+    unread: dict[str, list[str]] = {}
+    for row in missing:
+        if not row.rounds_shown:
+            unread.setdefault(row.reason, []).append(f"{row.official_map} ({row.place})")
     texts = [f"{done} was read to its end." if len(read) == 1 else f"{done} were read to their end."] if read else []
     if killless:
         texts.append(f"The kills of {_listed(killless)} were not read, because {VIDEO}.")
-    if unread:
-        texts.append(f"{_listed(unread)} {'was' if len(unread) == 1 else 'were'} not read, because {reason}.")
-    again = "Free some disk space and run the recording again" if reason == DISK else "Run the recording again"
+    texts += [f"{_listed(maps)} {'was' if len(maps) == 1 else 'were'} not read, because {reason}." for reason, maps in unread.items()]
+    again = "Free some disk space and run the recording again" if DISK in unread else "Run the recording again"
     texts.append(f"{again}; {done} {'is' if len(read) == 1 else 'are'} not read a second time." if read else f"{again}.")
     return {"read": [row.game_id for row in read], "text": " ".join(texts),
             "missing": [{"map_game_id": row.game_id, "official_map": row.official_map, "place": row.place,

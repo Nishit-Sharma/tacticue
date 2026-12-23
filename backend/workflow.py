@@ -2116,7 +2116,8 @@ class LocalWorkflowService:
         kill_backends: list[str] = []
         read: list[unfinished.MapPart] = []
         missing: list[unfinished.MapPart] = []
-        reason, stop = unfinished.VIDEO, None
+        stop: Exception | None = None
+        first: Exception | None = None
         several = len(index_result.index.selected_map_games) > 1
         for candidate in index_result.index.selected_map_games:
             _, state, game_id = candidate_states[candidate.deep_queue_key]
@@ -2150,7 +2151,7 @@ class LocalWorkflowService:
                 rows, gaps, unread, baselines[game_id], backends = saved
             elif stop is not None:
                 # What stopped an earlier map would stop this one too.
-                missing.append(part)
+                missing.append(part._replace(reason=unfinished.reason_of(stop)))
                 continue
             else:
                 backends = []
@@ -2180,12 +2181,15 @@ class LocalWorkflowService:
                             self._save_map_reading(game_id, reading_key(), (rows, gaps, unread, stages, backends))
                     baselines[game_id] = stages
                 except Exception as error:
-                    if (reviewed_override is not None or not scoreboard.seen or not (read or published)
+                    if (reviewed_override is not None or not scoreboard.seen
+                            or unfinished.stops_every_map(error) and not (read or published)
                             or self._keeps_its_error(error, game_id, source_path, source_sha256)):
                         raise
                     logger.warning("the reading of source %s stopped at map %s: %s", source_id, game_id, error)
-                    reason, stop = unfinished.reason_of(error), error
-                    missing.append(part)
+                    missing.append(part._replace(reason=unfinished.reason_of(error)))
+                    first = first or error
+                    # Without text recognition or disk space, no other map can be read either. Anything else can be about this one.
+                    stop = error if unfinished.stops_every_map(error) else None
                     continue
             if state.machine_read_rounds and not (missing and missing[-1].game_id == game_id):
                 read.append(part)
@@ -2212,14 +2216,14 @@ class LocalWorkflowService:
             notices.update({text: {"map_game_id": str(game_id), "place": place, "kind": text.kind.value,
                                    "round_number": text.round_number, "body": text.body} for text in said})
             vision_unknowns.extend(said)
-        stopped = unfinished.stopped(read, missing, reason) if missing else None
+        stopped = unfinished.stopped(read, missing) if missing else None
         not_read = unfinished.left_out([{"stopped": stopped}])
         if stopped:
             if unfinished.has_less({"baselines": baselines, "machine_read_rounds": machine_read_rounds, "stopped": stopped}, published):
                 raise RuntimeError(f"{stopped['text']} {unfinished.KEPT}")
             if not read:
                 if not_read:
-                    raise stop
+                    raise first
                 # Every map says itself that its kills are missing.
                 stopped = None
             else:

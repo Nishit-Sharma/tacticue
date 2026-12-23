@@ -198,6 +198,18 @@ class ThreeMapsTests(StoppedMaps, unittest.TestCase):
     def test_the_clip_tool_fails_at_the_end_of_the_last_map(self):
         self.check("clip", 2, "a clip could not be made")
 
+    def test_a_map_that_fails_every_time_does_not_keep_the_others_from_being_read(self):
+        for place, read in ((1, "Ascent and Lotus were"), (0, "Bind and Lotus were")):
+            with self.subTest(place):
+                self.start_from("nothing")
+                with self.stop_at("clip", place):
+                    for again in (list(range(self.MAPS)), [place]):
+                        self.built.read[:] = []
+                        text = self.built.run()["sources"][0]["stopped"]["text"]
+                        self.assertTrue(text.startswith(f"{read} read to their end. {NAMES[place].title()} (from "), text)
+                        self.assertEqual(self.built.read, again)
+                self.assert_whole(self.built.run())
+
     def test_the_disk_is_full_in_the_second_map(self):
         with self.stop_at("disk", 1):
             text = self.built.run()["sources"][0]["stopped"]["text"]
@@ -216,12 +228,17 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
     def test_the_clip_tool_fails_at_the_end_of_the_last_map(self):
         self.check("clip", 1, "a clip could not be made")
 
-    def test_a_stop_in_the_first_map_is_an_error_as_before(self):
-        for how, words in (("start", "Text recognition"), ("clip", "ffmpeg")):
-            with self.subTest(how), self.stop_at(how, 0):
-                batch = self.built.run()
-                self.assertEqual((batch["status"], batch["sources"][0]["status"], self.published()), ("partial", "failed", None))
-                self.assertIn(words, batch["sources"][0]["error"])
+    def test_without_text_recognition_in_the_first_map_the_run_is_an_error_as_before(self):
+        with self.stop_at("start", 0):
+            batch = self.built.run()
+        self.assertEqual((batch["status"], batch["sources"][0]["status"], self.published()), ("partial", "failed", None))
+        self.assertIn("Text recognition", batch["sources"][0]["error"])
+
+    def test_when_every_map_fails_the_first_reason_is_the_error(self):
+        with mock.patch.object(workflow, "regenerate_clip", side_effect=subprocess.CalledProcessError(1, "ffmpeg")):
+            batch = self.built.run()
+        self.assertEqual((batch["sources"][0]["status"], self.published()), ("failed", None))
+        self.assertIn("ffmpeg", batch["sources"][0]["error"])
 
     def test_an_earlier_result_with_every_map_is_kept(self):
         for how in ("start", "clip"):
