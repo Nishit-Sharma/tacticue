@@ -103,7 +103,7 @@ A Round whose winner, side and kills a person confirmed: in a reviewed file, or 
 _Avoid_: Checked Round, Verified Round
 
 **Machine-read Round**:
-A Round the app read from the scoreboard and killfeed itself. A report lists it apart from the Rounds of a reviewed file, also after a person confirmed it, and counts rounds won, first kills and findings from it in that same part. Each value comes from its best source: a person, then the official record, then the app. No claim or count of a reviewed file uses it.
+A Round the app read from the scoreboard and killfeed itself. A report lists it apart from the Rounds of a reviewed file, also after a person confirmed it, and counts rounds won, first kills and findings from it in that same part. Each value comes from its best source: a person, then the official record, then the app. A side that none of them gives is the one of the other Rounds of its half, when those leave no doubt. No claim or count of a reviewed file uses it.
 _Avoid_: Ground Truth, Reviewed Round
 
 **Observation**:

@@ -96,6 +96,9 @@ class Scenes:
             "wins after": lambda: many(24, 5, True),
             "one name": lambda: [("Ascent", same), ("Ascent", other)], "two recordings": lambda: [("Ascent", same), ("Ascent", other)],
             "match not known": lambda: [("Ascent", same), ("unknown map 2", small())],
+            "sides": lambda: [("Ascent", [round_(
+                number, "us" if number % 2 else "them", None if number in (2, 5) else "attack", ((3, TARGET[number % 5], OPPONENT[0]),),
+                (("side_not_shown", 0, 9),) if number in (2, 5) else ()) for number in range(1, 7)])],
             "one moment": lambda: [("Ascent", [round_(1, kills=((3, TARGET[0], OPPONENT[0]), (3, OPPONENT[1], TARGET[1])))])],
         }[name]()
         self.twins = name == "two recordings"

@@ -255,6 +255,12 @@ export function placeOfCheck(part, item) {
   return { kind, round, kill: null, rejected: null, lost: true };
 }
 
+/** What a person says who confirms a round as it is shown. A side that nobody read for this round becomes their word, because
+ * it could change with the other rounds. */
+export function confirmation(round) {
+  return { complete: true, ...(round.side_from ? { side: round.side } : {}) };
+}
+
 /** The change that keeps a correction to check as it is, or null when only a new correction or none can take its place. */
 export function changeToKeep(item, place) {
   if (place.lost) return null;
@@ -263,7 +269,7 @@ export function changeToKeep(item, place) {
   }
   // A kill that is gone and did not happen either needs no correction anymore.
   if (place.rejected) return item.text.includes("no longer reads the kill") ? null : { rejected: true };
-  return { complete: true };
+  return confirmation(place.round);
 }
 
 /** The maps that can be read again with a newer reader. Reports before the field for it say so only in a notice. */

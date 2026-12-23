@@ -1829,9 +1829,14 @@ class LocalWorkflowService:
                 raise ValueError("No clip of this kill could be made from the recording, so it was not saved. "
                                  "Check that the recording still plays.") from error
 
+        def side_shown(game: MapGame) -> str:
+            part = self.dossier(target_team=game.series.target_team, meta_window_id=str(game.metadata_json.get("meta_window_id", "")))
+            return next((round_corrections.side_in(row["state"]) for row in part["machine_read_rounds"]["rounds"]
+                         if (row["map_game_id"], row["key"]) == (str(game.id), key)), "")
+
         return {"id": round_corrections.correct_reading(
             self.store, map_game_id=map_game_id, key=key, change=change, author=author, reason=reason, saw=saw,
-            from_page=from_page, cut_clip=cut_clip,
+            from_page=from_page, cut_clip=cut_clip, side_shown=side_shown,
             teams_of=lambda session, game: team_keys(session, self.recorded_context, game))}
 
     def read_again(self, map_game_id: int) -> dict[str, Any]:

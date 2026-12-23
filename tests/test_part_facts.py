@@ -122,6 +122,24 @@ class OfficialRecordTests(PartCase):
         correct(built, "map_revision", game_id, game_id, {"official_map": "Bind"})
         self.assertEqual(left_out(), [DIFFERS, DIFFERS])
 
+    def test_a_side_that_only_the_official_record_gives_is_on_the_card_as_in_the_counts(self):
+        self.analyzed()
+
+        def no_side(analysis, _place):
+            first = analysis["machine_read_rounds"][0]
+            first["side"] = None
+            first["critical_ambiguities"].append({"code": "side_not_shown", "message": "The side is unknown.", "start_ms": 0, "end_ms": 1})
+
+        with changed_analysis(no_side):
+            part = self.part()
+            first, second = part["rounds"]
+            self.assertEqual((first["side"], first["side_from"], second["side"]), (second["side"], "record", "defense"))
+            self.assertIn("The side is from the official record.", first["unknowns"])
+            self.assertNotIn("The side is unknown.", first["unknowns"])
+            self.assertEqual(self.counted(self.claim("rounds_won", side="defense", part=part))[:2], (1, 2))
+            # Whoever confirms the round now was shown this side.
+            self.assertTrue(first["state"].endswith(".defense"))
+
     def test_a_kill_that_only_the_official_record_has_leaves_the_first_kill_unknown(self):
         pairs = list(zip(TARGET, OPPONENT))
         self.analyzed(kills=[[pairs[0], pairs[2]], [pairs[1]]])

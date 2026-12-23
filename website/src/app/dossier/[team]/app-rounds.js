@@ -3,7 +3,7 @@
 import Link from "next/link";
 import React from "react";
 import { ClipToggle } from "./clip";
-import { killText, mapsToReadAgain, roundId, withoutNewKinds } from "./correction-state";
+import { confirmation, killText, mapsToReadAgain, roundId, withoutNewKinds } from "./correction-state";
 import {
   ChangeButton, CorrectionsProvider, draftId, KillCorrection, KillForm, RoundCorrection, RoundForm, useCorrections, useDraft,
 } from "./corrections";
@@ -112,7 +112,7 @@ function RoundKills({ round, onSaved }) {
       ) : null}
       {canCorrect ? (
         <div className="form-actions">
-          {round.reviewed ? null : <ChangeButton round={round} name={round.key} change={{ complete: true }} refuse={unsaved} label={`in round ${round.round_number}, no kill is missing`} onSaved={saved}>Everything here is right</ChangeButton>}
+          {round.reviewed ? null : <ChangeButton round={round} name={round.key} change={confirmation(round)} refuse={unsaved} label={`in round ${round.round_number}, no kill is missing`} onSaved={saved}>Everything here is right</ChangeButton>}
           <button ref={addRef} type="button" className="secondary-button" aria-expanded={adding} onClick={() => { setAdding(!adding); setPressed(!adding); }}>Add a missed kill<span className="sr-only"> to round {round.round_number}</span>{isTyped && !adding ? <span className="muted"> (not saved)</span> : null}</button>
           {round.reviewed ? null : <span className="muted">“Right” also means that no kill is missing.</span>}
         </div>
