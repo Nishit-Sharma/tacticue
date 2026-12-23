@@ -1,0 +1,410 @@
+"""From minimap readings to what a coach reads: where everybody stood, where the kills were, which site came first.
+
+`save_readings` turns the readings of `wayfinder.positions` into the small form that is kept per recording. It
+does not know who died: a dead player has no icon and is "not read" from then on. So a corrected kill or round
+never needs the pictures again. `facts` joins the saved readings with the rounds, the kills and the players.
+It opens no file and no picture.
+
+Nobody is placed by guessing. A player without a clear place has none, and a fact that an unseen player could
+change is unknown and says who and why.
+"""
+from __future__ import annotations
+
+from bisect import bisect_left
+from dataclasses import dataclass, replace
+from typing import Iterable, Mapping, Sequence
+
+import numpy as np
+
+from wayfinder.map_areas import MapAreas
+from wayfinder.positions import (
+    KILLS_DISAGREE, LIST_DISAGREES, MAX_SPEED, NO_MINIMAP, NOT_LIVE, NOT_SEEN, SEEN, SIDES, Reading, fill_gaps, roster_doubts,
+)
+
+READER, VERSION = "positions", 1
+STEP_MS = 500
+ATTACKER, DEFENDER = SIDES
+
+NOT_SHOWN, COVERED, UNCLEAR, NOT_READ = "not_shown", "covered", "unclear", "not_read"
+
+UNITS = 1000  # places are kept in thousandths of the plan, about a third of a pixel of the 1080p minimap
+STRAIGHT = 2  # a kept line may be this many thousandths off the places it stands for
+BLIP = 0.06  # one picture that puts a player this far from where they are before and after is a wrong reading
+BLIP_MS = 1500
+NEAR_MS = 750  # how far in time a place may be from the moment asked for
+BEFORE_KILL_MS = 1500  # the victim's icon goes before the killfeed shows the row
+LATER_MS = 20_000  # the second moment of a round a coach looks at
+COMMIT_MS = 5000
+RUN = MAX_SPEED / 380 / 1000  # shares of the plan a running player covers in a millisecond
+ENOUGH_MOMENTS = 20
+
+Point = tuple[float, float]
+
+
+# Saving --------------------------------------------------------------------------------------------
+
+
+def save_readings(tracks: Sequence[Sequence[tuple[int, Reading]]], step_ms: int = STEP_MS) -> dict:
+    """The kept form of the readings of each stretch of live play, in order of time.
+
+    Read every picture with all ten players alive. Each stretch gets, for every player, the corners of their
+    path as [picture number, u, v], with null where the path breaks.
+    """
+    kept, not_read = [], []
+    for track in tracks:
+        if not track:
+            continue
+        track = fill_gaps(track)
+        times = [at for at, _ in track]
+        paths, whys = _paths(track)
+        kept.append({
+            "since_ms": times[0],
+            "until_ms": times[-1],
+            "phase": "live",
+            "after_ms": [two - one for one, two in zip(times, times[1:])],
+            "players": {name: {"side": side, "path": _corners(places)} for (name, side), places in paths.items()},
+        })
+        nobody = [all(rows[index] == NOT_SHOWN for rows in whys.values()) for index in range(len(times))]
+        not_read += _stretches(times, [NOT_SHOWN if gone else "" for gone in nobody], None)
+        for (name, _), rows in whys.items():
+            not_read += _stretches(times, ["" if gone else why for why, gone in zip(rows, nobody)], name)
+    return {
+        "reader": READER, "version": VERSION, "step_ms": step_ms, "readings": kept, "not_read": not_read,
+        "doubts": list_doubts(tracks),
+    }
+
+
+def _paths(track: Sequence[tuple[int, Reading]]):
+    times = [at for at, _ in track]
+    places: dict[tuple[str, str], list[Point | None]] = {}
+    whys: dict[tuple[str, str], list[str]] = {}
+    for index, (_, reading) in enumerate(track):
+        for place in reading.places:
+            key = place.player.name, place.player.side
+            row = places.setdefault(key, [None] * len(times))
+            why = whys.setdefault(key, [NOT_SHOWN] * len(times))
+            if place.u is not None:
+                row[index], why[index] = (place.u, place.v), ""
+            elif place.reason not in (NO_MINIMAP, NOT_LIVE):
+                why[index] = COVERED if place.reason == NOT_SEEN else UNCLEAR
+    for key, row in places.items():
+        for index in _blips(times, row):
+            row[index], whys[key][index] = None, UNCLEAR
+    return places, whys
+
+
+def _blips(times: Sequence[int], places: Sequence[Point | None]) -> list[int]:
+    known = [index for index, place in enumerate(places) if place]
+    found = []
+    for before, here, after in zip(known, known[1:], known[2:]):
+        one, blip, two = (np.array(places[index]) for index in (before, here, after))
+        away = min(np.hypot(*(blip - one)), np.hypot(*(blip - two)))
+        if times[after] - times[before] <= 2 * BLIP_MS and away > max(BLIP, 2 * np.hypot(*(two - one))):
+            found.append(here)
+    return found
+
+
+def _stretches(times: Sequence[int], whys: Sequence[str], who: str | None) -> list[dict]:
+    out: list[dict] = []
+    before = ""
+    for at, why in zip(times, whys):
+        if why and why == before:
+            out[-1]["until_ms"] = at
+        elif why:
+            out.append({"since_ms": at, "until_ms": at, "why": why, "who": who})
+        before = why
+    return out
+
+
+def _corners(places: Sequence[Point | None]) -> list:
+    rows: list = []
+    run: list[tuple[int, int, int]] = []
+    for index, place in enumerate((*places, None)):
+        if place:
+            run.append((index, round(place[0] * UNITS), round(place[1] * UNITS)))
+        elif run:
+            rows += [None] if rows else []
+            rows += [list(run[k]) for k in _bends(run, 0, len(run) - 1)]
+            run = []
+    return rows
+
+
+def _bends(run: Sequence[tuple[int, int, int]], first: int, last: int) -> list[int]:
+    if last - first < 2:
+        return list(range(first, last + 1))
+    rows = np.array(run[first : last + 1], float)
+    part = ((rows[:, 0] - rows[0, 0]) / (rows[-1, 0] - rows[0, 0]))[:, None]
+    off = np.abs(rows[:, 1:] - rows[0, 1:] - part * (rows[-1, 1:] - rows[0, 1:])).max(1)
+    worst = int(off.argmax())
+    if off[worst] <= STRAIGHT - 0.5:
+        return [first, last]
+    return _bends(run, first, first + worst)[:-1] + _bends(run, first + worst, last)
+
+
+def list_doubts(tracks: Sequence[Sequence[tuple[int, Reading]]], enough: int = ENOUGH_MOMENTS) -> list[dict]:
+    """Questions about the player list for a person, from the whole match. Never a reason to drop the match.
+
+    Adds to `roster_doubts` the players with too few readable moments, who would look as if all was well.
+    A round counts for a player until they were last seen in it, because afterwards they may be dead.
+    """
+    counted = []
+    judged: dict[str, int] = {}
+    for track in tracks:
+        last: dict[str, int] = {}
+        for at, reading in track:
+            last |= {place.player.name: at for place in reading.places if place.state == SEEN}
+        for at, reading in track:
+            places = tuple(p for p in reading.places if at <= last.get(p.player.name, at))
+            counted.append(replace(reading, places=places))
+            for place in places:
+                clear = place.reason not in (NOT_LIVE, NO_MINIMAP, KILLS_DISAGREE, LIST_DISAGREES)
+                judged[place.player.name] = judged.get(place.player.name, 0) + clear
+    found = roster_doubts(counted)
+    return [
+        {"kind": "not_on_the_list", "who": None, "agent": agent, "side": side, "moments": count,
+         "text": f"The minimap shows {agent} ({side}) {count} times, but nobody on the list plays {agent}. Is the list right?"}
+        for side, agent, count in found["not_on_the_list"]
+    ] + [
+        {"kind": "hardly_seen", "who": name, "moments": judged[name],
+         "text": f"{name} is hardly ever found on the minimap. Is the agent right?"}
+        for name in found["hardly_seen"]
+    ] + [
+        {"kind": "too_few_moments", "who": name, "moments": count,
+         "text": f"{name} could be looked for in only {count} pictures, too few to check the agent."}
+        for name, count in sorted(judged.items()) if count < enough
+    ]
+
+
+# Reading the kept form -------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Stretch:
+    """One stretch of the kept readings, with every place back to within `STRAIGHT` thousandths."""
+
+    times_ms: tuple[int, ...]
+    places: Mapping[str, tuple[Point | None, ...]]
+    sides: Mapping[str, str]
+
+    def place(self, player: str, at_ms: int, near_ms: int = NEAR_MS) -> tuple[Point, int] | None:
+        """Where the player is at a moment, and the time of the picture that says so.
+
+        Between two places it is on the line between them, or else it is the nearest one.
+        """
+        places = self.places.get(player)
+        if places is None:
+            return None
+        after = bisect_left(self.times_ms, at_ms)
+        around = [i for i in (after - 1, after) if 0 <= i < len(places) and places[i] and abs(self.times_ms[i] - at_ms) <= near_ms]
+        if not around:
+            return None
+        nearest = min(around, key=lambda i: abs(self.times_ms[i] - at_ms))
+        if len(around) == 1 or self.times_ms[nearest] == at_ms:
+            return places[nearest], self.times_ms[nearest]
+        one, two = around
+        part = (at_ms - self.times_ms[one]) / (self.times_ms[two] - self.times_ms[one])
+        middle = tuple(a + part * (b - a) for a, b in zip(places[one], places[two]))
+        return middle, self.times_ms[nearest]
+
+    def last_place(self, player: str, until_ms: int, near_ms: int) -> tuple[Point, int] | None:
+        """The last place seen before a moment. For the victim of a kill, who has no place after it."""
+        places = self.places.get(player, ())
+        for index in range(min(bisect_left(self.times_ms, until_ms), len(places)) - 1, -1, -1):
+            if until_ms - self.times_ms[index] > near_ms:
+                return None
+            if places[index]:
+                return places[index], self.times_ms[index]
+        return None
+
+
+def stretch_of(saved: Mapping) -> Stretch:
+    """One row of `readings` as places again."""
+    times = [saved["since_ms"]]
+    for step in saved["after_ms"]:
+        times.append(times[-1] + step)
+    places = {}
+    for name, row in saved["players"].items():
+        out: list[Point | None] = [None] * len(times)
+        before = None
+        for corner in row["path"]:
+            if corner and before:
+                for index in range(before[0] + 1, corner[0]):
+                    part = (index - before[0]) / (corner[0] - before[0])
+                    out[index] = tuple((a + part * (b - a)) / UNITS for a, b in zip(before[1:], corner[1:]))
+            if corner:
+                out[corner[0]] = (corner[1] / UNITS, corner[2] / UNITS)
+            before = corner
+        places[name] = tuple(out)
+    return Stretch(tuple(times), places, {name: row["side"] for name, row in saved["players"].items()})
+
+
+# Facts ---------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class RoundPlay:
+    """What the facts need of a round. `kills` are (time, killer, victim) rows; `None` is a time that is not known."""
+
+    number: int
+    live_start_ms: int | None
+    end_ms: int | None
+    attackers: str
+    kills: tuple[tuple[int, str, str], ...] = ()
+
+
+def facts(readings: Mapping, rounds: Sequence[RoundPlay], players: Mapping[str, str], areas: MapAreas) -> list[dict]:
+    """The facts of each round. `players` gives the team of each name; `areas` the names of this map."""
+    stretches = [stretch_of(row) for row in readings["readings"] if row["phase"] == "live"]
+    return [_round_facts(row, _of_round(row, stretches, players), readings["not_read"], players, areas) for row in rounds]
+
+
+def _of_round(row: RoundPlay, stretches: Iterable[Stretch], players: Mapping[str, str]) -> Stretch | None:
+    """The stretch of a round, cut to its live play. None when nothing in it was read, or with the sides the other way."""
+    if row.end_ms is None and row.live_start_ms is None:
+        return None
+    since = row.live_start_ms if row.live_start_ms is not None else -np.inf
+    until = row.end_ms if row.end_ms is not None else np.inf
+    best = None
+    for stretch in stretches:
+        inside = [i for i, at in enumerate(stretch.times_ms) if since - NEAR_MS <= at <= until]
+        if inside and (best is None or len(inside) > len(best[1])):
+            best = stretch, inside
+    if best is None:
+        return None
+    stretch, inside = best
+    for name, side in stretch.sides.items():
+        if name in players and (players[name] == row.attackers) != (side == ATTACKER):
+            return None
+    cut = slice(inside[0], inside[-1] + 1)
+    died = {victim: at for at, _, victim in reversed(row.kills)}
+    times = stretch.times_ms[cut]
+    places = {
+        name: tuple(place if at < died.get(name, np.inf) else None for at, place in zip(times, row_[cut]))
+        for name, row_ in stretch.places.items()
+    }
+    return Stretch(times, places, stretch.sides)
+
+
+def _round_facts(row, stretch, not_read, players, areas) -> dict:
+    died = {victim: at for at, _, victim in reversed(row.kills)}
+
+    def why(name: str, since: float, until: float) -> str:
+        """Why nothing is known of a player from one moment to another."""
+        if stretch is None or until < stretch.times_ms[0] or since > stretch.times_ms[-1]:
+            return NOT_READ
+        near = [r for r in not_read if r["who"] in (None, name) and r["since_ms"] <= until and r["until_ms"] >= since]
+        return max(near, key=lambda r: min(until, r["until_ms"]) - max(since, r["since_ms"]))["why"] if near else UNCLEAR
+
+    def spot(name: str, found: tuple[Point, int] | None, since: float, until: float) -> dict:
+        if found is None:
+            return {"area": None, "part": None, "why": why(name, since, until)}
+        (u, v), seen_ms = found
+        named = areas.name(u, v)
+        return {
+            "area": named.area or None, "part": named.part or None, "u": round(u, 3), "v": round(v, 3), "seen_ms": seen_ms,
+        }
+
+    def standing(at_ms: int | None) -> dict | None:
+        if at_ms is None or (row.end_ms is not None and at_ms > row.end_ms):
+            return None
+        return {"at_ms": at_ms, "players": {
+            name: spot(name, stretch.place(name, at_ms) if stretch else None, at_ms - NEAR_MS, at_ms + NEAR_MS)
+            for name in players if died.get(name, at_ms + 1) > at_ms
+        }}
+
+    def at_kill(name: str, at_ms: int, victim: bool) -> dict | None:
+        if name not in players:
+            return None  # the Spike or the ground
+        if stretch is None:
+            found = None
+        elif victim or died.get(name, at_ms + 1) <= at_ms:
+            found = stretch.last_place(name, at_ms, BEFORE_KILL_MS)
+        else:
+            found = stretch.place(name, at_ms)
+        return spot(name, found, at_ms - BEFORE_KILL_MS, at_ms)
+
+    live = row.live_start_ms
+    return {
+        "round": row.number,
+        "live_start": standing(live),
+        "later": standing(live + LATER_MS if live is not None else None),
+        "kills": [
+            {"at_ms": at, "killer": killer, "victim": victim,
+             "killer_at": at_kill(killer, at, killer == victim), "victim_at": at_kill(victim, at, True)}
+            for at, killer, victim in row.kills
+        ],
+        **_sites(row, stretch, died, why, areas),
+    }
+
+
+def _sites(row, stretch, died, why, areas) -> dict:
+    """Which site an attacker entered first, and which one two attackers entered within five seconds of each other."""
+    unknown = {"site": None, "why": NOT_READ, "who": None}
+    if stretch is None or row.live_start_ms is None or row.end_ms is None:
+        return {"first_site": unknown, "commitment": unknown}
+    entries = site_entries(stretch, areas)
+    hidden = [
+        (since, name) for name, side in stretch.sides.items() if side == ATTACKER
+        for since in _could_enter(stretch, name, min(died.get(name, np.inf), row.end_ms), areas)
+    ]
+
+    def fact(entry: tuple[int, str, str] | None) -> dict:
+        earlier = [(since, name) for since, name in hidden if entry is None or since < entry[0]]
+        seen = {"site": entry[2], "at_ms": entry[0], "player": entry[1]} if entry else {"site": "none"}
+        if not earlier:
+            return seen
+        since, name = min(earlier)
+        return {"site": None, "why": why(name, since, entry[0] if entry else row.end_ms), "who": name, "seen": seen}
+
+    return {"first_site": fact(entries[0] if entries else None), "commitment": fact(commitment(entries))}
+
+
+def site_entries(stretch: Stretch, areas: MapAreas) -> list[tuple[int, str, str]]:
+    """Every (time, player, site) at which an attacker came into a site, in order.
+
+    A stay counts when at least one place in it is surely in the site. It begins where the site became the
+    nearest area.
+    """
+    found = []
+    for player, places in stretch.places.items():
+        if stretch.sides[player] != ATTACKER:
+            continue
+        began, site, sure = 0, "", False
+        for at_ms, place in zip(stretch.times_ms, places):
+            if place is None:
+                continue
+            here = areas.nearest(*place)
+            if here not in areas.sites:
+                site = ""
+                continue
+            if here != site:
+                began, site, sure = at_ms, here, False
+            if not sure and areas.name(*place).area == here:
+                sure = True
+                found.append((began, player, site))
+    return sorted(found)
+
+
+def commitment(entries: Sequence[tuple[int, str, str]], within_ms: int = COMMIT_MS) -> tuple[int, str, str] | None:
+    """The second of any two attackers who came into one site within five seconds of each other."""
+    for index, (at, player, site) in enumerate(entries):
+        if any(s == site and p != player and at - t <= within_ms for t, p, s in entries[:index]):
+            return at, player, site
+    return None
+
+
+def _could_enter(stretch: Stretch, name: str, until_ms: float, areas: MapAreas) -> list[int]:
+    """Since when an unseen player could have been in a site: only gaps long enough to run there and to the next place seen."""
+    known = [(at, place) for at, place in zip(stretch.times_ms, stretch.places[name]) if place]
+    ends = [(stretch.times_ms[0], None), *known, (min(until_ms, stretch.times_ms[-1]), None)]
+    found = []
+    for (one_ms, one), (two_ms, two) in zip(ends, ends[1:]):
+        if two_ms - one_ms <= NEAR_MS:
+            continue
+        ways = [
+            (areas.walk(site, *one) if one else 0) + (areas.walk(site, *two) if two else 0) for site in areas.sites
+        ]
+        if ways and min(ways) <= RUN * (two_ms - one_ms):
+            first = min(areas.walk(site, *one) for site in areas.sites) if one else 0
+            found.append(int(one_ms + first / RUN))
+    return found
