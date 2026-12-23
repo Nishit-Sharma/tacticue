@@ -1,3 +1,8 @@
+"""Load the model that reads the ability icons, only when its release is complete and every file has the right hash.
+
+No such model is approved yet. The app loads one when WAYFINDER_VISION_RUNTIME_MANIFEST names it.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -6,8 +11,8 @@ import math
 from pathlib import Path
 from typing import Mapping, Sequence
 
-from .artifacts import is_sha256, is_unique_text_list, resolve_hashed_cache_file
-from .extraction.annotations import AnnotationReviewStatus, DatasetSplit, load_annotations
+from ..artifacts import is_sha256, is_unique_text_list, resolve_hashed_cache_file
+from .ability_corpus import AnnotationReviewStatus, DatasetSplit, load_annotations
 
 
 FIXED_ROI_ABILITY_TASK = "fixed_roi_ability_slot_classifier"

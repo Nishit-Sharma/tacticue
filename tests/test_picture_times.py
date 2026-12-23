@@ -15,7 +15,6 @@ from unittest import mock
 import numpy as np
 
 from tests.generated import check_seeds, hold_hardware_decoder, main
-from tools.vision import _killfeed_sampling_problem
 from wayfinder.extraction import decode
 from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.decode import (
@@ -136,7 +135,7 @@ def check_recording(rng, log, kind):
             true = {true for _index, _label, true, _pixels in pictures}
             missed = [time for time in plan if not recording.nearest(time) & true]
             assert not missed, f"{backend}: the picture nearest to {missed[:5]} was not read"
-            check_coverage(recording, plan, step, end, labels)
+            check_coverage(recording, plan, labels)
         if "videotoolbox" in read_by:
             part_ms = rng.choice((500, 1_300, 3_000))
             log(f"in parts of {part_ms} ms")
@@ -146,17 +145,16 @@ def check_recording(rng, log, kind):
             assert [row[:2] for row in parts] == [row[:2] for row in read_by["opencv"]], "the decoders chose other pictures"
 
 
-def check_coverage(recording, plan, step, end, labels):
-    """A planned time without a picture near it leaves the scan incomplete."""
-    window = (plan[0], end + 1)
+def check_coverage(recording, plan, labels):
+    """The saved coverage reaches every planned time that has a picture near it, and none that is far from all of them."""
     rows = compress_coverage({"timestamp_ms": label, "end_ms": label + 1, "lane": "killfeed", "coverage": "visible"}
                              for label in labels)
-    problem = _killfeed_sampling_problem(rows, {1: [window]}, {1}, {window: list(plan)})
-    away = max(min(abs(time - shown) for shown in recording.shown) for time in plan)
-    if away > 120:
-        assert problem, f"complete, but one planned time is {away} ms from every picture"
-    if away <= 21:
-        assert problem is None, f"every planned time has a picture, but: {problem}"
+    for time in plan:
+        away = min(abs(time - shown) for shown in recording.shown)
+        # A picture can lie half a frame at 24 fps from the time it was chosen for.
+        seen = any(row["timestamp_ms"] - 21 <= time < row["end_ms"] + 21 for row in rows)
+        assert seen or away > 21, f"{time} has a picture {away} ms away, but does not count as seen"
+        assert not seen or away <= 120, f"{time} counts as seen, but is {away} ms from every picture"
 
 
 def any_kind(rng, log):

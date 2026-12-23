@@ -2,7 +2,7 @@ import copy
 import unittest
 from pathlib import Path
 
-from wayfinder.evaluation import (
+from tools.ground_truth import (
     REQUIRED_CORPUS_LABELS,
     evaluate_fixture,
     load_fixture,
