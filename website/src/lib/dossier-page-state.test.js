@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPartlyRead, isPlainClick, killCountText, missingLines, noKillsReason,
-  patternState, resultState, roundIdFromHash, roundsByMap, roundTimesText, scoreText, winnerText,
+  followRoundLink, patternState, placeAfterMove, resultState, roundIdFromHash, roundsByMap, roundTimesText, scoreText, winnerText,
 } from "../app/dossier/[team]/page-state.js";
 
 const withheld = "Tactical patterns unavailable until per-kind Round coverage is reviewed";
@@ -100,12 +100,61 @@ test("every notice of a map's rounds is in exactly one line, in time order", () 
   ]);
   for (const round of rounds) {
     for (const row of round.notices) {
-      const found = lines.filter((line) => line.key === (row.line ? `kind:${row.kind}` : `text:${row.text}`));
+      const found = lines.filter((line) => line.key === (row.line ? `kind:${row.kind}:${row.line}` : `text:${row.text}`));
       assert.equal(found.length, 1, row.text);
       assert.ok(found[0].rounds.includes(round), row.text);
     }
   }
   assert.deepEqual(rounds.map(isPartlyRead), [false, true, true, true, true]);
+});
+
+test("only the rounds whose notice is about kills are in a line that says so", () => {
+  const end = (line, text) => notice("round_end_not_shown", line, text);
+  const [plain, kills] = ["End of the round unknown", "End of the round unknown, kills may be missing"];
+  const lines = missingLines([read(1, [end(plain, "One.")]), read(2, [end(kills, "Two.")]), read(3, [end(kills, "Three.")])]);
+  assert.deepEqual(lines.map((line) => [line.text, line.rounds.map((round) => round.round_number)]), [[plain, [1]], [kills, [2, 3]]]);
+  assert.equal(new Set(lines.map((line) => line.key)).size, 2);
+});
+
+// The parts of a browser window that the two functions use, with its history.
+function browser(links) {
+  const entries = [{ state: { router: "kept" }, hash: "" }];
+  let at = 0;
+  const view = {
+    focused: null,
+    document: { getElementById: (id) => (links[id] ? { hash: links[id], focus: () => { view.focused = id; } } : null) },
+    history: {
+      get state() { return entries[at].state; },
+      replaceState: (state) => { entries[at] = { ...entries[at], state }; },
+      pushState: (state, _title, hash) => { entries.splice(at + 1, Infinity, { state, hash }); at += 1; },
+    },
+    location: { get hash() { return entries[at].hash; } },
+    open: (id) => { view.focused = id; },
+    go: (steps) => {
+      const old = `http://127.0.0.1/dossier/Fnatic${entries[at].hash}`;
+      at += steps;
+      placeAfterMove(view, old, view.open);
+    },
+  };
+  return view;
+}
+
+test("Back puts the focus on the link that was followed, and Forward on the round", () => {
+  const view = browser({ first: "#round-1", second: "#round-1", third: "#round-2" });
+  followRoundLink(view, "second", "round-1", view.open);
+  assert.equal(view.focused, "round-1");
+  followRoundLink(view, "third", "round-2", view.open);
+  for (const [steps, focused] of [[-1, "third"], [-1, "second"], [1, "round-1"], [1, "round-2"], [-1, "third"]]) {
+    view.go(steps);
+    assert.equal(view.focused, focused);
+  }
+  view.go(-1);
+  assert.equal(view.history.state.router, "kept");
+  // Back from another part of the page, which no round link led to.
+  view.history.pushState(null, "", "#brief");
+  view.focused = "brief";
+  view.go(-1);
+  assert.equal(view.focused, "brief");
 });
 
 test("a report of an older analysis has no lines and keeps the badge of every round with a notice", () => {

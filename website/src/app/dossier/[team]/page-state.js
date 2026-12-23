@@ -39,6 +39,24 @@ export function roundIdFromHash(hash) {
   return /^round-[0-9a-f-]+$/.test(id) ? id : null;
 }
 
+// Opens the round that a link names. The page left behind remembers the link, so that Back can return the focus to it.
+export function followRoundLink(view, linkId, roundId, openRound) {
+  view.history.replaceState({ ...view.history.state, roundLink: linkId }, "");
+  // Before the jump, so that Back returns to this link.
+  view.history.pushState(null, "", `#${roundId}`);
+  openRound(roundId);
+}
+
+// Where the focus goes when the address changes: after Back to the link that led to the round just left, or else to the
+// round in the address.
+export function placeAfterMove(view, oldAddress, openRound) {
+  const link = view.document.getElementById(view.history.state?.roundLink ?? "");
+  // The browser puts the page back where it was.
+  if (link && link.hash === new URL(oldAddress).hash) return link.focus({ preventScroll: true });
+  const id = roundIdFromHash(view.location.hash);
+  if (id) openRound(id);
+}
+
 // Any other click asks the browser for a new tab, a new window or a download.
 export function isPlainClick(event) {
   return event.button === 0 && !event.metaKey && !event.ctrlKey && !event.shiftKey && !event.altKey;
@@ -89,12 +107,13 @@ export function isPartlyRead(round) {
   return round.partly_read ?? round.unknowns.length > 0;
 }
 
-// The notices of one map's rounds with one line per kind. A notice without a line of its own kind stands there in full.
+// The notices of one map's rounds with one line per kind, or two where only some of them are about kills. A notice
+// without a line of its own kind stands there in full.
 export function missingLines(rounds) {
   const lines = new Map();
   for (const round of rounds) {
     for (const { kind, line, text } of rows(round.notices)) {
-      const key = line ? `kind:${kind}` : `text:${text}`;
+      const key = line ? `kind:${kind}:${line}` : `text:${text}`;
       if (!lines.has(key)) lines.set(key, { key, text: (line ?? text).replace(/\.$/, ""), rounds: [] });
       const found = lines.get(key).rounds;
       if (!found.includes(round)) found.push(round);

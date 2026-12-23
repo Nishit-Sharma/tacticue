@@ -6,8 +6,9 @@ import React from "react";
 import { flushSync } from "react-dom";
 import { evidenceArtifactHref, isDossier } from "@/lib/schema";
 import {
-  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPartlyRead, isPlainClick, killCountText, missingLines,
-  noKillsReason, patternState, resultState, roundIdFromHash, roundsByMap, roundTimesText, scoreText, teamFromAddress, winnerText,
+  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, followRoundLink, isPartlyRead, isPlainClick, killCountText,
+  missingLines, noKillsReason, patternState, placeAfterMove, resultState, roundIdFromHash, roundsByMap, roundTimesText,
+  scoreText, teamFromAddress, winnerText,
 } from "./page-state";
 
 const STAGE_ORDER = ["setup", "opening", "mid_round", "commitment", "resolution"];
@@ -46,15 +47,15 @@ function openRoundCard(id) {
 
 function RoundLink({ row, children }) {
   const id = roundAnchorId(row);
+  const linkId = React.useId();
   return (
     <a
+      id={linkId}
       href={`#${id}`}
       onClick={(event) => {
         if (!isPlainClick(event) || !document.getElementById(id)) return;
         event.preventDefault();
-        // Before the jump, so that Back returns to this link.
-        window.history.pushState(null, "", `#${id}`);
-        openRoundCard(id);
+        followRoundLink(window, linkId, id, openRoundCard);
       }}
     >
       {children}
@@ -300,7 +301,7 @@ function RoundCard({ round }) {
     <details id={roundAnchorId(round)} className="round-card" style={{ scrollMarginTop: "8rem" }}>
       <summary>
         <span className="status-line">
-          <strong>{round.official_map} · Round {round.round_number}</strong>
+          <strong>{round.map_label || round.official_map} · Round {round.round_number}</strong>
           <span className="status-badge">{round.side || "Side unknown"}</span>
           <OutcomeBadge outcome={outcome} />
           <span className="muted">vs {round.opponent || "unknown opponent"} · {duration(liveDuration)} live</span>
@@ -568,17 +569,11 @@ export default function DossierPage() {
 
   React.useEffect(() => {
     if (!dossier) return undefined;
-    const openFromHash = () => {
-      const id = roundIdFromHash(window.location.hash);
-      if (id) openRoundCard(id);
-    };
-    openFromHash();
-    window.addEventListener("hashchange", openFromHash);
-    window.addEventListener("popstate", openFromHash);
-    return () => {
-      window.removeEventListener("hashchange", openFromHash);
-      window.removeEventListener("popstate", openFromHash);
-    };
+    const id = roundIdFromHash(window.location.hash);
+    if (id) openRoundCard(id);
+    const moved = (event) => placeAfterMove(window, event.oldURL, openRoundCard);
+    window.addEventListener("hashchange", moved);
+    return () => window.removeEventListener("hashchange", moved);
   }, [dossier]);
 
   const patterns = patternState(dossier);
