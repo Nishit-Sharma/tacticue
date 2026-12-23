@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import subprocess
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -15,7 +16,7 @@ from types import MappingProxyType
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 from sqlalchemy import Integer, LargeBinary, cast, delete, func, select, text, update
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import OperationalError, SQLAlchemyError
 
 from wayfinder import reader_version
 from wayfinder.analysis import (
@@ -168,9 +169,13 @@ _CLIP_WORKERS = 4
 # The clip of a round's end: the new score is there for its second half. A kill's clip that shows this much of both serves too.
 _END_CLIP_MS = 2_000
 _END_SHOWN_MS = 1_000
+# It only has to show the score, and one that takes longer than this is given up.
+_END_CLIP_OPTIONS = {"max_height": 720, "max_rate": 30, "timeout_s": 60}
 # Beside a hidden scoreboard, a kill can be missing from so long before it. KILLS_MISSING says the same to a coach.
 _MISSED_BEFORE_MS = 2_000
 _MISSED_BEFORE = {NoticeKind.END_UNKNOWN, NoticeKind.AFTER_END, NoticeKind.VIEW_INTERRUPTED}
+# A Round with one of these can have begun long before it was first seen.
+_BEGAN_UNSEEN = {NoticeKind.START_UNKNOWN, NoticeKind.PLAY_NOT_SHOWN}
 # The type of a saved search result that names something from GRID.
 _FROM_GRID = "application/vnd.wayfinder.official-match+json"
 _OTHER_EVENT = "The official match that fits belongs to another event than the one you chose"
@@ -2421,7 +2426,7 @@ class LocalWorkflowService:
         """List one map's unreviewed Rounds with their kills, and say what is unknown about them."""
 
         official_map = candidate.official_map or "Unknown"
-        rows, unknowns = [], []
+        rows, unknowns, seen_until_ms = [], [], candidate.start_ms
         for round_ in state.machine_read_rounds:
             context = contexts[(candidate.series_key or "unknown", candidate.ordinal or 1, round_.number)]
             rows.append({
@@ -2429,7 +2434,9 @@ class LocalWorkflowService:
                 "context": asdict(context),
                 "observations": [row.to_dict() for row in observations if row.context == context],
             })
-            unknowns.extend(gap_notices(official_map, round_))
+            unknowns.extend(gap_notices(official_map, round_, seen_until_ms))
+            if round_.intervals:
+                seen_until_ms = round_.end_ms
         return rows, unknowns
 
     def _add_end_clips(
@@ -2462,7 +2469,8 @@ class LocalWorkflowService:
                     source_id=str(source_id), source_sha256=source.sha256(), timestamp_ms=end_ms, interval_start_ms=since,
                     interval_end_ms=until, before_ms=_END_CLIP_MS, after_ms=_END_CLIP_MS)))
         without = []
-        for (row, spec), clip in zip(wanted, self._evidence_clips((spec for _row, spec in wanted), source), strict=True):
+        made = self._evidence_clips((spec for _row, spec in wanted), source, of_ends=True)
+        for (row, spec), clip in zip(wanted, made, strict=True):
             if isinstance(clip, ClipRefused):
                 without.append(Notice(
                     NoticeKind.ROUND_WITHOUT_CLIP, row["context"]["official_map"],
@@ -3245,7 +3253,7 @@ class LocalWorkflowService:
         return self._register_evidence_clip(spec, source, self._cut_evidence_clip(spec, source))
 
     def _evidence_clips(
-        self, specs: Iterable[ClipSpec], source: VerifiedFile
+        self, specs: Iterable[ClipSpec], source: VerifiedFile, *, of_ends: bool = False
     ) -> Iterator[EvidenceClip | ClipRefused]:
         """Yield the registered clip of each request in order, or why its footage was refused."""
 
@@ -3255,9 +3263,12 @@ class LocalWorkflowService:
             requests = []
             for spec in specs:
                 if spec.sha256 not in cuts:
-                    cuts[spec.sha256] = pool.submit(self._cut_evidence_clip, spec, source)
+                    cuts[spec.sha256] = pool.submit(self._cut_evidence_clip, spec, source, of_ends)
                 requests.append((spec, cuts[spec.sha256]))
             for spec, cut in requests:
+                if of_ends:
+                    yield self._end_clip(spec, source, cut)
+                    continue
                 try:
                     yield self._register_evidence_clip(spec, source, cut.result())
                 except ClipRefused as error:
@@ -3265,18 +3276,46 @@ class LocalWorkflowService:
         finally:
             pool.shutdown(cancel_futures=True)
 
-    def _cut_evidence_clip(self, spec: ClipSpec, source: VerifiedFile) -> EvidenceClip:
+    def _end_clip(self, spec: ClipSpec, source: VerifiedFile, cut: Future[EvidenceClip]) -> EvidenceClip | ClipRefused:
+        """The registered clip of a Round's end, or why there is none. Without it the Round is still known, so nothing stops."""
+
+        try:
+            clip = cut.result()
+            path = self.artifacts.resolve(clip)
+            if path.is_file() and file_sha256(path) != clip.sha256:
+                # The saved file was damaged. The store writes a file only where there is none.
+                path.unlink()
+                self._evidence_clip_cache.pop(_clip_key(spec, True), None)
+                clip = self._cut_evidence_clip(spec, source, True)
+            return self._register_evidence_clip(spec, source, clip, True)
+        except ClipRefused as error:
+            return error
+        except (ContractError, OSError, RuntimeError, SQLAlchemyError) as error:
+            if isinstance(error, ContractError) and source.sha256() != spec.source_sha256:
+                raise
+            logger.exception("the clip of the end of a round, from %s ms, could not be made", spec.start_ms)
+            return ClipRefused("the video tool failed or took too long, or the disk is full. Run the recording again")
+
+    def _cut_evidence_clip(self, spec: ClipSpec, source: VerifiedFile, of_end: bool = False) -> EvidenceClip:
         source_sha256 = source.sha256()
         if source_sha256 != spec.source_sha256:
             raise ContractError("clip source content does not match the recorded fingerprint")
-        return self._evidence_clip_cache.get(spec.sha256) or regenerate_clip(
-            spec,
-            source.path,
-            self.artifacts,
-            verified_source_sha256=source_sha256,
-        )
+        try:
+            return self._evidence_clip_cache.get(_clip_key(spec, of_end)) or regenerate_clip(
+                spec,
+                source.path,
+                self.artifacts,
+                verified_source_sha256=source_sha256,
+                **(_END_CLIP_OPTIONS if of_end else {}),
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            # Its own words name files, and a person reads why a recording failed.
+            raise RuntimeError("An evidence clip could not be cut, because the video tool failed or the disk is full. "
+                               "Check that the disk has space, then run the recording again.") from error
 
-    def _register_evidence_clip(self, spec: ClipSpec, source: VerifiedFile, clip: EvidenceClip) -> EvidenceClip:
+    def _register_evidence_clip(
+        self, spec: ClipSpec, source: VerifiedFile, clip: EvidenceClip, of_end: bool = False
+    ) -> EvidenceClip:
         path = self.artifacts.resolve(clip)
         if not path.is_file() or path.stat().st_size != clip.size_bytes or file_sha256(path) != clip.sha256:
             raise ContractError("evidence clip failed integrity verification")
@@ -3285,7 +3324,7 @@ class LocalWorkflowService:
         # Only a clip that passed both checks may become evidence or be reused.
         self.store.register_artifact(clip)
         self.store._record_source_clip(clip, source_sha256=spec.source_sha256, start_ms=clip.start_ms, end_ms=clip.end_ms)
-        self._evidence_clip_cache[spec.sha256] = clip
+        self._evidence_clip_cache[_clip_key(spec, of_end)] = clip
         return clip
 
     def _publish_progressive_dossier(
@@ -3791,13 +3830,24 @@ def _maps_to_keep(session: Any, games: Iterable[MapGame], published: Mapping[str
     return keep
 
 
-def gap_notices(official_map: str, round_: OfficialRound) -> list[Notice]:
-    """What the scoreboard leaves unknown about one Round the app read."""
+def _clip_key(spec: ClipSpec, of_end: bool) -> str:
+    """Where a clip is remembered. The clip of an end is smaller than a kill's clip of the same moments."""
+
+    return f"end:{spec.sha256}" if of_end else spec.sha256
+
+
+def gap_notices(official_map: str, round_: OfficialRound, unseen_from_ms: int) -> list[Notice]:
+    """What the scoreboard leaves unknown about one Round the app read.
+
+    unseen_from_ms is when the Round before it was last seen, or where the map begins.
+    """
 
     notices = []
     for gap in round_.ambiguities:
         kind = NoticeKind(gap.code)
         since_ms = max(0, gap.start_ms - _MISSED_BEFORE_MS) if kind in _MISSED_BEFORE else gap.start_ms
+        if kind in _BEGAN_UNSEEN:
+            since_ms = min(since_ms, unseen_from_ms)
         notices.append(Notice(kind, official_map, gap.message, round_.number, since_ms, gap.end_ms))
     return notices
 

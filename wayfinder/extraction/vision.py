@@ -700,12 +700,18 @@ class UnnamedRows:
         # The round, the first and last picture with the row, and the first moment it can have come up.
         spans: list[list[int]] = []
         last = None
+        # The last picture of each stretch in which every band was read. In a later one, a band can be a new row, although
+        # `named` takes it for an older one, whose exact end is not known.
+        clear: dict[tuple[int, int], int] = {}
         for now, bands, read, stretch in self._samples:
+            if bands <= read:
+                clear[stretch] = now
             if bands <= max(read, sum(start <= now <= end for start, end in named)):
                 last = None
                 continue
             if last != stretch:
-                since = self.not_shown_until(now, stretch[1])
+                since = min(self.not_shown_until(now, stretch[1]),
+                            max(clear.get(stretch, stretch[1] - 1) + 1, now - KILLFEED_ROW_LIFE_MS))
                 # A row that was out of sight for a moment is older than its return.
                 if spans and spans[-1][0] == stretch[0] and stretch[1] <= spans[-1][3] and now - spans[-1][3] <= MAX_ROW_MS:
                     since = spans[-1][3]
@@ -959,8 +965,7 @@ class VisionAccumulator:
             key, shown_ms, pair = row.fact.detection_id, row.fact.timestamp_ms, _names(row.fact.value)
             if row.since_ms is not None:
                 return row.since_ms, shown_ms + 1
-            seen = self.killfeed.sightings.get(key)
-            untraced = self.look_back is None or seen is not None and seen.row.image is None
+            untraced = not any(value.startswith("look-back-onset:") for value in row.fact.evidence)
             # Its time is only a moment at which it was on screen, or the one at which it was first read.
             doubtful = key in counted or key in unproven
             back_ms = MAX_ROW_MS if doubtful else LOOK_BACK_MS if untraced else 0
