@@ -424,10 +424,16 @@ class SpikeFactsTest(unittest.TestCase):
     def test_an_end_that_no_picture_shows_leaves_the_round_unknown(self):
         for name, round_, why in (
             ("nothing was recorded after it", Round(40, hidden=[(40, 60)]), "not_read"),
+            ("the next clock came 20 seconds later", Round(40, hidden=[(40, 60)]), "not_read"),
+            ("the clock was not read for a while before it", Round(40).change(
+                lambda row: {"clock": None} if 136_000 <= row.time_ms < 140_000 else None), "not_read"),
             ("the board was away around it", Round(40, hidden=[(39.8, 42)]), "not_shown"),
         ):
-            if why == "not_read":
+            if name.startswith("nothing") or name.startswith("the next"):
                 round_.readings = spike.replace(round_.readings, not_read=())
+            if name.startswith("the next"):
+                round_.readings = spike.replace(round_.readings, readings=(
+                    *round_.readings.readings, SpikeReading(160_000, "running", 20.0, phase="buy")))
             with self.subTest(name):
                 self.assertEqual(((None,) * 5, why), (self.values(round_.facts()), round_.facts().planted.why))
 
@@ -442,8 +448,16 @@ class SpikeFactsTest(unittest.TestCase):
                 self.assertEqual((None,) * 5, self.values(skips(Round(40), first)))
                 planted = skips(Round(50, plant_s=30), first)
                 self.assertEqual((True, 130_000, None), (planted.planted.value, planted.plant_ms.value, planted.ending.value))
-        # The Spike explodes, though too little of its 45 seconds was recorded.
+        # The Spike explodes, though too little of its 45 seconds was recorded. The score can change just before that.
         self.assertIsNone(Round(63, plant_s=30).facts().ending.value)
+        late = Round(63, plant_s=30).change(lambda row: {"clock": "spike", "seconds": None}
+                                            if 163_000 <= row.time_ms < 163_400 else None)
+        self.assertIsNone(late.facts().ending.value)
+        # No picture after the end shows the Spike.
+        self.assertIsNone(Round(50, plant_s=30, hidden=[(50, 70)]).facts().ending.value)
+        # A clock that stands still is what a defuse leaves, so a plant was missed.
+        planted = Round(40, attackers_won=False, after="stopped", fuse_left=20.0).facts().planted
+        self.assertEqual((None, "unclear"), (planted.value, planted.why))
 
     def test_a_plant_just_before_an_end_that_is_not_shown_is_unclear(self):
         facts = Round(40, plant_s=39.6, after="spike", end_shown=False).change(
@@ -596,6 +610,15 @@ class SpikeFactsTest(unittest.TestCase):
         odd = Round(60, plant_s=30, after="spike").change(
             lambda row: {"sites": {**SITES, "C": (332.0, 182.0)}} if row.time_ms == 140_000 else None)
         self.assertEqual("A", odd.facts().site.value)
+        odd.site_count = 3
+        self.assertIsNone(odd.facts().site.value)
+        # On a map with two sites, whatever looks like a C is none.
+        steady = Round(60, plant_s=30, after="spike", sites={**SITES, "C": (332.0, 182.0)})
+        self.assertEqual("A", steady.facts().site.value)
+        # The score can change before the saved end. Those pictures show the planted Spike as well.
+        late = Round(60, plant_s=30, after="spike").change(
+            lambda row: None if 160_000 <= row.time_ms < 160_800 else {"spike_at": ()})
+        self.assertEqual("A", late.facts(resolution_ms=161_000).site.value)
 
     def test_a_hidden_plant_is_timed_by_the_defuse_or_the_explosion(self):
         defuse = Round(60, plant_s=30, hidden=[(25, 40)], attackers_won=False, after="stopped", fuse_left=15.0).facts()
@@ -682,6 +705,11 @@ class SpikeFactsTest(unittest.TestCase):
         facts = Round(60, plant_s=30, after="spike").change(
             lambda row: {"clock": None, "seconds": None} if 128_900 <= row.time_ms < 130_000 else None).facts()
         self.assertEqual((True, None, None), (facts.planted.value, facts.plant_ms.value, facts.planter.value))
+        # A plant that was given up long before says nothing about the time.
+        given_up = Round(60, plant_s=30, after="spike", banner=None).change(
+            lambda row: {"doing": "planting", "banner": "TIG Zed PLANTING", "filled": 0.2}
+            if 118_000 < row.time_ms < 119_000 else None).facts()
+        self.assertEqual((130_000, None), (given_up.plant_ms.value, given_up.planter.value))
 
     def test_a_plant_in_the_last_moment_of_a_round_is_unclear(self):
         facts = Round(40, plant_s=39.6, after="spike").change(
@@ -730,7 +758,8 @@ class SpikeFactsTest(unittest.TestCase):
 
     def test_the_planter_must_be_one_known_player_whose_bar_ends_at_the_plant(self):
         for banner, expected in (("TIG Zed PLANTING", "Zed"), ("Zed PLANTING", "Zed"), ("TIG Zed正在部署", "Zed"),
-                                 ("TIG Paper Tiger PLANTING", "Paper Tiger"), ("TIG Somebody PLANTING", None), (None, None)):
+                                 ("TIG Paper Tiger PLANTING", "Paper Tiger"), ("TIG LIVE Zed PLANTING", "Zed"),
+                                 ("TIG Somebody PLANTING", None), (None, None)):
             with self.subTest(banner=banner):
                 self.assertEqual(expected, Round(60, plant_s=30, after="spike", banner=banner).facts().planter.value)
         given_up = Round(60, plant_s=30, after="spike").change(
