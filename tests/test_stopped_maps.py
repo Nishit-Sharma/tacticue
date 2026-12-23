@@ -460,7 +460,7 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
         self.assertTrue(text.endswith("could not be read. A later run read the video, but found no kills of Bind."), text)
 
     def test_the_counts_name_a_gap_that_no_recording_fills(self):
-        """One recording has Bind without its kills, and the other one does not have it."""
+        """One recording has Bind without its kills. The other one does not have it, and then not its kills either."""
 
         read = vision.visit_selective
 
@@ -469,18 +469,22 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
                 raise vision.ContractError("cut off")
             return read(source, plan, *args, **options)
 
+        def assert_named():
+            claims = [row["text"] for row in self.built.dossier()["machine_read_rounds"]["claims"] if row["official_map"] is None]
+            self.assertTrue(claims)
+            for text in claims:
+                self.assertTrue(text.endswith("Not every map was read."), text)
+
+        self.addCleanup(layout_file, self.built.layouts, self.built.digest)
         with mock.patch.object(vision, "visit_selective", cut_off):
             self.built.run()
-        second, _digest = second_recording(self.built)
-        try:
+            second, _digest = second_recording(self.built)
             with self.stop_at("start", 1):
                 self.built.run(second)
-        finally:
-            layout_file(self.built.layouts, self.built.digest)
-        claims = [row["text"] for row in self.built.dossier()["machine_read_rounds"]["claims"] if row["official_map"] is None]
-        self.assertTrue(claims)
-        for text in claims:
-            self.assertTrue(text.endswith("Not every map was read."), text)
+            assert_named()
+            batch = self.built.run(second)
+        self.assertIn("The kills of Bind", batch["sources"][0]["stopped"]["text"])
+        assert_named()
 
     def test_a_map_is_read_again_when_one_of_its_clips_is_gone(self):
         with self.stop_at("start", 1):
