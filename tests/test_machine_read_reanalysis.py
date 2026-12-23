@@ -268,7 +268,7 @@ class ReanalysisTests(ReanalysisCase):
     def test_no_notice_of_a_new_analysis_is_in_the_earlier_report(self):
         built = self.recording.built
         # The new analysis is saved, and then its report too, but it is not published.
-        for owner, moment in ((Report, "_build_dossier"), (WayfinderStore, "set_source_publication")):
+        for owner, moment in ((Report, "build"), (WayfinderStore, "set_source_publication")):
             for earlier, new in (("plain", "late"), ("late", "plain")):
                 with self.subTest(moment=moment, earlier=earlier):
                     self.recording.start()

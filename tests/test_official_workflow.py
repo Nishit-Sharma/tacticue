@@ -115,7 +115,7 @@ class OfficialWorkflowTests(unittest.TestCase):
     # Where a new analysis can end before it is published, from the first step to a refusal by the last one.
     STOPS = {
         "nothing saved": (LocalWorkflowService, "_analyze_source", KeyboardInterrupt),
-        "analysis saved": (Report, "_build_dossier", KeyboardInterrupt),
+        "analysis saved": (Report, "build", KeyboardInterrupt),
         "report saved": (WayfinderStore, "set_source_publication", KeyboardInterrupt),
         "refused": (WayfinderStore, "set_source_publication", ContractError("refused")),
     }

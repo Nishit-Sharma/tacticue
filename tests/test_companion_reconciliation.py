@@ -172,7 +172,7 @@ class CompanionReconciliationTests(unittest.TestCase):
         before = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)
         self.manifest['unknowns'] = ['Later analyst note']
         self.write_manifest()
-        for owner, moment in ((Report, '_build_dossier'), (WayfinderStore, 'set_source_publication')):
+        for owner, moment in ((Report, 'build'), (WayfinderStore, 'set_source_publication')):
             with self.subTest(moment=moment):
                 with mock.patch.object(owner, moment, side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
                     self.run_batch()

@@ -67,7 +67,7 @@ class Report:
     evidence_artifact: Callable[[str], tuple[Path, str]]
     _artifact_json: Callable[..., Any]
 
-    def _other_spellings(self, target_team: str, meta_window_id: str, corrected_source: int | None = None) -> str:
+    def other_spellings(self, target_team: str, meta_window_id: str, corrected_source: int | None = None) -> str:
         """The other names this team's Map Games are saved under. Older releases saved a name as it was typed.
 
         With corrected_source, only the Map Games of that recording that a person corrected count.
@@ -102,7 +102,7 @@ class Report:
                 payload = self._artifact_json(run.output_artifact_id, verify=True)
                 if not _valid_dossier_payload(payload, target_team, meta_window_id):
                     continue
-                map_game_ids = _dossier_map_game_ids(payload)
+                map_game_ids = dossier_map_game_ids(payload)
                 if (bool(map_game_ids) and published.issuperset(map_game_ids)) == verified:
                     yield run, payload, map_game_ids
 
@@ -111,7 +111,7 @@ class Report:
         target_team = self.recorded_context.report_team(target_team)
         elsewhere = (f"Some work for this team and Meta Window is saved under another name of the team: {names}. "
                      "This version does not open it, and nothing in it was changed."
-                     if (names := self._other_spellings(target_team, meta_window_id)) else None)
+                     if (names := self.other_spellings(target_team, meta_window_id)) else None)
         published, publication_version, unpublished = self._publication_state(target_team, meta_window_id)
         with self.store.session() as session:
             runs = list(
@@ -199,7 +199,7 @@ class Report:
                 ]))
                 if blocked:
                     unknowns = list(payload["unknowns"])
-                    machine_read_ids = {game_id for game_id in blocked if self._has_machine_read_rounds([game_id])}
+                    machine_read_ids = {game_id for game_id in blocked if self.has_machine_read_rounds([game_id])}
                     if unsafe:
                         unknowns.append("Critical review or recomputation is still required for one or more Map Games")
                     elif not machine_read_ids.issuperset(blocked):
@@ -399,7 +399,7 @@ class Report:
             return None
         return {str(text) for row in saved for text in row.get("unknowns") or ()}
 
-    def _has_machine_read_rounds(self, map_game_ids: list[int]) -> bool:
+    def has_machine_read_rounds(self, map_game_ids: list[int]) -> bool:
         with self.store.session() as session:
             return any(
                 (row or {}).get("machine_read")
@@ -407,7 +407,7 @@ class Report:
             )
 
     @staticmethod
-    def _progressive_dossier(
+    def progressive(
         *,
         game_id: int,
         candidate: Any,
@@ -460,7 +460,7 @@ class Report:
         }
         return payload
 
-    def _build_dossier(
+    def build(
         self,
         sources: list[dict[str, Any]],
         *,
@@ -849,7 +849,7 @@ def _valid_evidence_record(value: Any, record_type: str) -> bool:
     )
 
 
-def _dossier_map_game_ids(payload: Mapping[str, Any]) -> list[int]:
+def dossier_map_game_ids(payload: Mapping[str, Any]) -> list[int]:
     values = []
     for playbook in payload.get("map_playbooks", []):
         values.extend(playbook.get("map_games", []))

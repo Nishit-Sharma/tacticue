@@ -147,7 +147,7 @@ from wayfinder.official_match import (
 from wayfinder.recorded_context import RecordedContext, default_recorded_context, waiting_choices
 from backend.machine_read import map_place, opponent_name, saved_notices
 from backend.recompute import recompute_correction, saved_observation
-from backend.report import Report, _dossier_map_game_ids
+from backend.report import Report, dossier_map_game_ids
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
 from wayfinder.stage_input import StageInput
@@ -870,7 +870,7 @@ class LocalWorkflowService:
         payload = self._artifact_json(run.output_artifact_id)
         listed = (run.input_json or {}).get("map_game_ids") or ()
         try:
-            return [*listed, *_dossier_map_game_ids(payload)]
+            return [*listed, *dossier_map_game_ids(payload)]
         except (AttributeError, KeyError, TypeError):
             return list(listed)
 
@@ -889,7 +889,7 @@ class LocalWorkflowService:
         if not games:
             return
         ids = sorted(row["id"] for row in games)
-        dossier = self._report._build_dossier(sources, target_team=target_team, meta_window_id=meta_window_id, map_games=games)
+        dossier = self._report.build(sources, target_team=target_team, meta_window_id=meta_window_id, map_games=games)
         key = f"report:{uuid.uuid4()}"
         self.runner.run_stage(
             job_key=key, stage_key="dossier", idempotency_key=key,
@@ -1015,7 +1015,7 @@ class LocalWorkflowService:
                                 and window.id != batch["meta_window_id"]):
                             raise ContractError("This recording is from another event than the one of this report. "
                                                 "Analyze it in its own batch.")
-                        if names := self._report._other_spellings(batch["target_team"], batch["meta_window_id"], result.source_id):
+                        if names := self._report.other_spellings(batch["target_team"], batch["meta_window_id"], result.source_id):
                             raise ContractError(
                                 "A person has already corrected this recording's map. That work is saved under another "
                                 f"name of the team: {names}. This version does not open it. The recording was not "
@@ -1092,7 +1092,7 @@ class LocalWorkflowService:
                     },
                     operation=lambda: self.artifacts.put_bytes(
                         json.dumps(
-                            self._report._build_dossier(
+                            self._report.build(
                                 analyzed_sources,
                                 target_team=batch["target_team"],
                                 meta_window_id=batch["meta_window_id"],
@@ -1903,7 +1903,7 @@ class LocalWorkflowService:
                 readable_end_ms=readable_end_ms,
                 job_key=job_key,
             )
-            if not scoreboard.seen and self._report._has_machine_read_rounds([game.id for game in existing_games]):
+            if not scoreboard.seen and self._report.has_machine_read_rounds([game.id for game in existing_games]):
                 raise RuntimeError(" ".join((*scoreboard.unknowns, "The rounds from the earlier run were kept.")))
         # The scoreboard names no map, so it can only index a recording whose match is already known.
         indexed_by_scoreboard = scoreboard.seen and bool(catalog.source_binding or catalog.source_segments)
@@ -3254,7 +3254,7 @@ class LocalWorkflowService:
         source_sha256: str,
         index_progress: Mapping[str, object],
     ) -> None:
-        payload = self._report._progressive_dossier(
+        payload = self._report.progressive(
             game_id=game_id, candidate=candidate, target_team=target_team, meta_window_id=meta_window_id,
             index_progress=index_progress)
         encoded = json.dumps(payload, sort_keys=True).encode()
