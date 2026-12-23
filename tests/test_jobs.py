@@ -261,6 +261,44 @@ class JobRunnerTests(unittest.TestCase):
                 for store in stores:
                     store.close()
 
+    def test_a_lost_file_is_made_again_and_two_programs_end_with_the_same_one(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            artifacts, store = ArtifactStore(root / "artifacts"), WayfinderStore(root / "wayfinder.sqlite3")
+            path_of = lambda artifact: artifacts.root / artifact.relative_path
+            made = []
+
+            def run(runner=None, wait=lambda: None, content=None):
+                def operation():
+                    made.append(content or f"reading {len(made)}".encode())
+                    reference = artifacts.put_bytes(made[-1])
+                    wait()
+                    return reference
+                return (runner or JobRunner(store, artifacts)).run_stage(
+                    job_key="job", stage_key="readings", idempotency_key="readings:1", operation=operation)
+
+            try:
+                first = run()
+                self.assertEqual((run().resumed, len(made)), (True, 1))
+                path_of(first.artifact).unlink()
+                self.assertEqual(run(content=b"reading 0").artifact.id, first.artifact.id)
+                path_of(first.artifact).unlink()
+                both = threading.Barrier(2)
+                with ThreadPoolExecutor(2) as pool:
+                    results = [row.result() for row in [pool.submit(run, wait=both.wait) for _ in range(2)]]
+                self.assertEqual({row.run.id for row in results}, {first.run.id})
+                saved, = {row.artifact.id for row in results}
+                self.assertNotEqual(saved, first.artifact.id)
+                self.assertTrue(path_of(store.artifact(saved)).is_file())
+                self.assertIsNotNone(store.artifact(first.artifact.id), "no row is deleted")
+                path_of(store.artifact(saved)).unlink()
+                with self.assertRaisesRegex(OSError, "disk full"), patch.object(artifacts, "put_bytes", side_effect=OSError("disk full")):
+                    run()
+                self.assertEqual(store.stage_run(first.run.id).status, "completed")
+                self.assertFalse(run().resumed)
+            finally:
+                store.close()
+
     def test_restart_skips_completed_stage_and_retries_failed_stage(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

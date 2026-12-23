@@ -45,7 +45,7 @@ from wayfinder.domain import (
     StateInterval,
     now_ms,
 )
-from wayfinder.corrections import effective_replacement
+from wayfinder.corrections import effective_correction_leaves, effective_replacement
 from wayfinder.extraction.automatic_broadcast import AutomaticCandidateStream
 from wayfinder.extraction.broadcast_signals import (
     BroadcastInterval,
@@ -157,7 +157,7 @@ from backend.later_match import KEPT_WITHOUT_MATCH, came_later, give_match, maps
 from backend.machine_read import has_other_corrections, map_place, older_reader, opponent_name, saved_notices, team_keys
 from backend.recompute import recompute_correction, saved_observation
 from backend.left_out import every_choice, leave_out, move_choice, recordings_left_out
-from backend.report import Opened, Report, dossier_map_game_ids
+from backend.report import Opened, Report, can_run_again, dossier_map_game_ids
 from backend.report_recordings import recordings, saved_runs
 from backend import match_search, screen_readings, unfinished
 from backend.opened_clips import OpenedClips
@@ -315,7 +315,7 @@ class LocalWorkflowService:
         self.store = store
         self.artifacts = artifacts
         store.artifact_root = artifacts.root
-        self.runner = JobRunner(store)
+        self.runner = JobRunner(store, artifacts)
         self.ingestor = Ingestor(store=store, artifacts=artifacts)
         # The recordings whose match is being looked for again right now.
         self.looking: set[str] = set()
@@ -1302,6 +1302,8 @@ class LocalWorkflowService:
                             unchecked=unchecked,
                             newer_reader=bool(self._source_inputs(batch_id, index).get("newer_reader")),
                         )
+                        self._make_persons_clips_again(analysis, result.source_id, result.content_sha256)
+                        self._refuse_lost_evidence(analysis)
                         reference = self.artifacts.replace_damaged(json.dumps({
                             **asdict(result), "meta_window_id": batch["meta_window_id"], "analysis": analysis,
                         }, sort_keys=True).encode(), "application/json")
@@ -2023,17 +2025,14 @@ class LocalWorkflowService:
             if self._correction_watermark(map_game_id) != (corrections[-1].id if corrections else 0):
                 raise RuntimeError("a correction was saved while this recording was being analyzed; run the analysis again")
 
+        readings = {"facts": fact_payload, "coverage": list(result.coverage)}
+        save_readings = lambda: self.artifacts.put_bytes(
+            json.dumps(readings, sort_keys=True, separators=(",", ":")).encode(), "application/vnd.wayfinder.vision-detections+json")
+
         def persist_detections() -> ArtifactReference:
             refuse_a_correction_saved_meanwhile()
             self._persist_vision_detections(map_game_id, result, stage_input)
-            return self.artifacts.put_bytes(
-                json.dumps(
-                    {"facts": fact_payload, "coverage": list(result.coverage)},
-                    sort_keys=True,
-                    separators=(",", ":"),
-                ).encode(),
-                "application/vnd.wayfinder.vision-detections+json",
-            )
+            return save_readings()
 
         job_key = f"map-game:{map_game_id}"
         detection_key = f"vision-detections:{source_sha256}:{map_game_id}:{stage_input.sha256}"
@@ -2050,7 +2049,8 @@ class LocalWorkflowService:
             candidates = sorted((run for run in self.store.stage_runs_for_job(job_key) if run.stage_key == "vision_detections"
                                  and run.status == "completed" and not run.stale),
                                 key=lambda run: (run.idempotency_key == detection_key, run.id), reverse=True)
-        readings = {"facts": fact_payload, "coverage": list(result.coverage)}
+        if any(self._file_is_gone(run.output_artifact_id) for run in candidates):
+            save_readings()  # The same readings are the same file.
         saved = next((run for run in candidates if run.idempotency_key == detection_key
                       or (run.input_json or {}).get("rounds_revision", 0) == revision
                       and (corrections or reader_version.same_data_files(run.input_json or {}, provenance))
@@ -2061,7 +2061,8 @@ class LocalWorkflowService:
             provenance = {key: value for key, value in stage_input.value.items()
                           if key not in {"map_game_id", "coverage", "result_hash"}}
         elif corrections:
-            raise RuntimeError(_CORRECTED_ANALYSIS_KEPT)
+            raise RuntimeError(unfinished.CORRECTED_GONE if any(self._file_is_gone(run.output_artifact_id) for run in candidates)
+                               else _CORRECTED_ANALYSIS_KEPT)
         detection_stage = self.runner.run_stage(
             job_key=job_key,
             stage_key="vision_detections",
@@ -2300,6 +2301,12 @@ class LocalWorkflowService:
             if len(artifact_ids) != 1:
                 raise ContractError("reviewed companion revision requires correction-aware reconciliation: conflicting baseline identities")
             artifact_id = next(iter(artifact_ids))
+            if type(artifact_id) is int and self._file_is_gone(artifact_id):
+                # The file is found by its hash, so only the same facts can take its place.
+                self.artifacts.put_bytes(json.dumps(revision or unavailable_manifest(
+                    source_sha256=source_sha256, reason=NO_COMPANION), sort_keys=True).encode())
+                if self._file_is_gone(artifact_id):
+                    raise ContractError(unfinished.FACTS_GONE)
             previous = self._artifact_json(artifact_id, verify=True) if type(artifact_id) is int else None
             if not isinstance(previous, Mapping) or previous.get("source_sha256") != source_sha256:
                 raise ContractError("reviewed companion revision requires correction-aware reconciliation: baseline unavailable")
@@ -2791,9 +2798,9 @@ class LocalWorkflowService:
             owned_rounds = [row.to_dict() for row in tactical_rounds if int(row.context.map_game_id) == game_id]
             if self.store.report_corrections([game_id]):
                 existing_baselines = self.store.stage_runs_for_job(f"map-game:{game_id}")
+                encoded = json.dumps(owned_rounds, sort_keys=True).encode()
                 if not any(row.stage_key in {"tactical_claims", "tactical_baseline"} and row.status == "completed"
                            and not (row.input_json or {}).get("correction_id") for row in existing_baselines):
-                    encoded = json.dumps(owned_rounds, sort_keys=True).encode()
                     self.runner.run_stage(job_key=f"map-game:{game_id}", stage_key="tactical_baseline",
                         idempotency_key=f"map-game:{game_id}:tactical-baseline:{hashlib.sha256(encoded).hexdigest()}",
                         map_game_id=game_id, operation=lambda value=encoded: self.artifacts.put_bytes(value, "application/json"))
@@ -2801,6 +2808,12 @@ class LocalWorkflowService:
                     game = session.get(MapGame, game_id)
                     corrected = tactical_baseline(session, game)
                     baselines[game_id]["tactical"] = corrected.id
+                    same = [run.id for run in tactical_baseline_runs(session, game) if run.output_artifact_id == corrected.output_artifact_id]
+                if self._file_is_gone(corrected.output_artifact_id):
+                    # The same rounds, but a clip in them can have another name now.
+                    made = self.store.register_artifact(self.artifacts.put_bytes(encoded, "application/json"))
+                    for run_id in same:
+                        self.store.replace_lost_output(run_id, corrected.output_artifact_id, made.id)
                 continue
             owned_observations = [
                 row.to_dict() for row in observations if int(row.context.map_game_id) == game_id
@@ -3776,14 +3789,13 @@ class LocalWorkflowService:
             artifact = session.scalar(select(Artifact).where(Artifact.sha256 == sha256))
         if artifact is None:
             raise ValueError("acquired source artifact is missing")
-        return self.artifacts.resolve(
-            ArtifactReference(
-                artifact.sha256,
-                artifact.relative_path,
-                artifact.size_bytes,
-                artifact.media_type,
-            )
-        )
+        if not (path := self._artifact_path(artifact)).exists():
+            with self.store.session() as session:
+                source = session.scalar(select(Source).where(Source.content_sha256 == sha256))
+            raise ValueError("The app's copy of this recording is missing from its data folder. " + (
+                "Run the recording again." if source and can_run_again(self.store, self.artifacts, source)
+                else "The recording is not at its place either. Put it back there, and then run it again."))
+        return path
 
     def _is_published(self, map_game_id: int) -> bool:
         with self.store.session() as session:
@@ -3935,6 +3947,37 @@ class LocalWorkflowService:
         clip = self._materialize_evidence_clip(spec, source.path, source)
         return clip.sha256
 
+    def _refuse_lost_evidence(self, analysis: Mapping[str, Any]) -> None:
+        """Stop when a correction names a clip or a label file that is gone. The report cannot be made without it."""
+
+        for row in effective_correction_leaves(self.store.report_corrections(map(int, analysis["baselines"]))):
+            named = {row.replacement_json.get("reviewed_labels_sha256"), *(
+                sha256 for seen in row.replacement_json.get("observations") or () for sha256 in seen.get("evidence_ids") or ())}
+            with self.store.session() as session:
+                saved = list(session.scalars(select(Artifact.id).where(Artifact.sha256.in_(named - {None}))))
+            if any(map(self._file_is_gone, saved)):
+                raise ContractError(unfinished.CORRECTED_GONE)
+
+    def _make_persons_clips_again(self, analysis: Mapping[str, Any], source_id: int, source_sha256: str) -> None:
+        """No reading makes the clip of a kill that only a person says, so this does when its file is gone."""
+
+        source = None
+        for row in analysis.get("machine_read_rounds") or ():
+            with self.store.session() as session:
+                changes = round_corrections.changes_for(session, int(row["context"]["map_game_id"]))
+                names = {ms: change.get("clip") or change["evidence_ids"][0] for key, change in changes.items()
+                         if (change.get("clip") or change.get("evidence_ids"))
+                         and row["start_ms"] <= (ms := round_corrections.moment(key).ms) < row["end_ms"]}
+                lost = [ms for ms, sha256 in names.items() if (saved := session.scalar(
+                    select(Artifact).where(Artifact.sha256 == sha256))) is None or not self._artifact_path(saved).exists()]
+            for ms in lost:
+                source = source or VerifiedFile(self._source_artifact_path(source_sha256))
+                try:
+                    self._materialize_round_evidence(source_id=source_id, source_sha256=source_sha256, source=source,
+                                                     timestamp_ms=ms, start_ms=row["start_ms"], end_ms=row["end_ms"])
+                except (OSError, RuntimeError, ValueError) as error:
+                    logger.warning("the clip of a person's correction at %s ms was not made again: %s", ms, error)
+
     def _materialize_evidence_clip(
         self, spec: ClipSpec, source_path: Path, source: VerifiedFile | None = None
     ) -> EvidenceClip:
@@ -3989,8 +4032,11 @@ class LocalWorkflowService:
         source_sha256 = source.sha256()
         if source_sha256 != spec.source_sha256:
             raise ContractError("clip source content does not match the recorded fingerprint")
+        known = self._evidence_clip_cache.get(_clip_key(spec, of_end))
+        if known is not None and self.artifacts.resolve(known).is_file():
+            return known
         try:
-            return self._evidence_clip_cache.get(_clip_key(spec, of_end)) or regenerate_clip(
+            return regenerate_clip(
                 spec,
                 source.path,
                 self.artifacts,

@@ -504,6 +504,18 @@ class WayfinderStore:
                 raise ValueError(f"stage run {stage_run_id} does not exist")
             return refreshed
 
+    def replace_lost_output(self, stage_run_id: int, lost_artifact_id: int, artifact_id: int) -> StageRun:
+        """Give a completed stage the file that was made in place of a lost one. The first of two programs wins."""
+
+        with self.session() as session:
+            session.execute(update(StageRun).where(
+                StageRun.id == stage_run_id, StageRun.status == "completed", StageRun.output_artifact_id == lost_artifact_id,
+            ).values(output_artifact_id=artifact_id))
+            stage_run = session.get(StageRun, stage_run_id)
+            if stage_run is None or stage_run.output_artifact_id is None:
+                raise RuntimeError(f"stage run {stage_run_id} disappeared")
+            return stage_run
+
     def fail_stage_run(
         self,
         stage_run_id: int,

@@ -272,6 +272,8 @@ def _change_kill(row: dict[str, Any], key: str, change: Row, kill: Row | None) -
             "timestamp_ms": change["around"]["ms"], "map_game_id": row["context"]["map_game_id"],
             "evidence_ids": [change["clip"]] if "clip" in change else list(change["evidence_ids"]),
             "attributes": {"vision_kind": "kill", "vision_value": read},
+            # No reading has it, so its clip is only named here.
+            "only_said": True,
         }
         row["observations"].append(kill)
     values = kill["attributes"]["vision_value"]

@@ -128,6 +128,8 @@ class Opened(NamedTuple):
     damaged: Collection[int] = ()
     # The report could not be made from its recordings. What is shown is an earlier saved copy, or nothing.
     not_made: bool = False
+    # Those of gone whose recording can still be read.
+    can_run: Collection[int] = ()
 
     def shows_copy_of(self, source_id: int) -> bool:
         """Whether rounds of this recording are shown, when they can only be from an earlier saved copy of the report."""
@@ -334,9 +336,13 @@ class Report:
         opened.payload["unknowns"] = [*first, *opened.payload["unknowns"], *said]
         opened.payload["partial"] = opened.payload["partial"] or opened.not_made
         if opened.gone:
+            with self.store.session() as session:
+                opened = opened._replace(can_run={source_id for source_id in opened.gone
+                                                  if can_run_again(self.store, self.artifacts, session.get(Source, source_id))})
             # The page has this on top, so it is not among the unknowns.
             opened.payload["results_missing"] = unfinished.results_missing(
-                [opened.names[source_id] for source_id in opened.gone], copy_shown=any(map(opened.shows_copy_of, opened.gone)))
+                [opened.names[source_id] for source_id in opened.gone], copy_shown=any(map(opened.shows_copy_of, opened.gone)),
+                can_run=len(opened.can_run) == len(opened.gone))
         return opened
 
     def _open(self, *, target_team: str, meta_window_id: str) -> Opened:
@@ -534,7 +540,8 @@ class Report:
                 continue
             source = source or self._artifact_json(run.output_artifact_id, verify=True)
             if not isinstance(source, Mapping):
-                if run.output_artifact_id in named:
+                if run.output_artifact_id in named or self._nothing_lost_with(
+                        run, {source_id for source_id, _manifest_id in owners} & published.keys()):
                     continue
                 unknowns.append("A saved source result is unavailable or altered; companion notes may be incomplete")
                 continue
@@ -562,6 +569,19 @@ class Report:
         # What a published analysis says stays, also when a newer one says it too.
         kept = {str(row) for _artifact_id, analysis in published.values() for row in analysis.get("unknowns") or ()}
         return unknowns, not_published.difference(unknowns, kept)
+
+    def _nothing_lost_with(self, run: StageRun, shown: set[int]) -> bool:
+        """Whether an earlier result is gone, but every file with a person's notes on the recordings shown is there.
+
+        Without the result, nothing says which recording it was of: another one can be at its place now."""
+
+        if not shown or (self.artifacts.root / self.store.artifact(run.output_artifact_id).relative_path).exists():
+            return False
+        with self.store.session() as session:
+            notes = [row.output_artifact_id for row in session.scalars(select(StageRun).where(
+                StageRun.stage_key.in_(("reviewed_override_manifest", "reviewed_companion_revision")), StageRun.status == "completed"))
+                if (row.input_json or {}).get("source_id") in shown]
+        return all(self._artifact_json(artifact_id, verify=True) is not None for artifact_id in notes)
 
     def _dossier_evidence_resolves(self, payload: Mapping[str, Any]) -> bool:
         records = [
@@ -809,6 +829,15 @@ def _touched(session: Any, corrections: Iterable[GroundTruthCorrection], rounds:
             about = [detection.raw_sample.state_interval.round_id] if detection is not None else []
         found.update(dict.fromkeys(about, row.id))
     return found
+
+
+def can_run_again(store: WayfinderStore, artifacts: ArtifactStore, source: Source) -> bool:
+    """Whether a person can add this recording again: it is at its own place, or on the web. The app's copy is not enough."""
+
+    try:
+        return recording_path(store, artifacts, source.locator, source.content_sha256) == source.locator
+    except (OSError, ValueError):
+        return False
 
 
 def _what_is_wrong(session: Any, publication: SourcePublication) -> str | None:

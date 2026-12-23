@@ -41,7 +41,7 @@ class IndexStageResult:
 class BroadcastIndexPipeline:
     def __init__(self, *, store: WayfinderStore, artifacts: ArtifactStore):
         self.artifacts = artifacts
-        self.runner = JobRunner(store)
+        self.runner = JobRunner(store, artifacts)
 
     def run(
         self,
