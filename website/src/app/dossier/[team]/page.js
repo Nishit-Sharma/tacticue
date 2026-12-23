@@ -5,11 +5,11 @@ import { useParams, useSearchParams } from "next/navigation";
 import React from "react";
 import { flushSync } from "react-dom";
 import { evidenceArtifactHref, isDossier } from "@/lib/schema";
+import { AppRounds } from "./app-rounds";
 import {
-  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, followRoundLink, isPartlyRead, isPlainClick, killCountText,
-  missingLines, noKillsReason, patternState, reportState, placeAfterMove, resultState, roundIdFromHash, roundsByMap, roundTimesText,
-  scoreText, teamFromAddress, winnerText,
+  appRoundsPlace, emptyPatternText, patternState, placeAfterMove, reportState, resultState, roundIdFromHash, teamFromAddress,
 } from "./page-state";
+import { openRoundCard, roundAnchorId, roundKey, RoundLink } from "./round-link";
 
 const STAGE_ORDER = ["setup", "opening", "mid_round", "commitment", "resolution"];
 
@@ -27,41 +27,7 @@ function duration(value) {
   return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
 }
 
-function roundKey(row) {
-  return JSON.stringify([String(row?.map_game_id), row?.round_number]);
-}
-
-function roundAnchorId(row) {
-  return `round-${Array.from(roundKey(row), (char) => char.codePointAt(0).toString(16)).join("-")}`;
-}
-
 const ReviewedRounds = React.createContext(new Set());
-
-function openRoundCard(id) {
-  const card = document.getElementById(id);
-  if (!(card instanceof HTMLDetailsElement)) return false;
-  card.open = true;
-  card.querySelector("summary")?.focus();
-  return true;
-}
-
-function RoundLink({ row, children }) {
-  const id = roundAnchorId(row);
-  const linkId = React.useId();
-  return (
-    <a
-      id={linkId}
-      href={`#${id}`}
-      onClick={(event) => {
-        if (!isPlainClick(event) || !document.getElementById(id)) return;
-        event.preventDefault();
-        followRoundLink(window, linkId, id, openRoundCard);
-      }}
-    >
-      {children}
-    </a>
-  );
-}
 
 function SupportingRounds({ rows }) {
   const reviewed = React.useContext(ReviewedRounds);
@@ -336,156 +302,6 @@ function RoundExplorer({ explorer }) {
   );
 }
 
-function KillClip({ id, kill, label }) {
-  const [failed, setFailed] = React.useState(false);
-  return (
-    <div id={id} className="kill-clip">
-      {failed ? (
-        <div role="alert" className="alert" data-tone="error">This clip could not be played. Check that the local analyzer is running, then close the clip and play it again.</div>
-      ) : (
-        <video
-          src={`${evidenceArtifactHref(kill.evidence_ids[0])}#t=${clipStartSeconds(kill)}`}
-          controls
-          autoPlay
-          playsInline
-          aria-label={`Clip: ${label}`}
-          onError={() => setFailed(true)}
-        />
-      )}
-    </div>
-  );
-}
-
-function KillRow({ kill, round, open, onToggle }) {
-  const clipId = `clip-${kill.id}`;
-  const killer = kill.killer || "Unknown player";
-  const victim = kill.victim || "an unknown player";
-  const team = (role) => <span className="muted">({role ? round[role] : "team unknown"})</span>;
-  return (
-    <li className="kill-row">
-      <span className="mono muted">{clock(kill.timestamp_ms)}</span>
-      <span><strong>{killer}</strong> {team(kill.killer_team)} killed <strong>{victim}</strong> {team(kill.victim_team)}</span>
-      <button type="button" className="secondary-button" aria-expanded={open} aria-controls={open ? clipId : undefined} onClick={onToggle}>
-        {open ? "Close clip" : "Play clip"}<span className="sr-only"> of {killer} killing {victim}</span>
-      </button>
-      {open ? <KillClip id={clipId} kill={kill} label={`${killer} killed ${victim} at ${clock(kill.timestamp_ms)}`} /> : null}
-    </li>
-  );
-}
-
-function AppRoundCard({ round, playing, setPlaying }) {
-  function toggle(event, id) {
-    // Closing a clip higher up must not move the button that was just pressed, and a new clip must not play off screen.
-    const button = event.currentTarget;
-    const top = button.getBoundingClientRect().top;
-    flushSync(() => setPlaying((current) => (current === id ? null : id)));
-    window.scrollBy({ top: button.getBoundingClientRect().top - top, behavior: "instant" });
-    button.closest("li").scrollIntoView({ block: "nearest", behavior: "instant" });
-  }
-  return (
-    <details
-      id={roundAnchorId(round)}
-      className="round-card app-round"
-      onToggle={(event) => {
-        if (!event.currentTarget.open && round.kills.some((kill) => kill.id === playing)) setPlaying(null);
-      }}
-    >
-      <summary>
-        <span className="status-line">
-          <strong>Round {round.round_number}</strong>
-          <span className="status-badge">{round.side || "Side unknown"}</span>
-        </span>
-        <span>{winnerText(round)}</span>
-        <span className="app-round-score">{scoreText(round)}</span>
-        <span className="muted">{killCountText(round.kills)}</span>
-        <span className="status-line">
-          {round.official?.differences.length ? <span className="status-badge" data-status="failed">Differs</span> : null}
-          {isPartlyRead(round) ? <span className="status-badge" data-status="unknown">Partly read</span> : null}
-        </span>
-      </summary>
-      <div className="detail-body stack">
-        <p className="muted">{round.side ? `${round.target_team} on ${round.side}. ` : "Side unknown. "}{roundTimesText(round)}</p>
-        {round.official?.differences.length ? (
-          <div className="alert" data-tone="warning">
-            <strong>This round differs from the official record. Nothing was changed.</strong>
-            <ul className="plain-list">{round.official.differences.map((text) => <li key={text}>{text}.</li>)}</ul>
-          </div>
-        ) : null}
-        <Unknowns values={round.unknowns} />
-        {round.kills.length ? (
-          <ol className="kill-list" aria-label={`Kills the app read in round ${round.round_number}`}>
-            {round.kills.map((kill) => (
-              <KillRow key={kill.id} kill={kill} round={round} open={playing === kill.id} onToggle={(event) => toggle(event, kill.id)} />
-            ))}
-          </ol>
-        ) : <div className="empty-state">The app read no kills in this round. There may have been some.</div>}
-      </div>
-    </details>
-  );
-}
-
-function MissingOnMap({ rounds }) {
-  const lines = missingLines(rounds);
-  if (!lines.length) return null;
-  return (
-    <details className="claim missing-on-map">
-      <summary><strong>What may be missing on {rounds[0].map_label}</strong></summary>
-      <ul className="plain-list">
-        {lines.map((line) => (
-          <li key={line.key}>
-            {line.text}: {line.rounds.length === 1 ? "round" : "rounds"}{" "}
-            <span className="round-links">
-              {line.rounds.map((round) => (
-                <RoundLink key={round.round_number} row={round}><span className="sr-only">Round </span>{round.round_number}</RoundLink>
-              ))}
-            </span>
-          </li>
-        ))}
-      </ul>
-    </details>
-  );
-}
-
-function AppRounds({ part }) {
-  const [playing, setPlaying] = React.useState(null);
-  const maps = roundsByMap(part.rounds).map((rounds) => ({ rounds, noKills: noKillsReason(part, rounds) }));
-  return (
-    <section id="app-rounds" className="panel dossier-section" aria-labelledby="app-rounds-heading">
-      <div className="panel-header"><div className="section-label">Not reviewed</div><h2 id="app-rounds-heading">Rounds read by the app</h2></div>
-      <div className="panel-body stack">
-        {part.rounds.length ? (
-          <div className="alert" data-tone="warning">The app read this from the recording and nobody has checked it. Watch the clip before you rely on a kill. These rounds and kills are not counted anywhere else in this report. Only the map itself is, under Map playbooks.</div>
-        ) : null}
-        <Unknowns values={list(part.unknowns).filter((text) => !maps.some((map) => map.noKills === text))} />
-        {maps.map(({ rounds, noKills }) => {
-          const [first] = rounds;
-          const kills = rounds.reduce((total, round) => total + round.kills.length, 0);
-          const official = list(part.official_record).find((row) => row.map_game_id === first.map_game_id);
-          return (
-            <article key={first.map_game_id} className="stack">
-              <div>
-                <h3>{first.map_label}: {first.target_team} vs {first.opponent}</h3>
-                <p className="muted">{rounds.length} {rounds.length === 1 ? "round" : "rounds"}, {killCountText(Array(kills).fill(null)).toLowerCase()}. Times are positions in {first.recording}.</p>
-              </div>
-              {noKills ? <div className="alert" data-tone="warning">{noKills}</div> : null}
-              {official ? (
-                <div className="alert" data-tone={official.complete ? undefined : "warning"}>
-                  <strong>{official.text}</strong>
-                  <div>{official.teams.join(" vs ")}, {official.event}, {official.date}</div>
-                </div>
-              ) : null}
-              <MissingOnMap rounds={rounds} />
-              <div className="app-round-list">
-                {rounds.map((round) => <AppRoundCard key={round.round_number} round={round} playing={playing} setPlaying={setPlaying} />)}
-              </div>
-            </article>
-          );
-        })}
-      </div>
-    </section>
-  );
-}
-
 function VetoForecast({ forecast }) {
   const sequences = list(forecast?.sequences);
   return (
@@ -542,39 +358,42 @@ export default function DossierPage() {
   const [loading, setLoading] = React.useState(Boolean(team && metaWindow));
   const [error, setError] = React.useState("");
 
-  React.useEffect(() => {
-    if (!team || !metaWindow) return;
-    let cancelled = false;
-    async function load() {
-      try {
-        const response = await fetch(`/api/workflow/dossier/${encodeURIComponent(team)}?meta_window_id=${encodeURIComponent(metaWindow)}`, { cache: "no-store" });
-        const payload = await response.json();
-        if (!response.ok) throw new Error(payload.detail || "Unable to load the dossier");
-        if (!isDossier(payload)) throw new Error("The local analyzer returned an invalid dossier");
-        if (!cancelled) setDossier(payload);
-      } catch (caught) {
-        if (!cancelled) setError(caught.message);
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    }
-    load();
-    return () => { cancelled = true; };
+  // Only the answer to the newest question is shown, so that a slow one cannot bring an older report back.
+  const asked = React.useRef(0);
+  const load = React.useCallback(async () => {
+    const turn = ++asked.current;
+    const response = await fetch(`/api/workflow/dossier/${encodeURIComponent(team)}?meta_window_id=${encodeURIComponent(metaWindow)}`, { cache: "no-store" });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.detail || "Unable to load the dossier");
+    if (!isDossier(payload)) throw new Error("The local analyzer returned an invalid dossier");
+    if (turn !== asked.current) return payload;
+    // At once, so that whoever asked can put the focus into the new page.
+    flushSync(() => setDossier(payload));
+    return payload;
   }, [team, metaWindow]);
+
+  React.useEffect(() => {
+    if (!team || !metaWindow) return undefined;
+    let cancelled = false;
+    load().catch((caught) => { if (!cancelled) setError(caught.message); }).finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; asked.current += 1; };
+  }, [load, team, metaWindow]);
 
   const reviewedRounds = React.useMemo(
     () => new Set(list(dossier?.round_explorer?.rounds).map(roundKey)),
     [dossier],
   );
 
+  // Not again after a correction, which loads the report anew: the focus belongs to the person then.
+  const loaded = Boolean(dossier);
   React.useEffect(() => {
-    if (!dossier) return undefined;
+    if (!loaded) return undefined;
     const id = roundIdFromHash(window.location.hash);
     if (id) openRoundCard(id);
     const moved = (event) => placeAfterMove(window, event.oldURL, openRoundCard);
     window.addEventListener("hashchange", moved);
     return () => window.removeEventListener("hashchange", moved);
-  }, [dossier]);
+  }, [loaded]);
 
   const patterns = patternState(dossier);
   const appRounds = appRoundsPlace(dossier);
@@ -608,12 +427,12 @@ export default function DossierPage() {
           {reportState(dossier).alerts.map((text) => <div key={text} className="alert" data-tone="warning">{text}</div>)}
           {dossier.saved_elsewhere ? <div className="alert" data-tone="warning">{dossier.saved_elsewhere}</div> : null}
           {nothingToShow ? <Unknowns values={dossier.unknowns} /> : null}
-          {appRounds === "first" ? <AppRounds part={dossier.machine_read_rounds} /> : null}
+          {appRounds === "first" ? <AppRounds part={dossier.machine_read_rounds} reload={load} /> : null}
           <EmergencyBrief brief={dossier.emergency_brief} patterns={patterns} results={resultState(dossier)} />
           <MapPlaybooks playbooks={dossier.map_playbooks} patterns={patterns} />
           <PatternLibrary library={dossier.pattern_library} patterns={patterns} />
           <RoundExplorer explorer={dossier.round_explorer} />
-          {appRounds === "after_reviewed" ? <AppRounds part={dossier.machine_read_rounds} /> : null}
+          {appRounds === "after_reviewed" ? <AppRounds part={dossier.machine_read_rounds} reload={load} /> : null}
           <VetoForecast forecast={veto} />
           <VetoTrends trends={dossier.veto_trends} />
           {nothingToShow ? null : <Unknowns values={dossier.unknowns} />}

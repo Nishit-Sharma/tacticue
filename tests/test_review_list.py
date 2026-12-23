@@ -18,7 +18,7 @@ from wayfinder.store import WayfinderStore
 UNREADABLE = "killfeed ROI or OCR unreadable"
 UNREADABLE_TEXT = "The app could not read the killfeed here, so kills may be missing."
 NO_READER_TEXT = "The app had no text reader for the killfeed here, so kills may be missing."
-MACHINE_READ = "The app read this round itself and nobody has reviewed it, so it cannot be corrected."
+MACHINE_READ = "The app read this round itself. Correct it in the report of its team, under “Rounds read by the app”."
 
 
 def _main():
@@ -192,12 +192,12 @@ class NoticeTests(unittest.TestCase):
                                   "The live game was off screen during this round (replay transition)."])
                 self.assertEqual([item.critical for item in items], [not machine_read] * 2)
 
-    def test_the_notice_about_rounds_the_app_read_says_it_cannot_be_corrected(self):
+    def test_the_notice_about_rounds_the_app_read_says_where_to_correct_them(self):
         row = _actionable_map_ambiguity({"code": "machine_read_rounds", "message": "The app read these rounds.",
                                          "start_ms": 0, "end_ms": 1})
         with _map_with_coverage((), {"critical_ambiguities": [row]}) as (store, game_id):
             item, = ReviewService(store).review_list(map_game_id=game_id)
-            self.assertIn("cannot be corrected", item.not_correctable)
+            self.assertIn("Correct them in the report", item.not_correctable)
             self.assertEqual((item.effect, item.source_evidence, item.critical), ("Not counted in the report.", (), False))
 
     def test_every_reason_a_reader_saves_has_plain_words_and_an_unknown_one_is_kept(self):

@@ -25,6 +25,8 @@ COMMANDS = {
     "website_tests": (["npm", "test"], WEBSITE),
     "website_eslint": (["npx", "eslint", "src"], WEBSITE),
     "website_build": (["npm", "run", "build"], WEBSITE),
+    # Needs the build above, Google Chrome and the packages of the backend.
+    "website_browser_tests": (["npm", "run", "test:browser"], WEBSITE),
     "npm_audit_high": (["npm", "audit", "--audit-level=high"], WEBSITE),
 }
 
@@ -258,7 +260,7 @@ def main() -> int:
             passed, details = tests["ran"] > 0 and not tests["failed"] and not new_skips, {"tests": tests}
         else:
             command, cwd = COMMANDS[name]
-            exit_code = subprocess.run(command, cwd=cwd, check=False).returncode
+            exit_code = subprocess.run(command, cwd=cwd, env={**os.environ, "PYTHON": sys.executable}, check=False).returncode
             passed, details = exit_code == 0, {"command": command, "exit_code": exit_code}
         results.append({
             "name": name,

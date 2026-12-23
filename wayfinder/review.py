@@ -1192,8 +1192,8 @@ def _load_target(session: Any, target_type: str, target_id: int) -> Any:
     return target
 
 
-_MACHINE_READ = "The app read this round itself and nobody has reviewed it, so it cannot be corrected."
-_MACHINE_READ_MAP = "The app read these rounds itself and nobody has reviewed them, so they cannot be corrected."
+_MACHINE_READ = "The app read this round itself. Correct it in the report of its team, under “Rounds read by the app”."
+_MACHINE_READ_MAP = "The app read these rounds itself. Correct them in the report of their team, under “Rounds read by the app”."
 
 
 def _is_machine_read(round_: Round | None) -> bool:

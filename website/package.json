@@ -8,7 +8,8 @@
     "build": "next build",
     "start": "next start --hostname 127.0.0.1",
     "lint": "next lint",
-    "test": "node --test src/lib/*.test.js"
+    "test": "node --test src/lib/*.test.js",
+    "test:browser": "node --test browser-tests/*.test.js"
   },
   "dependencies": {
     "next": "15.5.31",
@@ -20,6 +21,7 @@
     "@tailwindcss/postcss": "^4",
     "eslint": "^9",
     "eslint-config-next": "15.5.31",
+    "playwright-core": "1.66.1",
     "tailwindcss": "^4"
   },
   "overrides": {

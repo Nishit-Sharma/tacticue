@@ -94,7 +94,16 @@ jobs:
           cache-dependency-path: website/package-lock.json
       - run: npm ci
         working-directory: website
-      - run: python3 tools/verify.py --only website_tests website_eslint website_build npm_audit_high
+      # The browser tests use the Chrome of this image and the real backend, which needs everything except PyTorch.
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg python3-venv
+          python3 -m venv "$RUNNER_TEMP/venv"
+          grep -v '^torch==' backend/requirements.txt > "$RUNNER_TEMP/requirements.txt"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -r "$RUNNER_TEMP/requirements.txt"
+      - run: >-
+          "$RUNNER_TEMP/venv/bin/python" tools/verify.py
+          --only website_tests website_eslint website_build website_browser_tests npm_audit_high
 
   # The one name to require before a merge. A skipped or cancelled job counts as a failure.
   checks:
