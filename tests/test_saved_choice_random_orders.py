@@ -25,16 +25,16 @@ from wayfinder.extraction.vision import clock_text
 APPS, PARTS = st.integers(0, 1), st.integers(0, len(STARTS) - 1)
 MATCHES = st.sampled_from(("listed", "twin", "elsewhere", "unreadable"))
 EVENTS = st.sampled_from(("none", "nowhere", "elsewhere"))
-# Left to luck, few orders choose a map's match again for another map, restart or search while a choice waits for a report of
-# its own event, or lose two choices at once.
-BEGINNINGS = st.sampled_from(("nothing chosen", "one chosen", "one moves", "one waits", "two lost"))
+# Left to luck, few orders choose a map's match again for another map, restart or search while choices wait for a report of
+# their own event, choose while a chosen map is not shown, or lose two choices at once.
+BEGINNINGS = ("nothing chosen", "one chosen", "one moves", "one waits", "two wait", "one unseen", "two lost")
 # The seconds in which a reader version sees no scoreboard. The last one loses two maps in one step.
 HIDDEN = {"every map": (), "not the third map": ((119, 170),), "only the first map": ((60, 170),)}
 READINGS = st.sampled_from(tuple(HIDDEN))
 # How many steps of one whole run have to get through. An app that refuses them loses nothing, and would pass. The numbers are
 # far below the usual ones, because every change in the class SavedChoices makes Hypothesis try other orders.
-LEAST = {"choice": 25, "choice beside another": 10, "search": 20, "search with a result": 10, "search while one waits": 2,
-         "restart with a choice": 15, "restart while one waits": 2}
+LEAST = {"choice": 25, "choice beside another": 10, "search": 20, "search with a result": 10, "search while one waits": 1,
+         "restart with a choice": 15, "restart while one waits": 1}
 
 
 class World:
@@ -99,8 +99,9 @@ def names(said, row):
 class SavedChoices(RuleBasedStateMachine):
     world: World
 
-    @initialize(beginning=BEGINNINGS, part=PARTS)
+    @initialize(beginning=st.sampled_from(BEGINNINGS), part=PARTS)
     def begin(self, beginning, part):
+        self.must_accept = True
         self.world.built.saved.write_bytes(self.world.first)
         self.apps = [self.world.built.service(), self.world.built.service()]
         if beginning != "nothing chosen":
@@ -114,8 +115,20 @@ class SavedChoices(RuleBasedStateMachine):
         if beginning == "one waits":
             self.restart(0)
             self.search(1, "none", "every map")
+            self.search(0, "nowhere", "every map")
+        if beginning == "two wait":
+            second, third = (part + 1) % len(STARTS), (part + 2) % len(STARTS)
+            self.pick(0, "nowhere", second, "twin", second + 1, "every map")
+            self.pick(1, "elsewhere", third, "elsewhere", third + 1, "every map")
+            self.search(0, "nowhere", "every map")
+            self.search(1, "elsewhere", "every map")
+            self.pick(0, "nowhere", third, "twin", part + 1, "every map")
+        if beginning == "one unseen":
+            self.pick(0, "nowhere", 2, "twin", 3, "every map")
+            self.pick(1, "nowhere", 0, "twin", 1, "not the third map")
         if beginning == "two lost":
             self.search(1, "nowhere", "only the first map")
+        self.must_accept = False
 
     def step(self, kind, act, reading="every map", picked=None):
         """Do one thing in one app, and compare the saved file before and after it with what the app said."""
@@ -127,6 +140,7 @@ class SavedChoices(RuleBasedStateMachine):
                 said = act() or ""
             except ValueError:
                 assert read(built) == before, "a refused step changed the saved matches"
+                assert not self.must_accept, "the app refused a step that begins an order, and that is always possible"
                 return
         before, saved = json.loads(before), json.loads(read(built))
         earlier, now = choices(before), choices(saved)
@@ -187,6 +201,10 @@ class SavedChoiceRandomOrderTests(unittest.TestCase):
         with recording(*STARTS, listed=(STARTS,)) as built, mock.patch.multiple(workflow, **lengths):
             world = World(built)
             machine = type("SavedChoices", (SavedChoices,), {"world": world})
+            # Hypothesis can leave a beginning out, so each one is tried once before the random orders.
+            for beginning in BEGINNINGS:
+                with self.subTest(beginning=beginning):
+                    machine().begin(beginning, 0)
             run_state_machine_as_test(machine, settings=settings(
                 max_examples=34, stateful_step_count=10, deadline=None, database=None, derandomize=True,
                 report_multiple_bugs=False, suppress_health_check=list(HealthCheck)))
