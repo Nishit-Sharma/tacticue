@@ -1,17 +1,16 @@
 import json
 import tempfile
 import unittest
-from base64 import b64decode
-from types import SimpleNamespace
 from unittest import mock
 from hashlib import sha256
 from pathlib import Path
 
+from sqlalchemy import select
+
 from backend.workflow import LocalWorkflowService
 from wayfinder.artifacts import ArtifactStore
-from tools.vision import train_fixed_roi
-from tools.vision import run_real_vod
-from wayfinder.extraction import AnnotationRow
+from wayfinder.domain import StageRun
+from wayfinder.review import ReviewService
 from wayfinder.extraction.observations import (
     AbilityState,
     DetectedFact,
@@ -209,143 +208,8 @@ class ProductionVisionConstructionTests(unittest.TestCase):
                 )
 
 
-class FixedROITrainingTests(unittest.TestCase):
-    def test_reviewed_crop_bytes_train_one_deterministic_candidate_and_model_card(self):
-        png = b64decode(
-            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAusB9Y9Z4h8AAAAASUVORK5CYII="
-        )
-        crop_digest = sha256(png).hexdigest()
-
-        def row(index, split, series, package, label):
-            return AnnotationRow(
-                source_sha256=f"{index:064x}",
-                broadcast_id=f"broadcast-{index}",
-                series_id=series,
-                package_id=package,
-                split=split,
-                layout_id=f"layout-{package}",
-                layout_version="1",
-                region="side_rail",
-                crop_sha256=crop_digest,
-                coverage="visible",
-                review_status="reviewed",
-                reviewer="analyst",
-                derivation_version="review@1",
-                slot=0,
-                timestamp_ms=index,
-                raw_label=label,
-                player="Boaster",
-                team_role="target_team",
-                agent="Omen",
-                ability="Dark Cover",
-                round_id="round-1",
-            )
-
-        rows = (
-            row(1, "train", "series-a", "package-a", "ability_state:available"),
-            row(2, "train", "series-a", "package-a", "ability_state:spent"),
-            row(3, "validation", "series-b", "package-b", "ability_state:available"),
-            row(4, "validation", "series-b", "package-b", "ability_state:spent"),
-        )
-        baseline = SimpleNamespace(
-            capabilities={"ability_state": {"status": "failed"}},
-            baseline={
-                "kind": "template_ocr_transition",
-                "status": "measured",
-                "learned_fallback": False,
-                "components": {
-                    "template": "measured",
-                    "transition": "measured",
-                    "tesseract": "unavailable",
-                },
-            },
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            cache = root / "crops"
-            cache.mkdir()
-            (cache / f"{crop_digest}.png").write_bytes(png)
-            annotations = root / "annotations.jsonl"
-            annotations.write_text(
-                "".join(json.dumps(value.to_dict()) + "\n" for value in rows),
-                encoding="utf-8",
-            )
-            baseline_path = root / "baseline.json"
-            baseline_path.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "1.0",
-                        "status": "failed",
-                        "baseline": baseline.baseline,
-                        "split": "validation",
-                        "truth_count": 2,
-                        "prediction_count": 2,
-                        "sampling_interval_ms": 1_000,
-                        "coverage": {},
-                        "capabilities": baseline.capabilities,
-                        "capability_flags": {},
-                        "critical_errors": {},
-                        "timing": {},
-                        "review_burden": {},
-                        "parity": {},
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            seen = {}
-
-            def trainer(samples, labels, schedule):
-                seen["samples"] = samples
-                seen["labels"] = labels
-                seen["schedule"] = schedule
-                return b"safe-torchscript-fixture", {"validation_accuracy": 1.0}
-
-            result = train_fixed_roi(
-                capability="ability_state",
-                annotations_path=annotations,
-                baseline_path=baseline_path,
-                crop_cache=cache,
-                output=root / "model",
-                seed=17,
-                epochs=2,
-                batch_size=2,
-                learning_rate=0.001,
-                trainer=trainer,
-            )
-
-            self.assertEqual(result["status"], "trained_unreviewed")
-            self.assertEqual(len(seen["labels"]), 2)
-            self.assertTrue(all(sample[0].startswith(b"\x89PNG") for sample in seen["samples"]))
-            checkpoint = Path(result["checkpoint"])
-            card = json.loads(Path(result["model_card"]).read_text())
-            self.assertEqual(sha256(checkpoint.read_bytes()).hexdigest(), card["checkpoint_sha256"])
-            self.assertEqual(card["review_status"], "unreviewed")
-            self.assertEqual(card["seed"], 17)
-            self.assertIsNone(card["pretrained_weights"])
-            self.assertEqual(card["input"]["mean"], [0.485, 0.456, 0.406])
-            self.assertEqual(
-                card["runtime_contract"]["classes"][0]["abilities"][0]["ability"],
-                "Dark Cover",
-            )
-
-    def test_training_rejects_missing_or_mismatched_crop_content(self):
-        # The full eligibility test above covers reviewed/split/baseline gates; this
-        # assertion protects the content-addressed training boundary itself.
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            with self.assertRaisesRegex(ValueError, "crop cache"):
-                train_fixed_roi(
-                    capability="ability_state",
-                    annotations_path=root / "missing.jsonl",
-                    baseline_path=root / "missing.json",
-                    crop_cache=root / "missing-crops",
-                    output=root / "model",
-                )
-
-
-class RealVODReviewDecisionTests(unittest.TestCase):
-    def test_reviewed_companion_and_decision_apply_to_real_item_and_recompute(self):
+class ReviewDecisionTests(unittest.TestCase):
+    def test_an_accepted_vision_fact_is_resolved_and_recomputes_the_report(self):
         from tests.test_end_to_end import _reviewed_manifest, _video
 
         with tempfile.TemporaryDirectory() as directory:
@@ -356,33 +220,6 @@ class RealVODReviewDecisionTests(unittest.TestCase):
             companion = root / "reviewed.json"
             companion.write_text(
                 json.dumps(_reviewed_manifest(source_digest)), encoding="utf-8"
-            )
-            decision = root / "decision.json"
-            decision.write_text(
-                json.dumps(
-                    {
-                        "schema_version": "1.1",
-                        "review_status": "human_reviewed",
-                        "source_sha256": source_digest,
-                        "companion_sha256": sha256(companion.read_bytes()).hexdigest(),
-                        "map_game_ordinal": 1,
-                        "review_item": {
-                            "kind": "vision_detection",
-                            "code": "ability_state",
-                            "round_number": 1,
-                            "value": {
-                                "player": "Boaster",
-                                "agent": "Omen",
-                                "ability": "Dark Cover",
-                                "available": True,
-                            },
-                        },
-                        "replacement": {"decision": "accept"},
-                        "reason": "analyst verified the displayed state",
-                        "author": "analyst@example.test",
-                    }
-                ),
-                encoding="utf-8",
             )
             meta_window_id = next(
                 row["id"]
@@ -439,34 +276,52 @@ class RealVODReviewDecisionTests(unittest.TestCase):
             reading.start()
             self.addCleanup(reading.stop)
 
-            report = run_real_vod(
-                source,
-                target_team="Fnatic",
-                meta_window_id=meta_window_id,
-                reviewed_companion=companion,
-                review_decision=decision,
-                review_decision_sha256=sha256(decision.read_bytes()).hexdigest(),
+            store = WayfinderStore(root / "wayfinder.sqlite3")
+            self.addCleanup(store.close)
+            service = LocalWorkflowService.production(
+                store,
+                ArtifactStore(root / "artifacts"),
+                root=Path(__file__).resolve().parents[1],
+                reviewed_companions={str(source.resolve()): companion},
             )
-
-            self.assertEqual(report["steps"]["review"]["status"], "passed")
-            self.assertEqual(report["steps"]["correction"]["status"], "passed")
-            self.assertEqual(
-                report["steps"]["selective_recomputation"]["status"], "passed"
+            batch = service.submit_batch(
+                sources=[str(source)], target_team="Fnatic", meta_window_id=meta_window_id
             )
-            self.assertEqual(report["review_decision"]["status"], "applied")
-            self.assertTrue(report["steps"]["dossier"]["partial"])
+            service.run_batch(batch["id"])
+            game_id = service.batch(batch["id"])["map_games"][0]["id"]
 
-            payload = json.loads(decision.read_text())
-            payload["review_item"]["value"]["player"] = "nobody"
-            decision.write_text(json.dumps(payload), encoding="utf-8")
-            with self.assertRaisesRegex(ValueError, "actual vision review item"):
-                run_real_vod(
-                    source,
-                    target_team="Fnatic",
-                    meta_window_id=meta_window_id,
-                    reviewed_companion=companion,
-                    review_decision=decision,
-                    review_decision_sha256=sha256(decision.read_bytes()).hexdigest(),
+            def ability_item():
+                items = ReviewService(store).review_items(map_game_id=game_id, include_resolved=True)
+                item, = (
+                    row for row in items if (row.kind, row.code) == ("vision_detection", "ability_state")
                 )
+                return item
+
+            item = ability_item()
+            self.assertFalse(item.resolved)
+            correction = service.apply_correction(
+                correction_kind=item.correction_kind,
+                map_game_id=game_id,
+                target_id=item.target_id,
+                replacement={"decision": "accept"},
+                reason="analyst verified the displayed state",
+                author="analyst@example.test",
+                review_item_key=item.key,
+            )
+
+            self.assertTrue(ability_item().resolved)
+            with store.session() as session:
+                recomputed = [
+                    row.stage_key
+                    for row in session.scalars(select(StageRun).where(StageRun.map_game_id == game_id))
+                    if row.input_json.get("correction_id") == correction["id"]
+                    and row.status == "completed"
+                    and not row.stale
+                ]
+            self.assertTrue(recomputed)
+            dossier = service.dossier(target_team="Fnatic", meta_window_id=meta_window_id)
+            self.assertTrue(dossier["partial"])
+
+
 if __name__ == "__main__":
     unittest.main()

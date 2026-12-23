@@ -111,8 +111,15 @@ def choose(built, batch, place, series_id, ordinal):
 
 
 class SeveralMapsWorkflowTests(unittest.TestCase):
+    # Some tests here are split in two, so that they can run at the same time.
     def test_every_map_is_found_compared_and_reported_on_its_own(self):
-        for count in (2, 3):
+        self.check_every_map(2)
+
+    def test_every_map_of_three_is_found_compared_and_reported_on_its_own(self):
+        self.check_every_map(3)
+
+    def check_every_map(self, *counts):
+        for count in counts:
             with self.subTest(maps=count), recording(*STARTS[:count], listed=(STARTS[:count],)) as built:
                 batch = built.run()
                 source, = batch["sources"]
@@ -503,6 +510,12 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
             self.assertIn("from another event", batch["sources"][0]["error"])
 
     def test_saved_matches_that_cannot_be_right_are_refused_as_a_whole(self):
+        self.check_refused(True)
+
+    def test_saved_matches_that_cannot_be_right_are_refused_without_the_service_too(self):
+        self.check_refused(False)
+
+    def check_refused(self, *service):
         def damage(built):
             built.saved.write_text(built.saved.read_text().replace('"ordinal": 2', '"ordinal": 1'))
 
@@ -520,7 +533,7 @@ class SeveralMapsWorkflowTests(unittest.TestCase):
 
         for change, reason in ((damage, "could not be used"), (move, "do not agree with the maps it shows"),
                                (show_another, "do not agree with the maps it shows")):
-            for back in (True, False):
+            for back in service:
                 with self.subTest(change.__name__, service=back), recording(*STARTS[:2], listed=(STARTS[:2],)) as built:
                     first = built.run()
                     change(built)

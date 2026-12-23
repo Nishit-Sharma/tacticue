@@ -135,10 +135,7 @@ this does not assert complete-source truth, full Map Game quality, held-out
 promotion, agent/ability coverage or M5/Core ML/NVIDIA release performance. Its
 176.235-second execution used a fresh SQLite/artifact store; OS and framework
 caches were not controlled. No speedup or representative hardware claim is made.
-The timing-review candidate remains a different contract from `--review-labels`.
 
-Continue the actual deferred roadmap: inspect benchmark stage-execution semantics
-before changing warm runs (they already create a new batch), enforce manifest-owned
-budgets, add the selected static/CI lanes, and obtain independent reviewed corpus
-coverage for the remaining vision/accelerator gates. Keep existing truth, user
+Continue the actual deferred roadmap: add the selected static/CI lanes, and obtain
+independent reviewed corpus coverage. Keep existing truth, user
 changes, and denied network actions intact.

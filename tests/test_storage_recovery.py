@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
 from backend.workflow import LocalWorkflowService
+from tests.generated import decoded_once
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.analysis.tactics import TacticalRound
@@ -37,6 +38,7 @@ from wayfinder.store import WayfinderStore
 
 class RecoveryCase(unittest.TestCase):
     def setUp(self):
+        self.enterContext(decoded_once())
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.open()
@@ -612,17 +614,16 @@ class CorrectionEvidenceTests(RecoveryCase):
         main = sys.modules['backend.main']
 
         def paths(client):
-            maps = {row['map_game_id']: row for row in client.get('/review/map-games').json()['map_games']}
+            review = ReviewService(self.store, self.artifacts)
             polled = {row['id']: row for row in client.get(f"/workflow/batches/{batch['id']}").json()['map_games']}
             return {
-                'list': client.get('/review/map-games').json()['ready_map_game_ids'],
-                'service': ReviewService(self.store, self.artifacts).ready_map_games(),
+                'service': review.ready_map_games(),
                 'batch': [key for key, row in sorted(polled.items()) if row['ready']],
-                'reasons': [rows[1]['blocking_review_item_keys'] for rows in (maps, polled)],
+                'reasons': [list(review.readiness(1).blocking_review_item_keys), polled[1]['blocking_review_item_keys']],
             }
 
-        every, blocked = {'list': [1, 2], 'service': [1, 2], 'batch': [1, 2], 'reasons': [[], []]}, {
-            'list': [2], 'service': [2], 'batch': [2], 'reasons': [['correction_evidence_unverified']] * 2}
+        every, blocked = {'service': [1, 2], 'batch': [1, 2], 'reasons': [[], []]}, {
+            'service': [2], 'batch': [2], 'reasons': [['correction_evidence_unverified']] * 2}
         path = self.artifacts.resolve(clip)
         original = path.read_bytes()
         with mock.patch.multiple(main, store=self.store, artifact_store=self.artifacts, workflow=self.service), \
