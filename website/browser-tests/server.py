@@ -21,11 +21,12 @@ from fastapi import Request
 from sqlalchemy import select
 from starlette.responses import Response
 
-from backend import machine_read
+from backend import machine_read, screen_readings
 from backend.workflow import _KEPT_FOR_CORRECTION
 from tests.parts import OPPONENT, TARGET, round_, save_rounds
 from tests.scoreboard_video import app as recording
 from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Series, Source, SourceEvidence, SourcePublication
+from wayfinder.extraction import spike
 from wayfinder.unknown_match import SERIES
 
 US, THEM = ["Kestrel", "Juno", "Tamsin", "Bramble", "Oslo"], ["Quill", "Vesper", "Marrow", "Pike", "Dune"]
@@ -77,9 +78,33 @@ def many(rounds: int, often: int, wins_after: bool = False):
     return maps
 
 
+def spike_(planted=None, second=None, site=None, planter=None, ending=None, why=spike.NOT_SHOWN, disagreement=None):
+    """The Spike facts of a round, given its first moment. What is None is unknown for the reason `why`."""
+
+    def fact(value, asked=True):
+        return spike.Fact(value, 0) if value is not None else spike.Fact(why=why if asked else None)
+
+    def at(number, start_ms):
+        asked = planted is not False
+        return spike.SpikeFacts(number, fact(planted), fact(second and start_ms + second * 1_000, asked), fact(site, asked),
+                                fact(planter, asked), fact(ending), disagreement)
+    return at
+
+
+# The rounds of the small scene start with a kill on attack, and the third one is lost.
+SPIKES = {
+    "spikes": {
+        1: spike_(True, 5, "A", TARGET[0], spike.DETONATION), 2: spike_(False, ending=spike.TIME),
+        3: spike_(True, 4, planter=None, why=spike.COVERED, ending=spike.DEFUSE), 4: spike_(why=spike.TEXT_FAILED),
+        5: spike_(True, 5, "B", TARGET[1], disagreement=spike.Disagreement("planted", True, 0, spike.TIME, 0))},
+    "spikes unknown": {1: spike_(True, 5, "A", TARGET[0], spike.ELIMINATION), 2: spike_(), 3: spike_(),
+                       4: spike_(why=spike.UNCLEAR), 5: spike_()},
+}
+
+
 class Scenes:
     def __init__(self, built) -> None:
-        self.built, self.state, self.twins, self.ids = built, {}, False, []
+        self.built, self.state, self.twins, self.ids, self.spikes = built, {}, False, [], {}
         with built.store.session() as session:
             self.read = session.scalars(select(SourcePublication)).one().result_artifact_id
             self.clips = set(session.scalars(select(SourceEvidence.id)))
@@ -98,7 +123,7 @@ class Scenes:
         same = [round_(1, "us", kills=((3, TARGET[0], OPPONENT[0]),)), round_(2, "us", kills=((3, TARGET[1], OPPONENT[1]),))]
         other = [round_(1, "them", kills=((3, OPPONENT[0], TARGET[0]),)), round_(2, "them", kills=((3, TARGET[1], OPPONENT[1]),))]
         maps = {
-            "small": lambda: [("Ascent", small())], "big": lambda: many(24, 5), "habit": lambda: many(24, 9),
+            "small": lambda: [("Ascent", small())], **dict.fromkeys(SPIKES, lambda: [("Ascent", small())]), "big": lambda: many(24, 5), "habit": lambda: many(24, 9),
             "wins after": lambda: many(24, 5, True),
             "one name": lambda: [("Ascent", same), ("Ascent", other)], "two recordings": lambda: [("Ascent", same), ("Ascent", other)],
             "match not known": lambda: [("Ascent", same), ("unknown map 2", small())],
@@ -111,7 +136,7 @@ class Scenes:
                 round_(3, "them", kills=((3, TARGET[1], OPPONENT[0]),))])],
             "one moment": lambda: [("Ascent", [round_(1, kills=((3, TARGET[0], OPPONENT[0]), (3, OPPONENT[1], TARGET[1])))])],
         }[name]()
-        self.twins = name == "two recordings"
+        self.twins, self.spikes = name == "two recordings", SPIKES.get(name, {})
         self.ids = save_rounds(self.built, *maps)
         with self.built.store.session() as session:
             first, second = (session.get(MapGame, int(self.ids[place])) for place in (0, len(self.ids) - 1))
@@ -133,6 +158,9 @@ class Scenes:
                 session.delete(row)
             # Every scene gives the maps other names.
             session.scalars(select(MapGame).order_by(MapGame.id)).first().official_map = "Ascent"
+
+    def spike_facts(self, _path, _sha256, rounds, *_players):
+        return tuple(self.spikes[row.number](row.number, row.start_ms) for row in rounds)
 
     def read_again(self) -> None:
         """Another reading of the small scene, in which corrected kills have other names or are gone."""
@@ -187,7 +215,12 @@ def serve(port: int) -> None:
         main.workflow = built.service()
         scenes = Scenes(built)
         scenes.show("small")
-        map_key = machine_read._map_key
+        map_key, file_of = machine_read._map_key, screen_readings.ScreenFacts._file
+
+        def file(facts, analysis, reader):
+            if reader is screen_readings._Spike and scenes.spikes:
+                return Path(), ""
+            return file_of(facts, analysis, reader)
 
         async def outer(scope, receive, send):
             if scope["type"] != "http":
@@ -227,7 +260,9 @@ def serve(port: int) -> None:
 
         # Two recordings of one map need two files. Here, two parts of one recording stand for them.
         with mock.patch.object(machine_read, "_map_key", lambda game: (
-                ("one map", game.official_map) if scenes.twins and game is not None else map_key(game))):
+                ("one map", game.official_map) if scenes.twins and game is not None else map_key(game))), \
+                mock.patch.object(screen_readings.ScreenFacts, "_file", file), \
+                mock.patch.object(screen_readings, "_spike_facts", scenes.spike_facts):
             uvicorn.run(outer, host="127.0.0.1", port=port, log_level="warning")
 
 
