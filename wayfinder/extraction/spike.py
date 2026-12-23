@@ -6,6 +6,7 @@ import math
 import re
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
+from itertools import groupby
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
@@ -44,15 +45,20 @@ _MINIMAP = (0, 0, 470, 491)
 @dataclass(frozen=True)
 class _Board:
     spike_width: int
+    # The bar of past rounds in the buy phase: a row for each team, and in each a sign for every round that it won.
+    past: tuple[tuple[int, int, int, int], tuple[int, int, int, int]]
+    # Whether the winner's color fills the cell behind a white sign, or is the color of the sign.
+    past_filled: bool = True
     language: str = "en-US"
 
 
+_LEAGUE_PAST = ((530, 626, 862, 50), (530, 676, 862, 50))
 _BOARDS = {
-    "vct-emea-2025-stage2-mapfeed-1080p": _Board(61),
-    "vct-scoreboard-2025-league": _Board(61),
-    "vct-scoreboard-2025-champions": _Board(61),
-    "vct-scoreboard-2025-china": _Board(61, "zh-Hans"),
-    "vct-scoreboard-2026-china": _Board(49, "zh-Hans"),
+    "vct-emea-2025-stage2-mapfeed-1080p": _Board(61, _LEAGUE_PAST),
+    "vct-scoreboard-2025-league": _Board(61, _LEAGUE_PAST),
+    "vct-scoreboard-2025-champions": _Board(61, ((590, 661, 890, 34), (590, 697, 890, 34)), past_filled=False),
+    "vct-scoreboard-2025-china": _Board(61, _LEAGUE_PAST, language="zh-Hans"),
+    "vct-scoreboard-2026-china": _Board(49, ((530, 606, 862, 50), (530, 656, 862, 48)), language="zh-Hans"),
 }
 CANNOT_READ = "The Spike cannot be read here, because the app does not know this recording's screen layout."
 
@@ -71,6 +77,9 @@ class SpikeReading:
     # On the minimap: the middle of everything that looks like the planted Spike, and of the letters of the sites.
     spike_at: tuple[tuple[float, float], ...] = ()
     sites: Mapping[str, tuple[float, float]] | None = None
+    # The newest sign in the bar of past rounds: how that round ended, and whether the attackers won it.
+    past: str | None = None
+    past_attackers_won: bool | None = None
     phase: str | None = None
     text_failed: bool = False
 
@@ -94,6 +103,8 @@ class SpikeReader:
             if reading.clock is None:
                 clock, seconds = self._clock(_cut(pixels, _CLOCK))
                 reading = replace(reading, clock=clock, seconds=seconds)
+                past, attackers_won = _past_ending(pixels, self._board)
+                reading = replace(reading, past=past, past_attackers_won=attackers_won)
             doing, banner, filled = self._banner(pixels)
         except _UnreadableOCR:
             return replace(reading, text_failed=True)
@@ -152,6 +163,10 @@ _RED_DIGITS = 80
 # How well the clock's place must look like the drawn Spike, from -1 to 1, and how red the Spike must be.
 _SPIKE_LIKE, _SPIKE_RED = 0.6, 60
 _LETTER_LIKE = 0.65
+# In the bar of past rounds: how wide a cell and a sign are, and how much better the best of the four signs must fit.
+_PAST_CELL, _PAST_SIGN = 48, 13
+_SIGN_LIKE, _SIGN_CLEARLY = 0.7, 0.12
+_SIGN_SIZES = 0.85, 1.0, 1.1
 _LETTER_HEIGHT = 14
 # Sides of the planted Spike on the minimap. Players partly cover it, which makes it smaller.
 _PLANTED_SIDE = (7, 26)
@@ -233,6 +248,75 @@ def _filled(bar: Any) -> float | None:
     return round(full / len(columns), 3)
 
 
+def _past_ending(pixels: Any, board: _Board) -> tuple[str | None, bool | None]:
+    """How the newest round in the bar of past rounds ended, and whether the attackers won it."""
+
+    import cv2
+    import numpy as np
+
+    newest = None
+    for place in board.past:
+        row = _cut(pixels, place)
+        colors = row.astype(np.int16)
+        blue, green, red = (colors[:, :, index] for index in range(3))
+        for attackers, color in ((True, red - np.maximum(blue, green)), (False, np.minimum(blue, green) - red)):
+            if board.past_filled:
+                # A cell is filled above and below its sign.
+                shown, width = (np.vstack([color[4:12], color[-12:-4]]) > 20).mean(axis=0) > 0.8, _PAST_CELL
+            else:
+                shown, width = (color > 60).sum(axis=0) >= 2, _PAST_SIGN
+            columns = np.flatnonzero(shown)
+            if not len(columns) or newest and columns[-1] < newest[0]:
+                continue
+            right = int(columns[-1])
+            newest = right, attackers, None
+            if right >= width + 5 and shown[right - width + 1:right + 1].mean() > 0.8:
+                sign = row.min(axis=2) if board.past_filled else np.clip(color, 0, 255).astype(np.uint8)
+                newest = right, attackers, sign[:, right - width - 5:right + 5]
+    if newest is None or newest[2] is None:
+        return None, None
+    sign = cv2.copyMakeBorder(newest[2], 8, 8, 8, 8, cv2.BORDER_REPLICATE).astype(np.float32)
+    like = sorted(
+        ((max(float(cv2.matchTemplate(sign, _drawn_ending(name, share), cv2.TM_CCOEFF_NORMED).max())
+              for share in _SIGN_SIZES), name)
+         for name in (ELIMINATION, DEFUSE, DETONATION, TIME)), reverse=True)
+    if like[0][0] < _SIGN_LIKE or like[0][0] - like[1][0] < _SIGN_CLEARLY:
+        return None, None
+    return like[0][1], newest[1]
+
+
+@lru_cache
+def _drawn_ending(name: str, share: float) -> Any:
+    """The sign of an ending: a crossed out ring, pliers, a flame, or an hourglass."""
+
+    import cv2
+    import numpy as np
+
+    large = 8
+    drawn = np.zeros((26 * large, 26 * large), np.uint8)
+
+    def points(values: Iterable[tuple[float, float]]) -> Any:
+        return np.array([[round((x + 3) * large), round((y + 3) * large)] for x, y in values], np.int32)
+
+    if name == ELIMINATION:
+        cv2.circle(drawn, (13 * large, 13 * large), round(7.5 * large), 255, round(2.4 * large))
+        for line in (((2, 2), (18, 18)), ((18, 2), (2, 18))):
+            cv2.line(drawn, *(tuple(map(int, point)) for point in points(line)), 255, round(2.4 * large))
+    elif name == DEFUSE:
+        for side in (1, -1):
+            half = ((1.5, 0), (4, 2), (5, 7), (3, 11), (8.5, 20), (5, 19), (0, 12.5), (-2, 10), (1.5, 7))
+            cv2.fillPoly(drawn, [points((10 + side * x, y) for x, y in half)], 255)
+    elif name == DETONATION:
+        cv2.fillPoly(drawn, [points((
+            (10, 0), (12.5, 8), (14.5, 10), (15.5, 6.5), (17, 9.5), (20, 9), (18, 17), (15, 18.5), (12.5, 14), (10, 11),
+            (7.5, 14), (5, 18.5), (2, 17), (0, 9), (3, 9.5), (4.5, 6.5), (5.5, 10), (7.5, 8)))], 255)
+    else:
+        cv2.polylines(drawn, [points(((2.5, 1), (17.5, 1), (10, 10.5)))], True, 255, round(1.8 * large))
+        cv2.fillPoly(drawn, [points(((10, 7), (18.5, 20), (1.5, 20)))], 255)
+    size = round(26 * share)
+    return cv2.resize(drawn, (size, size), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
 def _planted_spikes(minimap: Any) -> tuple[tuple[float, float], ...]:
     """The middle of every sign as dark yellow and as large as the planted Spike, the largest first."""
 
@@ -304,6 +388,10 @@ _PLANT_MS = 4_000
 _BANNER_STEP_MS = 400
 # A round's clock starts at 1:40, the buy phase's at 0:45 at most, and the one after a round at 0:07.
 _BUY_CLOCK_S, _AFTER_CLOCK_S = 45, 8
+# After a round's end, this much of the recording belongs to it.
+_AFTER_MS = 12_000
+# The bar of past rounds is read in this many pictures of a buy phase.
+_BUY_PICTURES = 4
 
 
 @dataclass(frozen=True)
@@ -350,9 +438,19 @@ class SpikeReadings:
 
 
 def times_to_read(scoreboard: Iterable[HUDSignal]) -> tuple[int, ...]:
-    """The pictures of the scoreboard reader that show its board, but no clock that it could read."""
+    """The pictures of the scoreboard reader that show no clock that it could read, and a few of each buy phase."""
 
-    return tuple(row.timestamp_ms for row in scoreboard if row.overlay_present and row.timer_seconds is None)
+    scoreboard = tuple(scoreboard)
+    phases = _phases(scoreboard, {
+        row.timestamp_ms: SpikeReading(row.timestamp_ms, RUNNING, float(row.timer_seconds))
+        for row in scoreboard if row.overlay_present and row.timer_seconds is not None
+    })
+    wanted = {row.timestamp_ms for row in scoreboard if row.overlay_present and row.timer_seconds is None}
+    for phase, times in groupby(phases, key=phases.get):
+        if phase == BUY:
+            times = tuple(times)
+            wanted.update(times[len(times) * part // (_BUY_PICTURES + 1)] for part in range(1, _BUY_PICTURES + 1))
+    return tuple(sorted(wanted))
 
 
 def closer_times(readings: Sequence[SpikeReading]) -> tuple[int, ...]:
@@ -406,9 +504,15 @@ def join_readings(scoreboard: Sequence[HUDSignal], read: Iterable[SpikeReading])
         row.timestamp_ms: SpikeReading(row.timestamp_ms, RUNNING, float(row.timer_seconds))
         for row in scoreboard if row.overlay_present and row.timer_seconds is not None
     }
-    rows.update((row.time_ms, row) for row in read)
+    for row in read:
+        known = rows.get(row.time_ms)
+        rows[row.time_ms] = replace(row, clock=RUNNING, seconds=known.seconds) if known and row.clock is None else row
     phases = _phases(scoreboard, rows)
-    readings = tuple(replace(rows[time_ms], phase=phases[time_ms]) for time_ms in sorted(rows))
+    # The bar of past rounds is not shown during play, where something else can look like it.
+    readings = tuple(
+        replace(rows[at], phase=phases[at], **({"past": None, "past_attackers_won": None} if phases[at] == LIVE else {}))
+        for at in sorted(rows)
+    )
     missing = {
         row.timestamp_ms: NOT_SHOWN if row.overlay_present is False else TEXT_FAILED if row.conflicts else UNCLEAR
         for row in scoreboard if row.timestamp_ms not in rows
@@ -430,19 +534,26 @@ def join_readings(scoreboard: Sequence[HUDSignal], read: Iterable[SpikeReading])
 def _phases(scoreboard: Iterable[HUDSignal], rows: Mapping[int, SpikeReading]) -> dict[int, str]:
     """Whether each reading is of live play, of a buy phase, or of the seconds after a round."""
 
-    scores = {row.timestamp_ms: row.score for row in scoreboard if row.score is not None}
-    phase, score, phases = BUY, None, {}
+    scored = [(row.timestamp_ms, row.score) for row in scoreboard if row.score is not None]
+    # A score that no picture beside it shows was misread.
+    scores = {
+        time_ms: score for index, (time_ms, score) in enumerate(scored)
+        if score in [beside for _, beside in (*scored[max(0, index - 1):index], *scored[index + 1:index + 2])]
+    }
+    phase, score, scored_ms, phases = BUY, None, 0, {}
     for time_ms in sorted({*rows, *scores}):
         shown = scores.get(time_ms)
         if shown is not None and shown != score:
-            phase, score = AFTER_ROUND if score is not None else phase, shown
+            phase, score, scored_ms = AFTER_ROUND if score is not None else phase, shown, time_ms
         row = rows.get(time_ms)
         if row is None:
             continue
         # Only a round shows more time, hundredths of a second or a planted Spike. The Spike stays after its end.
         if row.clock == RUNNING and row.seconds > _BUY_CLOCK_S or row.clock in (LOW, SPIKE) and phase == BUY:
             phase = LIVE
-        elif row.clock == RUNNING and phase == AFTER_ROUND and row.seconds > _AFTER_CLOCK_S:
+        elif row.clock == RUNNING and phase == AFTER_ROUND and (
+            row.seconds > _AFTER_CLOCK_S or time_ms - scored_ms > _AFTER_MS
+        ):
             phase = BUY
         phases[time_ms] = phase
     return phases
@@ -459,6 +570,8 @@ class Fact:
 
 @dataclass(frozen=True)
 class SpikeFacts:
+    """What is known about one Round. When the Spike was not planted, the plant's facts have neither value nor `why`."""
+
     number: int
     planted: Fact
     plant_ms: Fact
@@ -467,12 +580,14 @@ class SpikeFacts:
     ending: Fact
 
 
+# Whether the Spike was planted, by how a round ended and whether the attackers won it.
+_PLANTED_BY_ENDING = {
+    (DEFUSE, False): True, (DETONATION, True): True, (TIME, False): False, (ELIMINATION, False): False,
+}
 # The Spike explodes this long after it was planted.
 _FUSE_MS = 45_000
 # Readings this far apart follow each other. The scoreboard is read once a second.
 _NEXT_MS = 1_300
-# After a round's end, this much of the recording belongs to it.
-_AFTER_MS = 12_000
 # How long after the end a Spike that did not explode must still be shown, and how far worked out times may be off.
 _STILL_SHOWN_MS, _TOLERANCE_MS = 600, 700
 # Time left on the clock when the defenders win without a plant: up to the first value the time ran out.
@@ -515,6 +630,20 @@ class _RoundReadings:
         self.played = [one for one in rows if one.time_ms < limit and one.phase == LIVE]
         self.after = [one for one in rows if one.time_ms >= limit and one.phase == AFTER_ROUND]
         self.not_read = [one for one in readings.not_read if one.since_ms <= limit and one.until_ms >= live_ms]
+        self.past = self._past_sign(readings, following)
+
+    def _past_sign(self, readings: SpikeReadings, following: OfficialRound | None) -> SpikeReading | None:
+        """A picture of the next buy phase whose bar of past rounds says how this Round ended."""
+
+        if following is None:
+            return None
+        live_ms = next((at for at in (following.live_play_ms, following.live_start_ms) if at is not None), None)
+        if live_ms is None:
+            return None
+        signs = [one for one in readings.readings if self.limit_ms <= one.time_ms < live_ms and one.past]
+        if len(signs) < 2 or len({(one.past, one.past_attackers_won) for one in signs}) != 1:
+            return None
+        return signs[0] if self.attackers_won in (None, signs[0].past_attackers_won) else None
 
     def why(self, since_ms: int, until_ms: int) -> str:
         """The reason why something between two moments is unknown."""
@@ -524,14 +653,23 @@ class _RoundReadings:
 
     def facts(self, letters: Mapping[str, tuple[float, float]], players: tuple[RosterPlayer, ...]) -> SpikeFacts:
         planted = self.planted()
-        if planted.value is not True:
+        plant = self.plant() if planted.value else Fact(why=planted.why)
+        ending = (self.ending(plant) if planted.value else self.ending_without_plant() if planted.value is False
+                  else Fact(why=planted.why))
+        if self.past:
+            says = _PLANTED_BY_ENDING.get((self.past.past, self.past.past_attackers_won))
+            if ending.value not in (None, self.past.past) or None not in (says, planted.value) and says != planted.value:
+                nothing = Fact(why=UNCLEAR)
+                return SpikeFacts(self.number, nothing, nothing, nothing, nothing, nothing)
+            if ending.value is None:
+                ending = Fact(self.past.past, self.past.time_ms)
+            if planted.value is None and says is not None:
+                planted = Fact(says, self.past.time_ms)
+                plant = Fact(why=self.why(0, self.limit_ms)) if says else Fact()
+        if not planted.value:
             nothing = Fact(why=planted.why)
-            return SpikeFacts(self.number, planted, nothing, nothing, nothing,
-                              self.ending_without_plant() if planted.value is False else nothing)
-        plant = self.plant()
-        return SpikeFacts(
-            self.number, planted, plant, self.site(letters), self.planter(plant, players), self.ending(plant)
-        )
+            return SpikeFacts(self.number, planted, nothing, nothing, nothing, ending)
+        return SpikeFacts(self.number, planted, plant, self.site(letters), self.planter(plant, players), ending)
 
     def planted(self) -> Fact:
         clocks = [row for row in self.played if row.clock in (RUNNING, LOW)]
@@ -545,15 +683,20 @@ class _RoundReadings:
             return Fact(why=NOT_READ if not self.played and not self.not_read else self.why(0, self.limit_ms))
         if self.end_ms is None or self.end_ms - clocks[-1].time_ms > _NEXT_MS:
             return Fact(why=self.why(clocks[-1].time_ms, self.limit_ms))
+        later = [row.clock for row in (*self.played, *self.after) if row.time_ms > clocks[-1].time_ms]
+        if self.played[-1].clock is None and next((clock for clock in later if clock), None) == SPIKE:
+            # The clock went just before the end, so the plant and the end are too close together to tell.
+            return Fact(why=UNCLEAR)
         return Fact(False, clocks[-1].time_ms)
 
     def plant(self) -> Fact:
         first = next(row for row in self.played if row.clock == SPIKE)
         clocks = [row for row in self.played if row.clock in (RUNNING, LOW)]
-        if clocks and first.time_ms - clocks[-1].time_ms <= _NEXT_MS:
-            # The clock goes at the plant. The Spike in its place is too pale to be recognized for up to half a second.
+        if clocks:
+            # The clock goes at the plant. The Spike is in its place, and red, only up to a second and a half later.
             gone = next(row for row in self.played if row.time_ms > clocks[-1].time_ms)
-            return Fact(gone.time_ms, first.time_ms)
+            if gone.time_ms - clocks[-1].time_ms <= _NEXT_MS and first.time_ms - gone.time_ms <= _NEXT_MS:
+                return Fact(gone.time_ms, first.time_ms)
         # The plant itself is not shown, but how long the Spike then lay may be.
         since = clocks[-1].time_ms if clocks else 0
         for plant_ms, picture in (self._before_defuse(), self._before_detonation()):
@@ -626,7 +769,7 @@ class _RoundReadings:
         seen = [(place, row.time_ms) for row in (*self.played, *self.after) if row.clock == SPIKE for place in row.spike_at]
         spike, times = _most_seen(seen)
         if len(times) < _SPIKE_PICTURES:
-            return Fact(why=COVERED)
+            return Fact(why=COVERED if any(row.clock == SPIKE for row in self.played) else self.why(0, self.limit_ms))
         other, others = _most_seen([(place, at) for place, at in seen if _apart(place, spike) > 2 * _SAME_PLACE])
         # When something else looks like the Spike about as often, both must be on the same site.
         sites = {_nearest_site(spike, letters)} | ({_nearest_site(other, letters)} if 2 * len(others) > len(times) else set())
