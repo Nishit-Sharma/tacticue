@@ -73,7 +73,7 @@ pageTest("the clip of a plant is made when it is opened with the keyboard, and a
 pageTest("a clip that cannot be made says why in its place and can be tried again", async () => {
   await scene({ scene: "spikes" });
   const page = await open({ change: withStretch() });
-  const gone = "The recording is no longer there, so no clip can be made. Put the file back where it was.";
+  const gone = "The app's copy of this recording is missing from its data folder. Run the recording again.";
   let answer = (route) => route.fulfill({ status: 400, json: { detail: gone } });
   await page.route("**/api/workflow/clips", (route) => answer(route));
   const card = await openRound(page, 1);
