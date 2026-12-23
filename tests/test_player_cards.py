@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import unittest
+from dataclasses import replace
 from unittest import mock
 
 import cv2
@@ -38,10 +39,10 @@ def _paste(picture: np.ndarray, shape: np.ndarray, x: float, y: float, size: int
     cell[:] = np.uint8(cell * (1 - share) + 235 * share)
 
 
-def draw(layout: str, cards, *, look: int = 0, height: int = 1080) -> np.ndarray:
+def draw(layout: str, cards, *, look: int = 0, height: int = 1080, style=None) -> np.ndarray:
     """A picture with these cards: (side, place, agent, alive, charges, ready, health)."""
 
-    style = STYLES[layout][look]
+    style = style or STYLES[layout][look]
     picture = np.full((1080, 1920, 3), GROUND, np.uint8)
     for side, place, agent, alive, charges, ready, health in cards:
         down = place * style.pitch
@@ -118,6 +119,13 @@ class Cards(unittest.TestCase):
                         self.assertEqual(card.charges, charges or (None, None, None))
                         self.assertEqual(card.health is not None, alive)
                         self.assertLessEqual(abs((card.health or 0) - health), 2)
+
+    def test_the_marks_decide_between_two_looks_with_icons_in_the_same_places(self) -> None:
+        layout = "vct-scoreboard-2025-league"
+        first, second = STYLES[layout]
+        style = replace(second, ultimate=first.ultimate, abilities=first.abilities, icons_y=first.icons_y)
+        cards = CardReader(layout, ICONS).read(draw(layout, TEAMS[:1], style=style))
+        self.assertEqual(cards[0].charges, (0, 1, 2))
 
     def test_a_bright_picture_behind_the_marks_makes_charges_unknown_and_never_none(self) -> None:
         layout = "vct-scoreboard-2025-champions"
