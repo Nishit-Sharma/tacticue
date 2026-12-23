@@ -2,7 +2,7 @@ import json
 import unittest
 from pathlib import Path
 
-from wayfinder.evaluation import evaluate_fixture
+from tools.ground_truth import evaluate_fixture
 from wayfinder.extraction import BroadcastInterval, BroadcastState
 from wayfinder.game_state import reconstruct_game_state
 from wayfinder.rounds import (
