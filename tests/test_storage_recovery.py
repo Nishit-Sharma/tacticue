@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import delete, select
 
 from backend.workflow import LocalWorkflowService
+from tests.generated import decoded_once
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.analysis.tactics import TacticalRound
@@ -37,6 +38,7 @@ from wayfinder.store import WayfinderStore
 
 class RecoveryCase(unittest.TestCase):
     def setUp(self):
+        self.enterContext(decoded_once())
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.open()

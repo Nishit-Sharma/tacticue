@@ -11,6 +11,7 @@ from pathlib import Path
 from sqlalchemy import select
 
 from backend.workflow import LocalWorkflowService
+from tests.generated import decoded_once
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import Artifact, GroundTruthCorrection, Round, SourceEvidence, StateInterval
@@ -38,7 +39,9 @@ class EvidenceSourceBindingTests(unittest.TestCase):
         self.window = self.service.meta_windows()[0]['id']
         batch = self.service.submit_batch(sources=[str(path) for path in self.files],
                                           target_team='Fnatic', meta_window_id=self.window)
-        self.service.run_batch(batch['id'])
+        # Only here: the tests are about cutting clips, so they cut their own.
+        with decoded_once():
+            self.service.run_batch(batch['id'])
         result = self.service.batch(batch['id'])
         self.assertEqual(result['status'], 'completed', result)
         self.source_ids = [row['source_id'] for row in result['sources']]
