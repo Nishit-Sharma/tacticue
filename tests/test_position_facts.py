@@ -382,6 +382,11 @@ class RoundFacts(unittest.TestCase):
         self.assertEqual("A Main", row["kills"][0]["killer_at"]["area"])
         self.assertEqual(NOT_READ, row["first_site"]["why"])
 
+    def test_a_round_without_a_known_end_takes_its_own_pictures_not_a_longer_later_part(self) -> None:
+        saved = save_readings([track(*[still(Ana=A_MAIN)] * 10), track(*[still(Ana=IN_B)] * 60, start=100_000)])
+        row = facts(saved, [RoundPlay(1, 10_000, None, "Red")], TEAMS, AREAS)[0]
+        self.assertEqual("A Main", row["live_start"]["players"]["Ana"]["area"])
+
     def test_passing_the_border_only_is_no_entry(self) -> None:
         moments = [still(Ana=A_MAIN)] * 3 + [still(Ana=(border_of_a(), 0.45))] * 3 + [still(Ana=A_MAIN)] * 3
         stretch = stretch_of(save_readings([track(*moments)])["readings"][0])
