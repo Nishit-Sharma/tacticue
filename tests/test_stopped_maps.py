@@ -15,8 +15,10 @@ from unittest import mock
 from sqlalchemy import func, select
 
 from backend import workflow
-from tests.scoreboard_video import KILL_ROWS, MAP_STEP, maps_board, recognize
+from tests.scoreboard_video import KILL_ROWS, MAP_STEP, layout_file, maps_board, recognize
+from tests.test_machine_read_report import correct
 from tests.test_official_several_maps import NAMES, STARTS, recap, recording
+from tests.test_official_workflow import second_recording
 from wayfinder.domain import MapGame, SourcePublication, StageRun
 from wayfinder.extraction import killfeed, vision
 from wayfinder.extraction.killfeed import _UnreadableOCR
@@ -107,7 +109,8 @@ class StoppedMaps:
 
         stack, built = ExitStack(), self.built
         if how in ("start", "middle"):
-            # The first call only checks that text recognition works.
+            # No map is being read yet. The first call in one only checks that text recognition works.
+            built.place = -1
             built.dead_from = (place, 1 if how == "start" else 6)
             stack.callback(setattr, built, "dead_from", None)
             return stack
@@ -273,7 +276,33 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
         self.assertEqual((batch["status"], self.published()), ("failed", self.whole_id))
         self.assertIn(KEPT, batch["error"])
 
-    def test_a_map_is_read_again_when_its_clips_or_its_match_changed(self):
+    def test_a_corrected_map_of_a_partial_result_keeps_its_correction(self):
+        with self.stop_at("start", 1):
+            self.built.run()
+        with self.built.store.session() as session:
+            ascent = session.scalar(select(MapGame.id).where(MapGame.ordinal == 1))
+        correct(self.built, "identity", ascent, ascent, {"opponent": "KOI Reviewed"})
+        self.built.read[:] = []
+        batch = self.built.run()
+        self.assertEqual((batch["status"], batch["error"], self.built.read), ("completed", None, [1]))
+        self.assertEqual([(row["official_map"], row["opponent"]) for row in self.built.dossier()["machine_read_rounds"]["rounds"]],
+                         [("Ascent", "KOI Reviewed")] * 2 + [("Bind", "Movistar KOI")] * 2)
+
+    def test_a_report_of_two_recordings_names_the_one_that_was_stopped(self):
+        self.built.run()
+        second, _digest = second_recording(self.built)
+        try:
+            with self.stop_at("start", 1):
+                batch = self.built.run(second)
+        finally:
+            layout_file(self.built.layouts, self.built.digest)
+        self.assertEqual(batch["status"], "partial", batch["sources"][0]["error"])
+        report = self.built.dossier()
+        said, = report["machine_read_rounds"]["maps_not_read"]
+        self.assertRegex(said, r"Bind \(in second\.mp4 from 0:01:\d\d to 0:01:\d\d\) was not read, because")
+        self.assertIn(said, report["emergency_brief"]["unknowns"])
+
+    def test_a_map_is_read_again_when_one_of_its_clips_is_gone(self):
         with self.stop_at("start", 1):
             self.built.run()
         kill = self.built.dossier()["machine_read_rounds"]["rounds"][0]["kills"][0]
