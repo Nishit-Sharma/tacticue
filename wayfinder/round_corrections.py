@@ -238,13 +238,13 @@ def _same(before: Row, now: Row) -> bool:
 
 def correct_reading(
     store: WayfinderStore, *, map_game_id: int, key: str, change: Mapping[str, Any] | None, author: str, reason: str,
-    teams_of: Callable[[Any, MapGame], tuple[str, str | None]], cut_clip: Callable[[MapGame, int, int, int], str],
+    teams_of: Callable[[Any, MapGame], tuple[str, str | None, Mapping[str, str]]], cut_clip: Callable[[MapGame, int, int, int], str],
     saw: str | None = None, from_page: bool = False,
 ) -> int | None:
     """Save what a person changed about one round or kill that the app read, or take that back with None.
 
     Returns the id of the correction, or None when there was nothing to take back. teams_of gives the keys of the Target
-    Team and its opponent. cut_clip makes a clip of a moment within a round. A page also sends what it showed of the round
+    Team and its opponent, and their names by role. cut_clip makes a clip of a moment within a round. A page also sends what it showed of the round
     (state_of), so that nobody replaces or confirms what they have not seen.
     """
     author, reason, named = author.strip(), reason.strip(), moment(key)
@@ -254,7 +254,6 @@ def correct_reading(
         raise ValueError(f"Your name can have {_AUTHOR_LENGTH} characters and the reason {_REASON_LENGTH:,}.")
     if not author.isprintable() or any("\ud800" <= sign <= "\udfff" or sign == "\0" for sign in reason):
         raise ValueError("Your name or the reason has a character that cannot be shown.")
-    change = None if change is None else _checked(named, change)
     for _attempt in range(5):
         with store.session() as session:
             game = session.get(MapGame, map_game_id)
@@ -263,11 +262,13 @@ def correct_reading(
             rows, published = _published_rows(session, game)
             changes, latest = changes_for(session, map_game_id), _latest(session, map_game_id)
             leaf = next((row for row in reversed(_history(session, map_game_id)) if key in row.replacement_json), None)
-            target_key, opponent_key = teams_of(session, game)
+            target_key, opponent_key, names = teams_of(session, game)
+            change = None if change is None else _checked(named, change, names)
             source_id = game.series.segment.source_id
             lay = lambda all_changes: corrected(rows, all_changes, target_key=target_key, opponent_key=opponent_key)
             if from_page:
-                _refuse_unseen(lay(changes).rows, changes, named, key, saw, bool((change or {}).get("complete")), session)
+                _refuse_unseen(lay(changes).rows, changes, named, key, saw, bool((change or {}).get("complete")), session,
+                               names)
             if change is None or not any(value is not None for value in change.values()):
                 # Taking back what nobody said leaves everything as it is.
                 if not (set(changes.get(key, ())) & set(_FIELDS[named.kind] if change is None else change)):
@@ -315,7 +316,7 @@ def _published_rows(session: Any, game: MapGame) -> tuple[list[Row], int | None]
 
 
 def _refuse_unseen(rows: Sequence[Row], changes: Changes, named: Moment, key: str, saw: str | None, complete: bool,
-                   session: Any) -> None:
+                   session: Any, names: Mapping[str, str]) -> None:
     """Refuse a change by somebody whose page did not show what is there now."""
 
     row = next((row for row in rows if key in (
@@ -328,21 +329,20 @@ def _refuse_unseen(rows: Sequence[Row], changes: Changes, named: Moment, key: st
     if saw in shown or not shown or saw is None and key not in changes and not complete:
         return
     if key in changes and (saved := session.get(GroundTruthCorrection, changes[key]["id"])):
-        raise ValueError(f"{saved.reviewer} already corrected this: {_in_words(changes[key])}. Reload the page to change it.")
+        raise ValueError(f"{saved.reviewer} already corrected this: {_in_words(changes[key], names)}. Reload the page to change it.")
     raise ValueError("This round has changed since the page was opened. Reload the page and look at it again.")
 
 
-def _in_words(change: Row) -> str:
+def _in_words(change: Row, teams: Mapping[str, str]) -> str:
     if change.get("rejected"):
         return "this kill did not happen"
-    teams = {TARGET: "your team", OPPONENT: "the opponent"}
-    names = {"winner": "winner", "side": "side", "killer": "killer", "victim": "victim", "killer_role": "killer's team",
+    fields = {"winner": "winner", "side": "side", "killer": "killer", "victim": "victim", "killer_role": "killer's team",
              "victim_role": "victim's team"}
-    parts = [f"{name} {teams.get(change[field], change[field])}" for field, name in names.items() if field in change]
+    parts = [f"{name} {teams.get(change[field], change[field])}" for field, name in fields.items() if field in change]
     return ", ".join([*parts, *(["the round is right and complete"] if change.get("complete") else [])])
 
 
-def _checked(named: Moment, change: Mapping[str, Any]) -> dict[str, Any]:
+def _checked(named: Moment, change: Mapping[str, Any], teams: Mapping[str, str]) -> dict[str, Any]:
     allowed = _FIELDS[named.kind]
     if not isinstance(change, Mapping) or not change or not set(change) <= set(allowed):
         raise ValueError("For a round, you can change the winner, the side, or say that it is complete." if named.kind == "round"
@@ -351,7 +351,7 @@ def _checked(named: Moment, change: Mapping[str, Any]) -> dict[str, Any]:
         if value is None:
             continue
         if name in ("winner", "killer_role", "victim_role") and value not in ROLES:
-            raise ValueError("The team must be your team or the opponent.")
+            raise ValueError(f"The team must be {teams[TARGET]} or {teams[OPPONENT]}.")
         if name == "side" and value not in SIDES:
             raise ValueError("The side must be attack or defense.")
         if name in ("killer", "victim") and not (isinstance(value, str) and 0 < len(value.strip()) <= _NAME_LENGTH):

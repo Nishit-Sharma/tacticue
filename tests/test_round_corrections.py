@@ -281,6 +281,11 @@ class RefusedTests(ReportCase):
                 status, detail = send(kill, {"killer": THIRD}, "Ben", **sent)
                 self.assertEqual(status, 400)
                 self.assertRegex(detail, f"^Ana already corrected this: killer {SECOND}")
+            self.assertEqual(send("kill:5500:", {"killer": THIRD, "victim": OPPONENT[1], **US}, saw=self.round()["state"])[0], 200)
+            for key, change in (("kill:5500:", {"killer": ACE}), (kill, {"killer_role": "us"})):
+                # A coach is not on either team, so both have their own name.
+                self.assertRegex(send(key, change, saw=self.round()["state"] if key == kill else None)[1], "FNATIC.*Movistar KOI")
+            self.assertEqual(send("kill:5500:", None, saw=self.round()["state"])[0], 200)
             self.assertEqual(send(own, {"complete": True}, saw=state)[0], 400)
             self.assertEqual(send(own, {"complete": True})[0], 400)
             self.assertEqual(send(own, {"complete": True}, saw=self.round()["state"])[0], 200)
@@ -515,9 +520,12 @@ class NewerReaderTests(TwoMaps):
                     moved.replace(self.built.source)
                 self.assertEqual((source["status"], source["error"], source["source"]), ("completed", None, str(self.built.source)))
                 self.assertNotIn("kept_maps", self.published()[1])
-        gone = mock.patch.object(type(service), "_source_artifact_path", return_value=self.built.root / "gone")
+        copy = service._source_artifact_path(self.built.digest)
         self.built.source.replace(moved)
-        with gone, self.assertRaises(ValueError) as refused:
+        copy.unlink()
+        with self.version(3):
+            self.assertEqual(self.report()["machine_read_rounds"]["read_again"], [])
+        with self.assertRaises(ValueError) as refused:
             service.read_again(self.ascent)
         self.assertRegex(str(refused.exception), r"^The recording is no longer where it was[^/]*\.$")
 
@@ -528,8 +536,12 @@ class NewerReaderTests(TwoMaps):
         service.correct_reading(map_game_id=self.ascent, key=own()["kills"][0]["key"], change={"killer": THIRD}, author="Ana",
                                 reason="Seen.")
         saved = self.readings(self.ascent)
+        offered = lambda: self.report()["machine_read_rounds"]["read_again"]
+        self.assertEqual(offered(), [])
         with self.version(2, OTHER_READER):
             for _run in range(2):
+                # Offered at once, and still after a run that kept the map.
+                self.assertEqual(offered(), [{"map_game_id": str(self.ascent), "map_label": "Ascent"}])
                 self.assertIsNone(self.analyze()["error"])
                 self.assertEqual(self.readings(self.ascent), saved)
                 self.assertEqual(self.published()[1]["kept_maps"], {str(self.ascent): 1})
@@ -539,11 +551,17 @@ class NewerReaderTests(TwoMaps):
             self.assertEqual((source["status"], source["error"]), ("completed", None))
             self.assertNotEqual(self.readings(self.ascent), saved)
             self.assertNotIn("kept_maps", self.published()[1])
+            self.assertEqual(offered(), [])
             self.assertEqual(own()["kills"][0]["killer"], THIRD)
             self.assertTrue(source["result"]["analysis"]["machine_read_rounds"])
 
     def test_a_map_with_another_correction_is_not_read_again(self):
+        kill = next(row for row in self.report()["machine_read_rounds"]["rounds"] if row["map_game_id"] == str(self.ascent))["kills"][0]
+        self.built.service().correct_reading(
+            map_game_id=self.ascent, key=kill["key"], change={"killer": THIRD}, author="Ana", reason="Seen.")
         self.correct_ascent()
+        with self.version(2):
+            self.assertEqual(self.report()["machine_read_rounds"]["read_again"], [])
         with self.assertRaisesRegex(ValueError, "cannot be read again"):
             self.built.service().read_again(self.ascent)
 

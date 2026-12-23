@@ -36,6 +36,7 @@ from wayfinder.domain import (
     StageRun,
 )
 from wayfinder.extraction.contract import ContractError
+from wayfinder.ingest import recording_path
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import (
     ReviewService,
@@ -232,7 +233,7 @@ class Report:
             "map_playbooks": [],
             "pattern_library": {"claims": [], "unknowns": ["No reviewed patterns available"]},
             "round_explorer": {"rounds": [], "unknowns": ["No reviewed rounds available"]},
-            "machine_read_rounds": {"rounds": [], "unknowns": []},
+            "machine_read_rounds": {"rounds": [], "unknowns": [], "read_again": []},
             "saved_elsewhere": elsewhere,
             "veto_forecast": None,
             "veto_trends": [],
@@ -385,8 +386,15 @@ class Report:
             return machine_read_report(
                 session, self.recorded_context, target_team=target_team, meta_window_id=meta_window_id,
                 reviewed_game_ids=reviewed, intact=self._intact_evidence, persons_notes=self._persons_notes,
+                has_recording=self._has_recording,
                 recording_names=_recording_names(session, target_team, meta_window_id),
             )
+
+    def _has_recording(self, source: Source) -> bool:
+        try:
+            return bool(recording_path(self.store, self.artifacts, source.locator, source.content_sha256))
+        except (OSError, ValueError):
+            return False
 
     def _persons_notes(self, analysis: Mapping[str, Any]) -> set[str] | None:
         """The notes in a saved analysis that a person wrote, or None when the file that holds them cannot be read."""

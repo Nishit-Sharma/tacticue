@@ -86,7 +86,7 @@ from wayfinder.extraction.vision import (
     _layout_path,
 )
 from wayfinder.game_state import reconstruct_game_state
-from wayfinder.ingest import Ingestor
+from wayfinder.ingest import Ingestor, recording_path
 from wayfinder.jobs import JobRunner
 from wayfinder.indexer import IndexSample, MetadataCatalog, build_broadcast_index
 from wayfinder.notices import Notice, NoticeKind
@@ -146,7 +146,7 @@ from wayfinder.official_match import (
     shown_maps,
 )
 from wayfinder.recorded_context import RecordedContext, default_recorded_context, waiting_choices
-from backend.machine_read import map_place, opponent_name, saved_notices, team_keys
+from backend.machine_read import has_other_corrections, map_place, older_reader, opponent_name, saved_notices, team_keys
 from backend.recompute import recompute_correction, saved_observation
 from backend.report import Report, dossier_map_game_ids
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
@@ -509,21 +509,7 @@ class LocalWorkflowService:
         """Where to read a source: the place that was submitted, or the app's own copy of a recording that has left it."""
 
         source, sha256 = str(inputs["source"]), inputs.get("recording")
-        if not sha256 or source.startswith(("http://", "https://")):
-            return source
-        try:
-            copy = self._source_artifact_path(sha256)
-            if not copy.is_file():
-                copy = None
-        except ValueError:
-            copy = None
-        # Another file can have taken its place.
-        if Path(source).is_file() and (copy is None or Path(source).stat().st_size == copy.stat().st_size):
-            return source
-        if copy is None:
-            raise ValueError("The recording is no longer where it was, and the app has no copy of it. "
-                             "Add it again from its new place.")
-        return str(copy)
+        return recording_path(self.store, self.artifacts, source, sha256) if sha256 else source
 
     def _find_match(self, batch_id: str, index: int) -> ArtifactReference:
         inputs = self._source_inputs(batch_id, index)
@@ -1489,8 +1475,7 @@ class LocalWorkflowService:
             game = session.get(MapGame, map_game_id)
             if game is None:
                 raise ValueError("This map is no longer saved. Reload the page.")
-            if session.scalar(select(GroundTruthCorrection.id).where(
-                    GroundTruthCorrection.map_game_id == map_game_id, GroundTruthCorrection.correction_kind != READING_CORRECTION).limit(1)):
+            if has_other_corrections(session, map_game_id):
                 raise ValueError("A person corrected the map or a team here, and that correction belongs to the older readings. "
                                  "This map cannot be read again.")
             source, team = game.series.segment.source.locator, game.series.target_team
@@ -3801,19 +3786,8 @@ def _maps_to_keep(session: Any, games: Iterable[MapGame], published: Mapping[str
         GroundTruthCorrection.correction_kind != READING_CORRECTION if newer_reader else true())))
     keep = {}
     for game in games:
-        stages = (published.get("baselines") or {}).get(str(game.id))
-        if game.id not in corrected or stages is None:
-            continue
-        kept = published.get("kept_maps") or {}
-        if str(game.id) in kept:
-            saved = {"reader_version": kept[str(game.id)]}
-        elif "reader_version" in published:
-            saved = published
-        else:
-            run = session.get(StageRun, stages.get("vision_detections", 0))
-            saved = run.input_json if run is not None else {}
-        if reader_version.read_by(saved) == "older":
-            keep[game.id] = reader_version.version_of(saved)
+        if game.id in corrected and (version := older_reader(session, published, game.id)) is not None:
+            keep[game.id] = version
     return keep
 
 

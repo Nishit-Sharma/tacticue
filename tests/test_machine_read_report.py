@@ -199,12 +199,12 @@ class MissingFactsTests(unittest.TestCase):
             built.analysis()
             report = built.dossier()
             reason = UNKNOWN_LAYOUT
-            self.assertEqual(report["machine_read_rounds"], {"rounds": [], "unknowns": [reason]})
+            self.assertEqual(report["machine_read_rounds"], {"rounds": [], "read_again": [], "unknowns": [reason]})
             self.assertNotIn(reason, report["unknowns"])
 
     def test_a_team_without_any_report_has_an_empty_part(self):
         with app() as built:
-            self.assertEqual(built.dossier()["machine_read_rounds"], {"rounds": [], "unknowns": []})
+            self.assertEqual(built.dossier()["machine_read_rounds"], {"rounds": [], "read_again": [], "unknowns": []})
 
 
 class CorrectedReportTests(unittest.TestCase):
@@ -242,7 +242,7 @@ class CorrectedReportTests(unittest.TestCase):
             opponent = correct(built, "identity", game_id, game_id, {"opponent": "KOI Academy"})["id"]
             self.assertEqual({row["opponent"] for row in built.dossier()["machine_read_rounds"]["rounds"]}, {"KOI Academy"})
             correct(built, "identity", game_id, game_id, {"opponent": "FNC"}, supersedes_id=opponent)
-            self.assertEqual(built.dossier()["machine_read_rounds"], {"rounds": [], "unknowns": [
+            self.assertEqual(built.dossier()["machine_read_rounds"], {"rounds": [], "read_again": [], "unknowns": [
                 "Bind: the rounds the app read are not shown, because a person changed which teams play on this map."]})
 
     def test_a_review_item_that_can_be_resolved_still_holds_a_corrected_report_back(self):
@@ -256,13 +256,13 @@ class CorrectedReportTests(unittest.TestCase):
                     {"code": "team_identity", "message": "Two names were read", "correction_kind": "identity"}]}
             report = built.dossier()
             self.assertEqual(report["blocking_map_game_ids"], [game_id])
-            self.assertEqual(report["machine_read_rounds"], {"rounds": [], "unknowns": []})
+            self.assertEqual(report["machine_read_rounds"], {"rounds": [], "read_again": [], "unknowns": []})
 
     def test_a_map_a_person_reviewed_on_another_recording_shows_only_the_reviewed_rounds(self):
         with self.reviewed_and_machine_read(series=SERIES, opponent="koi") as built:
             report = built.dossier()
             self.assertEqual(len(report["round_explorer"]["rounds"]), 2)
-            self.assertEqual(report["machine_read_rounds"], {"rounds": [], "unknowns": [
+            self.assertEqual(report["machine_read_rounds"], {"rounds": [], "read_again": [], "unknowns": [
                 "Ascent: the app also read this map from map.mp4. Those rounds are not shown, "
                 "because a person has reviewed this map."]})
 

@@ -9,7 +9,10 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 from urllib.parse import urlsplit, urlunsplit
 
+from sqlalchemy import select
+
 from .artifacts import ArtifactReference, ArtifactStore
+from .domain import Artifact
 from .jobs import JobRunner
 from .store import WayfinderStore
 
@@ -191,6 +194,22 @@ class Ingestor:
 
     def progress(self, result: IngestResult):
         return self.runner.progress(result.job_key, result.total_stages)
+
+
+def recording_path(store: WayfinderStore, artifacts: ArtifactStore, source: str, sha256: str) -> str:
+    """Where to read a recording that the app has read before: its own place, or the app's copy when it has left that."""
+
+    if source.startswith(("http://", "https://")):
+        return source
+    with store.session() as session:
+        saved = session.scalar(select(Artifact).where(Artifact.sha256 == sha256))
+    copy = saved and artifacts.resolve(ArtifactReference(saved.sha256, saved.relative_path, saved.size_bytes, saved.media_type))
+    # Another file can have taken its place.
+    if Path(source).is_file() and (saved is None or Path(source).stat().st_size == saved.size_bytes):
+        return source
+    if copy is None or not copy.is_file():
+        raise ValueError("The recording is no longer where it was, and the app has no copy of it. Add it again from its new place.")
+    return str(copy)
 
 
 def validate_input(input_value: str | Path) -> tuple[str, str]:
