@@ -27,7 +27,7 @@ VERSION = 1
 # What stands in the clock's place. A clock below 15 seconds is red and shows hundredths. The white one with hundredths
 # stands still: it is the time that was left when the Spike was defused, or that a cut off defuse still needed.
 RUNNING, LOW, STOPPED, SPIKE = "running", "low", "stopped", "spike"
-PLANTING, DEFUSING = "planting", "defusing"
+PLANTING = "planting"
 LIVE, BUY, AFTER_ROUND = "live", "buy", "after_round"
 NOT_SHOWN, COVERED, UNCLEAR, TEXT_FAILED, NOT_READ = "not_shown", "covered", "unclear", "text_failed", "not_read"
 ELIMINATION, DEFUSE, DETONATION, TIME = "elimination", "defuse", "detonation", "time"
@@ -70,7 +70,7 @@ class SpikeReading:
     time_ms: int
     clock: str | None = None
     seconds: float | None = None
-    # The line that names who plants or defuses, and how much of its bar is full.
+    # The line that names who plants, and how much of its bar is full.
     doing: str | None = None
     banner: str | None = None
     filled: float | None = None
@@ -140,8 +140,7 @@ class SpikeReader:
         language = (self._board.language,) if self._board.language != "en-US" else ()
         boxes = sorted(self._text(picture, *language), key=lambda box: box.x)
         text = " ".join(box.text for box in boxes)
-        doing = next((name for name, words in _DOING.items() if words.search(text)), None)
-        return (doing, text, filled) if doing else (None, None, None)
+        return (PLANTING, text, filled) if _PLANTING_LINE.search(text) else (None, None, None)
 
     def _text(self, pixels: Any, *language: str) -> tuple[OCRBox, ...]:
         boxes = self._ocr(pixels, *language)
@@ -152,10 +151,8 @@ class SpikeReader:
 
 _MINUTES = re.compile(r"^(\d) ?: ?([0-5]\d)$")
 _HUNDREDTHS = re.compile(r"^(\d\d)[: ]?(\d\d)$")
-_DOING = {
-    PLANTING: re.compile(r"PLANTING|部署", re.IGNORECASE),
-    DEFUSING: re.compile(r"DEFUSING|拆除|解除", re.IGNORECASE),
-}
+# A defuse has such a line as well, but its end is shown by the clock.
+_PLANTING_LINE = re.compile(r"PLANTING|部署", re.IGNORECASE)
 # Smallest difference in brightness between a clock's digits and what is behind them.
 _CONTRAST = 60
 # Red digits have at least so much more red than green and blue.
@@ -234,7 +231,7 @@ def _drawn_spike(width: int) -> Any:
 
 
 def _filled(bar: Any) -> float | None:
-    """How much of a plant's or defuse's pale yellow bar is full, or None without such a bar."""
+    """How much of the pale yellow bar of a plant or defuse is full, or None without such a bar."""
 
     import numpy as np
 
