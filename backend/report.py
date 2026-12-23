@@ -25,7 +25,7 @@ from wayfinder.analysis import (
 )
 from wayfinder.analysis.dossier import STRENGTHS_NOT_CHECKED
 from wayfinder.analysis.tactics import _outcome_claims
-from wayfinder.artifacts import ArtifactStore, is_sha256
+from wayfinder.artifacts import ArtifactStore, file_sha256, is_sha256
 from wayfinder.corrections import effective_replacement
 from wayfinder.domain import (
     Artifact,
@@ -54,11 +54,13 @@ from wayfinder.review import (
     games_of_teams,
     report_publication,
     report_scope_games,
+    result_file,
 )
 from wayfinder.reviewed_manifest import reviewed_veto
 from wayfinder.store import WayfinderStore
 from wayfinder.unknown_match import is_unknown
 from backend.machine_read import MachineReadReport, _map_key, machine_read_report
+from backend import unfinished
 from backend.left_out import recordings_left_out
 from backend.recompute import effective_rounds_of, ground_truth, list_map_games, reviewed_rows
 from backend.reviewed_rounds import ReviewedMap, ReviewedRound, once_per_map, rounds_of
@@ -87,8 +89,11 @@ class _Published(NamedTuple):
     found: ReportPublication
     # It changes with every new result and every choice to leave a recording out.
     version: tuple
-    # A note per recording that the report still lacks.
+    # A note per recording whose analysis is not finished, or is from before results were published.
     unpublished: list[str]
+    # The recordings that were finished, but whose result is not in the data folder, or was changed there.
+    gone: list[int]
+    damaged: list[int]
     names: Mapping[int, str]
     left_out: frozenset[int]
 
@@ -119,6 +124,14 @@ class Opened(NamedTuple):
     found: ReportPublication
     names: Mapping[int, str]
     people: SaidByPeople
+    gone: Collection[int] = ()
+    damaged: Collection[int] = ()
+
+    def shows_copy_of(self, source_id: int) -> bool:
+        """Whether rounds of this recording, whose result cannot be read, are shown from an earlier saved copy of the report."""
+
+        shown = {int(row["map_game_id"]) for row in self.payload["round_explorer"]["rounds"]}
+        return any(game.id in shown for game in self.found.games if game.series.segment.source_id == source_id)
 
 
 @dataclass(frozen=True)
@@ -154,9 +167,15 @@ class Report:
                 SourcePublication.result_artifact_id).where(SourcePublication.target_team == target_team.casefold(),
                 SourcePublication.meta_window_id == meta_window_id).order_by(SourcePublication.id)).tuples())
             names = _recording_names(session, target_team, meta_window_id)
+            results = {row.source_id: row for row in session.scalars(select(SourcePublication).where(
+                SourcePublication.source_id.in_(source.id for source in found.missing), SourcePublication.status == "complete",
+                SourcePublication.target_team == target_team.casefold(), SourcePublication.meta_window_id == meta_window_id))
+                if found.analyses.get(row.source_id) is None}
+            wrong = {source_id: _what_is_wrong(session, row) for source_id, row in results.items()}
             unpublished = [f"Recording {names[source.id]} is unknown: its analysis is incomplete or unverified"
-                           for source in found.missing]
-        return _Published(found, (version, tuple(hidden)), unpublished, names, frozenset(hidden))
+                           for source in found.missing if not wrong.get(source.id)]
+        return _Published(found, (version, tuple(hidden)), unpublished, *(
+            [source_id for source_id, what in wrong.items() if what == each] for each in ("gone", "damaged")), names, frozenset(hidden))
 
     def _reports(self, runs: list[StageRun], target_team: str, meta_window_id: str,
                  published: set[int], hidden: set[int]) -> Iterator[_Candidate]:
@@ -306,6 +325,16 @@ class Report:
         return self.open(target_team=target_team, meta_window_id=meta_window_id).payload
 
     def open(self, *, target_team: str, meta_window_id: str) -> Opened:
+        opened = self._open(target_team=target_team, meta_window_id=meta_window_id)
+        said = [unfinished.result_damaged(opened.names[source_id], copy_shown=opened.shows_copy_of(source_id)) for source_id in opened.damaged]
+        opened.payload["unknowns"] = [*opened.payload["unknowns"], *said]
+        if opened.gone:
+            # The page has this on top, so it is not among the unknowns.
+            opened.payload["results_missing"] = unfinished.results_missing(
+                [opened.names[source_id] for source_id in opened.gone], copy_shown=any(map(opened.shows_copy_of, opened.gone)))
+        return opened
+
+    def _open(self, *, target_team: str, meta_window_id: str) -> Opened:
         # A team without an official match does not have to be one of the recorded teams.
         doubt = [text] if meta_window_id not in NO_MATCH_WINDOWS and (text := self.recorded_context.team_doubt(target_team)) else []
         target_team = self.recorded_context.report_team(target_team)
@@ -378,7 +407,7 @@ class Report:
                 final_correction = max((row.id for row in self.store.report_corrections(scope_ids)), default=None)
                 machine_read, said_as, reviewed_labels = self._machine_read_part(
                     target_team, meta_window_id, payload, state.left_out, lost, people)
-                source_unknowns, unfinished = self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id)
+                source_unknowns, not_published = self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id)
                 final = self._publication_state(target_team, meta_window_id)
                 unpublished = list(dict.fromkeys([*unpublished, *final.unpublished]))
                 pending_publication = bool(unpublished) or state.version != final.version
@@ -402,7 +431,7 @@ class Report:
                         row.to_dict() for row in self.recorded_context.team_map_profiles(meta_window_id)]
                 payload["saved_elsewhere"] = elsewhere
                 payload["unknowns"] = list(dict.fromkeys([
-                    *(shown for text in (*payload["unknowns"], *source_unknowns) if text not in unfinished
+                    *(shown for text in (*payload["unknowns"], *source_unknowns) if text not in not_published
                       for shown in said_as.get(text, (text,))),
                     *(["Source analysis is incomplete; not all Map Games are published"] if pending_publication else []),
                     *unpublished,
@@ -423,11 +452,11 @@ class Report:
                         "unknowns": list(dict.fromkeys(unknowns)),
                         "blocking_map_game_ids": blocked,
                         "partial": True,
-                    }, map_game_ids, lost, instead, state.found, state.names, people)
+                    }, map_game_ids, lost, instead, state.found, state.names, people, state.gone, state.damaged)
                 return Opened({
                     **payload,
                     "partial": _dossier_has_unknowns(payload) or any(machine_read.values()) or elsewhere is not None,
-                }, map_game_ids, lost, instead, state.found, state.names, people)
+                }, map_game_ids, lost, instead, state.found, state.names, people, state.gone, state.damaged)
         return Opened({
             "target_team": target_team,
             "meta_window_id": meta_window_id,
@@ -447,14 +476,16 @@ class Report:
             "saved_elsewhere": elsewhere,
             "veto_forecast": None,
             "veto_trends": [],
-            "unknowns": [*doubt, *lost.values(), "Every recording of this report was left out" if state.left_out and not state.found.analyses
-                         else "Analysis is incomplete or awaiting critical review"] +
+            "unknowns": [*doubt, *lost.values(), *(
+                    ["Every recording of this report was left out"] if state.left_out and not state.found.analyses else
+                    [] if (state.gone or state.damaged) and not unpublished and not lost else
+                    ["Analysis is incomplete or awaiting critical review"])] +
                 (["Reviewed round evidence is unbound, altered, or no longer wholly live"] if (
                     unverified_round_evidence or any(text.endswith(f"{_EVIDENCE_LOST}.") for text in lost.values())) else []) +
                 (["Source analysis is incomplete; not all Map Games are published", *unpublished] if unpublished else []) +
                 (["An earlier saved copy of this report is not shown, because it counts a map twice"] if saved_twice else []),
             "partial": True,
-        }, [], lost, {}, state.found, state.names, people)
+        }, [], lost, {}, state.found, state.names, people, state.gone, state.damaged)
 
     def _reconciled_source_unknowns(
         self, map_game_ids: set[int], target_team: str, meta_window_id: str
@@ -467,13 +498,16 @@ class Report:
             runs = list(session.scalars(select(StageRun).where(
                 StageRun.stage_key.like("source:%"), StageRun.status == "completed",
                 StageRun.output_artifact_id.is_not(None)).order_by(StageRun.id)))
-            published = {row.source_id: (row.result_artifact_id, analysis) for row in session.scalars(select(SourcePublication).where(
-                SourcePublication.target_team == target_team.casefold(), SourcePublication.meta_window_id == meta_window_id))
-                if (analysis := _published_analysis(session, row))}
+            results = {row.source_id: (row.result_artifact_id, _published_analysis(session, row)) for row in session.scalars(
+                select(SourcePublication).where(
+                    SourcePublication.target_team == target_team.casefold(), SourcePublication.meta_window_id == meta_window_id))}
+        # The report names the recording of a published result that cannot be read, so one more sentence says nothing new.
+        named = {artifact_id for artifact_id, analysis in results.values() if not analysis}
+        published = {source_id: row for source_id, row in results.items() if row[1]}
         served = {artifact_id for artifact_id, _analysis in published.values()}
         latest = {run.output_artifact_id: run.id for run in runs}
         unknowns = []
-        unfinished: set[str] = set()
+        not_published: set[str] = set()
         newest: dict[tuple[Any, Any], list[str]] = {}
         for run in runs:
             inputs = run.input_json or {}
@@ -486,6 +520,8 @@ class Report:
                 continue
             source = source or self._artifact_json(run.output_artifact_id, verify=True)
             if not isinstance(source, Mapping):
+                if run.output_artifact_id in named:
+                    continue
                 unknowns.append("A saved source result is unavailable or altered; companion notes may be incomplete")
                 continue
             analysis = source.get("analysis") if isinstance(source, Mapping) else None
@@ -494,7 +530,7 @@ class Report:
                 continue
             # The earlier report is served until a new analysis is published, so nothing of the new one belongs in it.
             if run.id > latest.get(published.get(source["source_id"], (None,))[0], run.id):
-                unfinished.update(row for row in analysis.get("unknowns") or () if isinstance(row, str))
+                not_published.update(row for row in analysis.get("unknowns") or () if isinstance(row, str))
                 continue
             revision_id = analysis.get("companion_revision_artifact_id")
             revision = self._artifact_json(revision_id, verify=True) if type(revision_id) is int else None
@@ -511,7 +547,7 @@ class Report:
         unknowns.extend(row for values in newest.values() for row in values)
         # What a published analysis says stays, also when a newer one says it too.
         kept = {str(row) for _artifact_id, analysis in published.values() for row in analysis.get("unknowns") or ()}
-        return unknowns, unfinished.difference(unknowns, kept)
+        return unknowns, not_published.difference(unknowns, kept)
 
     def _dossier_evidence_resolves(self, payload: Mapping[str, Any]) -> bool:
         records = [
@@ -759,6 +795,20 @@ def _touched(session: Any, corrections: Iterable[GroundTruthCorrection], rounds:
             about = [detection.raw_sample.state_interval.round_id] if detection is not None else []
         found.update(dict.fromkeys(about, row.id))
     return found
+
+
+def _what_is_wrong(session: Any, publication: SourcePublication) -> str | None:
+    """Why the result of a finished analysis cannot be used. Nothing for one that is whole, but from before results were published."""
+
+    path = result_file(session, publication)
+    if path is None:
+        return None
+    try:
+        return "damaged" if file_sha256(path) != session.get(Artifact, publication.result_artifact_id).sha256 else None
+    except FileNotFoundError:
+        return "gone"
+    except OSError:
+        return "damaged"
 
 
 def _recording_names(session: Any, target_team: str, meta_window_id: str) -> dict[int, str]:

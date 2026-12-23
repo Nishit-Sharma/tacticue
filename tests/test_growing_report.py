@@ -7,13 +7,14 @@ import multiprocessing
 import sqlite3
 import threading
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from sqlalchemy import select
 
 from backend.workflow import LocalWorkflowService
-from backend import left_out
+from backend import left_out, unfinished
 from tests.official_matches import KEY
 from tests.report_desk import TEAM, desk
 from tests.test_official_workflow import setup
@@ -130,7 +131,11 @@ class GrowsTests(DeskCase):
                 path.unlink() if damaged is None else path.write_bytes(damaged)
                 report = self.desk.report()
                 self.assertEqual(self.desk.rounds(report), {key: value for key, value in whole.items() if key[0] != lost})
-                self.assertEqual(sum("b.mp4" in text for text in report["unknowns"]), 1, report["unknowns"])
+                # One reason, once: a missing file on top of the page, a damaged one among the unknowns.
+                said = [*report["unknowns"], *([report["results_missing"]] if "results_missing" in report else [])]
+                self.assertEqual([text for text in said if "b.mp4" in text or "incomplete" in text or "unavailable or altered" in text], [
+                    self.desk.listed(report)["b.mp4"]["text"]])
+                self.assertEqual("results_missing" in report, damaged is None)
                 self.assertEqual(self.desk.listed(report)["b.mp4"]["state"], "damaged")
                 path.write_bytes(content)
         self.assertEqual(self.desk.rounds(), whole)
@@ -407,6 +412,126 @@ class HeldBackTests(DeskCase):
         self.assertEqual({row["state"] for row in report["recordings"]}, {"damaged"})
 
 
+class BatchTextTests(DeskCase):
+    """What a batch says about the report is what the report shows now."""
+
+    STOPPED = {"text": "Ascent was read to its end. Bind (from 0:00:27 to 0:00:54) was not read, because the video could not be read. "
+                       "Run the recording again; Ascent is not read a second time."}
+
+    def setUp(self):
+        super().setUp()
+        self.ids = self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us", "them", "us"]), ("one", 2, "Bind", ["us", "them", "us"]))
+        self.desk.app_read("b.mp4", ("two", 1, "Haven", ["us"]))
+        with mock.patch.object(LocalWorkflowService, "_analyze_source", side_effect=RuntimeError(f"{self.STOPPED['text']} {unfinished.KEPT}")):
+            self.failed = self.desk.run("a.mp4")["id"]
+
+    def told(self):
+        """What the batch of a run that kept the earlier result says, on its page and on the home page."""
+
+        batch = self.desk.service.batch(self.failed, include_results=False)
+        listed = next(row for row in self.desk.service.recent_batches(9)["items"] if row["id"] == self.failed)
+        self.assertEqual(listed["notes"], [batch["sources"][0]["error"]])
+        return batch["sources"][0]
+
+    def later(self):
+        """What an earlier run says that lacked Bind, now that another run read it."""
+
+        with self.desk.store.session() as session:
+            return self.desk.service._stopped_now(session, {**self.STOPPED, "missing": [{
+                "map_game_id": self.ids[1], "official_map": "Bind", "place": "from 0:00:27 to 0:00:54", "rounds_shown": False}]},
+                self.desk.source_id("a.mp4"), 0, TEAM, self.desk.window)["text"]
+
+    def test_the_report_has_it(self):
+        row = self.told()
+        self.assertTrue(row["error"].endswith("Nothing is left to do, because the report has Bind."), row["error"])
+        self.assertEqual((row["report_has"], row["left_out"]), (["Ascent", "Bind"], False))
+        self.assertTrue(self.later().endswith("A later run of this recording read the rest, and the report has it."), self.later())
+
+    def test_a_recording_left_out_is_not_in_the_report(self):
+        self.desk.leave_out("a.mp4")
+        row = self.told()
+        self.assertEqual((row["report_has"], row["left_out"]), ([], True))
+        self.assertTrue(row["error"].endswith(unfinished.LEFT_OUT), row["error"])
+        self.assertTrue(self.later().endswith(f"A later run of this recording read the rest. {unfinished.LEFT_OUT}"), self.later())
+        for text in (row["error"], self.later()):
+            self.assertNotIn("report has", text)
+        self.desk.leave_out("a.mp4", False)
+        self.test_the_report_has_it()
+
+    def test_a_map_that_is_held_back_is_not_in_the_report(self):
+        with mock.patch("backend.workflow.recompute_correction", side_effect=RuntimeError("the app stopped")):
+            with self.assertRaises(RuntimeError):
+                self.desk.say("a.mp4", "identity", game=self.ids[1], opponent="Karmine")
+            row = self.told()
+            self.assertEqual(row["report_has"], ["Ascent"])
+            self.assertTrue(row["error"].endswith("The report cannot show Bind now. It says why under Recordings."), row["error"])
+            self.assertIn("The report cannot show Bind now.", self.later())
+
+    def test_the_name_that_a_person_gave_the_map(self):
+        self.desk.service._rebuild_report(TEAM, self.desk.window)
+        self.desk.say("a.mp4", "map_revision", game=self.ids[1], official_map="Pearl")
+        self.assertEqual(self.told()["report_has"], ["Ascent", "Pearl"])
+        self.assertTrue(self.told()["error"].endswith("because the report has Pearl."), self.told()["error"])
+
+    def test_a_missing_or_damaged_result_of_a_recording_left_out_is_not_on_top_of_the_report(self):
+        path = self.desk.result_file("a.mp4")
+        content = path.read_bytes()
+        for damaged in (None, b"{}"):
+            path.unlink() if damaged is None else path.write_bytes(damaged)
+            self.assertIn("a.mp4", json.dumps([self.desk.report().get("results_missing"), self.desk.report()["unknowns"]]))
+            self.desk.leave_out("a.mp4")
+            report = self.desk.report()
+            self.assertNotIn("a.mp4", json.dumps({**report, "recordings": []}))
+            self.assertEqual(self.desk.listed(report)["a.mp4"]["state"], "left_out")
+            self.desk.leave_out("a.mp4", False)
+            path.write_bytes(content)
+
+
+class HalvesTests(DeskCase):
+    """The side of a half, and words about whole rounds, across the recordings of one map."""
+
+    def change(self, name, change):
+        """Publish the same result of this recording with something else in its rounds."""
+
+        path = self.desk.result_file(name)
+        result = json.loads(path.read_bytes())
+        change({row["number"]: row for row in result["analysis"]["machine_read_rounds"]}, result["analysis"])
+        saved = self.desk.store.register_artifact(self.desk.artifacts.put_bytes(json.dumps(result, sort_keys=True).encode(), "application/json"))
+        self.desk.store.set_source_publication(self.desk.source_id(name), TEAM, self.desk.window, "complete", saved.id, str(self.desk.artifacts.root))
+
+    def rounds(self, name):
+        return {row["round_number"]: row for row in self.desk.report()["machine_read_rounds"]["rounds"]
+                if row["map_game_id"] == str(self.desk.game(name))}
+
+    def test_a_side_said_in_a_recording_that_is_not_shown_counts_for_the_whole_half(self):
+        self.desk.app_read("c.mp4", ("one", 1, "Ascent", ["us", "us", "us"]))
+        self.change("c.mp4", lambda rounds, _analysis: [row.update(side=None) for row in rounds.values()])
+        self.desk.recording("a.mp4", "one")
+        self.desk.run("a.mp4")
+        self.desk.say("a.mp4", "side", 2, side="defense")
+        # Its reviewed rounds are gone, so those that the app read are shown. One word of a person is enough for a half.
+        self.desk.result_file("a.mp4").write_bytes(b"{}")
+        # The list shows what each recording has itself. Round 2 has no other round that knows its side, and is counted with it below.
+        self.assertEqual({number: row["side"] for number, row in self.rounds("c.mp4").items()}, {1: "defense", 2: None, 3: "defense"})
+        claim, = [row for row in self.desk.report()["machine_read_rounds"]["claims"] if row["kind"] == "rounds_won"]
+        self.assertEqual((claim["side"], claim["count"], claim["out_of"]), ("defense", 3, 3))
+        self.desk.leave_out("a.mp4")
+        self.assertEqual({row["side"] for row in self.rounds("c.mp4").values()}, {None})
+
+    def test_a_round_confirmed_and_a_first_kill_named_in_one_recording(self):
+        for name in ("c.mp4", "d.mp4"):
+            self.desk.app_read(name, ("one", 1, "Ascent", ["us", "them"]), clips=2)
+        state = self.rounds("c.mp4")[1]["state"]
+        self.desk.service.correct_reading(map_game_id=self.desk.game("c.mp4"), key="round:4500", change={"complete": True}, author="analyst",
+                                          reason="seen", saw=state, from_page=True)
+        self.change("d.mp4", lambda rounds, _analysis: rounds[1].update(side="defense", winner="giantx"))
+        part = self.desk.report()["machine_read_rounds"]
+        won = {row["side"]: (row["count"], row["out_of"]) for row in part["claims"] if row["kind"] == "rounds_won"}
+        # The winner and side of the confirmed round count, though the other recording shows something else.
+        self.assertEqual(won, {"attack": (1, 2)})
+        self.assertEqual([self.rounds(name)[1]["reviewed"] for name in ("c.mp4", "d.mp4")], [True, False])
+
+
 class AppReadTests(DeskCase):
     def counted(self, part):
         return {(row["official_map"], row["side"]): (row["count"], row["out_of"]) for row in part["claims"] if row["kind"] == "rounds_won"}
@@ -433,6 +558,23 @@ class AppReadTests(DeskCase):
         report = self.desk.report()
         self.assertEqual(self.counted(report["machine_read_rounds"])["Ascent", "attack"], (1, 6))
         self.assertEqual(sorted(self.playbooks(report)), ["Ascent"])
+
+    def test_a_recording_left_out_does_not_say_that_a_map_was_not_read(self):
+        text = "The map from 0:01:00 to 0:02:00 is not in this report: the app could not read the names of its teams."
+        self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us"] * 3), ("one", 2, "Bind", ["us"] * 3))
+        self.desk.app_read("b.mp4", ("two", 1, "Haven", ["us"] * 3))
+        HalvesTests.change(self, "b.mp4", lambda _rounds, analysis: analysis["unknowns"].append(text))
+        over_all = lambda: {row["text"].endswith("Not every map was read.") for row in self.desk.report()["machine_read_rounds"]["claims"]
+                            if row["official_map"] is None}
+        self.assertEqual((over_all(), text in json.dumps(self.desk.report()["machine_read_rounds"]["maps_not_read"])), ({True}, True))
+        self.desk.leave_out("b.mp4")
+        self.assertEqual((over_all(), "maps_not_read" in self.desk.report()["machine_read_rounds"]), ({False}, False))
+
+    def test_player_cards_are_in_no_report_yet(self):
+        """Whoever puts them into one has to leave out what a person left out. Then this test goes."""
+
+        for path in ("machine_read", "report", "workflow", "report_recordings"):
+            self.assertNotIn("player_cards", (Path(__file__).parents[1] / "backend" / f"{path}.py").read_text())
 
     def test_leaving_out_removes_it_from_every_part(self):
         self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us"] * 3))
