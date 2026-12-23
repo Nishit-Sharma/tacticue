@@ -1281,6 +1281,54 @@ button:disabled {
   }
 }
 
+.recordings > summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.25rem 0.9rem;
+  padding: 0.9rem 1rem;
+  cursor: pointer;
+}
+
+.recordings > summary::before {
+  content: "▸";
+}
+
+.recordings[open] > summary::before {
+  content: "▾";
+}
+
+.recording-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.recording-list > li {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 1rem;
+  padding: 0.9rem 0;
+  border-top: 1px solid var(--v-line);
+}
+
+.recording-list > li > .stack {
+  gap: 0.3rem;
+  min-width: 0;
+}
+
+.recording-list .secondary-button {
+  flex: none;
+  min-width: 7rem;
+}
+
+@media (max-width: 30rem) {
+  .recording-list > li {
+    flex-direction: column;
+  }
+}
+
 @media print {
   .app-round::details-content {
     content-visibility: visible;

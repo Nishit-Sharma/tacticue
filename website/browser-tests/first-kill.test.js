@@ -101,7 +101,7 @@ pageTest("an answer that no longer fits is listed to check, and only the answer 
   await robin(1, kills[1].key, { killer: "Pike" });
   const page = await open();
   const item = page.locator(".check-item");
-  assert.match(await item.textContent(), /which kill came first, is no longer used, because the round now shows other kills or times/);
+  assert.match(await item.textContent(), /which kill came first, is no longer used, because the round now shows something else/);
   assert.equal(await item.getByRole("button").count(), 1);
   await item.getByRole("button", { name: /^Take it back/ }).click();
   await page.waitForFunction(() => !document.querySelector(".check-item"));

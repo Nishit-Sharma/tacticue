@@ -17,10 +17,12 @@ NOT_EVERY_MAP = "Not every map was read."
 OTHER_EVENT = "A map from another event is not counted."
 
 
-def round_claims(facts: Iterable[RoundFact], *, every_map: bool = True, other_event: bool = False) -> list[dict[str, Any]]:
+def round_claims(facts: Iterable[RoundFact], *, every_map: bool = True, all_here: bool = True,
+                 other_event: bool = False) -> list[dict[str, Any]]:
     """The claims over facts that have each round once: first over all maps, then for each map by its name.
 
-    Without every_map, a recording has maps that were not read, and the claims over all maps say so. With
+    Without every_map, a recording has maps that were not read, and the claims over all maps say so. Without
+    all_here, a map that was read is missing from the facts, and the report says why in another place. With
     other_event, a recording also shows a map that belongs to the report of another event."""
 
     facts = list(facts)
@@ -33,8 +35,8 @@ def round_claims(facts: Iterable[RoundFact], *, every_map: bool = True, other_ev
         sides = [side for side in SIDES if side in known] or SIDES
         claims += [_rounds_won(rows, name, side) for side in sides]
         claims += [claim for side in sides for claim in _first_kills(rows, name, side)]
-    if not every_map or other_event:
-        which, notes = "in this report" if every_map else "that were read", [NOT_EVERY_MAP] * (not every_map) + [OTHER_EVENT] * other_event
+    if not (every_map and all_here) or other_event:
+        which, notes = "that were read" if all_here and not every_map else "in this report", [NOT_EVERY_MAP] * (not every_map) + [OTHER_EVENT] * other_event
         for claim in claims:
             if claim["official_map"] is None:
                 claim["text"] = " ".join([claim["text"].replace("Over all maps", f"Over the maps {which}", 1), *notes])

@@ -82,7 +82,7 @@ class TwoMaps(unittest.TestCase):
         return saved, shown
 
     def report(self):
-        return self.built.dossier()
+        return self.built.counted()
 
     def notes(self):
         report = self.report()

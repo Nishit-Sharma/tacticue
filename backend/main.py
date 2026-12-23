@@ -202,6 +202,14 @@ class ReadingCorrection(BaseModel):
 class ReadAgain(BaseModel):
     map_game_id: Number
 
+
+class LeaveOut(BaseModel):
+    target_team: str = Field(min_length=1, max_length=128)
+    meta_window_id: str = Field(min_length=1, max_length=256)
+    source_id: Number
+    # What the person wants from now on, so sending it twice changes nothing.
+    left_out: bool
+
 # Endpoints
 
 @app.get("/health")
@@ -359,6 +367,14 @@ def workflow_dossier(target_team: str, meta_window_id: str):
         target_team=" ".join(target_team.split()),
         meta_window_id=" ".join(meta_window_id.split()),
     )
+
+
+@app.post("/workflow/recordings/left-out")
+def leave_recording_out(payload: LeaveOut):
+    try:
+        return workflow.leave_out(**payload.model_dump())
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
 
 @app.get("/workflow/evidence/{sha256}")

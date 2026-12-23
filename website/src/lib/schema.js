@@ -1,3 +1,5 @@
+import { isRecordingList } from "./recordings-state.js";
+
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
 }
@@ -128,7 +130,8 @@ export function isDossier(value) {
     Array.isArray(value.pattern_library.unknowns) &&
     Array.isArray(value.round_explorer.rounds) &&
     Array.isArray(value.round_explorer.unknowns) &&
-    (value.machine_read_rounds === undefined || isMachineReadPart(value.machine_read_rounds))
+    (value.machine_read_rounds === undefined || isMachineReadPart(value.machine_read_rounds)) &&
+    isRecordingList(value.recordings)
   );
 }
 

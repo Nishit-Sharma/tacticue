@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 from sqlalchemy import select
 
-from backend.report import _project_dossier_evidence, _valid_dossier_payload
+from backend.report import Report, _project_dossier_evidence, _valid_dossier_payload
 from backend.workflow import LocalWorkflowService
 from tests.generated import made_once
 from wayfinder.analysis import RoundContext
@@ -374,7 +374,9 @@ class WayfinderEndToEndTests(unittest.TestCase):
                     input_json={"target_team": "Fnatic", "meta_window_id": meta_window_id},
                     operation=lambda: service.artifacts.put_bytes(json.dumps(legacy).encode(), "application/json"),
                 )
-                latest = service.dossier(target_team="Fnatic", meta_window_id=meta_window_id)
+                # A saved report is opened only where no published result can make a new one.
+                with mock.patch.object(Report, "_grown", return_value=()):
+                    latest = service.dossier(target_team="Fnatic", meta_window_id=meta_window_id)
                 self.assertFalse(latest["emergency_brief"]["strengths"])
                 self.assertFalse(latest["pattern_library"]["claims"])
                 self.assertTrue(any("reprocess" in row for row in latest["unknowns"]))
@@ -393,7 +395,9 @@ class WayfinderEndToEndTests(unittest.TestCase):
                     input_json={"target_team": "Fnatic", "meta_window_id": meta_window_id},
                     operation=lambda: service.artifacts.put_bytes(json.dumps(legacy_tactical).encode(), "application/json"),
                 )
-                latest = service.dossier(target_team="Fnatic", meta_window_id=meta_window_id)
+                # A saved report is opened only where no published result can make a new one.
+                with mock.patch.object(Report, "_grown", return_value=()):
+                    latest = service.dossier(target_team="Fnatic", meta_window_id=meta_window_id)
                 self.assertTrue(latest["emergency_brief"]["strengths"])
                 self.assertNotIn("legacy-fake-strength", {row["id"] for row in latest["emergency_brief"]["strengths"]})
                 self.assertNotIn("legacy-fake-strength", {row["id"] for row in latest["map_playbooks"][0]["claims"]})

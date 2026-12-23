@@ -146,7 +146,7 @@ class CoverageRevisionTests(unittest.TestCase):
                                     replacement={'side': 'defense'}, reason='Concurrent review', author='analyst'))
                             return original_readiness(review, ids)
                         with mock.patch.object(ReviewService, 'readiness_many', correction_during_read):
-                            raced = service.dossier(target_team='Fnatic', meta_window_id=batch['meta_window_id'])
+                            raced = service._report.dossier(target_team='Fnatic', meta_window_id=batch['meta_window_id'])
                         self.assertTrue(injected)
                         self.assertTrue(raced['partial'])
                         self.assertEqual(raced['round_explorer']['rounds'], [])
@@ -168,7 +168,7 @@ class CoverageRevisionTests(unittest.TestCase):
                         with mock.patch('backend.workflow.recompute_correction', side_effect=fail_after_new_correction):
                             service.run_batch(failed['id'])
                         self.assertEqual(service.batch(failed['id'])['status'], 'failed')
-                        unavailable = service.dossier(target_team='Fnatic', meta_window_id=batch['meta_window_id'])
+                        unavailable = service._report.dossier(target_team='Fnatic', meta_window_id=batch['meta_window_id'])
                         self.assertTrue(unavailable['partial'])
                         self.assertEqual(unavailable['round_explorer']['rounds'], [])
                         self.assertNotIn('pressure-r1', json.dumps(unavailable))

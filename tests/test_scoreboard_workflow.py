@@ -347,12 +347,12 @@ class UnreadableScoreboardTests(unittest.TestCase):
     def test_an_unknown_match_does_not_erase_the_rounds_of_an_earlier_run(self):
         with app() as built:
             built.analysis()
-            before = built.dossier()
+            before = built.counted()
             built.match_known = False
             source = built.run()["sources"][0]
             self.assertEqual(source["status"], "failed")
             self.assertIn("this map was not found this time.", source["error"])
-            self.assertEqual(built.dossier(), before)
+            self.assertEqual(built.counted(), before)
 
     def test_a_recording_that_starts_late_names_the_rounds_before_it_once(self):
         def from_round_four(second):
@@ -387,13 +387,13 @@ class UnreadableScoreboardTests(unittest.TestCase):
     def test_an_earlier_result_keeps_serving_when_the_scoreboard_cannot_be_read_again(self):
         with app() as built:
             first = built.analysis()
-            before = built.dossier()
+            before = built.counted()
             layout_file(built.layouts, "0" * 64)
             source = built.run()["sources"][0]
             self.assertEqual(source["status"], "failed")
             self.assertIn(UNKNOWN_LAYOUT, source["error"])
             self.assertIn("The rounds from the earlier run were kept.", source["error"])
-            self.assertEqual(built.dossier(), before)
+            self.assertEqual(built.counted(), before)
             self.assertEqual(len(first["machine_read_rounds"]), 2)
 
 

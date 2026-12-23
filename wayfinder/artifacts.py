@@ -36,7 +36,16 @@ class ArtifactStore:
             raise ValueError("artifact path escapes the artifact root")
         return path
 
-    def _put_stream(self, stream: BinaryIO, media_type: Optional[str]) -> ArtifactReference:
+    def replace_damaged(self, data: bytes, media_type: Optional[str] = None) -> ArtifactReference:
+        """Save this content, also where its file exists and was changed since. put_bytes trusts a file that is there."""
+
+        reference = self.put_bytes(data, media_type)
+        if file_sha256(self.resolve(reference)) != reference.sha256:
+            # The whole file takes the place of the damaged one in one step, so another program never finds none.
+            return self._put_stream(io.BytesIO(data), media_type, anew=True)
+        return reference
+
+    def _put_stream(self, stream: BinaryIO, media_type: Optional[str], *, anew: bool = False) -> ArtifactReference:
         digest = hashlib.sha256()
         size = 0
         temp_path: Path | None = None
@@ -52,7 +61,7 @@ class ArtifactStore:
             relative = Path(sha256[:2]) / sha256[2:4] / sha256
             destination = self.root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if destination.exists():
+            if destination.exists() and not anew:
                 temp_path.unlink()
             else:
                 os.replace(temp_path, destination)

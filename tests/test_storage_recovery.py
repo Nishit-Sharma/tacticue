@@ -63,8 +63,14 @@ class RecoveryCase(unittest.TestCase):
     def source(self, name, **options):
         path = self.root / name
         _video(path, **options)
-        self.companion(path, _reviewed_manifest(hashlib.sha256(path.read_bytes()).hexdigest()))
+        self.companion(path, self.manifest(path))
         return path
+
+    def manifest(self, path):
+        """Each recording shows its own match, because a map that two of them show would count once."""
+        key = 'vct-emea-2025-stage2-fnatic-giantx'
+        manifest = json.dumps(_reviewed_manifest(hashlib.sha256(path.read_bytes()).hexdigest()))
+        return json.loads(manifest if path == self.root / 'first.mp4' else manifest.replace(key, f'{key}-{path.stem}'))
 
     def companion(self, path, manifest=None):
         companion = Path(f'{path}.wayfinder.json')
@@ -371,10 +377,11 @@ class PublicationMembershipTests(RecoveryCase):
         self.assertEqual({row['map_game_id'] for row in dossier['round_explorer']['rounds']}, {'2'})
         self.assertIn('first.mp4', ' '.join(dossier['unknowns']))
         path.write_bytes(original)
-        self.assertEqual(self.dossier()['round_explorer']['rounds'], [])
-        self.assertEqual(self.run_sources(self.first)['status'], 'completed')
-        self.assertEqual([(row['map_game_id'], row['side']) for row in self.dossier()['round_explorer']['rounds']],
-                         [('1', 'defense'), ('2', 'defense'), ('1', 'attack'), ('2', 'attack')])
+        for again in (False, True):
+            if again:
+                self.assertEqual(self.run_sources(self.first)['status'], 'completed')
+            self.assertEqual([(row['map_game_id'], row['side']) for row in self.dossier()['round_explorer']['rounds']],
+                             [('1', 'defense'), ('2', 'defense'), ('1', 'attack'), ('2', 'attack')])
 
     def test_readiness_reads_only_the_publications_of_the_requested_map_games(self):
         second = self.source('second.mp4', broadcast_text=True)
@@ -524,7 +531,7 @@ class CombinedReportTests(RecoveryCase):
         third = self.source('third.mp4', terminal=False)
         with third.open('ab') as stream:
             stream.write(b'third-source')
-        self.companion(third, _reviewed_manifest(hashlib.sha256(third.read_bytes()).hexdigest()))
+        self.companion(third, self.manifest(third))
         with mock.patch.object(self.service, '_extract_candidate_vision', side_effect=RuntimeError('decoder died')):
             self.assertEqual(self.run_sources(third)['status'], 'partial')
         second = self.source('second.mp4', broadcast_text=True)

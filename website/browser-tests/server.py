@@ -25,7 +25,7 @@ from backend import machine_read
 from backend.workflow import _KEPT_FOR_CORRECTION
 from tests.parts import OPPONENT, TARGET, round_, save_rounds
 from tests.scoreboard_video import app as recording
-from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Series, SourceEvidence, SourcePublication
+from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Series, Source, SourceEvidence, SourcePublication
 from wayfinder.unknown_match import SERIES
 
 US, THEM = ["Kestrel", "Juno", "Tamsin", "Bramble", "Oslo"], ["Quill", "Vesper", "Marrow", "Pike", "Dune"]
@@ -89,6 +89,8 @@ class Scenes:
             for row in session.scalars(select(GroundTruthCorrection).order_by(GroundTruthCorrection.id.desc())):
                 session.delete(row)
                 session.flush()
+            source = session.scalars(select(Source)).one()
+            source.metadata_json = {name: value for name, value in source.metadata_json.items() if name != "left_out_of"}
         self.state, self.twins = {"delay": 0, "fail": None, "posts": 0}, False
 
     def show(self, name: str) -> None:

@@ -101,7 +101,7 @@ class ReviewedFileAfterwardsTests(unittest.TestCase):
     def test_a_reviewed_file_added_later_is_refused_in_plain_words_and_changes_nothing(self):
         with app() as built:
             built.analysis()
-            before = built.dossier()
+            before = built.counted()
             companion = built.source.with_name(f"{built.source.name}.wayfinder.json")
             companion.write_text(json.dumps(_reviewed_manifest(built.digest)))
             source, = built.run()["sources"]
@@ -109,11 +109,11 @@ class ReviewedFileAfterwardsTests(unittest.TestCase):
                 "failed", "The app analyzed this recording by itself before it had this reviewed file, and it cannot "
                 "combine the two. The file was not used, and the earlier result was kept. To run this recording again, "
                 "remove the file. To use the file, start the app with a new, empty data folder. The README says how."))
-            self.assertEqual(built.dossier(), before)
+            self.assertEqual(built.counted(), before)
             companion.unlink()
             source, = built.run()["sources"]
             self.assertEqual((source["status"], source["error"]), ("completed", None))
-            self.assertEqual(built.dossier(), before)
+            self.assertEqual(built.counted(), before)
 
 
 class MissingReviewedBaselineTests(unittest.TestCase):

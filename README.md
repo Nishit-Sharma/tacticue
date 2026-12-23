@@ -137,6 +137,10 @@ saved and shown, and the report and the batch name the missing ones. The next ru
 only those. A result that has more of the recording is never replaced by such a run. One Tesseract read may take at most two
 seconds; a slower one counts as a failed frame.
 
+A report holds every published recording of its team and event, whatever batch it came with. An official
+map counts once, also when two recordings show it. "Recordings" at the top of the report lists them
+with their state, and one button leaves a recording out or takes it back. Nothing is deleted.
+
 Small or blurred names, as in a 720p video, can stay unreadable while text recognition
 works. When something that looks like a killfeed row stays on screen for a second or
 more and its names are never read, the report lists that Round and time under its
@@ -163,7 +167,7 @@ unknowns. Sometimes that is only a wall behind the killfeed.
   kills there may be missing. After a restart, only play after the last start counts.
 - **Which kill came first:** where a kill's time can be late and nothing else about the kills is
   open, the report asks a person which kill of the round came first. The answer settles only that,
-  not the times. When the round later shows other kills or times there, it is asked again.
+  not the times. When the round later shows something else there, it is asked again.
 - **The time of a missed kill:** pause a clip of the round when the kill line appears and press
   "Use this moment", or type the time.
 - **A side that could not be read:** in rounds 1 to 12 a team is on one side, and in rounds 13
@@ -317,6 +321,7 @@ The API and the website answer only when they are opened as `localhost`, `127.0.
 | `POST` | `/workflow/review/corrections` | Record an audited correction and invalidate affected stages. |
 | `POST` | `/workflow/readings/corrections` | Correct one round or kill that the app read itself: `map_game_id`, the `key` from the report, `change`, `author`, `reason`, and `saw`, the round's `state` that the page showed. A `change` of `null` takes the correction back. |
 | `POST` | `/workflow/readings/newer-reader` | Read the recording of `map_game_id` again with the newest reader and keep the corrections of its rounds. |
+| `POST` | `/workflow/recordings/left-out` | Leave the recording `source_id` out of the report of `target_team` and `meta_window_id`, or take it back, with `left_out` true or false. Nothing is deleted. |
 | `GET` | `/workflow/dossiers/{target_team}?meta_window_id=...` | Read the latest matching completed dossier or an explicit partial/unknown contract. |
 | `GET` | `/workflow/evidence/{sha256}` | Read a persisted evidence frame or clip by content hash. Original source media, unsafe MIME types, and paths outside the artifact root are rejected. |
 

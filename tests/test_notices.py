@@ -314,8 +314,9 @@ class TwoMapsWithOneNameTests(unittest.TestCase):
                 texts = self.part()["unknowns"]
                 self.assertIn(f"{FIRST}: the comparison with the official record is not shown, because a person corrected this map.",
                               texts)
-                for label, name in ((FIRST, "KRÜ Visa"), (SECOND, "Movistar KOI")):
-                    self.assertTrue(any(text.startswith(f"{label}: The last score read is FNATIC 1, {name} 1, at ")
+                # Both recordings show one official map, so its opponent is corrected in both.
+                for label in (FIRST, SECOND):
+                    self.assertTrue(any(text.startswith(f"{label}: The last score read is FNATIC 1, KRÜ Visa 1, at ")
                                         for text in texts), texts)
                 correct(self.built, "identity", self.first, self.first, {"opponent": "FNC"}, supersedes_id=given)
                 self.assertIn(f"{FIRST}: the rounds the app read are not shown, because a person changed which teams play on "

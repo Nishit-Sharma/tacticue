@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
+import math
 import subprocess
 import threading
+import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -155,7 +156,9 @@ from wayfinder.recorded_context import NO_MATCH_WINDOWS, RecordedContext, defaul
 from backend.later_match import KEPT_WITHOUT_MATCH, came_later, give_match, maps_to_move
 from backend.machine_read import has_other_corrections, map_place, older_reader, opponent_name, saved_notices, team_keys
 from backend.recompute import recompute_correction, saved_observation
-from backend.report import Report, _recording_names, dossier_map_game_ids
+from backend.left_out import every_choice, leave_out, move_choice, recordings_left_out
+from backend.report import Opened, Report, dossier_map_game_ids
+from backend.report_recordings import recordings, saved_runs
 from backend import match_search, unfinished
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
@@ -164,10 +167,6 @@ from wayfinder.store import WayfinderStore
 
 
 logger = logging.getLogger(__name__)
-# How a report says that a recording in it was not analyzed to its end.
-_NOT_FINISHED = re.compile("Recording .* is unknown: its analysis is incomplete or unverified")
-_ANALYSIS_INCOMPLETE = {"Analysis is incomplete or awaiting critical review",
-                        "Source analysis is incomplete; not all Map Games are published"}
 _EVIDENCE_MEDIA_TYPES = {
     "image/jpeg",
     "image/png",
@@ -178,6 +177,7 @@ _EVIDENCE_MEDIA_TYPES = {
 }
 # Each encoder already uses several cores, so a few at a time keep the machine busy.
 _CLIP_WORKERS = 4
+_HASH_WORKERS = 8
 # The clip of a round's end: the new score is there for its second half. A kill's clip that shows this much of both serves too.
 _END_CLIP_MS = 2_000
 _END_SHOWN_MS = 1_000
@@ -242,6 +242,7 @@ class _ResultSummary(NamedTuple):
 class _Shown(NamedTuple):
     """The published result of one recording, as the texts about its batches need it."""
 
+    source_id: int
     artifact_id: int
     path: Path
     # Of the file, to notice when it changed. Nothing, when it is gone.
@@ -252,6 +253,24 @@ class _Shown(NamedTuple):
     @property
     def gone(self) -> bool:
         return self.state is None
+
+
+class _EvidenceFile(NamedTuple):
+    path: Path
+    size_bytes: int
+    media_type: str
+
+
+class _InReport(NamedTuple):
+    """What a report shows, for the texts about its batches."""
+
+    # The recordings with a map in it or held back from it, and those left out of it. It lists them all and says why.
+    linked: frozenset[int]
+    map_game_ids: frozenset[int]
+    # The names that people gave its maps.
+    names: Mapping[int, str]
+    # When it is looked at again although nothing was saved since, on the clock of time.monotonic().
+    until: float = math.inf
 
 
 class _IncompleteReadings(RuntimeError):
@@ -299,7 +318,7 @@ class LocalWorkflowService:
         self._evidence_files: dict[str, VerifiedFile] = {}
         self._result_summaries: dict[int, tuple[Path, _ResultSummary]] = {}
         self._in_reports: dict[int, _Shown] = {}
-        self._shown: tuple[Any, dict[tuple[str, str], set[int]]] = None, {}
+        self._shown: tuple[Any, dict[tuple[str, str], _InReport]] = None, {}
         self.recorded_context = recorded_context or default_recorded_context(
             Path(__file__).resolve().parents[1], official.matches if official else None
         )
@@ -940,6 +959,8 @@ class LocalWorkflowService:
                                           f"{game.official_map} in the match this recording had until now") from None
                 reports.update({report(game): game.series.target_team for game in (*others, *moving)})
                 kept = {report(game) for game in games if game not in others and game not in moving}
+                for (team, event), name in reports.items():
+                    move_choice(session, source_id, name, event, window_id, keep=(team, event) in kept)
                 carried = give_match(session, self.artifacts, context, moving, sha256, window_id)
                 for row in list(session.scalars(select(SourcePublication).where(SourcePublication.source_id == source_id))):
                     scope = row.target_team, row.meta_window_id
@@ -1006,6 +1027,8 @@ class LocalWorkflowService:
                 session.delete(row)
             session.flush()
             session.add_all(carried)
+            for (_team, event), name in scopes.items():
+                move_choice(session, source_id, name, event, unknown_match.SCRIM_WINDOW, keep=False)
             gone = {game.id for game in (*games, *along)}
             for run in list(session.scalars(select(StageRun).where(StageRun.stage_key == "dossier"))):
                 if not gone.isdisjoint(self._reported_maps(run)):
@@ -1270,7 +1293,7 @@ class LocalWorkflowService:
                             unchecked=unchecked,
                             newer_reader=bool(self._source_inputs(batch_id, index).get("newer_reader")),
                         )
-                        reference = self.artifacts.put_bytes(json.dumps({
+                        reference = self.artifacts.replace_damaged(json.dumps({
                             **asdict(result), "meta_window_id": batch["meta_window_id"], "analysis": analysis,
                         }, sort_keys=True).encode(), "application/json")
                         return reference
@@ -1449,9 +1472,14 @@ class LocalWorkflowService:
                                          [run.status for run in searches.values()])
         error = batch_run.error
         with self.store.session() as session:
-            for run, row in zip(source_runs, sources):
+            hidden = recordings_left_out(session, team, window)
+            # What a report has is asked for once the batch has ended. Until then, every look at it could be another one.
+            for run, row in zip(source_runs, sources) if status not in {"pending", "processing"} else ():
                 if row["status"] == "failed" and (shown := self._shown_of(session, run.input_json, team, window)):
-                    row["report_has"] = list(dict.fromkeys(place.official_map for place in shown.result.maps.values())) if shown.result else []
+                    row["source_id"] = row["source_id"] or shown.source_id
+                    row["report_has"] = list(dict.fromkeys(
+                        place.official_map for game_id, place in shown.result.maps.items()
+                        if not self._why_not_shown(session, shown.source_id, {game_id}, shown.result, team, window))) if shown.result else []
                     row["results_missing"] = shown.gone
                 row["error"] = self._error_now(session, row["error"], run.input_json, team, window)
                 if row["absent"]:
@@ -1460,6 +1488,8 @@ class LocalWorkflowService:
                     if error and (own := f"{row['stopped']['text']} {unfinished.KEPT}") in error:
                         error = error.replace(own, self._error_now(session, own, run.input_json, team, window))
                     row["stopped"] = self._stopped_now(session, row["stopped"], row["source_id"], run.output_artifact_id, team, window)
+        for row in sources:
+            row["left_out"] = row["source_id"] in hidden
         return {
             "id": batch_id,
             "status": status,
@@ -1484,9 +1514,23 @@ class LocalWorkflowService:
         """What a finished analysis lacks. Another run of the recording can have read that for the same report."""
 
         shown = self._in_report(session, source_id, target_team, meta_window_id)
+        if not shown or not shown.result:
+            return stopped
         # Another run can also have published more before this one ended.
-        return unfinished.now(stopped, shown.result, self._kills_to_read(session, shown.result),
-                              later=shown.artifact_id > artifact_id) if shown and shown.result else stopped
+        said = unfinished.now(stopped, shown.result, self._kills_to_read(session, shown.result), later=shown.artifact_id > artifact_id)
+        why = self._why_not_shown(session, source_id, {row["map_game_id"] for row in stopped["missing"]}, shown.result, target_team, meta_window_id)
+        return unfinished.without_the_report(said, why) if why else said
+
+    def _why_not_shown(self, session: Any, source_id: int, game_ids: Collection[int], result: unfinished.Published, target_team: str,
+                       meta_window_id: str) -> str | None:
+        """Why the report does not have these maps of a published result, or None when it has them."""
+
+        if source_id in recordings_left_out(session, self.recorded_context.report_team(target_team), meta_window_id):
+            return unfinished.LEFT_OUT
+        report = self._shown_now(target_team, meta_window_id)
+        held = [row.official_map for game_id, row in result.maps.items() if game_id in game_ids
+                and report is not None and game_id not in report.map_game_ids]
+        return unfinished.HELD_BACK.format(maps=" and ".join(dict.fromkeys(held))) if held else None
 
     def _absent_now(self, session: Any, texts: Sequence[str], source_id: int, target_team: str, meta_window_id: str) -> list[str]:
         """What a finished analysis says about other maps of its recording, in the words of the report's own result."""
@@ -1502,7 +1546,8 @@ class LocalWorkflowService:
         shown = self._shown_of(session, inputs, target_team, meta_window_id)
         if shown is None or shown.result is None:
             return unfinished.kept(error, None, lost="" if shown is None else unfinished.GONE if shown.gone else unfinished.UNREADABLE)
-        return unfinished.kept(error, shown.result, self._kills_to_read(session, shown.result))
+        why = self._why_not_shown(session, shown.source_id, shown.result.maps, shown.result, target_team, meta_window_id)
+        return unfinished.kept(error, shown.result, self._kills_to_read(session, shown.result), lost=f"{unfinished.KEPT} {why}" if why else "")
 
     @staticmethod
     def _kills_to_read(session: Any, result: unfinished.Published) -> set[int]:
@@ -1534,7 +1579,7 @@ class LocalWorkflowService:
             return None
         known = self._in_reports.get(row.result_artifact_id)
         if known is not None and known.state == _file_state(known.path):
-            return known
+            return self._as_named(known, target_team, meta_window_id)
         publication = session.get(SourcePublication, row.id)
         path = result_file(session, publication)
         if path is None:
@@ -1545,10 +1590,20 @@ class LocalWorkflowService:
         result = analysis and unfinished.published(
             analysis, [(notice.game_id, notice.text) for notice in saved_notices(analysis)],
             older=any(older_reader(session, analysis, int(game_id)) is not None for game_id in analysis.get("baselines") or ()))
-        shown = _Shown(row.result_artifact_id, path, state, result or None)
+        shown = _Shown(source_id, row.result_artifact_id, path, state, result or None)
         if result:  # A read that failed can work the next time.
             self._in_reports[row.result_artifact_id] = shown
-        return shown
+        return self._as_named(shown, target_team, meta_window_id)
+
+    def _as_named(self, shown: _Shown, target_team: str, meta_window_id: str) -> _Shown:
+        """The same result under the names that its maps have in the report."""
+
+        report = self._shown_now(target_team, meta_window_id) if shown.result else None
+        names = report.names if report else {}
+        if shown.result is None or names.keys().isdisjoint(shown.result.maps):
+            return shown
+        return shown._replace(result=shown.result._replace(maps={
+            game_id: row._replace(official_map=names.get(game_id, row.official_map)) for game_id, row in shown.result.maps.items()}))
 
     def _batch_scope(self, inputs: Mapping[str, Any], matches: Sequence[Mapping[str, Any] | None],
                      searches: Sequence[str]) -> tuple[str, str]:
@@ -1608,6 +1663,9 @@ class LocalWorkflowService:
                                for artifact_id, result in results.values() if result.stopped]
                     absent = [text for _id, result in results.values() if result.absent
                               for text in self._absent_now(session, result.absent, result.source_id, team, window)]
+                    hidden = recordings_left_out(session, self.recorded_context.report_team(team), window)
+                    not_counted = [unfinished.LEFT_OUT for _id, result in results.values() if result.source_id in hidden and not (
+                        result.stopped)]
                     # A run that kept an earlier result failed, but the report has that one. Any other error is on the page of the batch.
                     kept = [self._error_now(session, part.error, _saved_inputs(part.inputs), team, window)
                             for part in recordings if part.status == "failed" and str(part.error).endswith(unfinished.KEPT)]
@@ -1618,7 +1676,7 @@ class LocalWorkflowService:
                     "recordings": {"total": len(states), "done": states.count("completed"), "failed": states.count("failed"),
                                    **({"partly_read": len(stopped)} if stopped else {}),
                                    **({"no_rounds": len(no_rounds)} if no_rounds else {})},
-                    **({"notes": notes} if (notes := list(dict.fromkeys([*kept, *stopped, *no_rounds, *absent]))) else {}),
+                    **({"notes": notes} if (notes := list(dict.fromkeys([*kept, *stopped, *no_rounds, *absent, *not_counted]))) else {}),
                     "has_dossier": self._links_to_dossier({result.source_id for _id, result in results.values()} - {None}, team_name(team) or team, window),
                 }
                 json.dumps(listed, ensure_ascii=False).encode()  # Half a character in a name cannot be sent.
@@ -1649,10 +1707,10 @@ class LocalWorkflowService:
             self._result_summaries[artifact_id] = path, kept
         return kept
 
-    def _shown_sources(self, target_team: str, meta_window_id: str) -> set[int]:
-        """The recordings with a map in the report that dossier() opens. Only dossier() decides what that is.
+    def _shown_in(self, target_team: str, meta_window_id: str) -> _InReport:
+        """What the report shows that dossier() opens. Only that report decides.
 
-        The answer is kept until a publication, a correction, a report or a step of any map's analysis is saved or
+        The answer is kept until a publication, a correction, a choice to leave a recording out, a report or a step of any map's analysis is saved or
         withdrawn. A file changed on disk alone does not renew it."""
 
         with self.store.session() as session:
@@ -1663,26 +1721,40 @@ class LocalWorkflowService:
                                 .where(StageRun.map_game_id.is_not(None) | (StageRun.stage_key == "dossier"))).one(),
                 session.execute(select(SourcePublication.id, SourcePublication.status, SourcePublication.result_artifact_id)
                                 .order_by(SourcePublication.id)).all(),
-                session.scalar(select(func.max(GroundTruthCorrection.id))))
+                session.scalar(select(func.max(GroundTruthCorrection.id))),
+                every_choice(session))
         kept = self._shown
         if kept[0] != version:
             kept = self._shown = version, {}
         scope = target_team, meta_window_id
-        if scope not in kept[1]:
-            report = self.dossier(target_team=target_team, meta_window_id=meta_window_id)
-            maps = {int(game_id) for playbook in report["map_playbooks"] for game_id in playbook["map_games"]}
-            maps |= {int(row["map_game_id"]) for part in ("round_explorer", "machine_read_rounds") for row in report[part]["rounds"]}
+        if scope not in kept[1] or kept[1][scope].until < time.monotonic():
+            opened = self._report.open(target_team=target_team, meta_window_id=meta_window_id)
             with self.store.session() as session:
-                kept[1][scope] = set(session.scalars(select(Segment.source_id).join(Series, Series.segment_id == Segment.id)
-                                                     .join(MapGame, MapGame.series_id == Series.id).where(MapGame.id.in_(maps))))
+                said = {*opened.map_game_ids, *opened.lost, *(opened.found.published if opened.not_made else ())}
+                linked = set(session.scalars(select(Segment.source_id).join(Series, Series.segment_id == Segment.id).join(
+                    MapGame, MapGame.series_id == Series.id).where(MapGame.id.in_(said))))
+                # The report still lists what a person left out, and there they can take it back.
+                linked.update(recordings_left_out(session, self.recorded_context.report_team(target_team), meta_window_id))
+            kept[1][scope] = _InReport(frozenset(linked), frozenset(opened.map_game_ids), {
+                game_id: said["official_map"] for game_id, said in opened.people.maps.items() if "official_map" in said},
+                # A report that could not be made can work the next time.
+                time.monotonic() + 10 if opened.not_made else math.inf)
         return kept[1][scope]
 
-    def _links_to_dossier(self, own: set[int], target_team: str, meta_window_id: str) -> bool:
+    def _shown_now(self, target_team: str, meta_window_id: str) -> _InReport | None:
+        """The same, or None when the report does not open. Then nothing is known about it."""
+
         try:
-            return bool(own and meta_window_id) and not own.isdisjoint(self._shown_sources(target_team, meta_window_id))
-        except Exception as error:  # The page of the dossier fails the same way, so there is nothing to link to.
+            return self._shown_in(target_team, meta_window_id)
+        except Exception as error:  # A batch opens without its report too.
             logger.warning("the dossier of %s does not open: %s", target_team, error)
+            return None
+
+    def _links_to_dossier(self, own: set[int], target_team: str, meta_window_id: str) -> bool:
+        if not own or not meta_window_id:
             return False
+        report = self._shown_now(target_team, meta_window_id)
+        return report is not None and not own.isdisjoint(report.linked)
 
     def _official_match(self, search: StageRun | None) -> dict[str, Any] | None:
         """What the search for a recording's match found, with the match the recording has now."""
@@ -1739,61 +1811,94 @@ class LocalWorkflowService:
 
     @property
     def _report(self) -> Report:
-        return Report(self.store, self.artifacts, self.recorded_context, self.evidence_artifact, self._artifact_json)
+        return Report(self.store, self.artifacts, self.recorded_context, self.intact_evidence, self._artifact_json)
 
     def dossier(self, *, target_team: str, meta_window_id: str) -> dict[str, Any]:
-        report = self._report.dossier(target_team=target_team, meta_window_id=meta_window_id)
-        report["meta_window_name"] = self.recorded_context.window_name(meta_window_id)
-        if names := self._results_missing(self.recorded_context.report_team(target_team), meta_window_id):
-            # These were analyzed to their end, so nothing says that they were not. Another recording can still be unfinished.
-            other = [text for text in report["unknowns"]
-                     if not text.startswith(tuple(f"Recording {name} is unknown: " for name in names))]
-            if not any(_NOT_FINISHED.fullmatch(text) for text in other):
-                other = [text for text in other if text not in _ANALYSIS_INCOMPLETE]
-            report["results_missing"] = unfinished.results_missing(names)
-            report["unknowns"] = other
-        return report
+        self._finish_corrections(target_team, meta_window_id)
+        opened = self._report.open(target_team=target_team, meta_window_id=meta_window_id)
+        try:
+            listed = self._recordings(opened, target_team, meta_window_id)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            # The report itself is right, so it opens and says that the list is missing.
+            logger.warning("the recordings of %s cannot be listed: %s", target_team, error)
+            listed = None
+        return {**opened.payload, "recordings": listed, "meta_window_name": self.recorded_context.window_name(meta_window_id)}
 
-    def _results_missing(self, target_team: str, meta_window_id: str) -> list[str]:
-        """The recordings of a report whose published result is not in the data folder."""
+    def _finish_corrections(self, target_team: str, meta_window_id: str) -> None:
+        """Do what is left of a correction that was saved when the app stopped, so that its map is shown again."""
+
+        team = self.recorded_context.report_team(target_team)
+        with self.store.session() as session:
+            ids = [game.id for game in report_scope_games(session, team, meta_window_id)]
+        latest = {row.map_game_id: row for row in self.store.report_corrections(ids)}
+        for map_game_id, correction in latest.items():
+            try:
+                waits, = ReviewService(self.store, self.artifacts).readiness_many([map_game_id])
+                if waits.stale_stage_keys and not waits.blocking_review_item_keys:
+                    recompute_correction(store=self.store, artifacts=self.artifacts, runner=self.runner, correction=correction,
+                                         veto_trends=self.recorded_context.team_map_profiles(meta_window_id))
+            except Exception as error:
+                # The report opens without that map, and says why.
+                logger.warning("the work after a correction of Map Game %s was not finished: %s", map_game_id, error)
+
+    def _recordings(self, opened: Opened, target_team: str, meta_window_id: str) -> list[dict[str, Any]]:
+        team = self.recorded_context.report_team(target_team)
+
+        def is_for(inputs: Mapping[str, Any], job_key: str) -> bool:
+            if self.recorded_context.report_team(str(inputs.get("target_team", ""))).casefold() != team.casefold():
+                return False
+            if inputs.get("meta_window_id"):
+                return inputs["meta_window_id"] == meta_window_id
+            # The match gave this batch its event.
+            searches = [run for run in self.store.stage_runs_for_job(job_key) if run.stage_key.startswith("official_match:")]
+            return self._batch_scope(inputs, [self._official_match(run) for run in searches],
+                                     [run.status for run in searches])[1] == meta_window_id
 
         with self.store.session() as session:
-            gone = [row.source_id for row in session.scalars(select(SourcePublication).where(
-                        SourcePublication.target_team == target_team.casefold(), SourcePublication.meta_window_id == meta_window_id,
-                        SourcePublication.status == "complete").order_by(SourcePublication.id))
-                    if (path := result_file(session, row)) is not None and not path.exists()]
-            names = _recording_names(session, target_team, meta_window_id) if gone else {}
-        return [names[source_id] for source_id in gone]
+            runs = saved_runs(session, is_for=is_for, source_of=lambda artifact_id: getattr(
+                self._result_summary(artifact_id), "source_id", None))
+            return recordings(session, self.recorded_context, target_team=team, meta_window_id=meta_window_id,
+                              opened=opened, runs=runs)
+
+    def leave_out(self, *, target_team: str, meta_window_id: str, source_id: int, left_out: bool) -> dict[str, Any]:
+        """Leave one recording out of a report, or take it back. Nothing of it is deleted."""
+
+        leave_out(self.store, source_id, self.recorded_context.report_team(target_team), meta_window_id, left=left_out)
+        return {"source_id": source_id, "left_out": left_out}
 
     def evidence_artifact(self, sha256: str) -> tuple[Path, str]:
-        if not is_sha256(sha256):
+        found = self._evidence({sha256}).get(sha256)
+        if found is None or not self._is_whole(sha256, found):
             raise ValueError("Evidence artifact not found")
+        return found.path, found.media_type
+
+    def intact_evidence(self, sha256s: Collection[str]) -> set[str]:
+        """Those of these clips whose file still is what was saved. They are looked up together, because a report has thousands."""
+
+        found = self._evidence(sha256s)
+        # Checking a clip reads the whole file, which is mostly waiting for the disk.
+        with ThreadPoolExecutor(_HASH_WORKERS) as pool:
+            return {sha256 for sha256, whole in zip(found, pool.map(self._is_whole, found, found.values())) if whole}
+
+    def _evidence(self, sha256s: Collection[str]) -> dict[str, "_EvidenceFile"]:
+        """What is saved about these clips. A recording is never one."""
+
+        wanted = sorted({sha256 for sha256 in sha256s if is_sha256(sha256)})
+        rows = []
         with self.store.session() as session:
-            artifact = session.scalar(select(Artifact).where(Artifact.sha256 == sha256))
-            is_source = session.scalar(
-                select(Source.id).where(Source.content_sha256 == sha256).limit(1)
-            )
-        if artifact is None or is_source is not None or artifact.media_type not in _EVIDENCE_MEDIA_TYPES:
-            raise ValueError("Evidence artifact not found")
-        path = self.artifacts.resolve(
-            ArtifactReference(
-                artifact.sha256,
-                artifact.relative_path,
-                artifact.size_bytes,
-                artifact.media_type,
-            )
-        )
+            for start in range(0, len(wanted), 500):
+                part = wanted[start:start + 500]
+                sources = set(session.scalars(select(Source.content_sha256).where(Source.content_sha256.in_(part))))
+                rows += [row for row in session.scalars(select(Artifact).where(
+                    Artifact.sha256.in_(part), Artifact.media_type.in_(_EVIDENCE_MEDIA_TYPES))) if row.sha256 not in sources]
+        return {row.sha256: _EvidenceFile(self._artifact_path(row), row.size_bytes, row.media_type) for row in rows}
+
+    def _is_whole(self, sha256: str, file: "_EvidenceFile") -> bool:
         try:
-            valid = (
-                path.is_file()
-                and path.stat().st_size == artifact.size_bytes
-                and self._evidence_files.setdefault(sha256, VerifiedFile(path)).sha256() == sha256
-            )
-        except OSError as error:
-            raise ValueError("Evidence artifact not found") from error
-        if not valid:
-            raise ValueError("Evidence artifact not found")
-        return path, artifact.media_type
+            return (file.path.is_file() and file.path.stat().st_size == file.size_bytes
+                    and self._evidence_files.setdefault(sha256, VerifiedFile(file.path)).sha256() == sha256)
+        except OSError:
+            return False
 
     def apply_correction(self, **payload: Any) -> dict[str, Any]:
         review = ReviewService(self.store, self.artifacts)
@@ -1830,7 +1935,9 @@ class LocalWorkflowService:
                                  "Check that the recording still plays.") from error
 
         def round_shown(game: MapGame) -> Mapping[str, Any]:
-            part = self.dossier(target_team=game.series.target_team, meta_window_id=str(game.metadata_json.get("meta_window_id", "")))
+            # Only read: this is asked while the answer is being saved, and opening the page can save something itself.
+            part = self._report.dossier(
+                target_team=game.series.target_team, meta_window_id=str(game.metadata_json.get("meta_window_id", "")))
             return next((row for row in part["machine_read_rounds"]["rounds"]
                          if (row["map_game_id"], row["key"]) == (str(game.id), key)), {})
 

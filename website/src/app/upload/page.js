@@ -312,6 +312,7 @@ function UploadWorkflow() {
               {(batch.sources || []).flatMap((row) => (row.absent || []).filter((text) => text !== sourceNote(row)).map((text) => (
                 <div key={`${row.index}:${text}`} className="alert" data-tone="warning">Source {row.index + 1}: {text}</div>
               )))}
+              {(batch.sources || []).filter((row) => row.left_out).map((row) => <div key={row.index} className="alert">Source {row.index + 1} is left out of the report, so nothing there counts it. Open the dossier and take it back under Recordings.</div>)}
               {batch.status === "partial" && recordings.failed ? <div className="alert" data-tone="warning">Some sources failed. Available Map Games and dossiers remain usable.</div> : null}
               {batch.error ? <div role="alert" className="alert" data-tone="error">{batch.error}</div> : null}
               {progressError ? (

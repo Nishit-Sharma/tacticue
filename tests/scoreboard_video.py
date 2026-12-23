@@ -202,6 +202,11 @@ class App:
     def dossier(self):
         return self.service().dossier(target_team="Fnatic", meta_window_id=self.window)
 
+    def counted(self):
+        """The report without its list of recordings, which also says how the last run of each one ended."""
+
+        return {name: value for name, value in self.dossier().items() if name != "recordings"}
+
 
 @contextmanager
 def app():

@@ -68,7 +68,7 @@ class StoppedMaps:
         built.store = WayfinderStore(built.root / "wayfinder.sqlite3")
         batch = built.run()
         assert batch["status"] == "completed", batch
-        cls.whole = cls.result(batch), built.dossier()
+        cls.whole = cls.result(batch), built.counted()
         built.store.close()
         cls.saved["whole"] = cls.copy("whole")
 
@@ -138,7 +138,7 @@ class StoppedMaps:
 
         self.assertEqual((batch["status"], batch["error"], batch["sources"][0]["stopped"]), ("completed", None, None))
         self.assertEqual(self.result(batch), self.whole[0])
-        self.assertEqual(self.built.dossier(), self.whole[1])
+        self.assertEqual(self.built.counted(), self.whole[1])
 
     def assert_stopped(self, batch, place, why):
         """Every map before this place is in the report, and every place that shows the batch says what is missing."""
@@ -245,11 +245,11 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
         for how in ("start", "clip"):
             with self.subTest(how):
                 self.start_from("whole")
-                before = self.published(), self.built.dossier()
+                before = self.published(), self.built.counted()
                 with self.stop_at(how, 1):
                     batch = self.built.run()
                 source, = batch["sources"]
-                self.assertEqual((source["status"], self.published(), self.built.dossier()), ("failed", *before))
+                self.assertEqual((source["status"], self.published(), self.built.counted()), ("failed", *before))
                 # The report has Bind, so nothing may say that it was not read, or ask for another run.
                 why = "text recognition stopped" if how == "start" else "a clip could not be made"
                 self.assertRegex(source["error"], rf"^{KEPT} This run stopped at Bind \(from [\d:]+ to [\d:]+\), because {why}\. "
@@ -374,7 +374,7 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
         with mock.patch.object(vision, "visit_selective", cut_off):
             self.assertRegex(self.built.run()["sources"][0]["error"], rf"^{KEPT} This run did not read the kills of Bind \(.*\), because "
                              r"the video could not be read\. Nothing is left to do, because the report has Bind\.$")
-        self.assertEqual(self.built.dossier(), self.whole[1])
+        self.assertEqual(self.built.counted(), self.whole[1])
 
     def test_a_partial_result_that_arrives_after_a_complete_one_is_not_published(self):
         """Another process can publish every map between the stop of this run and its last step."""

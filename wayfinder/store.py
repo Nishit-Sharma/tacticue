@@ -222,6 +222,8 @@ class WayfinderStore:
         metadata_json: Optional[Dict[str, Any]] = None,
     ) -> Tuple[Source, bool]:
         with self.session() as session:
+            # The saved metadata is read and written back whole, and a person's choice in it may not get lost in between.
+            session.execute(text("BEGIN IMMEDIATE"))
             source = session.scalar(
                 select(Source).where(Source.content_sha256 == content_sha256)
             )

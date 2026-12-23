@@ -228,16 +228,53 @@ def left_out(analyses: Iterable[Mapping[str, Any] | None]) -> set[int]:
             if not row["rounds_shown"]}
 
 
-def results_missing(names: Sequence[str]) -> str:
+_COPY = " Until then, the report shows an earlier saved copy."
+
+
+def results_missing(names: Sequence[str], *, copy_shown: bool = False) -> str:
     """What to say about recordings whose saved results are not where the app keeps them."""
 
-    return f"The saved results of {_listed(names)} are missing from the app's data folder. They show again once the missing files are back."
+    return (f"The saved results of {_listed(names)} are missing from the app's data folder. They show again once the missing files are back."
+            + _COPY * copy_shown)
+
+
+def result_damaged(name: str, *, copy_shown: bool = False) -> str:
+    """The same of a recording whose saved result is there, but was changed since."""
+
+    return f"The saved result of {name} is damaged. Run the recording again." + _COPY * copy_shown
+
+
+def report_not_made(*, copy_shown: bool) -> str:
+    """What a report says when something went wrong while it was put together, whatever it was."""
+
+    return "The app could not make this report from its recordings, " + (
+        "so this is an earlier saved copy." if copy_shown else "and it has no earlier saved copy that it can show.")
+
+
+def not_in_the_copy(official_maps: Sequence[str] = ()) -> str:
+    """The same about a recording that is not in that copy, or about these maps of one that is."""
+
+    names = list(dict.fromkeys(official_maps))
+    return (f"{_listed(names)} {'is' if len(names) == 1 else 'are'} not" if names else "Not") + (
+        " in the report now, because the app could not make the report from its recordings.")
+
+
+# At the end of what a run says, when the report does not have what the app kept or read since.
+LEFT_OUT = "This recording is left out of the report, so nothing there counts it."
+HELD_BACK = "The report cannot show {maps} now. It says why under Recordings."
+
+
+def without_the_report(stopped: Mapping[str, Any], why: str) -> dict[str, Any]:
+    """What now() says, when the report does not show the maps that another run read."""
+
+    text = stopped["text"].replace(" read the rest, and the report has it.", " read the rest.")
+    return {**stopped, "text": f"{text} {why}"}
 
 
 # In place of the first sentence of kept(), when the report cannot show the result that it kept.
 GONE = ("The earlier result, which has more of this recording, is missing from the app's data folder. It shows again once the "
         "missing files are back.")
-UNREADABLE = "The earlier result has more of this recording, but its file is damaged, so the report does not show it."
+UNREADABLE = "The earlier result has more of this recording, but its file is damaged."
 
 
 def only_starts(text: str) -> bool:
