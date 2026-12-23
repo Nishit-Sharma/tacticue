@@ -226,6 +226,7 @@ class Players(unittest.TestCase):
             (LEFT, "jkuro", "ash", 20), (LEFT, "jkura", "ash", 6), (RIGHT, "Erv", "ash", 9), (RIGHT, "xx", "elm", 1)))
         self.assertEqual([(row.name, row.side, row.agent, row.pictures) for row in players],
                          [("jkuro", LEFT, "ash", 26), ("Erv", RIGHT, "ash", 9)])
+        self.assertEqual(players[0].spellings, (("jkuro", 20), ("jkura", 6)))
         self.assertEqual(doubts, ())
 
     def test_a_listed_player_who_is_not_there_and_one_who_is_not_listed(self) -> None:

@@ -68,11 +68,11 @@ class Style:
 
 
 _WEST_2025 = Style(106, (18, 326, 590), (41, 615), 19, (85, 123, 161), 607, 628, (8, 8), 12, (6, 6), 8,
-                   (78, 552, 170, 32))
+                   (80, 552, 170, 32))
 _CHINA_2025 = replace(_WEST_2025, ultimate=(40, 617.5), abilities=(83, 123, 163), icons_y=608.5, marks_y=631,
-                      mark=(6, 6), apart=8)
+                      mark=(6, 6), apart=8, name=(75, 552, 170, 32))
 _WEST_2026 = Style(106, (76, 323, 591), (41, 614.5), 21, (95.5, 137.5, 179.5), 609.5, 628, (8, 4), 12, (7, 3), 9.1,
-                   (84, 555, 150, 32), False)
+                   (82, 555, 150, 32), False)
 _CHINA_2026 = Style(100, (152, 299, 618), (72, 641), 18, (107.5, 145.5, 183.5), 641.5, 656, (6, 6), 6.5, (6, 6), 6.5,
                     (95, 583, 130, 27), slide=4)  # one of two charges is not in the middle
 # By layout: the one or two ways its broadcasts place the cards.
@@ -270,7 +270,9 @@ class CardReader:
             words[side, min(4, int((box.y + box.height / 2) * 5))].append(box)
         found = {}
         for key, row in words.items():
-            text = " ".join(box.text for box in sorted(row, key=lambda box: box.x)).strip()
+            text = " ".join(box.text for box in sorted(row, key=lambda box: box.x))
+            # The edge of the portrait can look like a sign before the name.
+            text = re.sub(r"^[\W_]+|[\W_]+$", "", text)
             if len(re.sub(r"\W", "", text)) >= 2 and min(box.confidence for box in row) >= 0.3:
                 found[key] = text
         return found
@@ -423,12 +425,15 @@ def read_cards(
 
 @dataclass(frozen=True)
 class MapPlayer:
+    """A player and their agent. `sure` is about the agent and not about the spelling, which other places show too."""
+
     name: str
     agent: str | None
     side: str | None  # of the screen, the same for the whole map
     sure: bool
     pictures: int  # that show this name with this agent
     against: int  # that show it with another one
+    spellings: tuple[tuple[str, int], ...] = ()  # as read, the most common first
 
 
 def decide_players(
@@ -448,6 +453,7 @@ def decide_players(
     spelled = {} if listed else _names_read(seen)
     names = {row.player: row.agent for row in listed} or dict.fromkeys(spelled.values())
     votes: dict[str, Counter[tuple[str, str]]] = defaultdict(Counter)
+    spellings: dict[str, Counter[str]] = defaultdict(Counter)
     strangers: Counter[tuple[str, str, str]] = Counter()
     for (side, text), agents in seen.items():
         match = resolve_roster_player(text, listed)
@@ -455,6 +461,7 @@ def decide_players(
         for agent, count in agents.items():
             if player:
                 votes[player][side, agent] += count
+                spellings[player][text] += count
             else:
                 strangers[side, text, agent] += count
     players, doubts = [], []
@@ -470,7 +477,8 @@ def decide_players(
         elif sure and listed_agent and _plain(listed_agent) != _plain(agent):
             doubts.append(
                 {"what": OTHER_AGENT, "player": name, "listed": listed_agent, "seen": agent, "pictures": count})
-        players.append(MapPlayer(name, agent if sure else None, side if sure else None, sure, count, total - count))
+        players.append(MapPlayer(name, agent if sure else None, side if sure else None, sure, count, total - count,
+                                 tuple(spellings[name].most_common())))
     for (side, text, agent), count in sorted(strangers.items()):
         if count >= MIN_PICTURES:
             doubts.append({"what": NOT_LISTED, "name": text, "side": side, "seen": agent, "pictures": count})
