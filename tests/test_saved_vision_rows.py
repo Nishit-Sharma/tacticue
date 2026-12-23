@@ -14,6 +14,7 @@ from sqlalchemy import select
 
 from backend.workflow import LocalWorkflowService
 from tests.killfeed_video import analyzed
+from wayfinder import reader_version
 from wayfinder.domain import Detection, Observation, RawSample, Round, StageRun
 from wayfinder.extraction.vision import load_production_vision_adapters
 from wayfinder.review import ReviewService
@@ -246,6 +247,28 @@ class SavedVisionRowTests(unittest.TestCase):
                         "Copy what you wrote, reload the page and check the new result.")))
                 self.assertEqual(service.store.corrections_for_map_game(game_id), [])
                 self.assertEqual(correction(shown_result=shown()["shown_result"]).status_code, 200)
+
+    def test_a_reviewed_map_with_a_corrected_kill_keeps_it_when_the_reader_is_newer(self):
+        with self.saved(older=False) as (service, batch, _dossier, game_id, before):
+            for item in before:
+                if item.kind == "vision_observation":
+                    service.apply_correction(
+                        correction_kind="observation", map_game_id=game_id, target_id=item.target_id,
+                        replacement={"decision": "accept"}, reason="Reviewed", author="analyst", review_item_key=item.key)
+            report = lambda: service.dossier(target_team="Fnatic", meta_window_id=batch["meta_window_id"])
+            first, saved, items = report(), saved_rows(service), vision_items(service, game_id)
+            with (mock.patch.object(reader_version, "READER_VERSION", 2),
+                  mock.patch.object(service, "persist_vision_result", side_effect=AssertionError("the map was read again"))):
+                for _run in range(2):
+                    again = self.rerun(service, batch)
+                    self.assertEqual((again["status"], again["sources"][0]["error"]), ("completed", None))
+                    second = report()
+                    self.assertEqual(second["round_explorer"], first["round_explorer"])
+                    self.assertEqual((saved_rows(service), vision_items(service, game_id)), (saved, items))
+                    said, = set(second["unknowns"]) - set(first["unknowns"])
+                    self.assertEqual(said, "Ascent: a person corrected this map, so it keeps the readings that the corrections "
+                                           "were made on. A newer version of the reader exists.")
+                    self.assertLessEqual(set(first["unknowns"]), set(second["unknowns"]))
 
     def test_the_review_items_change_only_when_a_new_extraction_is_published(self):
         for older in (False, True):

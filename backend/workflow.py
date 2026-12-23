@@ -4275,13 +4275,11 @@ class _KeptMap(NamedTuple):
 def _kept_map(published: Mapping[str, Any], game_id: int, contexts: Mapping[int, RoundContext]) -> _KeptMap:
     """What a published analysis has about one map. contexts are its reviewed Rounds, by number."""
     own = lambda name: [row for row in published.get(name) or () if str(row["map_game_id"]) == str(game_id)]
-    in_context = lambda name: [row for row in published.get(name) or () if row["context"]["map_game_id"] == str(game_id)]
     return _KeptMap(
         dict(published["baselines"][str(game_id)]),
-        in_context("machine_read_rounds"),
+        [row for row in published.get("machine_read_rounds") or () if row["context"]["map_game_id"] == str(game_id)],
         # What a person saw comes from the reviewed file again.
-        [saved_observation(row, contexts[row["context"]["round_number"]]) for row in in_context("observations")
-         if not row["reviewed"]],
+        [saved_observation(row, contexts[row["round_number"]]) for row in own("observations") if not row["reviewed"]],
         own("official_record"),
         {row.text: {"map_game_id": str(game_id), "place": row.place, "kind": row.kind,
                     "round_number": row.round_number, "body": row.body}
