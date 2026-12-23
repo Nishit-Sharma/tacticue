@@ -23,7 +23,7 @@ from wayfinder.official_match import check_rounds
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
-from wayfinder.round_corrections import READING_CORRECTION, changes_for, corrected, state_of
+from wayfinder.round_corrections import READING_CORRECTION, changes_for, corrected, state_of, with_side
 from wayfinder.round_facts import HALF, RoundFact, kill_key, one_per_round, round_facts, round_key, with_sides_of_halves
 from wayfinder.scoreboard_rounds import KILLS_MISSING
 from wayfinder.unknown_match import NOT_KNOWN, NOT_READ_YET, READ_NEXT, is_unknown, scouted_name
@@ -610,7 +610,8 @@ def _show_side_of_half(round_: dict[str, Any], side: str, no_side: set[str]) -> 
     """Give a shown round the side of its half, and say so instead of what it says about its unknown side."""
 
     text, kind = "The side is from the other rounds of this half.", NoticeKind.SIDE_OF_HALF.value
-    round_["side"] = side
+    round_["side"], round_["side_from"] = side, HALF
+    round_["state"] = with_side(round_["state"], side)
     round_["unknowns"] = [*(one for one in round_["unknowns"] if one not in no_side), text]
     if "notices" in round_:
         round_["notices"] = [*(one for one in round_["notices"] if one["text"] not in no_side),

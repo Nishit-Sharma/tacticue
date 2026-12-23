@@ -207,6 +207,9 @@ class OfficialRecordTests(FactCase):
                 ("a kill more in the record, and a hidden start", {"gaps": hidden}, (), {"kills": three}, facts.KILL_MISSING, {}, None),
                 ("another killer, and a hidden start", {"gaps": hidden, "kills": [kill(30, "C", "v"), kill(40, "w", "B")]}, (), {"kills": three},
                  facts.KILLS_DIFFER, {}, False),
+                ("as many kills, one without names, and a hidden start",
+                 {"gaps": hidden, "kills": [kill(30, "A", "v"), kill(35, None, None), kill(40, "w", "B")]}, (), {"kills": three},
+                 facts.KILLS_DIFFER, {}, None),
                 ("another killer", {"kills": [kill(30, "C", "v"), kill(40, "w", "B")]}, (), {}, facts.KILLS_DIFFER, {}, False),
                 ("a kill without a name", {"kills": [kill(30, None, "v"), kill(40, "w", "B")]}, (), {}, facts.KILLS_DIFFER, {}, False),
                 ("no kill", {"kills": ()}, (), {}, facts.NO_KILL, {}, None),
@@ -271,6 +274,11 @@ class OfficialRecordTests(FactCase):
         self.assertEqual((filled.won, dict(filled.unknown)), (None, {"winner": facts.OTHER_MATCH}))
         # The record had more kills than were read. Which of them came first was not known then either.
         self.assertEqual((fewer.won, dict(fewer.unknown)), (True, {"first_kill": facts.KILL_MISSING}))
+        # Without the record, a kill without a name can be the one that seems to be missing.
+        unnamed = [kill(30, "A", "v"), kill(35, None, "B")]
+        (nameless,), _summary = check_rounds([row(**{**hidden, "kills": unnamed})], record(played()), "us", kills_read=True, name_of=NAMES)
+        self.assertTrue(nameless["official"]["unread"])
+        self.assertEqual(read(nameless)[0].unknown["first_kill"], facts.KILLS_DIFFER)
         confirmed, = read({**checked[3], "person": {"complete": True}})
         self.assert_first(confirmed, "A")
 

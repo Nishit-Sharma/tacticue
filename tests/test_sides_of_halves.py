@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import random
 import unittest
-from collections import Counter
 from unittest import mock
 
 from backend.later_match import _analysis
@@ -48,18 +47,21 @@ class SideOfHalfTests(unittest.TestCase):
 
     def test_a_side_is_filled_in_only_when_the_half_leaves_no_doubt(self):
         for name, rows, expected in (
-                ("two others agree", rounds([A, A, None]), {3: A}),
-                ("one alone can be a misreading", rounds([A, None]), {}),
+                ("three others agree", rounds([A, A, A, None]), {4: A}),
+                ("two alone can both be misreadings", rounds([A, A, None]), {}),
+                ("two, and the other half was on the other side", [*rounds([A, A, None]), *rounds([D], first=13)], {3: A}),
+                ("one alone can be a misreading", [*rounds([A, None]), *rounds([D, D, D], first=13)], {}),
+                ("the other half says as much for as against", [*rounds([A, A, None]), *rounds([A, D], first=13)], {}),
                 ("none is known", rounds([None, None]), {}),
                 ("they disagree", rounds([A, A, A, D, None]), {}),
-                ("the first half ends with round 12", rounds([A, A, None, None, None], first=10), {12: A}),
-                ("the second half starts with round 13", rounds([None, None, D, D], first=12), {13: D}),
+                ("the first half ends with round 12", rounds([A, A, A, None, None, None], first=9), {12: A}),
+                ("the second half starts with round 13", rounds([None, None, D, D, D], first=12), {13: D}),
                 ("both halves, each its own", [*rounds([A, A, None]), *rounds([D, D, None], first=13)], {3: A, 15: D}),
                 ("both halves on one side", [*rounds([A, A, None]), *rounds([A, A, None], first=13)], {}),
                 ("one round of the other half on the same side", [*rounds([A, A, None]), *rounds([A], first=13)], {}),
                 ("one misreading in the other half", [*rounds([A, A, None]), *rounds([D, D, A, None], first=13)], {3: A}),
                 ("overtime", rounds([A, A, None, None], first=25), {}),
-                ("overtime says nothing about a half", [*rounds([A, A, None]), *rounds([A] * 4, first=25)], {3: A}),
+                ("overtime says nothing about a half", [*rounds([A, A, A, None]), *rounds([A] * 4, first=25)], {4: A}),
         ):
             with self.subTest(name):
                 self.assertEqual(self.filled(*rows), expected)
@@ -70,6 +72,8 @@ class SideOfHalfTests(unittest.TestCase):
         for name, rows, expected in (
                 ("a person corrected one", [said(1, A), *rounds([None, None], first=2)], {2: A, 3: A}),
                 ("a person confirmed one", [confirmed, *rounds([None], first=2)], {2: A}),
+                ("a person confirmed the round itself while its side was unknown",
+                 [*rounds([A, A, A]), row(number=4, side=None, person={"complete": True})], {}),
                 ("a person and a reading disagree", [said(1, A), *rounds([D, D, None], first=2)], {}),
                 ("a person says the same side for the other half",
                  [*rounds([A, A, None]), said(13, A), *rounds([D, D, D], first=14)], {}),
@@ -81,40 +85,60 @@ class SideOfHalfTests(unittest.TestCase):
         self.assertEqual(self.filled(*rounds([D, None]), record=record(played(), without)), {2: A})
 
     def test_a_round_whose_number_or_correction_is_in_doubt_neither_gets_nor_gives_a_side(self):
-        unclear = {"gaps": [gap("correction_unclear", 90, 91)]}
+        unclear = {"gaps": [gap("correction_unclear", 100, 101)]}
         never = row(number=3, winner=None, side=None, kills=(), gaps=[gap(NoticeKind.ROUND_NOT_SHOWN, 0, 99)])
         for name, rows, options in (
-                ("two rounds have one number", [*rounds([A, A, None]), row(number=3, side=None)], {}),
-                ("a correction of it fits two rounds", [*rounds([A, A]), row(number=3, side=None, **unclear)], {}),
-                ("the scoreboard never shows it", [*rounds([A, A]), never], {}),
-                ("the record does not have it", rounds([A, A, None]), {"record": record(played(), played())}),
-                ("twice the same number is no second reading", [row(number=1), row(number=1), row(number=2, side=None)], {})):
+                ("two rounds have one number", [*rounds([A, A, None]), *rounds([None, A], first=3)], {}),
+                ("a correction of it fits two rounds", [*rounds([A, A, A]), row(number=4, side=None, **unclear)], {}),
+                ("the scoreboard never shows it", [*rounds([A, A]), *rounds([A], first=4), never], {}),
+                ("the record does not have it", rounds([A, A, A, None]), {"record": record(played(), played(), played())}),
+                ("twice the same number is no other reading", [row(number=1), row(number=1), row(number=2), row(number=3, side=None)], {})):
             with self.subTest(name):
                 self.assertEqual(self.filled(*rows, **options), {})
 
+    def test_a_doubtful_correction_of_a_kill_does_not_stop_the_side(self):
+        of_a_kill = row(number=4, side=None, gaps=[gap("correction_unclear", 0, 100)])
+        self.assertEqual(self.filled(*rounds([A, A, A]), of_a_kill), {4: A})
+
+    def test_a_reading_that_is_not_believed_still_leaves_the_half_in_doubt(self):
+        """Round 3 was read on defense, and differs from a record that is gone."""
+
+        for side, differs, expected in ((D, True, {}), (A, True, {5: A}), (D, False, {})):
+            with self.subTest(side, differs=differs):
+                three = row(number=3, side=side, official={"differences": ["The score"], "unread": [], "winner": None} if differs else None)
+                self.assertEqual(self.filled(*rounds([A, A]), three, *rounds([A, None], first=4)), expected)
+        # It does not say which side the half was on.
+        self.assertEqual(self.filled(*rounds([A, A]), row(number=3, side=A, official={"differences": ["The score"], "unread": []}),
+                                     *rounds([None], first=4)), {})
+
     def test_maps_are_kept_apart_and_two_recordings_of_one_map_are_held_together(self):
-        self.assertEqual(self.filled(*rounds([A, A, None]), *rounds([D, None, None], game="8")), {3: A})
+        self.assertEqual(self.filled(*rounds([A, A, A, None]), *rounds([D, None, None], game="8")), {4: A})
         first = lambda sides, **options: read(*rounds(sides), map_key="map", **options)
         second = lambda sides, start=1, **options: read(*rounds(sides, first=start, game="8"), map_key="map", **options)
         together = lambda *parts: sides_of(one_per_round(with_sides_of_halves([fact for part in parts for fact in part])))
         # What only the other recording shows counts too, and so does what it shows differently.
-        self.assertEqual(together(first([A, None, None]), second([A], start=3)), {1: A, 2: A, 3: A})
-        self.assertEqual(together(first([A, A, None]), second([D], start=3)), {1: A, 2: A, 3: D})
-        self.assertEqual(together(first([A, A, None, None]), second([D], start=3))[4], None)
-        # One round in two recordings is one round.
-        self.assertEqual(together(first([A, None]), second([A])), {1: A, 2: None})
+        self.assertEqual(together(first([A, A, None, None]), second([A], start=3)), {1: A, 2: A, 3: A, 4: A})
+        self.assertEqual(together(first([A, A, A, None]), second([D], start=4)), {1: A, 2: A, 3: A, 4: D})
+        self.assertEqual(together(first([A, A, A, None, None]), second([D], start=4))[5], None)
+        # One round in two recordings is one round, and none is its own witness.
+        self.assertEqual(together(first([A, A, None]), second([A])), {1: A, 2: A, 3: None})
+        alone, *_others = with_sides_of_halves([*first([None, A, A]), *second([A])])
+        self.assertIsNone(alone.side)
+        # What a person confirmed without a side does not beat the other recording's own reading.
+        sure = read(*rounds([A, A, A]), row(number=4, side=None, person={"complete": True}), map_key="map")
+        self.assertEqual(together(sure, second([D], start=4, official_map="Bind"))[4], D)
         # Two recordings that name different maps are not held against each other.
-        self.assertEqual(together(first([A, None]), second([None, A], official_map="Bind"))[2], A)
+        self.assertEqual(together(first([A, A, None]), second([None, None, None, A], official_map="Bind"))[3], None)
 
 
 class MatchFoundLaterTests(unittest.TestCase):
     def test_a_side_that_is_filled_in_turns_with_the_others_when_the_other_team_was_meant(self):
-        saved = {"machine_read_rounds": [{**each, "winner": None} for each in rounds([A, A, None])], "notices": {}, "unknowns": [],
+        saved = {"machine_read_rounds": [{**each, "winner": None} for each in rounds([A, A, A, None])], "notices": {}, "unknowns": [],
                  "baselines": {}, "official_record": []}
         turned = _analysis(saved, {"7": {"window": "w", "map": "Ascent", "team": "us", "opponent": "them", "matched": True,
                                          "turned": True}}, only_these=False)["machine_read_rounds"]
-        self.assertIsNone(turned[2]["side"])
-        self.assertEqual(sides_of(with_sides_of_halves(read(*turned))), {1: D, 2: D, 3: D})
+        self.assertIsNone(turned[3]["side"])
+        self.assertEqual(sides_of(with_sides_of_halves(read(*turned))), {1: D, 2: D, 3: D, 4: D})
 
 
 def generated_map(rng, wrong_in_each_half, missing):
@@ -142,15 +166,14 @@ def never_a_wrong_side_with_one_misreading_in_a_half(rng, log):
 
 
 def how_often_wrong(wrong_in_each_half, missing, maps=2_000, seed=1):
-    """Among generated maps: the share with a wrong side filled in, and with every missing side filled in."""
+    """The share of generated maps with a wrong side filled in."""
 
-    rng, found = random.Random(seed), Counter()
+    rng, found = random.Random(seed), 0
     for _map in range(maps):
         true, shown = generated_map(rng, wrong_in_each_half, missing)
-        got = [(fact.side, right) for fact, right, reading in zip(with_sides_of_halves(read(*rounds(shown))), true, shown) if reading is None]
-        found["wrong"] += any(side not in (None, right) for side, right in got)
-        found["all"] += all(side == right for side, right in got)
-    return found["wrong"] / maps, found["all"] / maps
+        found += any(fact.side not in (None, right) for fact, right, reading in zip(
+            with_sides_of_halves(read(*rounds(shown))), true, shown) if reading is None)
+    return found / maps
 
 
 class GeneratedSidesTests(unittest.TestCase):
@@ -158,9 +181,8 @@ class GeneratedSidesTests(unittest.TestCase):
         check_seeds(never_a_wrong_side_with_one_misreading_in_a_half, range(400))
 
     def test_two_misreadings_in_a_half_give_a_wrong_side_only_when_hardly_anything_else_was_read(self):
-        self.assertEqual(how_often_wrong(2, 1 / 3, maps=300)[0], 0)
-        wrong, _all = how_often_wrong(2, 0.9, maps=300)
-        self.assertGreater(wrong, 0)
+        self.assertEqual(how_often_wrong(2, 1 / 3, maps=300), 0)
+        self.assertLess(0, how_often_wrong(2, 0.9, maps=300))
 
 
 class SideInTheReportTests(ReportCase):
@@ -187,22 +209,61 @@ class SideInTheReportTests(ReportCase):
         self.say(self.key(5), {"side": D})
         self.assertEqual((self.round(5)["side"], self.round(5)["read"], self.round(2)["side"]), (D, {"side": None}, None))
 
-    def test_a_confirmed_round_with_a_filled_side_stays_confirmed_when_the_half_changes(self):
-        self.start(*(round_(number, kills=first_kill(ACE), side=None if number == 3 else A) for number in (1, 2, 3)))
-        self.say(self.key(3), {"complete": True})
-        self.assertEqual((self.round(3)["reviewed"], self.round(3)["side"]), (True, A))
-        self.say(self.key(1), {"side": D})
-        self.assertEqual((self.round(3)["reviewed"], self.round(3)["side"]), (True, None))
+    def show_four(self):
+        self.start(*(round_(number, kills=first_kill(ACE), side=None if number == 4 else A) for number in (1, 2, 3, 4)))
+
+    def press(self, change, shown):
+        """A person presses a button on a page that still shows the round like this."""
+
+        self.built.service().correct_reading(map_game_id=self.game, key=shown["key"], change=change, author="analyst",
+                                             reason="Seen.", saw=shown["state"], from_page=True)
+
+    def test_a_confirmed_round_keeps_the_side_that_the_person_was_shown(self):
+        self.show_four()
+        before, shown = self.part(), self.round(4)
+        self.assertEqual((shown["side"], shown["side_from"]), (A, "half"))
+        self.press({"complete": True, "side": A}, shown)
+        for number in (1, 2, 3):
+            self.say(self.key(number), {"side": D})
+        found = self.round(4)
+        self.assertEqual((found["reviewed"], found["side"], found["read"]), (True, A, {"side": None}))
+        self.assertNotIn("side_from", found)
         self.assertNotIn("corrections_to_check", self.part())
+        for number in (1, 2, 3, 4):
+            self.say(self.key(number), None)
+        self.assertEqual(self.part(), before)
+
+    def test_a_stale_page_confirms_no_side_that_it_did_not_show(self):
+        self.show_four()
+        shown = self.round(4)
+        for number in (1, 2, 3):
+            self.say(self.key(number), {"side": D})
+        for change in ({"complete": True, "side": A}, {"complete": True}):
+            with self.subTest(change), self.assertRaisesRegex(ValueError, "changed since the page was opened"):
+                self.press(change, shown)
+        self.assertEqual((self.round(4)["side"], self.round(4)["reviewed"]), (D, False))
+        # A page from before the half was known showed no side.
+        self.show_four()
+        with self.assertRaisesRegex(ValueError, "changed since the page was opened"):
+            self.press({"complete": True}, {**shown, "state": shown["state"].partition(".")[0]})
+        # What says nothing about the side is saved.
+        self.press({"winner": "opponent"}, shown)
+        self.assertEqual(self.round(4)["winner"], "opponent")
+
+    def test_a_round_that_was_confirmed_without_a_side_asks_for_it(self):
+        self.show_four()
+        self.say(self.key(4), {"complete": True})
+        self.assertEqual((self.round(4)["reviewed"], self.round(4)["side"]), (True, None))
+        self.assertIn(4, self.counted(self.claim("rounds_won", side=A))[4])
 
     def test_a_map_without_a_known_match_gets_its_sides_too(self):
-        self.start(*(round_(number, kills=first_kill(ACE), side=None if number == 3 else A) for number in (1, 2, 3)))
+        self.show_four()
         with mock.patch("backend.machine_read.is_unknown", return_value=True):
             part = self.part()
         self.assertNotIn("findings", part)
         claim, = (row for row in part["unknown_match"]["claims"] if row["kind"] == "rounds_won")
-        self.assertEqual((claim["side"], claim["count"], claim["left_out"]), (A, 3, []))
-        self.assertEqual(part["rounds"][2]["side"], A)
+        self.assertEqual((claim["side"], claim["count"], claim["left_out"]), (A, 4, []))
+        self.assertEqual(part["rounds"][3]["side"], A)
 
 
 if __name__ == "__main__":

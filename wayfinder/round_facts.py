@@ -49,9 +49,10 @@ NOT_READ = "part of it could not be read"
 PERSON, RECORD, READING, HALF = "person", "record", "reading", "half"
 HALF_ROUNDS = 12
 # So many other rounds of a half must have been read on one side to know the side of the whole half. One alone can be a
-# misreading. With two, a wrong side needs two misreadings that agree in one half. What a person or the record says is
-# enough by itself.
+# misreading. Two are enough when the other half was read on the other side. Without that, two misreadings could agree, so
+# one more is needed. What a person or the record says is enough by itself.
 AGREEING_ROUNDS = 2
+AGREEING_ROUNDS_ALONE = 3
 _UNCLEAR = "correction_unclear"
 
 # Notices that say nothing about a missing kill. Every other one, and one of a kind that is not known here, does.
@@ -132,6 +133,8 @@ class RoundFact:
     by_person: frozenset[str] = frozenset()
     # PERSON, RECORD, READING or HALF, or None without a side.
     side_from: str | None = None
+    # The side that was read, where the round is not believed because it differs from a record that is gone.
+    side_not_believed: str | None = None
 
     @property
     def first_kill(self) -> Kill | None:
@@ -202,7 +205,9 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
     recorded = played and played["side"]
     side = read if "side" in said_by_person else None if refused else recorded or read
     if side is None:
-        in_doubt = any(gap["code"] == _UNCLEAR for gap in row["critical_ambiguities"])
+        # Only a doubtful correction of the round itself, which is saved from the end of the round on. One of a kill says
+        # nothing about the side.
+        in_doubt = any(gap["code"] == _UNCLEAR and gap["start_ms"] >= row["end_ms"] for gap in row["critical_ambiguities"])
         unknown["side"] = refused or (CORRECTION_IN_DOUBT if in_doubt else NO_SIDE)
     side_from = None if side is None else PERSON if "side" in said_by_person else RECORD if recorded else READING
     if read and recorded and read != recorded:
@@ -217,7 +222,10 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
     complete = bool(person.get("complete"))
     compared = played is not None and record.get("kills_compared", True) and bool(kills)
     same = compared and _same_kills(kills, corrected, played)
-    fewer = compared and _only_hidden(kills, row, played) or record is None and bool(compared_before.get("unread"))
+    only_hidden = compared and _only_hidden(kills, row, played)
+    # A name that could not be read looks like a missing kill too. Without the record, only the names can tell.
+    fewer = (only_hidden and len(kills) < _official(played, "deaths").total() if compared else
+             bool(compared_before.get("unread")) and all(kill.killer and kill.victim for kill in kills))
     exact = same and not _uneven(kills, played)
     until: int | None = None
     why = ""
@@ -238,7 +246,7 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         notes["first_kill"] = (f"A person {'confirmed' if complete else 'corrected'} the kills of round {number}. They differ "
                                "from the official record, and the person's are counted.")
     differs = refused not in ("", NEVER_SHOWN) or "winner" in notes or "side" in notes or (
-        compared and not exact and not fewer)
+        compared and not exact and not only_hidden)
     return RoundFact(
         key=round_key(row), map_game_id=str(context["map_game_id"]),
         map_key=str(context["map_game_id"]) if map_key is None else map_key,
@@ -247,6 +255,7 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         unknown=unknown, clip=row.get("clip") or next((sha for kill in reversed(kills) for sha in kill.evidence_ids), None),
         notes=notes, reviewed=complete, agrees=False if differs else True if exact else None,
         by_person=frozenset(said_by_person) | ({"kills"} if corrected or complete else set()), side_from=side_from,
+        side_not_believed=row["side"] if refused == DIFFERS and side is None and row["side"] in SIDES else None,
     )
 
 
@@ -254,7 +263,8 @@ def with_sides_of_halves(facts: Iterable[RoundFact]) -> list[RoundFact]:
     """The facts, in the same order, where a round whose side could not be read has the side of the rest of its half.
 
     A team stays on one side for rounds 1 to 12, and on the other one for rounds 13 to 24. In overtime it changes after every
-    round. The recordings of one map are held together, so what one of them shows also counts for the others.
+    round. The recordings of one map are held together, so what one of them shows also counts for the others. A round that a
+    person confirmed while its side was unknown gets none, because that was not what they confirmed.
     """
 
     facts = list(facts)
@@ -263,12 +273,12 @@ def with_sides_of_halves(facts: Iterable[RoundFact]) -> list[RoundFact]:
     has_number = lambda fact: _half(fact.number) is not None and numbers[fact.map_game_id, fact.number] == 1
     known: dict[tuple[Any, str, int | None], list[RoundFact]] = defaultdict(list)
     for fact in facts:
-        if fact.side is not None and has_number(fact):
+        if (fact.side or fact.side_not_believed) and has_number(fact):
             known[fact.map_key, fact.official_map, _half(fact.number)].append(fact)
     result = []
     for fact in facts:
         side = None
-        if fact.unknown.get("side") == NO_SIDE and has_number(fact):
+        if fact.unknown.get("side") == NO_SIDE and not fact.reviewed and has_number(fact):
             half = _half(fact.number)
             side = _side_of_half(fact.number, *(known[fact.map_key, fact.official_map, each] for each in (half, 1 - half)))
         result.append(fact if side is None else replace(
@@ -286,17 +296,22 @@ def _half(number: int) -> int | None:
 def _side_of_half(number: int, own: Sequence[RoundFact], other: Sequence[RoundFact]) -> str | None:
     """The side of this round, when the known rounds of its half agree and those of the other half do not contradict them."""
 
-    if len({fact.side for fact in own}) != 1:
+    # A reading that is not believed still says that the half is in doubt, and nothing more.
+    if len({fact.side or fact.side_not_believed for fact in own}) != 1:
         return None
-    side = own[0].side
-    is_sure = lambda fact: fact.side_from in (PERSON, RECORD)
+    own, other = ([fact for fact in half if fact.side] for half in (own, other))
     others = [fact for fact in own if fact.number != number]
-    if not any(map(is_sure, others)) and len({fact.number for fact in others}) < AGREEING_ROUNDS:
+    if not others:
         return None
+    side = others[0].side
+    is_sure = lambda fact: fact.side_from in (PERSON, RECORD)
     # The teams change sides at half time. A single misreading there must not outweigh the rest of that half.
     against = list(filter(is_sure, other)) or other
     sides = Counter(shown for _number, shown in {(fact.number, fact.side) for fact in against})
-    return None if 2 * sides[side] > sides.total() else side
+    same, opposite = sides[side], sides.total() - sides[side]
+    enough = AGREEING_ROUNDS if opposite > same else AGREEING_ROUNDS_ALONE
+    return side if same <= opposite and (
+        any(map(is_sure, others)) or len({fact.number for fact in others}) >= enough) else None
 
 
 def _settled(differences: Iterable[str], by_person: set[str]) -> bool:
@@ -523,5 +538,4 @@ def _merged(rows: Sequence[RoundFact]) -> RoundFact:
         kills_known_until_ms=0 if unknown.get("first_kill") == RECORDINGS_DIFFER else _known_until(base, rows),
         reviewed=base.reviewed, agrees=False if False in agrees else base.agrees,
         by_person=frozenset().union(*(row.by_person for row in rows)),
-        side_from=next((row.side_from for row in rows if row.side is not None and row.side == values.get("side")), None),
     )

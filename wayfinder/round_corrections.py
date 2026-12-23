@@ -30,6 +30,8 @@ ROLES = (TARGET, OPPONENT)
 _ROUND_FIELDS = ("winner", "side", "complete")
 _KILL_VALUES = ("killer", "victim", "killer_role", "victim_role")
 _FIELDS = {"round": _ROUND_FIELDS, "kill": (*_KILL_VALUES, "rejected")}
+_CHANGED = "This round has changed since the page was opened. Reload the page and look at it again."
+_WITH_SIDE = "."
 _NAME_LENGTH, _AUTHOR_LENGTH, _REASON_LENGTH = 64, 200, 4_000
 Row = Mapping[str, Any]
 Changes = Mapping[str, Mapping[str, Any]]
@@ -186,6 +188,16 @@ def state_of(row: Row) -> str:
     return hashlib.sha256(json.dumps(seen).encode()).hexdigest()[:16]
 
 
+def with_side(state: str, side: str) -> str:
+    """The state of a round that shows a side which is not in its own row: from its half."""
+
+    return f"{state}{_WITH_SIDE}{side}"
+
+
+def side_in(state: str) -> str:
+    return state.partition(_WITH_SIDE)[2]
+
+
 def _change_round(row: dict[str, Any], key: str, change: Row, keys: Mapping[str, str]) -> None:
     values = {"winner": keys.get(change.get("winner")), "side": change.get("side")}
     said = {name: row[name] for name, value in values.items() if value is not None}
@@ -265,15 +277,18 @@ def _same(before: Row, now: Row) -> bool:
 def correct_reading(
     store: WayfinderStore, *, map_game_id: int, key: str, change: Mapping[str, Any] | None, author: str, reason: str,
     teams_of: Callable[[Any, MapGame], tuple[str, str | None, Mapping[str, str], bool]], cut_clip: Callable[[MapGame, int, int, int], str],
-    saw: str | None = None, from_page: bool = False,
+    saw: str | None = None, from_page: bool = False, side_shown: Callable[[MapGame], str] = lambda _game: "",
 ) -> int | None:
     """Save what a person changed about one round or kill that the app read, or take that back with None.
 
     Returns the id of the correction, or None when there was nothing to take back. teams_of gives the keys of the Target
     Team and its opponent, and their names by role. cut_clip makes a clip of a moment within a round. A page also sends what it showed of the round
-    (state_of), so that nobody replaces or confirms what they have not seen.
+    (state_of), so that nobody replaces or confirms what they have not seen. Where the round shows a side that it got from
+    somewhere else (with_side), side_shown gives the one that the report shows for it now.
     """
     author, reason, named = author.strip(), reason.strip(), moment(key)
+    saw, _mark, side_seen = (saw or "").partition(_WITH_SIDE)
+    saw = saw or None
     if not author or not reason:
         raise ValueError("Say who you are and why you change this.")
     if len(author) > _AUTHOR_LENGTH or len(reason) > _REASON_LENGTH:
@@ -296,6 +311,8 @@ def correct_reading(
             if from_page:
                 _refuse_unseen(lay(changes).rows, changes, named, key, saw, bool((change or {}).get("complete")), session,
                                names)
+                if (change or {}).get("complete") and side_seen != side_shown(game):
+                    raise ValueError(_CHANGED)
             if change is None or not any(value is not None for value in change.values()):
                 # Taking back what nobody said leaves everything as it is.
                 if not (set(changes.get(key, ())) & set(_FIELDS[named.kind] if change is None else change)):
@@ -357,7 +374,7 @@ def _refuse_unseen(rows: Sequence[Row], changes: Changes, named: Moment, key: st
         return
     if key in changes and (saved := session.get(GroundTruthCorrection, changes[key]["id"])):
         raise ValueError(f"{saved.reviewer} already corrected this: {_in_words(changes[key], names)}. Reload the page to change it.")
-    raise ValueError("This round has changed since the page was opened. Reload the page and look at it again.")
+    raise ValueError(_CHANGED)
 
 
 def _in_words(change: Row, teams: Mapping[str, str]) -> str:
