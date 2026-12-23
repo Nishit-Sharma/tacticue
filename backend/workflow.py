@@ -18,6 +18,7 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 from sqlalchemy import Integer, LargeBinary, cast, delete, func, select, text, update
 from sqlalchemy.exc import OperationalError
 
+from wayfinder import reader_version
 from wayfinder.analysis import (
     AnalysisObservation,
     RoundContext,
@@ -68,7 +69,6 @@ from wayfinder.extraction.hud import HUDSignal
 from wayfinder.extraction.killfeed import TextRecognitionUnavailable
 from wayfinder.extraction.layouts import LayoutProfile, crop_region, frame_pixel_array, load_layout_registry
 from wayfinder.extraction.observations import ExtractedObservation, ObservationKind
-from wayfinder.extraction import layout_recognition, scoreboard as scoreboard_reader
 from wayfinder.extraction.layout_recognition import LAYOUT_RULE_VERSION, SCOREBOARD_TYPES, SIZES, recognize_layout
 from wayfinder.extraction.scoreboard import (
     SCOREBOARD_READER_VERSION,
@@ -2532,14 +2532,14 @@ class LocalWorkflowService:
             ))
         inputs = {
             "reader": SCOREBOARD_READER_VERSION,
-            "reader_sha256": file_sha256(Path(scoreboard_reader.__file__)),
+            "reader_version": reader_version.READER_VERSION,
             "sample_ms": SAMPLE_MS,
             "edge_step_ms": EDGE_STEP_MS,
             "source_sha256": source_sha256,
             "layout_id": layout.layout_id,
             "layouts_sha256": file_sha256(layout_path),
         }
-        key = _digest(json.dumps(inputs, sort_keys=True))
+        key, inputs = self._saved_reading("scoreboard_readings", "scoreboard-readings", inputs, ("reader_sha256",))
 
         def read() -> ArtifactReference:
             readings, summary = read_scoreboard(
@@ -2586,6 +2586,26 @@ class LocalWorkflowService:
         return _Scoreboard(readings, layout, recognized_path, key, saved["summary"], tuple(unknowns),
                            sum(TEXT_FAILED in row.conflicts for row in readings))
 
+    def _saved_reading(
+        self, stage_key: str, prefix: str, inputs: dict[str, Any], hashed: tuple[str, ...]
+    ) -> tuple[str, dict[str, Any]]:
+        """The key of what this reader version read from these inputs, and the inputs as they are saved with it.
+
+        A result that the last release before versions saved keeps its own key, so everything made from it is found too.
+        """
+
+        key = _digest(json.dumps(inputs, sort_keys=True))
+        released = reader_version.as_last_release(inputs, hashed)
+        if released is not None:
+            old_key = _digest(json.dumps(released, sort_keys=True))
+            with self.store.session() as session:
+                finished = set(session.scalars(select(StageRun.idempotency_key).where(
+                    StageRun.stage_key == stage_key, StageRun.status == "completed", StageRun.stale.is_(False),
+                    StageRun.idempotency_key.in_((f"{prefix}:{key}", f"{prefix}:{old_key}")))))
+            if finished == {f"{prefix}:{old_key}"}:
+                return old_key, released
+        return key, inputs
+
     def _recognize_layout(
         self, *, source_path: Path, source_id: int, source_sha256: str, readable_end_ms: int, job_key: str
     ) -> Path | str:
@@ -2593,11 +2613,11 @@ class LocalWorkflowService:
 
         inputs = {
             "rule": LAYOUT_RULE_VERSION,
-            "rule_sha256": file_sha256(Path(layout_recognition.__file__)),
-            "reader_sha256": file_sha256(Path(scoreboard_reader.__file__)),
+            "reader_version": reader_version.READER_VERSION,
             "types_sha256": file_sha256(SCOREBOARD_TYPES),
             "source_sha256": source_sha256,
         }
+        key, inputs = self._saved_reading("scoreboard_layout", "scoreboard-layout", inputs, ("rule_sha256", "reader_sha256"))
 
         def decide() -> ArtifactReference:
             found = recognize_layout(source_path, source_sha256=source_sha256, end_ms=readable_end_ms + 1)
@@ -2615,7 +2635,7 @@ class LocalWorkflowService:
             stage = self.runner.run_stage(
                 job_key=job_key,
                 stage_key="scoreboard_layout",
-                idempotency_key=f"scoreboard-layout:{_digest(json.dumps(inputs, sort_keys=True))}",
+                idempotency_key=f"scoreboard-layout:{key}",
                 input_json={"source_id": source_id, **inputs},
                 operation=decide,
             )
