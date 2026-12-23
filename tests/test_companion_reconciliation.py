@@ -11,6 +11,7 @@ from unittest import mock
 from sqlalchemy import select
 
 from backend.report import Report
+from backend.unfinished import result_damaged, results_missing
 from backend.workflow import LocalWorkflowService
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
@@ -193,13 +194,20 @@ class CompanionReconciliationTests(unittest.TestCase):
             artifact_id = run.output_artifact_id
         path = self.artifact_path(artifact_id)
         original = path.read_bytes()
+        name = self.source.name
         for mode in ('tampered', 'missing'):
             if mode == 'tampered':
                 path.write_bytes(b'not the source result')
             else:
                 path.unlink()
             dossier = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)
-            self.assertIn('A saved source result is unavailable or altered; companion notes may be incomplete', dossier['unknowns'])
+            # The rounds are still there, so the report has to say where they are from.
+            self.assertTrue(dossier['round_explorer']['rounds'])
+            damaged, missing = result_damaged(name, copy_shown=True), results_missing([name], copy_shown=True)
+            for text in (damaged, missing):
+                self.assertTrue(text.endswith(' Until then, the report shows an earlier saved copy.'), text)
+            self.assertEqual((damaged in dossier['unknowns'], dossier.get('results_missing')),
+                             (True, None) if mode == 'tampered' else (False, missing))
             path.write_bytes(original)
 
     def test_tampered_cached_revision_is_rejected_on_retry(self):
