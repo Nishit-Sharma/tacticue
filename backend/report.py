@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+import json
+import logging
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import chain
 from pathlib import Path
-from typing import Any, Callable, Iterable, Iterator, Mapping
+from types import MappingProxyType
+from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 from sqlalchemy import select
 
 from wayfinder.analysis import (
-    AnalysisObservation,
     RoundContext,
     build_dossier,
     derive_round_tactics,
@@ -39,6 +41,7 @@ from wayfinder.extraction.contract import ContractError
 from wayfinder.ingest import recording_path
 from wayfinder.recorded_context import NO_MATCH_WINDOWS, RecordedContext
 from wayfinder.review import (
+    ReportPublication,
     ReviewService,
     _clip_certifies,
     _effective_interval_rows,
@@ -48,15 +51,56 @@ from wayfinder.review import (
     report_publication,
     report_scope_games,
 )
-from wayfinder.reviewed_manifest import collapse_repeated_observations, reviewed_veto
+from wayfinder.reviewed_manifest import reviewed_veto
 from wayfinder.store import WayfinderStore
 from wayfinder.unknown_match import is_unknown
 from backend.machine_read import MachineReadReport, machine_read_report
-from backend.recompute import list_map_games
+from backend.left_out import left_out
+from backend.recompute import effective_rounds_of, ground_truth, list_map_games, reviewed_rows
+from backend.reviewed_rounds import ReviewedMap, ReviewedRound, once_per_map, rounds_of
 
 
-# Checking a clip reads the whole file, which is mostly waiting for the disk.
-_HASH_WORKERS = 8
+logger = logging.getLogger(__name__)
+
+_STILL_TO_CHECK = "a person corrected it, and something in it still has to be checked"
+_CLIP_LOST = "one of its clips is missing or was changed"
+_CANNOT_BE_READ = "what was saved about it cannot be read"
+
+
+class _Published(NamedTuple):
+    found: ReportPublication
+    # It changes with every new result and every choice to leave a recording out.
+    version: tuple
+    # A note per recording that the report still lacks.
+    unpublished: list[str]
+    names: Mapping[int, str]
+    left_out: frozenset[int]
+
+
+class _Candidate(NamedTuple):
+    """One report that dossier() can open."""
+
+    payload: dict[str, Any]
+    map_game_ids: list[int]
+    # The Map Games whose corrections it must have.
+    scope_ids: set[int]
+    # The last correction it has.
+    revision: int
+    made_now: bool = False
+    # Why it lacks a published Map Game, in the words that it says itself.
+    lost: Mapping[int, str] = MappingProxyType({})
+    # The recording whose rounds are counted instead of the ones of this Map Game, because it shows the same map.
+    instead: Mapping[int, str] = MappingProxyType({})
+
+
+class Opened(NamedTuple):
+    payload: dict[str, Any]
+    # Every Map Game in it, also one that counts under another recording of the same map.
+    map_game_ids: list[int]
+    lost: Mapping[int, str]
+    instead: Mapping[int, str]
+    found: ReportPublication
+    names: Mapping[int, str]
 
 
 @dataclass(frozen=True)
@@ -66,7 +110,7 @@ class Report:
     store: WayfinderStore
     artifacts: ArtifactStore
     recorded_context: RecordedContext
-    evidence_artifact: Callable[[str], tuple[Path, str]]
+    intact_evidence: Callable[[Collection[str]], set[str]]
     _artifact_json: Callable[..., Any]
 
     def other_spellings(self, target_team: str, meta_window_id: str, corrected_source: int | None = None) -> str:
@@ -84,38 +128,169 @@ class Report:
                           or game.id in corrected and game.series.segment.source_id == corrected_source)}
         return " and ".join(f'"{name}"' for name in sorted(names))
 
-    def _publication_state(self, target_team: str, meta_window_id: str) -> tuple[set[int], tuple, list[str]]:
-        """Published Map Games of one report, a version of that answer, and a note per recording it leaves out."""
+    def _publication_state(self, target_team: str, meta_window_id: str) -> _Published:
         with self.store.session() as session:
-            published, missing = report_publication(session, target_team, meta_window_id)
+            hidden = left_out(session, target_team, meta_window_id)
+            found = report_publication(session, target_team, meta_window_id, hidden)
             version = tuple(session.execute(select(SourcePublication.id, SourcePublication.status,
                 SourcePublication.result_artifact_id).where(SourcePublication.target_team == target_team.casefold(),
                 SourcePublication.meta_window_id == meta_window_id).order_by(SourcePublication.id)).tuples())
             names = _recording_names(session, target_team, meta_window_id)
             unpublished = [f"Recording {names[source.id]} is unknown: its analysis is incomplete or unverified"
-                           for source in missing]
-        return published, version, unpublished
+                           for source in found.missing]
+        return _Published(found, (version, tuple(hidden)), unpublished, names, frozenset(hidden))
 
     def _reports(self, runs: list[StageRun], target_team: str, meta_window_id: str,
-                 published: set[int]) -> Iterator[tuple[StageRun, dict[str, Any], list[int]]]:
-        """Saved reports, newest first. One that covers only published Map Games comes before any other."""
+                 published: set[int], hidden: set[int]) -> Iterator[_Candidate]:
+        """Saved reports, newest first. One that covers only published Map Games comes before any other.
+
+        None that has a Map Game of a recording that a person left out."""
         for verified in (True, False):
             for run in runs:
                 payload = self._artifact_json(run.output_artifact_id, verify=True)
                 if not _valid_dossier_payload(payload, target_team, meta_window_id):
                     continue
                 map_game_ids = dossier_map_game_ids(payload)
-                if (bool(map_game_ids) and published.issuperset(map_game_ids)) == verified:
-                    yield run, payload, map_game_ids
+                if hidden.isdisjoint(map_game_ids) and (bool(map_game_ids) and published.issuperset(map_game_ids)) == verified:
+                    revision = (run.input_json or {}).get("correction_id")
+                    yield _Candidate(payload, map_game_ids, {*map_game_ids, *published}, revision if type(revision) is int else 0)
+
+    def _grown(self, state: _Published, target_team: str, meta_window_id: str) -> Iterator[_Candidate]:
+        """The report made now, from the published result of every recording in it.
+
+        A map that cannot be shown costs only itself. Nothing when no map is left, or when what was saved before results were
+        published is all there is. When a person corrects something meanwhile, whoever asks takes the next one."""
+
+        for _attempt in range(3):
+            try:
+                made = self._make(state, target_team, meta_window_id)
+            except (KeyError, TypeError, ValueError) as error:
+                logger.warning("the report of %s was not made from its recordings: %s", target_team, error)
+                return
+            if made is None:
+                return
+            yield made
+
+    def _make(self, state: _Published, target_team: str, meta_window_id: str) -> _Candidate | None:
+        analyses = {source_id: analysis for source_id, analysis in state.found.analyses.items() if analysis}
+        lost: dict[int, str] = {}
+        maps: list[ReviewedMap] = []
+        truth: dict[str, Any] = {}
+        names: dict[int, str] = {}
+        with self.store.session() as session:
+            games = [session.get(MapGame, game.id) for game in state.found.games if game.id in state.found.published]
+            if not games or any(game.series.segment.source_id not in analyses for game in games):
+                return None
+            # A name can be typed in capitals once and in small letters the next time. The newest map gives the one that is shown.
+            target_team = games[-1].series.target_team
+            corrections = self.store.report_corrections(game.id for game in games)
+            readiness = self._readiness([game.id for game in games])
+            for game in games:
+                source_id, own = game.series.segment.source_id, [row for row in corrections if row.map_game_id == game.id]
+                rounds, intervals = reviewed_rows(session, game)
+                try:
+                    waits = readiness.get(game.id)
+                    if own and (waits is None or waits.blocking_review_item_keys or waits.stale_stage_keys):
+                        raise ValueError(_STILL_TO_CHECK)
+                    ReviewService(self.store, self.artifacts).validate_round_evidence([game.id])
+                    if own:
+                        truth[str(game.id)] = ground_truth(game, rounds, intervals, own)
+                        found = self._corrected_rounds(game, rounds, intervals, own, target_team, meta_window_id)
+                    else:
+                        found = [row if row.context.target_team == target_team else row.of(replace(row.context, target_team=target_team))
+                                 for row in rounds_of([analyses[source_id]]) if row.context.map_game_id == str(game.id)]
+                    if not self._intact(found):
+                        raise ValueError(_CLIP_LOST)
+                except (KeyError, TypeError, ValueError) as error:
+                    logger.warning("Map Game %s is not in its report: %s", game.id, error)
+                    text = str(error) if str(error) in (_STILL_TO_CHECK, _CLIP_LOST) else _CANNOT_BE_READ
+                    lost[game.id] = f"{game.official_map} in {state.names[source_id]} is not in this report, because {text}."
+                    truth.pop(str(game.id), None)
+                    continue
+                names[game.id] = truth[str(game.id)]["map_game"]["official_map"] if own else game.official_map
+                key = None if is_unknown(game.series.external_id) or not game.series.external_id else (
+                    game.series.external_id, game.ordinal)
+                maps.append(ReviewedMap(game.id, key, names[game.id], state.names[source_id], found))
+            if not maps:
+                return None
+            shown = {game.series.segment.source_id for game in games if game.id in names}
+            renamed = {game.series.segment.source_id for game in games if names.get(game.id, game.official_map) != game.official_map}
+        once = once_per_map(maps)
+        veto, said = self._veto([(state.names[source_id], analyses[source_id].get("veto")) for source_id in sorted(shown, reverse=True)],
+                                target_team, meta_window_id)
+        payload = json.loads(json.dumps(self._assemble(
+            once.rounds, veto=veto, target_team=target_team, meta_window_id=meta_window_id,
+            official_maps=[*(str(name) for source_id in sorted(shown - renamed) for name in analyses[source_id].get("official_maps", [])),
+                           *(veto.rules.map_pool if veto is not None else ()), *names.values()])))
+        list_map_games(payload, {once.stands_for[game_id]: name for game_id, name in names.items()})
+        for row in payload["round_explorer"]["rounds"]:
+            if own_id := once.taken_from.get((row["map_game_id"], row["round_number"])):
+                row["recorded_as"] = own_id
+        if truth:
+            payload["effective_ground_truth"] = truth
+        payload["unknowns"] = [*payload["unknowns"], *lost.values(), *once.said, *said]
+        ids = sorted(names)
+        return _Candidate(payload, ids, set(ids), max((row.id for row in corrections), default=0), made_now=True, lost=lost,
+                          instead=once.instead)
+
+    def _corrected_rounds(self, game: MapGame, rounds: list[Round], intervals: list[Any], corrections: list[GroundTruthCorrection],
+                          target_team: str, meta_window_id: str) -> list[ReviewedRound]:
+        changed: dict[int, set[str]] = {}
+        for row in corrections:
+            if row.target_type == "rounds":
+                changed.setdefault(row.target_id, set()).update(row.replacement_json)
+        return [ReviewedRound(row.context, row.values["live_start_ms"], row.end_ms, row.reviewed,
+                              frozenset({"map", *changed.get(row.values["id"], ())}))
+                for row in effective_rounds_of(self.store, self.artifacts, game, rounds, intervals, corrections,
+                                               target_team=target_team, meta_window_id=meta_window_id)]
+
+    def _intact(self, rounds: Iterable[ReviewedRound]) -> bool:
+        clips = {sha for row in rounds for part in (row.context, *row.observations) for sha in part.evidence_ids}
+        return all(map(is_sha256, clips)) and self.intact_evidence(clips) == clips
+
+    def _readiness(self, map_game_ids: list[int]) -> dict[int, Any]:
+        """What each Map Game still waits for. One whose saved work cannot be read has no entry."""
+
+        review = ReviewService(self.store, self.artifacts)
+        try:
+            return {row.map_game_id: row for row in review.readiness_many(map_game_ids)}
+        except ValueError:
+            found = {}
+            for map_game_id in map_game_ids if len(map_game_ids) > 1 else ():
+                found.update(self._readiness([map_game_id]))
+            return found
+
+    def _veto(self, given: Iterable[tuple[str, Any]], target_team: str, meta_window_id: str) -> tuple[Any, list[str]]:
+        """The forecast from the recording that was added last, and what the report says when others give another one."""
+
+        forecast, used, said = None, None, []
+        for name, value in given:
+            if value is None or used is not None and value == used[1]:
+                continue
+            if used is not None:
+                said.append(f"The Veto Forecast is the one of {used[0]}. {name} has another one, which is not shown.")
+                continue
+            try:
+                forecast = reviewed_veto([{"veto": value}], meta_window_id=meta_window_id, target_team=target_team,
+                                         resolve=self.recorded_context.report_team)
+                used = name, value
+            except ContractError as error:
+                logger.warning("the veto of %s cannot be used: %s", name, error)
+                said.append(f"The veto saved with {name} cannot be used.")
+        return forecast, said
 
     def dossier(self, *, target_team: str, meta_window_id: str) -> dict[str, Any]:
+        return self.open(target_team=target_team, meta_window_id=meta_window_id).payload
+
+    def open(self, *, target_team: str, meta_window_id: str) -> Opened:
         # A team without an official match does not have to be one of the recorded teams.
         doubt = [text] if meta_window_id not in NO_MATCH_WINDOWS and (text := self.recorded_context.team_doubt(target_team)) else []
         target_team = self.recorded_context.report_team(target_team)
         elsewhere = (f"Some work for this team and Meta Window is saved under another name of the team: {names}. "
                      "This version does not open it, and nothing in it was changed."
                      if (names := self.other_spellings(target_team, meta_window_id)) else None)
-        published, publication_version, unpublished = self._publication_state(target_team, meta_window_id)
+        state = self._publication_state(target_team, meta_window_id)
+        published, unpublished = set(state.found.published), state.unpublished
         with self.store.session() as session:
             runs = list(
                 session.scalars(
@@ -133,15 +308,18 @@ class Report:
         runs = [run for run in runs if run.output_artifact_id is not None
                 and str((run.input_json or {}).get("target_team", "")).casefold() == target_team.casefold()
                 and (run.input_json or {}).get("meta_window_id") == meta_window_id]
-        for run, payload, map_game_ids in self._reports(runs, target_team, meta_window_id, published):
+        with self.store.session() as session:
+            hidden = {game.id for game in report_scope_games(session, target_team, meta_window_id)
+                      if game.series.segment.source_id in state.left_out}
+        for candidate in chain(self._grown(state, target_team, meta_window_id),
+                               self._reports(runs, target_team, meta_window_id, published, hidden)):
+            payload, map_game_ids, scope_ids, revision, made_now, lost, instead = candidate
             if stale_map_game_ids and not stale_map_game_ids.issubset(map_game_ids):
                 continue
-            scope_ids = {*map_game_ids, *published}
             corrected = {row.map_game_id: row.id for row in self.store.report_corrections(scope_ids)}
-            revision = (run.input_json or {}).get("correction_id")
-            if corrected and (type(revision) is not int or revision < max(corrected.values())
-                              or not corrected.keys() <= set(map_game_ids)):
-                stale_map_game_ids.update(map_game_ids)
+            if corrected and (revision < max(corrected.values()) or not corrected.keys() <= set(map_game_ids)):
+                if not made_now:
+                    stale_map_game_ids.update(map_game_ids)
                 continue
             payload = _project_dossier_evidence(payload)
             if self._dossier_evidence_resolves(payload):
@@ -158,17 +336,7 @@ class Report:
                 if has_unbound_evidence:
                     payload["unknowns"] = list(dict.fromkeys([*payload["unknowns"],
                         "Some historical round or outcome evidence has no verified source binding"]))
-                with self.store.session() as session:
-                    existing_ids = list(session.scalars(
-                        select(MapGame.id).where(MapGame.id.in_(map_game_ids))
-                    )) if map_game_ids else []
-                try:
-                    readiness = {
-                        row.map_game_id: row
-                        for row in ReviewService(self.store, self.artifacts).readiness_many(existing_ids)
-                    }
-                except ValueError:
-                    readiness = {}
+                readiness = self._readiness(map_game_ids)
                 blocked = [
                     map_game_id for map_game_id in map_game_ids
                     if map_game_id not in readiness or not readiness[map_game_id].ready
@@ -176,13 +344,15 @@ class Report:
                 unsafe = [map_game_id for map_game_id in blocked if map_game_id not in readiness
                     or readiness[map_game_id].blocking_review_item_keys or readiness[map_game_id].stale_stage_keys]
                 final_correction = max((row.id for row in self.store.report_corrections(scope_ids)), default=None)
-                machine_read, said_as, reviewed_labels = self._machine_read_part(target_team, meta_window_id, payload)
+                machine_read, said_as, reviewed_labels = self._machine_read_part(
+                    target_team, meta_window_id, payload, state.left_out, lost)
                 source_unknowns, unfinished = self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id)
-                _, final_version, final_unpublished = self._publication_state(target_team, meta_window_id)
-                unpublished = list(dict.fromkeys([*unpublished, *final_unpublished]))
-                pending_publication = bool(unpublished) or publication_version != final_version
-                if final_correction and (type(revision) is not int or revision < final_correction or unsafe):
-                    stale_map_game_ids.update(scope_ids)
+                final = self._publication_state(target_team, meta_window_id)
+                unpublished = list(dict.fromkeys([*unpublished, *final.unpublished]))
+                pending_publication = bool(unpublished) or state.version != final.version
+                if final_correction and (revision < final_correction or unsafe and not made_now):
+                    if not made_now:
+                        stale_map_game_ids.update(scope_ids)
                     continue
                 payload["machine_read_rounds"] = machine_read
                 # A map without a match is no official map, whatever name a person gave it.
@@ -192,7 +362,7 @@ class Report:
                     for place in (payload["emergency_brief"], payload["pattern_library"]):
                         place["unknowns"] = list(dict.fromkeys([*not_read, *place["unknowns"]]))
                 for row in payload["round_explorer"]["rounds"]:
-                    if label := reviewed_labels.get(int(row["map_game_id"])):
+                    if label := reviewed_labels.get(int(row.get("recorded_as") or row["map_game_id"])):
                         row["map_label"] = label
                 if any(row.id == meta_window_id for row in self.recorded_context.windows):
                     # A recording can get its match, or another one, after this report was saved.
@@ -216,17 +386,17 @@ class Report:
                     if machine_read_ids:
                         unknowns.append(
                             "The app read the rounds of one or more Map Games itself, and nobody has reviewed them")
-                    return {
+                    return Opened({
                         **payload,
                         "unknowns": list(dict.fromkeys(unknowns)),
                         "blocking_map_game_ids": blocked,
                         "partial": True,
-                    }
-                return {
+                    }, map_game_ids, lost, instead, state.found, state.names)
+                return Opened({
                     **payload,
                     "partial": _dossier_has_unknowns(payload) or any(machine_read.values()) or elsewhere is not None,
-                }
-        return {
+                }, map_game_ids, lost, instead, state.found, state.names)
+        return Opened({
             "target_team": target_team,
             "meta_window_id": meta_window_id,
             **({"blocking_map_game_ids": sorted(stale_map_game_ids)} if stale_map_game_ids else {}),
@@ -245,11 +415,12 @@ class Report:
             "saved_elsewhere": elsewhere,
             "veto_forecast": None,
             "veto_trends": [],
-            "unknowns": [*doubt, "Analysis is incomplete or awaiting critical review"] +
+            "unknowns": [*doubt, "Every recording of this report was left out" if state.left_out and not state.found.analyses
+                         else "Analysis is incomplete or awaiting critical review"] +
                 (["Reviewed round evidence is unbound, altered, or no longer wholly live"] if unverified_round_evidence else []) +
                 (["Source analysis is incomplete; not all Map Games are published", *unpublished] if unpublished else []),
             "partial": True,
-        }
+        }, [], {}, {}, state.found, state.names)
 
     def _reconciled_source_unknowns(
         self, map_game_ids: set[int], target_team: str, meta_window_id: str
@@ -344,16 +515,14 @@ class Report:
                         if not is_sha256(evidence_id):
                             return False
                         evidence_ids.add(evidence_id)
-            for evidence_id in evidence_ids:
-                self.evidence_artifact(evidence_id)
+            return self.intact_evidence(evidence_ids) == evidence_ids
         except (AttributeError, TypeError, ValueError):
             return False
-        return True
 
     def _has_unbound_round_evidence(self, payload: Mapping[str, Any]) -> bool:
         with self.store.session() as session:
             for round_ in payload.get("round_explorer", {}).get("rounds", []):
-                game_id = round_.get("map_game_id")
+                game_id = round_.get("recorded_as") or round_.get("map_game_id")
                 game = session.get(MapGame, int(game_id)) if str(game_id).isdigit() else None
                 intervals = _effective_interval_rows(session, game.series.segment_id) if game else []
                 corrections = list(session.scalars(select(GroundTruthCorrection).where(
@@ -375,27 +544,16 @@ class Report:
                             return True
         return False
 
-    def _intact_evidence(self, sha256s: set[str]) -> set[str]:
-        def intact(sha256: str) -> bool:
-            try:
-                self.evidence_artifact(sha256)
-            except ValueError:
-                return False
-            return True
-
-        with ThreadPoolExecutor(_HASH_WORKERS) as pool:
-            return {sha256 for sha256, valid in zip(sha256s, pool.map(intact, sha256s)) if valid}
-
     def _machine_read_part(
-        self, target_team: str, meta_window_id: str, payload: Mapping[str, Any]
+        self, target_team: str, meta_window_id: str, payload: Mapping[str, Any], left: Collection[int], withheld: Collection[int]
     ) -> MachineReadReport:
         reviewed = {int(row["map_game_id"]) for row in payload["round_explorer"]["rounds"]}
         with self.store.session() as session:
             return machine_read_report(
                 session, self.recorded_context, target_team=target_team, meta_window_id=meta_window_id,
-                reviewed_game_ids=reviewed, intact=self._intact_evidence, persons_notes=self._persons_notes,
+                reviewed_game_ids=reviewed, intact=self.intact_evidence, persons_notes=self._persons_notes,
                 has_recording=self._has_recording,
-                recording_names=_recording_names(session, target_team, meta_window_id),
+                recording_names=_recording_names(session, target_team, meta_window_id), left_out=left, withheld=withheld,
             )
 
     def _official_playbooks(self, playbooks: list[dict[str, Any]], target_team: str, meta_window_id: str) -> list[dict[str, Any]]:
@@ -491,117 +649,41 @@ class Report:
         meta_window_id: str,
         map_games: Iterable[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
-        contexts = []
-        contexts_by_key: dict[tuple[str, int], RoundContext] = {}
-        bounds: dict[tuple[str, int], tuple[int, int]] = {}
-        observations = []
-        official_maps = []
-        veto_inputs = []
-        unknowns = []
-        for source in sources:
-            analysis = source.get("analysis")
-            if not isinstance(analysis, Mapping):
-                continue
-            unknowns.extend(str(row) for row in analysis.get("unknowns", []))
-            official_maps.extend(str(row) for row in analysis.get("official_maps", []))
-            if analysis.get("veto") is not None:
-                veto_inputs.append({"veto": analysis["veto"]})
-            context_index: dict[tuple[str, int], RoundContext] = {}
-            for row in analysis.get("rounds", []):
-                if not isinstance(row, Mapping) or not isinstance(row.get("context"), Mapping):
-                    continue
-                value = dict(row["context"])
-                for field in ("composition", "evidence_ids", "players"):
-                    value[field] = tuple(value.get(field, []))
-                context = RoundContext(**value)
-                key = (context.map_game_id, context.round_number)
-                context_bounds = (int(row["live_start_ms"]), int(row["end_ms"]))
-                previous = contexts_by_key.get(key)
-                if previous is not None:
-                    if previous != context or bounds[key] != context_bounds:
-                        raise ContractError(
-                            "repeated canonical Round context disagrees across sources"
-                        )
-                    context_index[key] = previous
-                    continue
-                contexts.append(context)
-                contexts_by_key[key] = context
-                context_index[key] = context
-                bounds[key] = context_bounds
-            for row in analysis.get("observations", []):
-                if not isinstance(row, Mapping):
-                    continue
-                key = (str(row.get("map_game_id", "")), int(row.get("round_number", 0)))
-                context = context_index.get(key)
-                if context is None:
-                    continue
-                observations.append(
-                    AnalysisObservation(
-                        id=str(row["id"]),
-                        local_id=row.get("local_id"),
-                        context=context,
-                        timestamp_ms=int(row["timestamp_ms"]),
-                        kind=str(row["kind"]),
-                        value=str(row["value"]),
-                        evidence_ids=tuple(row["evidence_ids"]),
-                        location=row.get("location"),
-                        player=row.get("player"),
-                        team_role=str(row["team_role"]),
-                        attributes=dict(row.get("attributes", {})),
-                        reviewed=bool(row.get("reviewed")),
-                    )
-                )
-        observations = [
-            row for row in collapse_repeated_observations(observations) if row.reviewed
-        ]
-        tactical_inputs = [
-            (
-                context,
-                tactical_observations(
-                    (row for row in observations if row.context == context),
-                    end_ms=bounds[(context.map_game_id, context.round_number)][1],
-                ),
-            )
-            for context in contexts
-        ]
-        tactical_rounds = tuple(
-            derive_round_tactics(
-                context,
-                rows,
-                live_start_ms=bounds[(context.map_game_id, context.round_number)][0],
-                end_ms=bounds[(context.map_game_id, context.round_number)][1],
-            )
-            for context, rows in tactical_inputs
-        )
-        claims = derive_tactical_claims(
-            (row for _context, rows in tactical_inputs for row in rows),
-            contexts,
-            meta_window_id=meta_window_id,
-        )
-        recommendations = rank_counterplay(claims)
+        analyses = [source["analysis"] for source in sources if isinstance(source.get("analysis"), Mapping)]
         veto = reviewed_veto(
-            veto_inputs,
-            meta_window_id=meta_window_id,
-            target_team=target_team,
-            resolve=self.recorded_context.report_team,
-        )
-        if veto is not None:
-            official_maps.extend(veto.rules.map_pool)
+            [{"veto": row["veto"]} for row in analyses if row.get("veto") is not None],
+            meta_window_id=meta_window_id, target_team=target_team, resolve=self.recorded_context.report_team)
         known_map_games = tuple(map_games)
-        official_maps.extend(str(row["official_map"]) for row in known_map_games)
-        payload = build_dossier(
+        payload = self._assemble(
+            rounds_of(analyses), veto=veto, target_team=target_team, meta_window_id=meta_window_id,
+            official_maps=[*(str(name) for row in analyses for name in row.get("official_maps", [])),
+                           *(veto.rules.map_pool if veto is not None else ()),
+                           *(str(row["official_map"]) for row in known_map_games)])
+        list_map_games(payload, {row["id"]: row["official_map"] for row in known_map_games})
+        payload["unknowns"] = list(dict.fromkeys(
+            [*payload["unknowns"], *(str(text) for row in analyses for text in row.get("unknowns", []))]))
+        return payload
+
+    def _assemble(self, rounds: Sequence[ReviewedRound], *, veto: Any, target_team: str, meta_window_id: str,
+                  official_maps: Iterable[str]) -> dict[str, Any]:
+        # In the order of the round explorer. A claim made from another order is not the one that build_dossier checks it against,
+        # and the times of two recordings overlap.
+        rounds = sorted(rounds, key=lambda row: (row.context.observed_at_ms, row.context.ref))
+        contexts = [row.context for row in rounds]
+        seen = [tactical_observations(row.observations, end_ms=row.end_ms) for row in rounds]
+        claims = derive_tactical_claims(
+            (row for rows in seen for row in rows), contexts, meta_window_id=meta_window_id)
+        return build_dossier(
             target_team=target_team,
             meta_window_id=meta_window_id,
-            rounds=tactical_rounds,
+            rounds=tuple(derive_round_tactics(row.context, rows, live_start_ms=row.live_start_ms, end_ms=row.end_ms)
+                         for row, rows in zip(rounds, seen)),
             claims=claims,
-            recommendations=recommendations,
+            recommendations=rank_counterplay(claims),
             official_maps=tuple(dict.fromkeys(official_maps)),
             veto_forecast=veto,
             veto_trends=self.recorded_context.team_map_profiles(meta_window_id),
         ).to_dict()
-        list_map_games(payload, {row["id"]: row["official_map"] for row in known_map_games})
-        payload["unknowns"] = list(dict.fromkeys(payload["unknowns"] + unknowns))
-        return payload
 
 
 def _recording_names(session: Any, target_team: str, meta_window_id: str) -> dict[int, str]:

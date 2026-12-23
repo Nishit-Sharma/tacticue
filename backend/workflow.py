@@ -178,6 +178,7 @@ _EVIDENCE_MEDIA_TYPES = {
 }
 # Each encoder already uses several cores, so a few at a time keep the machine busy.
 _CLIP_WORKERS = 4
+_HASH_WORKERS = 8
 # The clip of a round's end: the new score is there for its second half. A kill's clip that shows this much of both serves too.
 _END_CLIP_MS = 2_000
 _END_SHOWN_MS = 1_000
@@ -252,6 +253,12 @@ class _Shown(NamedTuple):
     @property
     def gone(self) -> bool:
         return self.state is None
+
+
+class _EvidenceFile(NamedTuple):
+    path: Path
+    size_bytes: int
+    media_type: str
 
 
 class _IncompleteReadings(RuntimeError):
@@ -1650,7 +1657,7 @@ class LocalWorkflowService:
         return kept
 
     def _shown_sources(self, target_team: str, meta_window_id: str) -> set[int]:
-        """The recordings with a map in the report that dossier() opens. Only dossier() decides what that is.
+        """The recordings with a map in the report that dossier() opens. Only that report decides what that is.
 
         The answer is kept until a publication, a correction, a report or a step of any map's analysis is saved or
         withdrawn. A file changed on disk alone does not renew it."""
@@ -1669,9 +1676,7 @@ class LocalWorkflowService:
             kept = self._shown = version, {}
         scope = target_team, meta_window_id
         if scope not in kept[1]:
-            report = self.dossier(target_team=target_team, meta_window_id=meta_window_id)
-            maps = {int(game_id) for playbook in report["map_playbooks"] for game_id in playbook["map_games"]}
-            maps |= {int(row["map_game_id"]) for part in ("round_explorer", "machine_read_rounds") for row in report[part]["rounds"]}
+            maps = self._report.open(target_team=target_team, meta_window_id=meta_window_id).map_game_ids
             with self.store.session() as session:
                 kept[1][scope] = set(session.scalars(select(Segment.source_id).join(Series, Series.segment_id == Segment.id)
                                                      .join(MapGame, MapGame.series_id == Series.id).where(MapGame.id.in_(maps))))
@@ -1739,7 +1744,7 @@ class LocalWorkflowService:
 
     @property
     def _report(self) -> Report:
-        return Report(self.store, self.artifacts, self.recorded_context, self.evidence_artifact, self._artifact_json)
+        return Report(self.store, self.artifacts, self.recorded_context, self.intact_evidence, self._artifact_json)
 
     def dossier(self, *, target_team: str, meta_window_id: str) -> dict[str, Any]:
         report = self._report.dossier(target_team=target_team, meta_window_id=meta_window_id)
@@ -1766,34 +1771,38 @@ class LocalWorkflowService:
         return [names[source_id] for source_id in gone]
 
     def evidence_artifact(self, sha256: str) -> tuple[Path, str]:
-        if not is_sha256(sha256):
+        found = self._evidence({sha256}).get(sha256)
+        if found is None or not self._is_whole(sha256, found):
             raise ValueError("Evidence artifact not found")
+        return found.path, found.media_type
+
+    def intact_evidence(self, sha256s: Collection[str]) -> set[str]:
+        """Those of these clips whose file still is what was saved. They are looked up together, because a report has thousands."""
+
+        found = self._evidence(sha256s)
+        # Checking a clip reads the whole file, which is mostly waiting for the disk.
+        with ThreadPoolExecutor(_HASH_WORKERS) as pool:
+            return {sha256 for sha256, whole in zip(found, pool.map(self._is_whole, found, found.values())) if whole}
+
+    def _evidence(self, sha256s: Collection[str]) -> dict[str, "_EvidenceFile"]:
+        """What is saved about these clips. A recording is never one."""
+
+        wanted = sorted({sha256 for sha256 in sha256s if is_sha256(sha256)})
+        rows = []
         with self.store.session() as session:
-            artifact = session.scalar(select(Artifact).where(Artifact.sha256 == sha256))
-            is_source = session.scalar(
-                select(Source.id).where(Source.content_sha256 == sha256).limit(1)
-            )
-        if artifact is None or is_source is not None or artifact.media_type not in _EVIDENCE_MEDIA_TYPES:
-            raise ValueError("Evidence artifact not found")
-        path = self.artifacts.resolve(
-            ArtifactReference(
-                artifact.sha256,
-                artifact.relative_path,
-                artifact.size_bytes,
-                artifact.media_type,
-            )
-        )
+            for start in range(0, len(wanted), 500):
+                part = wanted[start:start + 500]
+                sources = set(session.scalars(select(Source.content_sha256).where(Source.content_sha256.in_(part))))
+                rows += [row for row in session.scalars(select(Artifact).where(
+                    Artifact.sha256.in_(part), Artifact.media_type.in_(_EVIDENCE_MEDIA_TYPES))) if row.sha256 not in sources]
+        return {row.sha256: _EvidenceFile(self._artifact_path(row), row.size_bytes, row.media_type) for row in rows}
+
+    def _is_whole(self, sha256: str, file: "_EvidenceFile") -> bool:
         try:
-            valid = (
-                path.is_file()
-                and path.stat().st_size == artifact.size_bytes
-                and self._evidence_files.setdefault(sha256, VerifiedFile(path)).sha256() == sha256
-            )
-        except OSError as error:
-            raise ValueError("Evidence artifact not found") from error
-        if not valid:
-            raise ValueError("Evidence artifact not found")
-        return path, artifact.media_type
+            return (file.path.is_file() and file.path.stat().st_size == file.size_bytes
+                    and self._evidence_files.setdefault(sha256, VerifiedFile(file.path)).sha256() == sha256)
+        except OSError:
+            return False
 
     def apply_correction(self, **payload: Any) -> dict[str, Any]:
         review = ReviewService(self.store, self.artifacts)

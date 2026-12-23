@@ -56,20 +56,23 @@ def machine_read_report(
     recording_names: Mapping[int, str],
     persons_notes: Callable[[Mapping[str, Any]], Collection[str] | None],
     has_recording: Callable[[Source], bool],
+    left_out: Collection[int] = (),
+    withheld: Collection[int] = (),
 ) -> MachineReadReport:
     """Return the part itself, and what the rest of the report has to say differently because of it.
 
     intact is asked for the clips that still match their recorded hash. recording_names has a name of its own for every
     recording. has_recording tells whether a recording can still be read. persons_notes gives what a person wrote into an analysis, or None when that cannot be told.
+    left_out are the sources that a person left out of this report, and withheld the Map Games that it cannot show now.
     """
-    games = {game.id: game for game in report_scope_games(session, target_team, meta_window_id)}
+    games = {game.id: game for game in report_scope_games(session, target_team, meta_window_id) if game.id not in withheld}
     reviewed_ids = set(reviewed_game_ids)
     reviewed_maps = {key for game_id in reviewed_ids if (key := _map_key(session.get(MapGame, game_id)))}
     recordings: list[_Recording] = []
     reviewed_recordings: list[_Recording] = []
     for publication in session.scalars(select(SourcePublication).where(
             SourcePublication.target_team == target_team.casefold(),
-            SourcePublication.meta_window_id == meta_window_id).order_by(SourcePublication.id)):
+            SourcePublication.meta_window_id == meta_window_id, SourcePublication.source_id.not_in(left_out)).order_by(SourcePublication.id)):
         analysis = _published_analysis(session, publication)
         if analysis is None:
             continue

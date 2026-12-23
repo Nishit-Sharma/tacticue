@@ -227,16 +227,19 @@ class RecentBatchesTests(unittest.TestCase):
         self.assertEqual(self.linked(), {typo: False, first: True, second: False}, "an unpublished map does not replace the report")
         with self.store.session() as session:
             session.query(SourcePublication).update({"status": "complete"})
-        self.assertEqual(self.linked(), {typo: False, first: False, second: True}, "the newest report holds only the later batch")
+        self.assertEqual(self.linked(), {typo: False, first: True, second: True}, "the report grows with every batch")
         again = self.submit("first.mp4")
         self.assertFalse(self.linked()[again])
         with mock.patch.object(self.service, "_artifact_json", side_effect=AssertionError("a result or a report was opened again")):
-            self.assertEqual([row["has_dossier"] for row in self.answer().json()["items"]], [False, True, False, False])
+            self.assertEqual([row["has_dossier"] for row in self.answer().json()["items"]], [False, True, True, False])
         self.put("failed", second, "source:0")
         self.assertFalse(self.linked()[second], "a failed recording does not count")
         self.put("completed", second, "source:0")
         with sqlite3.connect(self.root / "db.sqlite3") as database:
             database.execute("UPDATE stage_runs SET stale = 1 WHERE stage_key = 'dossier'")
+        self.assertTrue(self.linked()[first], "the report is made from the published results, not from a saved copy")
+        with self.store.session() as session:
+            session.query(SourcePublication).delete()
         self.assertFalse(any(self.linked().values()))
 
     def test_the_official_match_gives_the_window_that_was_not_chosen(self):
@@ -298,14 +301,11 @@ class RealReportTests(unittest.TestCase):
         """Which batches link to the dossier, oldest first, after comparing each with the maps of the report it opens."""
         service, links = built.service(), []
         for row in service.recent_batches(20)["items"][::-1]:
-            report = {"map_playbooks": [], "round_explorer": {"rounds": []}, "machine_read_rounds": {"rounds": []}}
-            if row["meta_window_id"]:
-                report = service.dossier(target_team=row["target_team_name"], meta_window_id=row["meta_window_id"])
-            shown = {int(game) for playbook in report["map_playbooks"] for game in playbook["map_games"]}
-            shown |= {int(kept["map_game_id"]) for part in ("round_explorer", "machine_read_rounds") for kept in report[part]["rounds"]}
-            own = {source["source_id"] for source in service.batch(row["id"])["sources"] if source["status"] == "completed"}
+            opened = service._report.open(target_team=row["target_team_name"], meta_window_id=row["meta_window_id"]).map_game_ids if (
+                row["meta_window_id"]) else []
             with built.store.session() as session:
-                held = {session.get(MapGame, game).series.segment.source_id for game in shown}
+                held = {session.get(MapGame, game).series.segment.source_id for game in opened}
+            own = {source["source_id"] for source in service.batch(row["id"])["sources"] if source["status"] == "completed"}
             self.assertEqual(row["has_dossier"], bool(own & held), row)
             links.append(row["has_dossier"])
         return links
@@ -331,7 +331,7 @@ class RealReportTests(unittest.TestCase):
         self.run_batch(built, built.source, window=built.service().meta_windows()[1]["id"])
         self.assertEqual(self.links(built), [False, False, True, True, True], "another event")
         add_reviewed_recording(built, series=SERIES, opponent="koi")
-        self.assertEqual(self.links(built), [False, False, False, True, True, True], "a person reviewed the same map")
+        self.assertEqual(self.links(built), [False, False, True, True, True, True], "a person reviewed the same map")
 
     def test_an_event_that_is_found_and_then_chosen(self):
         with official_app() as built:
@@ -364,7 +364,7 @@ class RealReportTests(unittest.TestCase):
         reviewed.with_name("reviewed.mp4.wayfinder.json").write_text(
             json.dumps(_reviewed_manifest(hashlib.sha256(reviewed.read_bytes()).hexdigest())))
         built.run(reviewed)
-        self.assertEqual(self.links(built), [True, False, False, True, True], "the newest report does not hold the earlier reviewed recording")
+        self.assertEqual(self.links(built), [True, True, False, True, True], "the report holds both files that had this name")
 
 
 if __name__ == "__main__":

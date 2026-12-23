@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -18,6 +18,7 @@ from wayfinder.analysis import (
     tactical_observations,
 )
 from wayfinder.analysis.aggregate import round_won
+from wayfinder.analysis.tactics import TacticalRound
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.corrections import effective_replacement
 from wayfinder.domain import GroundTruthCorrection, MapGame, Round, StageRun, StateInterval
@@ -93,23 +94,9 @@ def _recompute_locked(
             for row in games
         }
         correction_watermark = max((row.id for row in corrections), default=0)
-        # Rounds the app read itself are unreviewed, so they have no baseline and stay out of the report.
-        machine_read = {round_.id for row in games for round_ in row.rounds
-                        if (round_.metadata_json or {}).get("machine_read")}
-        round_models = {row.id: [round_ for round_ in row.rounds if round_.id not in machine_read] for row in games}
-        intervals_by_game = {
-            row.id: [
-                interval for interval in session.scalars(
-                    select(StateInterval)
-                    .outerjoin(Round, StateInterval.round_id == Round.id)
-                    .where(StateInterval.segment_id == row.series.segment_id,
-                           or_(StateInterval.round_id.is_(None), Round.map_game_id == row.id))
-                    .order_by(StateInterval.start_ms)
-                )
-                if interval.round_id not in machine_read
-            ]
-            for row in games
-        }
+        saved = {row.id: reviewed_rows(session, row) for row in games}
+        round_models = {game_id: rounds for game_id, (rounds, _intervals) in saved.items()}
+        intervals_by_game = {game_id: intervals for game_id, (_rounds, intervals) in saved.items()}
 
     ReviewService(store, artifacts).validate_round_evidence(row.id for row in games)
 
@@ -129,101 +116,19 @@ def _recompute_locked(
     }
 
     for game in games:
-        unpublished = baselines.get(game.id, {}).get("tactical")
-        stored_rounds = _source_stage_payload(
-            store, artifacts, game.id, "tactical_claims",
-            baseline_run_id=None if corrections_by_game[game.id] else unpublished,
-        )
-        if not isinstance(stored_rounds, list):
-            if round_models[game.id]:
-                raise ValueError("reviewed tactical baseline is missing or invalid")
-            stored_rounds = []
-        if not stored_rounds and round_models[game.id]:
-            raise ValueError("reviewed tactical baseline has no round records")
-        db_by_number = {row.number: row for row in round_models[game.id]}
-        seen_numbers = set()
-        for stored in stored_rounds:
-            if not isinstance(stored, Mapping) or type(stored.get("round_number")) is not int:
-                raise ValueError("reviewed tactical baseline has an invalid round record")
-            original_number = stored["round_number"]
-            model = db_by_number.get(original_number)
-            if model is None or original_number in seen_numbers:
-                raise ValueError("reviewed tactical baseline has unknown or duplicate rounds")
-            seen_numbers.add(original_number)
-            values = _effective_round(model, corrections_by_game[game.id])
-            if game.id == game_id:
-                effective_rounds.append(values)
-            context = _context(
-                stored,
-                values,
-                game=effective_games[game.id],
-                target_team=target_team,
-                meta_window_id=meta_window_id,
-                outcome_changed=any(
-                    (c.target_type == "rounds" and c.target_id == model.id
-                     and bool(set(c.replacement_json) & {"winner", "number", "setup_start_ms", "live_start_ms", "resolution_ms", "score_before", "score_after"}))
-                    or (c.target_type == "state_intervals" and any(i.id == c.target_id and i.round_id == model.id for i in intervals_by_game[game.id]))
-                    or (c.target_type == "map_games" and bool(set(c.replacement_json) & {"target_team", "opponent"}))
-                    for c in corrections_by_game[game.id]
-                ),
-            )
-            observations = tuple(
-                saved_observation(row, context)
-                for row in stored.get("observations", [])
-                if isinstance(row, Mapping)
-            )
-            reviewed_round_rows, complete_round_killfeed = _reviewed_round_observations(
-                corrections_by_game[game.id], model.id, context
-            )
-            if complete_round_killfeed:
-                observations = tuple(
-                    row for row in observations if not _is_combat_lane(row)
-                )
-            observations += reviewed_round_rows
-            observations = tuple(
-                row
-                for row in observations
-                if _observation_is_live(
-                    row.timestamp_ms,
-                    model.id,
-                    effective_intervals[game.id],
-                )
-            )
-            observations = _apply_vision_corrections(
-                observations, corrections_by_game[game.id]
-            )
-            live_start = values.get("live_start_ms")
-            end_ms = values.get("end_ms") or stored.get("end_ms") or values.get(
-                "resolution_ms"
-            )
-            if (
-                not isinstance(live_start, int)
-                or not isinstance(end_ms, int)
-                or end_ms <= live_start
-            ):
-                raise ValueError("accepted correction still lacks valid live Round boundaries")
-            tactical_rows = tactical_observations(observations, end_ms=end_ms)
-            reviewed_tactical_rows = tuple(
-                row for row in tactical_rows if row.reviewed
-            )
-            tactical = derive_round_tactics(
-                context,
-                reviewed_tactical_rows,
-                live_start_ms=live_start,
-                end_ms=end_ms,
-            )
-            all_contexts.append(context)
-            all_observations.extend(reviewed_tactical_rows)
-            all_tactical.append(tactical)
-            if game.id == game_id:
-                affected_observations.extend(observations)
-        corrected_round_ids = {c.target_id for c in corrections_by_game[game.id] if c.target_type == "rounds"}
-        corrected_interval_ids = {c.target_id for c in corrections_by_game[game.id] if c.target_type == "state_intervals"}
-        corrected_round_ids.update(row.round_id for row in intervals_by_game[game.id]
-                                   if row.id in corrected_interval_ids and row.round_id is not None)
-        if corrected_round_ids - {db_by_number[number].id for number in seen_numbers}:
-            raise ValueError("reviewed tactical baseline is missing a corrected round")
+        part = effective_rounds_of(
+            store, artifacts, game, round_models[game.id], intervals_by_game[game.id], corrections_by_game[game.id],
+            target_team=target_team, meta_window_id=meta_window_id,
+            unpublished=baselines.get(game.id, {}).get("tactical"))
+        all_contexts.extend(row.context for row in part)
+        all_observations.extend(seen for row in part for seen in row.reviewed)
+        all_tactical.extend(row.tactical for row in part)
+        if game.id == game_id:
+            effective_rounds.extend(row.values for row in part)
+            affected_observations.extend(seen for row in part for seen in row.observations)
 
+    # In the order in which build_dossier holds the claims against the Rounds.
+    all_contexts.sort(key=lambda row: (row.observed_at_ms, row.ref))
     claims = derive_tactical_claims(
         all_observations, all_contexts, meta_window_id=meta_window_id
     )
@@ -245,14 +150,7 @@ def _recompute_locked(
     ).to_dict()
     list_map_games(dossier, {row.id: effective_games[row.id]["official_map"] for row in games})
     dossier["effective_ground_truth"] = {
-        str(row.id): {
-            "map_game": effective_games[row.id],
-            "rounds": [
-                _effective_round(round_, corrections_by_game[row.id])
-                for round_ in round_models[row.id]
-            ],
-            "state_intervals": effective_intervals[row.id],
-        }
+        str(row.id): ground_truth(row, *saved[row.id], corrections_by_game[row.id])
         for row in games
         if corrections_by_game[row.id]
     }
@@ -310,6 +208,144 @@ def _recompute_locked(
             store, [row.id for row in games], correction_watermark, dossier_reference
         ),
     )
+
+
+def reviewed_rows(session: Any, game: MapGame) -> tuple[list[Round], list[StateInterval]]:
+    """The saved Rounds and live times of one Map Game that a person reviewed.
+
+    Rounds the app read itself are unreviewed, so they have no baseline and stay out of the reviewed parts."""
+
+    machine_read = {row.id for row in game.rounds if (row.metadata_json or {}).get("machine_read")}
+    intervals = session.scalars(
+        select(StateInterval)
+        .outerjoin(Round, StateInterval.round_id == Round.id)
+        .where(StateInterval.segment_id == game.series.segment_id,
+               or_(StateInterval.round_id.is_(None), Round.map_game_id == game.id))
+        .order_by(StateInterval.start_ms)
+    )
+    return ([row for row in game.rounds if row.id not in machine_read],
+            [row for row in intervals if row.round_id not in machine_read])
+
+
+def ground_truth(game: MapGame, rounds: list[Round], intervals: list[StateInterval],
+                 corrections: list[GroundTruthCorrection]) -> dict[str, Any]:
+    """One corrected Map Game as every saved correction leaves it."""
+
+    return {
+        "map_game": _effective_game(game, corrections),
+        "rounds": [_effective_round(row, corrections) for row in rounds],
+        "state_intervals": _effective_intervals(intervals, corrections),
+    }
+
+
+@dataclass(frozen=True)
+class EffectiveRound:
+    """One reviewed Round after every saved correction."""
+
+    context: RoundContext
+    values: dict[str, Any]
+    end_ms: int
+    observations: tuple[AnalysisObservation, ...]
+    reviewed: tuple[AnalysisObservation, ...]
+    tactical: TacticalRound
+
+
+def effective_rounds_of(
+    store: WayfinderStore, artifacts: ArtifactStore, game: MapGame, rounds: list[Round], intervals: list[StateInterval],
+    corrections: list[GroundTruthCorrection], *, target_team: str, meta_window_id: str, unpublished: int | None = None,
+) -> list[EffectiveRound]:
+    """The reviewed Rounds of one Map Game. unpublished is the tactical stage of a rerun that is not published yet."""
+
+    identity, live = _effective_game(game, corrections), _effective_intervals(intervals, corrections)
+    found: list[EffectiveRound] = []
+    stored_rounds = _source_stage_payload(
+        store, artifacts, game.id, "tactical_claims",
+        baseline_run_id=None if corrections else unpublished,
+    )
+    if not isinstance(stored_rounds, list):
+        if rounds:
+            raise ValueError("reviewed tactical baseline is missing or invalid")
+        stored_rounds = []
+    if not stored_rounds and rounds:
+        raise ValueError("reviewed tactical baseline has no round records")
+    db_by_number = {row.number: row for row in rounds}
+    seen_numbers = set()
+    for stored in stored_rounds:
+        if not isinstance(stored, Mapping) or type(stored.get("round_number")) is not int:
+            raise ValueError("reviewed tactical baseline has an invalid round record")
+        original_number = stored["round_number"]
+        model = db_by_number.get(original_number)
+        if model is None or original_number in seen_numbers:
+            raise ValueError("reviewed tactical baseline has unknown or duplicate rounds")
+        seen_numbers.add(original_number)
+        values = _effective_round(model, corrections)
+        context = _context(
+            stored,
+            values,
+            game=identity,
+            target_team=target_team,
+            meta_window_id=meta_window_id,
+            outcome_changed=any(
+                (c.target_type == "rounds" and c.target_id == model.id
+                 and bool(set(c.replacement_json) & {"winner", "number", "setup_start_ms", "live_start_ms", "resolution_ms", "score_before", "score_after"}))
+                or (c.target_type == "state_intervals" and any(i.id == c.target_id and i.round_id == model.id for i in intervals))
+                or (c.target_type == "map_games" and bool(set(c.replacement_json) & {"target_team", "opponent"}))
+                for c in corrections
+            ),
+        )
+        observations = tuple(
+            saved_observation(row, context)
+            for row in stored.get("observations", [])
+            if isinstance(row, Mapping)
+        )
+        reviewed_round_rows, complete_round_killfeed = _reviewed_round_observations(
+            corrections, model.id, context
+        )
+        if complete_round_killfeed:
+            observations = tuple(
+                row for row in observations if not _is_combat_lane(row)
+            )
+        observations += reviewed_round_rows
+        observations = tuple(
+            row
+            for row in observations
+            if _observation_is_live(
+                row.timestamp_ms,
+                model.id,
+                live,
+            )
+        )
+        observations = _apply_vision_corrections(
+            observations, corrections
+        )
+        live_start = values.get("live_start_ms")
+        end_ms = values.get("end_ms") or stored.get("end_ms") or values.get(
+            "resolution_ms"
+        )
+        if (
+            not isinstance(live_start, int)
+            or not isinstance(end_ms, int)
+            or end_ms <= live_start
+        ):
+            raise ValueError("accepted correction still lacks valid live Round boundaries")
+        tactical_rows = tactical_observations(observations, end_ms=end_ms)
+        reviewed_tactical_rows = tuple(
+            row for row in tactical_rows if row.reviewed
+        )
+        tactical = derive_round_tactics(
+            context,
+            reviewed_tactical_rows,
+            live_start_ms=live_start,
+            end_ms=end_ms,
+        )
+        found.append(EffectiveRound(context, values, end_ms, observations, reviewed_tactical_rows, tactical))
+    corrected_round_ids = {c.target_id for c in corrections if c.target_type == "rounds"}
+    corrected_interval_ids = {c.target_id for c in corrections if c.target_type == "state_intervals"}
+    corrected_round_ids.update(row.round_id for row in intervals
+                               if row.id in corrected_interval_ids and row.round_id is not None)
+    if corrected_round_ids - {db_by_number[number].id for number in seen_numbers}:
+        raise ValueError("reviewed tactical baseline is missing a corrected round")
+    return found
 
 
 def _effective_game(game: MapGame, corrections: Any) -> dict[str, Any]:

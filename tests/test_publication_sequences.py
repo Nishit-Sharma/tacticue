@@ -1,6 +1,5 @@
 """Random orders of analysis, failure, correction and damage never lose or misreport reviewed work."""
 import contextlib
-import copy
 import hashlib
 import json
 import random
@@ -30,6 +29,7 @@ from wayfinder.review import ReviewService
 from wayfinder.store import WayfinderStore
 
 TEAM = 'Fnatic'
+SERIES = 'vct-emea-2025-stage2-fnatic-giantx'
 OLD_RELEASE = 0
 
 
@@ -200,7 +200,8 @@ class History:
         if variant == 'missing':
             path.unlink(missing_ok=True)
             return
-        manifest = copy.deepcopy(_reviewed_manifest(self.sha(name)))
+        # Each recording shows its own match, because a map that two of them show would count once.
+        manifest = json.loads(json.dumps(_reviewed_manifest(self.sha(name))).replace(SERIES, f'{SERIES}-{name[:-4]}'))
         if variant == 'other':
             manifest['observations'][0]['value'] = 'A Main->A Site'
         if variant == 'noted':

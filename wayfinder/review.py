@@ -5,7 +5,7 @@ import json
 from collections import Counter, defaultdict
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple
 
 from sqlalchemy import select
 from sqlalchemy.orm import contains_eager, joinedload, selectinload
@@ -411,19 +411,34 @@ def published_maps(session: Any, games: Iterable[MapGame]) -> dict[int, dict[str
         if (scope := (row.source_id, row.target_team, row.meta_window_id)) in wanted})
 
 
-def report_publication(session: Any, target_team: str, meta_window_id: str) -> tuple[set[int], list[Source]]:
-    """The published Map Games of one report, and the sources it is still missing something from."""
-    games = report_scope_games(session, target_team, meta_window_id)
+class ReportPublication(NamedTuple):
+    """What is published for one report, without the recordings that a person left out of it."""
+
+    games: list[MapGame]
+    # The stages that each published Map Game was built from.
+    published: dict[int, dict[str, int]]
+    # The sources that the report is still missing something from.
+    missing: list[Source]
+    # The verified analysis of each source, or None when it is unfinished or cannot be trusted.
+    analyses: dict[int, Mapping[str, Any] | None]
+
+
+def report_publication(session: Any, target_team: str, meta_window_id: str,
+                       left_out: Collection[int] = ()) -> ReportPublication:
+    games = [game for game in report_scope_games(session, target_team, meta_window_id)
+             if game.series.segment.source_id not in left_out]
     results = {(row.source_id, row.target_team, row.meta_window_id): _published_analysis(session, row)
                for row in session.scalars(select(SourcePublication).where(
                    SourcePublication.target_team == target_team.casefold(),
-                   SourcePublication.meta_window_id == meta_window_id))}
-    published = set(_published_members(session, games, results))
+                   SourcePublication.meta_window_id == meta_window_id).order_by(SourcePublication.id))
+               if row.source_id not in left_out}
+    published = _published_members(session, games, results)
     missing = {scope[0] for scope, analysis in results.items() if analysis is None}
     # A result that names the maps it lacks says so itself.
     named = {row["map_game_id"] for analysis in results.values() for row in ((analysis or {}).get("stopped") or {}).get("missing", ())}
     missing.update(game.series.segment.source_id for game in games if game.id not in published and game.id not in named)
-    return published, list(session.scalars(select(Source).where(Source.id.in_(missing)).order_by(Source.id)))
+    return ReportPublication(games, published, list(session.scalars(
+        select(Source).where(Source.id.in_(missing)).order_by(Source.id))), {scope[0]: row for scope, row in results.items()})
 
 
 def _published_members(session: Any, games: Iterable[MapGame],
