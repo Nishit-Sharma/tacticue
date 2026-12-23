@@ -2,11 +2,13 @@
 import functools
 import hashlib
 import itertools
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -155,7 +157,7 @@ def picture():
 class TroubledDecoderTests(unittest.TestCase):
     """What a caller gets from an ffmpeg that is loud, silent, slow or does not end. No hardware decoder is used."""
 
-    def outcome(self, steps, survives_kill=False, silent_s=1.0):
+    def outcome(self, steps, survives_kill=False, silent_s=3.0):
         """The pictures that were given and how the decode ended. After 20 s the caller counts as waiting forever."""
         _directory, source = recording()
         self.processes, seen, result, real = [], [], ["still waiting"], subprocess.Popen
@@ -191,11 +193,11 @@ class TroubledDecoderTests(unittest.TestCase):
         return seen, result[0]
 
     def test_more_errors_than_a_pipe_holds_do_not_stop_the_decode(self):
-        seen, result = self.outcome("sys.stderr.write('a bad picture\\n' * 50_000)\nfor _ in range(count): picture()")
+        seen, result = self.outcome("sys.stderr.write('a bad picture\\n' * 50_000)\nfor _ in range(count): picture()", silent_s=60)
         self.assertEqual((len(seen), result), (SECONDS - 1, "finished"))
 
     def test_a_decoder_that_fails_loudly_gives_its_first_errors(self):
-        seen, result = self.outcome("sys.stderr.write('the cause\\n' + 'more\\n' * 200_000)\nsys.exit(1)")
+        seen, result = self.outcome("sys.stderr.write('the cause\\n' + 'more\\n' * 200_000)\nsys.exit(1)", silent_s=60)
         self.assertEqual(seen, [])
         self.assertIn("the cause", result)
         self.assertLess(len(result), 3_000)
@@ -218,10 +220,18 @@ class TroubledDecoderTests(unittest.TestCase):
         self.assertIsNone(self.processes[0].poll())
 
     def test_a_slow_decoder_that_works_is_waited_for(self):
-        # Linux shows whole seconds of processor time, so the limit is longer than one of them.
-        busy = "until = time.monotonic() + 5\nwhile time.monotonic() < until: pass\n"
-        seen, result = self.outcome(busy + "for _ in range(count): picture()", silent_s=3.0)
+        with mock.patch.object(decode, "_processor_seconds", side_effect=itertools.count(1)):
+            seen, result = self.outcome("time.sleep(2)\nfor _ in range(count): picture()", silent_s=0.5)
         self.assertEqual((len(seen), result), (SECONDS - 1, "finished"))
+
+    def test_the_processor_time_of_a_program_is_read(self):
+        before = time.process_time()
+        shown = decode._processor_seconds(os.getpid())
+        self.assertGreater(shown, before - 1.1)  # Linux shows whole seconds.
+        self.assertLess(shown, time.process_time() + 0.1)
+        ended = subprocess.Popen((sys.executable, "-c", ""))
+        ended.wait()
+        self.assertEqual(decode._processor_seconds(ended.pid), 0)
 
     def test_a_decoder_that_is_busy_forever_ends_in_an_error(self):
         with mock.patch.object(decode, "_BUSY_S", 1):

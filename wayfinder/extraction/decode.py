@@ -561,9 +561,11 @@ def _processor_seconds(pid: int) -> float | None:
     """The processor time a program has used, 0 when it has ended, or None when the system does not say."""
 
     try:
-        shown = subprocess.run(("ps", "-o", "time=", "-p", str(pid)), capture_output=True, text=True, timeout=_END_S).stdout
+        shown = subprocess.run(
+            ("ps", "-o", "time=", "-p", str(pid)), capture_output=True, text=True, check=False, timeout=_END_S
+        ).stdout.strip()
         # Minutes and seconds, with hours before them on Linux or after a long run.
-        return sum(float(part) * 60**place for place, part in enumerate(reversed(shown.strip().split(":")))) if shown.strip() else 0
+        return sum(float(part) * 60**place for place, part in enumerate(reversed((shown or "0").split(":"))))
     except (OSError, ValueError, subprocess.SubprocessError):
         return None
 
@@ -741,6 +743,7 @@ def _visit_videotoolbox(
                 frames_read += 1
                 copies += frame.copy_count
             seeks += int(group[0] > 0)
+            decoder.stop()
             running.popleft()
     finally:
         for _group, decoder in running:
