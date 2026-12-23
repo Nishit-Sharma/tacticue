@@ -7,11 +7,12 @@ from unittest import mock
 
 from backend.later_match import _analysis
 from tests.generated import check_seeds, main
-from tests.parts import TARGET, first_kill, round_, save_rounds
+from tests.parts import TARGET, first_kill, round_
 from tests.test_round_corrections import ReportCase
 from tests.test_round_facts import gap, played, read, record, row
 from wayfinder import round_facts as facts
 from wayfinder.notices import NoticeKind
+from wayfinder.round_corrections import with_side
 from wayfinder.round_facts import one_per_round, with_sides_of_halves
 
 A, D, OTHER = "attack", "defense", {"attack": "defense", "defense": "attack"}
@@ -249,6 +250,23 @@ class SideInTheReportTests(ReportCase):
         # What says nothing about the side is saved.
         self.press({"winner": "opponent"}, shown)
         self.assertEqual(self.round(4)["winner"], "opponent")
+
+    def test_a_confirmation_saves_the_side_that_was_shown_also_when_the_page_does_not_send_it(self):
+        self.show_four()
+        self.press({"complete": True}, self.round(4))
+        self.assertEqual((self.round(4)["side"], self.round(4)["read"], self.round(4)["reviewed"]), (A, {"side": None}, True))
+
+    def test_the_side_shown_is_the_one_of_the_same_map(self):
+        """Two recordings can have a round with the same key, and only one of them shows this side."""
+
+        self.show_four()
+        shown = self.round(4)
+        other = {**shown, "map_game_id": "999", "state": with_side("other", D)}
+        service = self.built.service()
+        with mock.patch.object(service, "dossier", return_value={"machine_read_rounds": {"rounds": [other, shown]}}), \
+                mock.patch.object(self.built, "service", return_value=service):
+            self.press({"complete": True, "side": A}, shown)
+        self.assertEqual((self.round(4)["side"], self.round(4)["reviewed"]), (A, True))
 
     def test_a_round_that_was_confirmed_without_a_side_asks_for_it(self):
         self.show_four()

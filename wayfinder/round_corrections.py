@@ -351,8 +351,11 @@ def correct_reading(
             if from_page:
                 about_the_round = any((change or {}).get(name) for name in ("complete", "first"))
                 _refuse_unseen(lay(changes).rows, changes, named, key, saw, about_the_round, session, names)
-                if (change or {}).get("complete") and side_seen != side_shown(game):
-                    raise ValueError(_CHANGED)
+                if (change or {}).get("complete"):
+                    if side_seen != side_shown(game):
+                        raise ValueError(_CHANGED)
+                    # Whoever confirms the round says this side too, also when the page did not send it.
+                    change = {**({"side": side_seen} if side_seen else {}), **change}
             if change is None or not any(value is not None for value in change.values()):
                 # Taking back what nobody said leaves everything as it is.
                 if not (set(changes.get(key, ())) & set(_FIELDS[named.kind] if change is None else change)):
