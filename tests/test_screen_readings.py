@@ -21,10 +21,12 @@ from backend.screen_readings import ScreenFacts, ScreenReaders
 from backend.workflow import LocalWorkflowService
 from tests.killfeed_video import ROOT, players
 from tests.official_matches import KEY
+from tests.parts import TARGET, first_kill, round_
 from tests.scoreboard_video import app, layout_file
 from tests.screen_video import AGENTS, LAYOUT, readers_know_the_layout, screen_text, write_screen_video
 from tests.test_machine_read_report import correct, games
 from tests.test_official_workflow import setup
+from tests.test_round_corrections import ReportCase
 from tests.test_spike import Round as MadeUp
 from tests.test_unknown_match import LEFT, RIGHT, answer, doors, report_of, tagged, upload
 from wayfinder.artifacts import ArtifactStore
@@ -489,6 +491,14 @@ class Facts(unittest.TestCase):
         # Where nobody looked, that is no finding.
         never["not_read"][0]["why"] = "not_read"
         self.assertEqual(self.add(self.analysis(player_cards=never), MadeUp(60).row)[1], [])
+
+
+class FilledSides(ReportCase):
+    def test_a_side_from_the_rest_of_its_half_is_the_one_that_the_facts_use(self):
+        self.start(*(round_(number, kills=first_kill(TARGET[0]), side=None if number == 4 else "attack") for number in (1, 2, 3, 4)))
+        with mock.patch.object(ScreenFacts, "make", return_value=[]) as make:
+            self.part()
+        self.assertEqual([fact.side for fact in make.call_args.args[0]], ["attack"] * 4)
 
 
 class PlayerQuestions(unittest.TestCase):
