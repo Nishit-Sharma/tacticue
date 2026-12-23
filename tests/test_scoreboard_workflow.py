@@ -20,7 +20,8 @@ from wayfinder.domain import (
     StateInterval,
 )
 from wayfinder.extraction import decode, scoreboard, vision
-from wayfinder.extraction.killfeed import TextRecognitionUnavailable
+from wayfinder.extraction.killfeed import TextRecognitionUnavailable, _UnreadableOCR
+from wayfinder.extraction.scoreboard import _SHEET
 
 
 NO_ROUND_NUMBER = "No round number could be read from the scoreboard in any frame, so no rounds or kills were read."
@@ -290,6 +291,26 @@ class UnreadableScoreboardTests(unittest.TestCase):
             side_effect=TextRecognitionUnavailable("Text recognition is not working on this computer."),
         ):
             self.assert_unread(built, "No rounds or kills were read: Text recognition is not working on this computer.")
+
+    def test_a_second_look_at_a_score_that_failed_is_counted_and_read_again(self):
+        with app() as built:
+            whole = recognize(KILL_ROWS)
+
+            def read(pixels, roster):
+                # The score's line alone is a part of the scoreboard sheet. Its first reading has lost the score.
+                if pixels.shape[1] == _SHEET[1] and pixels.shape[0] < _SHEET[0]:
+                    raise _UnreadableOCR("request failed")
+                boxes = whole(pixels, roster)
+                lost = pixels.shape[:2] == _SHEET and any(box.text == "1:36" for box in boxes)
+                return tuple(box for box in boxes if not (lost and box.text.startswith("SCORE")))
+
+            built.recognize = read
+            batch = built.run()
+            analysis = batch["sources"][0]["result"]["analysis"]
+            said, = [text for text in analysis["unknowns"] if text.startswith("Text recognition failed")]
+            self.assertRegex(said, r"failed in 2 frames of the scoreboard from 0:00:\d\d to 0:00:\d\d, so .* Run the analysis again")
+            built.recognize = whole
+            self.assertFalse([text for text in built.analysis()["unknowns"] if text.startswith("Text recognition failed")])
 
     def test_some_frames_that_text_recognition_failed_on(self):
         with app() as built:

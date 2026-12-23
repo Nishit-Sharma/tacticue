@@ -628,9 +628,14 @@ class LocalWorkflowService:
         found = find_match(self.official, shown, names, checked, known)
         # Beside other maps, the names can settle which of several fitting matches it is.
         if isinstance(found, NoMatch) and (found.needs_names or known is not None and found.fitting and None in shown.tags):
+            failed: list[int] = []
             shown = replace(shown, names=killfeed_texts(
-                path, source_sha256=sha256, layout=scoreboard.layout, times=shown.seen_ms))
+                path, source_sha256=sha256, layout=scoreboard.layout, times=shown.seen_ms, failed=failed))
             found = find_match(self.official, shown, names, checked, known)
+            if failed and isinstance(found, NoMatch):
+                found = replace(found, reason=(
+                    f"Text recognition failed in {len(failed)} picture{'s' if len(failed) > 1 else ''} of the killfeed from "
+                    f"{clock_text(min(failed))} to {clock_text(max(failed))}, so player names there were not read. {found.reason}"))
         return shown, found
 
     def _save_only_match(self, path: Path, sha256: str, scoreboard: _Scoreboard, shown: ShownMap, names: tuple[str, ...],
@@ -2367,7 +2372,8 @@ class LocalWorkflowService:
                 source_path, source_sha256=source_sha256, layout=layout, end_ms=readable_end_ms + 1
             )
             saved = {"readings": [row.to_dict() for row in readings], "summary": summary}
-            failed = [row.timestamp_ms for row in readings if TEXT_FAILED in row.conflicts]
+            failed = sorted({row.timestamp_ms for row in readings if TEXT_FAILED in row.conflicts}.union(
+                summary.get("scores_failed_ms", ())))
             if failed:
                 raise _IncompleteReadings(
                     f"Text recognition failed in {len(failed)} frame{'s' if len(failed) > 1 else ''} of the scoreboard "
@@ -2405,7 +2411,8 @@ class LocalWorkflowService:
                 "No round number could be read from the scoreboard in any frame, so no rounds or kills were read."
             )
         return _Scoreboard(readings, layout, recognized_path, key, saved["summary"], tuple(unknowns),
-                           sum(TEXT_FAILED in row.conflicts for row in readings))
+                           len({row.timestamp_ms for row in readings if TEXT_FAILED in row.conflicts}.union(
+                               saved["summary"].get("scores_failed_ms", ()))))
 
     def _saved_reading(
         self, stage_key: str, prefix: str, inputs: dict[str, Any], hashed: tuple[str, ...]

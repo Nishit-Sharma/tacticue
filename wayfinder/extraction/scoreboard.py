@@ -67,6 +67,9 @@ class ScoreboardReader:
             for row in layout.regions
         ))
         self._ocr = ocr or (lambda pixels, *language: _apple_vision_ocr(pixels, (), *language))
+        # The moments at which a second look at the score failed. The reading itself does not say so.
+        self.scores_failed: set[int] = set()
+        self._score_failed = False
 
     def read(self, frame: Frame) -> HUDSignal:
         """Read one frame. A board without its round label, as in a replay, is no scoreboard.
@@ -77,7 +80,7 @@ class ScoreboardReader:
 
         import cv2
 
-        cells = {}
+        self._score_failed, cells = False, {}
         for name in SCOREBOARD_REGIONS:
             cells[name] = _bgr(crop_region(frame, self.layout, name))
         gray = {name: cv2.cvtColor(value.copy(), cv2.COLOR_BGR2GRAY) for name, value in cells.items()}
@@ -118,6 +121,8 @@ class ScoreboardReader:
             score = again if again and score_fits(again, number) else score
         if unread:
             return HUDSignal(frame.timestamp_ms, overlay_present=None if score else False)
+        if self._score_failed:
+            self.scores_failed.add(frame.timestamp_ms)
         middle = 0.5
         left = [box.text.translate(_LOOKALIKES) for box in teams if box.x + box.width / 2 < middle]
         right = [box.text.translate(_LOOKALIKES) for box in teams if box.x + box.width / 2 >= middle]
@@ -141,6 +146,7 @@ class ScoreboardReader:
         try:
             return _score(sorted(self._text(line), key=lambda box: box.x))
         except _UnreadableOCR:
+            self._score_failed = True
             return None
 
     def _text(self, pixels: Any, *language: str) -> tuple[OCRBox, ...]:
@@ -185,6 +191,8 @@ def read_scoreboard(
     visit(range(0, end_ms, SAMPLE_MS))
     visit(row for row in edge_timestamps(tuple(readings[key] for key in sorted(readings))) if row < end_ms)
     summary["ocr_calls"] = len(readings)
+    if reader.scores_failed:
+        summary["scores_failed_ms"] = sorted(reader.scores_failed)
     summary["wall_ms"] = (time.perf_counter() - started) * 1_000
     return tuple(readings[key] for key in sorted(readings)), summary
 

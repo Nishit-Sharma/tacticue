@@ -32,6 +32,8 @@ from tests.test_end_to_end import _reviewed_manifest
 from tests.test_machine_read_report import correct, games
 from wayfinder.domain import Round
 from wayfinder.extraction.contract import ContractError
+from wayfinder.extraction.killfeed import _UnreadableOCR
+from wayfinder.extraction.scoreboard import _SHEET
 from wayfinder.extraction.vision import load_production_vision_adapters
 from wayfinder.notices import Notice, NoticeKind
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
@@ -247,6 +249,23 @@ class OfficialWorkflowTests(unittest.TestCase):
             self.assertFalse(any("its winner is unknown" in text for text in second["unknowns"]))
             saved = batch["sources"][0]["result"]["analysis"]["machine_read_rounds"][1]
             self.assertIsNone(saved["winner"], "the reading itself stays empty")
+
+    def test_a_match_that_is_not_found_because_no_name_could_be_read_says_so(self):
+        # The scoreboard shows no team tags, so only the names in the killfeed can tell which teams play.
+        with setup() as built:
+            whole = built.recognize
+
+            def read(pixels, roster):
+                if not roster and pixels.shape[:2] != _SHEET and pixels.shape[0] != 90:
+                    raise _UnreadableOCR("request failed")
+                return tuple(box for box in whole(pixels, roster) if box.text not in ("MKOI", "FNC"))
+
+            built.recognize = read
+            batch = built.run()
+            reason = batch["sources"][0]["official_match"]["reason"]
+            self.assertRegex(reason, r"^Text recognition failed in \d+ pictures of the killfeed from 0:00:\d\d to 0:00:\d\d, "
+                                     r"so player names there were not read\. The scores fit one official map, but")
+            self.assertIn("Text recognition failed in", batch["error"])
 
     def test_without_the_service_the_result_is_the_same_as_before_with_a_plain_reason(self):
         with app() as built:
