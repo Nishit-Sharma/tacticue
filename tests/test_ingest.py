@@ -1,3 +1,5 @@
+import errno
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -82,6 +84,63 @@ class IngestTests(unittest.TestCase):
             with self.assertRaises(InputValidationError):
                 unsafe.ingest("https://youtube.com/watch?v=escape")
             store.close()
+
+    def test_a_lost_copy_is_had_again_only_with_the_same_content(self):
+        url = "https://youtu.be/vod-1"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            local = root / "map.mp4"
+            local.write_bytes(b"local broadcast")
+            online = {"probe": 0, "content": b"online broadcast"}
+
+            def probe(_url):
+                online["probe"] += 1
+                return {"id": "vod-1", "title": "Finals", "duration": 12.5}
+
+            def download(_url, staging, metadata):
+                self.assertEqual(metadata["title"], "Finals")
+                if isinstance(online["content"], Exception):
+                    raise online["content"]
+                (staging / "vod.mp4").write_bytes(online["content"])
+                return staging / "vod.mp4"
+
+            store, artifacts = WayfinderStore(root / "wayfinder.sqlite3"), ArtifactStore(root / "artifacts")
+            self.addCleanup(store.close)
+            ingest = Ingestor(store=store, artifacts=artifacts, probe=probe, download=download).ingest
+            files = lambda: {path.name for path in artifacts.root.rglob("*") if path.is_file()}
+
+            def empty():
+                for path in artifacts.root.rglob("*"):
+                    if path.is_file():
+                        path.unlink()
+
+            for source in (local, url):
+                first, saved = ingest(source), files()
+                empty()
+                again = ingest(source)
+                self.assertEqual((again.source_id, again.content_sha256, again.resumed), (first.source_id, first.content_sha256, False))
+                self.assertEqual(files(), saved)
+                empty()
+            self.assertEqual(online["probe"], 1, "what is known of the video is in the database")
+
+            online["content"] = b"other broadcast"
+            with self.assertRaisesRegex(InputValidationError, "the video it downloaded again is not the same file"):
+                ingest(url)
+            online["content"] = RuntimeError("HTTP Error 403, see --cookies")
+            with self.assertRaisesRegex(InputValidationError, r"^The app's copy of this video is missing, and it could not be downloaded again\."):
+                ingest(url)
+            online["content"] = OSError(errno.ENOSPC, "No space left on device")
+            with self.assertRaisesRegex(OSError, "No space left"):
+                ingest(url)
+            times = local.stat()
+            local.write_bytes(b"other broadcast")
+            os.utime(local, ns=(times.st_atime_ns, times.st_mtime_ns))
+            with self.assertRaisesRegex(InputValidationError, "^This recording has changed since the app read it"):
+                ingest(local)
+            self.assertEqual(len(files()), 1, "only what is known of the video, and nothing of the other recordings")
+            local.unlink()
+            with self.assertRaisesRegex(InputValidationError, "^There is no recording at this place"):
+                ingest(local)
 
     def test_validation_rejects_credentials_and_non_video_hosts(self):
         with self.assertRaises(InputValidationError):
