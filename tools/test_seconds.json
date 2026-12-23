@@ -22,7 +22,7 @@
   "tests.test_decode_two_parts.TwoPartDecodeTests.test_every_700_ms_from_34_ms": 23,
   "tests.test_decode_two_parts.TwoPartDecodeTests.test_every_700_ms_from_67_ms": 21,
   "tests.test_decode_two_parts.TwoPartDecodeTests.test_the_next_part_decodes_while_a_frame_is_being_read": 7,
-  "tests.test_emptied_folder.ReadByTheAppTests": 20,
+  "tests.test_emptied_folder.ReadByTheAppTests": 32,
   "tests.test_end_clips_and_notice_times.EndClipTests.test_a_cutter_that_fails_costs_no_round_and_names_no_file": 17,
   "tests.test_end_clips_and_notice_times.EndClipTests.test_a_kill_clip_that_ends_right_after_the_end_is_not_lent": 8,
   "tests.test_end_clips_and_notice_times.EndClipTests.test_a_kill_right_before_the_end_lends_its_clip_and_any_other_round_gets_its_own": 12,

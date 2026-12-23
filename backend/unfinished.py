@@ -241,7 +241,13 @@ def results_missing(names: Sequence[str], *, copy_shown: bool = False, can_run: 
 
 # What a run says when the facts that a recording was first saved with are gone and are not the ones it has now.
 FACTS_GONE = ("The facts that this recording was first saved with are missing from the app's data folder, and the app cannot make "
-              "them again. Put the missing files back. Nothing was changed.")
+              "them again. Put the missing files back, or the reviewed file as it was when the recording was first added. "
+              "Nothing was changed.")
+
+
+# The same when a person's corrections need files that did not come out the same, such as clips from another version of ffmpeg.
+CORRECTED_GONE = ("Files that the corrections of this recording were made on are missing from the app's data folder, and this run "
+                  "could not make the same ones again. The corrections are still saved. Put the missing files back.")
 
 
 def result_damaged(name: str, *, copy_shown: bool = False) -> str:

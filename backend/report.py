@@ -338,7 +338,7 @@ class Report:
         if opened.gone:
             with self.store.session() as session:
                 opened = opened._replace(can_run={source_id for source_id in opened.gone
-                                                  if self._has_recording(session.get(Source, source_id))})
+                                                  if can_run_again(self.store, self.artifacts, session.get(Source, source_id))})
             # The page has this on top, so it is not among the unknowns.
             opened.payload["results_missing"] = unfinished.results_missing(
                 [opened.names[source_id] for source_id in opened.gone], copy_shown=any(map(opened.shows_copy_of, opened.gone)),
@@ -540,9 +540,8 @@ class Report:
                 continue
             source = source or self._artifact_json(run.output_artifact_id, verify=True)
             if not isinstance(source, Mapping):
-                if run.output_artifact_id in named or self._nothing_lost_with(run, {
-                        source_id for source_id, row in published.items() for other in runs
-                        if other.output_artifact_id == row[0] and (other.input_json or {}).get("source") == inputs.get("source")}):
+                if run.output_artifact_id in named or self._nothing_lost_with(
+                        run, {source_id for source_id, _manifest_id in owners} & published.keys()):
                     continue
                 unknowns.append("A saved source result is unavailable or altered; companion notes may be incomplete")
                 continue
@@ -571,15 +570,17 @@ class Report:
         kept = {str(row) for _artifact_id, analysis in published.values() for row in analysis.get("unknowns") or ()}
         return unknowns, not_published.difference(unknowns, kept)
 
-    def _nothing_lost_with(self, run: StageRun, read_again: set[int]) -> bool:
-        """Whether an earlier result is gone, but its recording was read again and every file with a person's notes on it is there."""
+    def _nothing_lost_with(self, run: StageRun, shown: set[int]) -> bool:
+        """Whether an earlier result is gone, but every file with a person's notes on the recordings shown is there.
 
-        if not read_again or (self.artifacts.root / self.store.artifact(run.output_artifact_id).relative_path).exists():
+        Without the result, nothing says which recording it was of: another one can be at its place now."""
+
+        if not shown or (self.artifacts.root / self.store.artifact(run.output_artifact_id).relative_path).exists():
             return False
         with self.store.session() as session:
             notes = [row.output_artifact_id for row in session.scalars(select(StageRun).where(
                 StageRun.stage_key.in_(("reviewed_override_manifest", "reviewed_companion_revision")), StageRun.status == "completed"))
-                if (row.input_json or {}).get("source_id") in read_again]
+                if (row.input_json or {}).get("source_id") in shown]
         return all(self._artifact_json(artifact_id, verify=True) is not None for artifact_id in notes)
 
     def _dossier_evidence_resolves(self, payload: Mapping[str, Any]) -> bool:
@@ -828,6 +829,15 @@ def _touched(session: Any, corrections: Iterable[GroundTruthCorrection], rounds:
             about = [detection.raw_sample.state_interval.round_id] if detection is not None else []
         found.update(dict.fromkeys(about, row.id))
     return found
+
+
+def can_run_again(store: WayfinderStore, artifacts: ArtifactStore, source: Source) -> bool:
+    """Whether a person can add this recording again: it is at its own place, or on the web. The app's copy is not enough."""
+
+    try:
+        return recording_path(store, artifacts, source.locator, source.content_sha256) == source.locator
+    except (OSError, ValueError):
+        return False
 
 
 def _what_is_wrong(session: Any, publication: SourcePublication) -> str | None:

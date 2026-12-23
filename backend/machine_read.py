@@ -557,6 +557,25 @@ def team_keys(session: Any, context: RecordedContext, game: MapGame) -> tuple[st
     return teams["key"], teams["opponent_key"], {role: teams[role] for role in _ROLES}, not teams["corrected"]
 
 
+def _with_clips(session: Any, game: MapGame, row: Mapping[str, Any], intact: Callable[[set[str]], set[str]]) -> Mapping[str, Any]:
+    """The round, where a kill that only a person says and whose clip is gone gets another clip of the same moment.
+
+    A clip that is made again can have other bytes, and so another name than the one in the correction. The correction stays."""
+
+    kills = []
+    for kill in row["observations"]:
+        if kill.get("only_said") and intact(set(kill["evidence_ids"])) != set(kill["evidence_ids"]):
+            source, ms = game.series.segment.source, kill["timestamp_ms"]
+            clips = list(session.scalars(select(Artifact.sha256).join(SourceEvidence, SourceEvidence.artifact_id == Artifact.id).where(
+                SourceEvidence.source_id == source.id, SourceEvidence.source_sha256 == source.content_sha256,
+                SourceEvidence.start_ms >= row["start_ms"], SourceEvidence.start_ms <= ms,
+                SourceEvidence.end_ms > ms, SourceEvidence.end_ms <= row["end_ms"]).order_by(SourceEvidence.id.desc())))
+            whole = intact(set(clips))
+            kill = {**kill, "evidence_ids": [sha for sha in clips if sha in whole][:1] or kill["evidence_ids"]}
+        kills.append(kill)
+    return {**row, "observations": kills}
+
+
 def _map_rounds(
     session: Any, game: MapGame, read: list[Mapping[str, Any]], rows: list[Mapping[str, Any]], states: list[str],
     said: list[_Said], teams: Mapping[str, Any], label: str, recording: str, intact: Callable[[set[str]], set[str]], *, kinds_known: bool,
@@ -565,6 +584,7 @@ def _map_rounds(
     """read are the Rounds as the app saved them, and rows the same ones with a person's corrections. states name what a
     person sees of each."""
 
+    rows = [_with_clips(session, game, row, intact) for row in rows]
     # The winners that the app read prove which team has which number, and a person's would turn that around.
     scores = name_scores(read, teams["key"])
     kills = [_kills(row) for row in rows]
