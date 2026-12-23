@@ -7,15 +7,18 @@ count has to stay in a later clear picture of the same player's life, because a 
 empty. A charge that comes back needs one picture only, when the whole card is clear: a fading card loses marks and
 never gains one, and a smoke or an ultimate can be used again within a second.
 
-An ability is "not used" only when its player outlived the round and its charge was there in the first picture, stayed
-there, and was still there in a clear picture just before the end. The cards are read about once a second, so a use in
-that last moment stays unseen. All else is "not seen", with the stretch and the reason.
+An ability is "not used" only when nobody could have used it: its player outlived the round, and as many charges as any
+card of the map showed were there in the first picture, stayed there, and were still there in a clear picture just
+before the end. The cards are read about once a second, so a use in that last moment stays unseen. All else is "not
+seen", with the stretch and the reason.
 
 Nobody sees what a player does between the last clear picture and their death, so an ability of a player who died is
 "used" or "not seen", never "not used". What is known is the count in the last clear picture and its time.
 
 What the cards cannot show: a charge gone before the first picture (placed or used while buying, or never bought),
-abilities that run on fuel, Astra's stars, and what Clove does after death.
+abilities that run on fuel, Astra's stars, what Clove does after death, and which of Reyna's two healing abilities took
+a charge from the pool they share. All that is told as "not seen". A charge used and back again, or an ultimate filled
+and used, between two pictures next to each other leaves no trace at all.
 """
 from __future__ import annotations
 
@@ -28,7 +31,7 @@ from .player_cards import BULLETS, LEFT, LIVE, NOT_READ, NOT_SHOWN, RIGHT, SLOTS
 USED, NOT_USED, NOT_SEEN = "used", "not_used", "not_seen"
 # Why an ability was not seen, besides the reasons of the saved readings.
 UNCLEAR, GONE_BEFORE, NO_CHARGE_SHOWN, AFTER_DEATH = "unclear", "gone_before", "no_charge_shown", "after_death"
-BEFORE_DEATH = "before_death"
+BEFORE_DEATH, SHARED_CHARGE = "before_death", "shared_charge"
 
 # A lower count has to stay this long. The cards are read once a second, give or take some milliseconds.
 HOLD_MS = 900
@@ -50,6 +53,8 @@ TAKEN_BACK = {
     ("vyse", "ability2"),
 }
 ACTS_AFTER_DEATH = "clove"
+# Devour and Dismiss take from one pool, so a charge that goes says only that one of the two was used.
+SHARED = {("reyna", "ability1"), ("reyna", "ability2")}
 
 
 @dataclass(frozen=True)
@@ -65,6 +70,9 @@ class RoundSpan:
 class _Look:
     at_ms: int
     card: Mapping[str, Any]
+
+
+_MISREAD = {"alive": None, "charges": (None,) * len(SLOTS), "ultimate_ready": None}
 
 
 @dataclass(frozen=True)
@@ -108,6 +116,8 @@ def _round_facts(
             key = card["side"], card["agent"]
             if card["agent"] and times[key] == 1:
                 looks.setdefault(key, []).append(_Look(at_ms, card))
+            elif key in looks:  # a team has every agent once, so one of the two is misread
+                looks[key].append(_Look(at_ms, _MISREAD))
     order = {LEFT: 0, RIGHT: 1}
     return {
         "round": row.number,
@@ -122,14 +132,16 @@ def _round_facts(
 def _nothing() -> dict[str, Any]:
     """The facts of a player in a round whose start or end is not known."""
 
-    unseen = [_unseen(None, None, NOT_READ)]
-    ability = {"state": NOT_SEEN, "uses": [], "back_ms": [], "left": None, "last_seen_ms": None, "not_seen": unseen}
     return {
         "died_ms": None,
-        "abilities": {slot: ability for slot in SLOTS},
+        "abilities": {
+            slot: {"state": NOT_SEEN, "uses": [], "back_ms": [], "left": None, "last_seen_ms": None,
+                   "not_seen": [_unseen(None, None, NOT_READ)]}
+            for slot in SLOTS
+        },
         "ultimate": {
             "ready_ms": None, "ready_at_start": None, "used_ms": [], "ready_last": None, "last_seen_ms": None,
-            "ready_at_death": None, "not_seen": unseen,
+            "ready_at_death": None, "not_seen": [_unseen(None, None, NOT_READ)],
         },
     }
 
@@ -145,7 +157,7 @@ class _Player:
         self.stock = stock  # the most charges any card of the map showed, by agent and ability
         self.taken = taken  # the times of all pictures, also those without this player's card
         self.not_read = [row for row in not_read if row["why"] != TEXT_FAILED]  # that is about names only
-        self.lives, self.died_ms = self._lives()
+        self.lives, self.died_ms, self.hidden = self._lives()
 
     def facts(self) -> dict[str, Any]:
         return {
@@ -154,29 +166,34 @@ class _Player:
             "ultimate": self._ultimate(),
         }
 
-    def _lives(self) -> tuple[list[tuple[int, int]], int | None]:
-        """The stretches in which the player lived, and when the last one ended with a death.
+    def _lives(self) -> tuple[list[tuple[int, int]], int | None, list[tuple[int, int]]]:
+        """The stretches in which the player lived, when the last one ended with a death, and where they may have lived.
 
-        A card that is dead in one picture and alive again in the next was covered, so that is no death.
+        A card that is dead in one picture and alive again in the next was covered, so that is no death. The third is
+        the time before the first life, because nobody starts a round dead, and the time between the last dead picture
+        and the first living one of a player who came back.
         """
 
         states = [(look.at_ms, look.card["alive"]) for look in self.looks if look.card["alive"] is not None]
-        changes = _steps([(at, int(alive), False) for at, alive in states])[0]
+        # A living card needs its health bar and its icons, so one picture of it is enough, a dead one needs two.
+        changes = _steps([(at, int(alive), alive) for at, alive in states])[0]
         # Dead in the last picture only: nothing later speaks against it, and no use depends on it.
         if states and not states[-1][1] and (changes[-1].after if changes else int(states[0][1])):
             at = states[-1][0]
             changes.append(_Step(at, at, 1, 0))
         alive = bool(states and states[0][1])
-        lives, since, died = [], self.start_ms if alive else None, None if alive else self.start_ms
+        lives, since, died = [], self.start_ms if alive else None, None if alive or not states else states[0][0]
+        hidden = []
         for change in changes:
             if change.after and since is None:
+                hidden.append((change.since_ms if lives else self.start_ms, change.at_ms))
                 since, died = change.at_ms, None
             elif not change.after and since is not None:
                 lives.append((since, change.at_ms))
                 since, died = None, change.at_ms
         if since is not None:
             lives.append((since, self.end_ms))
-        return lives, died if states else None
+        return lives, died, hidden
 
     def _ability(self, number: int, slot: str) -> dict[str, Any]:
         """The uses of one ability and every stretch in which one could have been missed."""
@@ -189,7 +206,10 @@ class _Player:
             # The first count has no picture before it, so it has to come from a whole card.
             while clear and not clear[0][2]:
                 del clear[0]
-            if since == self.start_ms and clear:
+            if len(clear) == 1:  # it may be fading, and nothing says otherwise
+                clear = []
+                unseen.append(_unseen(since, until, UNCLEAR))
+            if since == self.lives[0][0] and clear:
                 first = clear[0]
             found, doubtful, last = _steps(clear)
             steps += found
@@ -198,17 +218,21 @@ class _Player:
                 doubtful = [(a, b) for a, b in doubtful if b is not None]
             unseen += [_unseen(a, until if b is None else b, UNCLEAR) for a, b in doubtful]
             unseen += self._gaps([one[0] for one in clear], since, until)
-        if not self.lives or not self.looks:
+        unseen += [_unseen(since, until, self._why(since, until)) for since, until in self.hidden]
+        if not self.lives:
             unseen = self._gaps([], self.start_ms, self.end_ms)
         elif first and not first[1]:
             unseen.append(_unseen(self.start_ms, steps[0].since_ms if steps else self.lives[0][1], GONE_BEFORE))
-        elif first and self._late(first[0]) and first[1] < self.stock[self.agent, number]:
+        elif first and first[1] < self.stock[self.agent, number]:
             unseen.append(_unseen(self.start_ms, first[0], GONE_BEFORE))
         if (self.agent, slot) in FUEL:
             unseen += [_unseen(since, until, NO_CHARGE_SHOWN) for since, until in self.lives]
         if self.agent == ACTS_AFTER_DEATH and self.died_ms is not None:
             unseen.append(_unseen(self.died_ms, self.end_ms, AFTER_DEATH))
         uses = self._uses(steps, number, slot)
+        if (self.agent, slot) in SHARED:
+            unseen += [_unseen(use["since_ms"], use["last_ms"], SHARED_CHARGE) for use in uses]
+            uses = []
         return {
             "state": USED if uses else NOT_SEEN if unseen else NOT_USED,
             "uses": uses,
@@ -270,11 +294,17 @@ class _Player:
             else:
                 dies = any(a <= step.since_ms < b <= step.at_ms for a, b in self.lives)
                 unseen.append(_unseen(step.since_ms, step.at_ms, BEFORE_DEATH if dies else UNCLEAR))
-        at_start = bool(clear[0][1]) if clear else None
-        if clear and not at_start and self._late(clear[0][0]):
-            unseen.append(_unseen(self.start_ms, clear[0][0], GONE_BEFORE))
+        at_start = None
+        if clear:
+            first_ms, first, _ = clear[0]
+            if first:
+                ready.insert(0, first_ms)
+            if not self._late(first_ms) or first and first_ms - self.start_ms < LAST_MS:  # none fills that fast
+                at_start = bool(first)
+            elif not first:
+                unseen.append(_unseen(self.start_ms, first_ms, GONE_BEFORE))
         return {
-            "ready_ms": clear[0][0] if at_start else ready[0] if ready else None,
+            "ready_ms": ready[0] if ready else None,
             "ready_at_start": at_start,
             "used_ms": used,
             "ready_last": None if last is None else bool(last),  # in the last clear picture of a living player
@@ -338,6 +368,9 @@ def _steps(
     for index, (at, count, whole) in enumerate(clear[1:], 1):
         if count != level:
             stays = next((k for k in range(index, len(clear)) if clear[k][0] - at >= HOLD_MS), None)
+            # A picture long after this one can show a later change.
+            if stays is not None and clear[stays][0] - at > WATCHED_MS:
+                stays = None
             later = [one[1] for one in clear[index : stays + 1]] if stays is not None else []
             if later and max(later) < level:
                 new = max(later)
