@@ -534,25 +534,75 @@ class Facts(unittest.TestCase):
                 self.assertEqual(shown[1]["unknowns"], [])
 
     def cards(self, *names, agents=("sova", "omen"), pictures=6):
-        """Two teammates on the left, seen every second. A name can be a list with one spelling for each picture."""
+        """Two teammates on the left, seen for up to 60 s. A name can be a list with one spelling for each picture."""
 
-        return {"readings": [{"at_ms": 100_000 + at * 1_000, "phase": "live", "cards": [
+        return {"readings": [{"at_ms": 100_000 + at * 600, "phase": "live", "cards": [
             {"side": "left", "place": place, "agent": agent, "name": name if isinstance(name, str) else name[at]}
             for place, (name, agent) in enumerate(zip(names, agents))]} for at in range(pictures)], "not_read": [], "doubts": []}
 
-    def test_without_a_list_the_planter_needs_a_name_that_is_sure_on_both_places(self):
+    def planter(self, card, teammate, banner, **more):
+        """What the report says about who planted, and its players."""
+
+        round_ = MadeUp(60, plant_s=30, after="spike", banner=banner)
+        saved = self.analysis(spike=round_.readings.to_dict(), player_cards=self.cards(card, teammate, pictures=more.pop("pictures", 6)))
+        shown, _, part = self.add(saved, round_.row, **more)
+        return shown[0]["spike"]["planter"], part["players"][0]["players"]
+
+    def test_without_a_list_the_planter_needs_the_same_name_on_both_places(self):
         for card, banner, place, planter in (
             ("Zed", "TIG Zed PLANTING", 0, "Zed"),
             ("Zed", "TIG Zed PLANTING", 1, None),  # of the defenders
             ("Zed", "TIG Zed PLANTING", None, None),
-            (["Zed", "Zed", "Zeb", "Zeb", "Zad", "Zed"], "TIG Zed PLANTING", 0, None),
-            ("f0rsakeN", "TIG f0rsakeN PLANTING", 0, None),  # 0 or O
+            (["Zed", "Zed", "Zeb", "Zeb", "Zad", "Zed"], "TIG Zed PLANTING", 0, "Zed"),
+            ("f0rsakeN", "TIG f0rsakeN PLANTING", 0, "f0rsakeN"),
+            ("f0rsakeN", "TIG fOrsakeN PLANTING", 0, None),
             ("Zedd", "TIG Zed PLANTING", 0, None),
         ):
             with self.subTest(card=card, banner=banner, place=place):
-                round_ = MadeUp(60, plant_s=30, after="spike", banner=banner)
-                saved = self.analysis(spike=round_.readings.to_dict(), player_cards=self.cards(card, "Paper"))
-                self.assertEqual(self.add(saved, round_.row, place=place)[0][0]["spike"]["planter"]["value"], planter)
+                self.assertEqual(self.planter(card, "Paper", banner, place=place)[0]["value"], planter)
+
+    def test_without_a_list_a_name_that_can_be_misread_is_marked_wherever_it_stands(self):
+        def often(**counts):
+            return [name for name, count in counts.items() for _ in range(count)]
+
+        for card, name, marked in (
+            ("f0rsakeN", "f0rsakeN", True), ("fOrsakeN", "fOrsakeN", True),
+            (often(jkura=64, jkuro=31), "jkura", True), ("jkuro", "jkuro", True),
+            ("M8", "M8", True), ("Bee", "Bee", True), ("mil", "mil", True), ("trent", "trent", False),
+            (often(trent=54, trcnt=36), "trent", False), (often(trent=53, trcnt=37), "trent", True),
+        ):
+            with self.subTest(card=name, marked=marked):
+                pictures = len(card) if isinstance(card, list) else 6
+                saw = lambda **more: self.planter(card, ["Zed"] * pictures, f"TIG {name} PLANTING", pictures=pictures, **more)
+                mark = {"as_read": True} if marked else {}
+                planter, shown = saw()
+                self.assertEqual(planter, {"value": name, "picture_ms": planter["picture_ms"], "why": None, **mark})
+                self.assertEqual(shown, [
+                    {"name": name, "agent": "sova", "agent_from": "screen", "team": "target_team", **mark},
+                    {"name": "Zed", "agent": "omen", "agent_from": "screen", "team": "target_team"}])
+                listed = (RosterPlayer(name, TeamRole.TARGET, "Sova"), RosterPlayer("Zed", TeamRole.TARGET, "Omen"))
+                planter, shown = saw(listed=listed)
+                self.assertEqual((planter["value"], planter.keys()), (name, {"value", "picture_ms", "why"}))
+                self.assertEqual([row.keys() for row in shown], [{"name", "agent", "agent_from", "team"}] * 2)
+
+    def test_a_name_that_can_be_a_teammate_misread_names_no_planter(self):
+        for card, teammate, name in (
+            ("jkuro", "jkura", "jkuro"), ("jkuro", "jkura", "jkura"), ("f0x", "fOx", "fOx"), ("mil", "mll", "mil"), ("M8", "MB", "MB"),
+            # The card of one was once read as the name of the other, so the line can be read like that too.
+            ("Zed", ["Ned"] * 9 + ["Zed"], "Zed"), (["Zed"] * 9 + ["Ned"], "Ned", "Ned"),
+            (["jkura"] * 6 + ["jkuro"] * 4, ["jkuro"] + [None] * 9, "jkura"),
+        ):
+            with self.subTest(card=card, teammate=teammate, name=name):
+                cards = [row if isinstance(row, list) else [row] * 10 for row in (card, teammate)]
+                planter, _ = self.planter(*cards, f"TIG {name} PLANTING", pictures=10)
+                self.assertEqual((planter["value"], "as_read" in planter), (None, False))
+
+    def test_an_agent_misread_once_does_not_make_a_player_a_teammate_of_the_same_name(self):
+        round_ = MadeUp(60, plant_s=30, after="spike", banner="TIG Zed PLANTING")
+        cards = self.cards("Zed", "Trent", pictures=20)
+        cards["readings"][3]["cards"][0]["agent"] = "jett"
+        saved = self.analysis(spike=round_.readings.to_dict(), player_cards=cards)
+        self.assertEqual(self.add(saved, round_.row)[0][0]["spike"]["planter"]["value"], "Zed")
 
     def test_without_a_list_a_planter_is_named_only_when_the_line_can_mean_no_teammate(self):
         big = ["Big Zed", "Big Zad", "Big Zcd", "Big Zod", "Big Zid", "Big Zed"]  # A name that is not sure.
@@ -572,9 +622,7 @@ class Facts(unittest.TestCase):
             ("Zed", "Paper", "TIG Zed正在部署", "Zed"),
         ):
             with self.subTest(card=card, teammate=teammate, banner=banner):
-                round_ = MadeUp(60, plant_s=30, after="spike", banner=banner)
-                saved = self.analysis(spike=round_.readings.to_dict(), player_cards=self.cards(card, teammate))
-                self.assertEqual(self.add(saved, round_.row)[0][0]["spike"]["planter"]["value"], planter)
+                self.assertEqual(self.planter(card, teammate, banner)[0]["value"], planter)
 
     def test_names_that_failed_to_be_read_are_no_questions_about_who_played(self):
         cards = self.cards(*[[None] * 6] * 2)
@@ -632,6 +680,20 @@ class FilledSides(ReportCase):
 
 
 class PlayerQuestions(unittest.TestCase):
+    def test_a_name_that_can_be_misread_is_not_stated_as_what_the_cards_show(self):
+        two = lambda *seen: {"what": "two_agents", "player": "jkura", "seen": [[*row, 4] for row in seen]}
+        for doubt, text in (
+            (two(("left", "sova"), ("left", "kayo")), "a player read as jkura with Sova and KAY/O. Check which agent is right."),
+            (two(("left", "sova"), ("right", "sova")), "a player read as jkura with Sova in both teams. Check which team this player "
+                                                       "played for."),
+            ({"what": "two_agents", "players": ["Zed", "jkura"], "seen": "sova"},
+             "Sova for both Zed and a player read as jkura. Check who plays Sova."),
+            ({"what": "few_pictures", "player": "jkura", "listed": None, "seen": []},
+             "a player read as jkura in too few pictures to be sure of the agent."),
+        ):
+            with self.subTest(text):
+                self.assertEqual(screen_readings._questions([doubt], frozenset({"jkura"})), [f"the player cards show {text}"])
+
     def test_every_doubt_is_one_question_and_a_swap_is_one_too(self):
         other = lambda player, listed, seen: {"what": "other_agent", "player": player, "listed": listed, "seen": seen}
         for doubts, expected in (

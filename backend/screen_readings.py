@@ -379,8 +379,11 @@ SITES = {"abyss": 2, "ascent": 2, "bind": 2, "breeze": 2, "corrode": 2, "fractur
 _ENDINGS = {spike.ELIMINATION: "an elimination", spike.DEFUSE: "a defuse", spike.DETONATION: "an explosion",
             spike.TIME: "the time running out"}
 _UNKNOWN = spike.Fact(why=spike.UNCLEAR)
-# A name counts as sure without a list when this share of its readings on the cards has the same spelling.
+# A name counts as certain without a list when this share of its readings on the cards has the same spelling and it has
+# no letter or digit that text recognition takes for another one. That error repeats, so many readings prove nothing.
 _SAME_SPELLING = 0.6
+_EASILY_MISREAD = re.compile("[0Ooa1lI8B]")
+_SAME_LOOK = str.maketrans("0a1i8", "oollb")  # of a name in small letters
 
 
 class ScreenFacts:
@@ -430,25 +433,26 @@ class ScreenFacts:
               target_place: int | None) -> list[str]:
         rounds = tuple(_round(row, fact) for row, fact in zip(rows, facts, strict=True))
         texts: list[str] = []
+        as_read: frozenset[str] = frozenset()  # The names that can be misread.
         players: tuple[player_cards.MapPlayer, ...] = ()
-        names: frozenset[str] = frozenset()
+        others: tuple[tuple[str, frozenset[str]], ...] = ()
         if cards := self._file(analysis, _Cards):
-            players, doubts, names, missing = _players(*cards, rounds[0].start_ms, rounds[-1].end_ms, tuple(listed))
+            players, doubts, others, missing = _players(*cards, rounds[0].start_ms, rounds[-1].end_ms, tuple(listed))
+            as_read = frozenset() if listed else frozenset(row.name for row in players if not _certain(row))
             if missing is None:
-                texts = [f"{label}: {text}" for text in _questions(doubts)]
+                texts = [f"{label}: {text}" for text in _questions(doubts, as_read)]
                 self._players.append({
                     "map_game_id": shown[0]["map_game_id"] if shown else facts[0].map_game_id, "map_label": label,
-                    "players": [_player(row, listed, target_place) for row in players]})
+                    "players": [{**_player(row, listed, target_place), **_mark(row.name, as_read)} for row in players]})
             elif missing:
                 texts = [f"{label}: {missing}"]
         if file := self._file(analysis, _Spike):
-            known = tuple(listed) or _sure_names(players, target_place)
-            others = () if listed else tuple((row.name, names.difference(dict(row.spellings))) for row in players)
+            known = tuple(listed) or _sure_players(players, target_place)
             found = {row.number: row for row in _spike_facts(
-                *file, rounds, known, SITES.get(official_map.casefold()), others)}
+                *file, rounds, known, SITES.get(official_map.casefold()), others, as_read)}
             for row in shown:
                 if (fact := found.get(row["round_number"])) is not None:
-                    _add_spike(row, fact)
+                    _add_spike(row, fact, as_read)
         return texts
 
     def part(self) -> dict[str, Any]:
@@ -484,27 +488,34 @@ def _load(path: Path, sha256: str) -> Mapping[str, Any]:
 
 @lru_cache(maxsize=256)
 def _spike_facts(path: Path, sha256: str, rounds: tuple[OfficialRound, ...], players: tuple[RosterPlayer, ...],
-                 site_count: int | None, others: tuple[tuple[str, frozenset[str]], ...]) -> tuple[spike.SpikeFacts, ...]:
+                 site_count: int | None, others: tuple[tuple[str, frozenset[str]], ...],
+                 as_read: frozenset[str]) -> tuple[spike.SpikeFacts, ...]:
     readings = spike.SpikeReadings.from_dict(_load(path, sha256))
-    found = spike.facts(readings, rounds, players, target=TARGET, site_count=site_count)
+    facts = lambda known: spike.facts(readings, rounds, known, target=TARGET, site_count=site_count)
     if not others:
-        return found
+        return facts(players)
     lines = {row.time_ms: row.banner or "" for row in readings.readings}
     others_of = dict(others)
-    return tuple(
+    checked = lambda known: tuple(
         replace(row, planter=_UNKNOWN) if row.planter.value is not None and not _names_only(
             lines.get(row.planter.picture_ms, ""), str(row.planter.value), others_of[str(row.planter.value)])
-        else row for row in found)
+        else row for row in facts(known))
+    found = checked(tuple(row for row in players if row.player not in as_read))
+    if as_read.isdisjoint(row.player for row in players):
+        return found
+    # A name that can be misread takes no planter away from one that cannot.
+    return tuple(row if row.planter.value is not None else more for row, more in zip(found, checked(players), strict=True))
 
 
 def _names_only(line: str, name: str, others: Iterable[str]) -> bool:
     """Whether a line such as `TIG Zed PLANTING` names this player, spelled as on the card, and can name nobody else.
 
-    The first word is the team, and sometimes it is not read. others is every other text that a card showed as a name."""
+    The first word is the team, and sometimes it is not read. others is every text that was read as a name on another
+    player's card. One that differs from this name only by letters that are easily misread can be the name in the line."""
 
     said = re.split("[\u4e00-\u9fff]|PLANTING", line, maxsplit=1, flags=re.IGNORECASE)[0]
     found = re.fullmatch(rf"\W*(?:(\w+)\W+)?{re.escape(name)}\W*", said, re.IGNORECASE)
-    if not found or any(_identity(other) == _identity(name) for other in others):
+    if not found or any(_look(other) == _look(name) for other in others):
         return False
     first, whole = _identity(found[1] or ""), _identity(said)
     if not first:
@@ -514,10 +525,30 @@ def _names_only(line: str, name: str, others: Iterable[str]) -> bool:
         and SequenceMatcher(None, whole, _identity(other)).ratio() >= player_cards.MIN_SAME_NAME for other in others)
 
 
+def _look(name: str) -> str:
+    return _identity(name).translate(_SAME_LOOK)
+
+
+def _on_other_cards(player: player_cards.MapPlayer, readings: Iterable[Mapping[str, Any]]) -> frozenset[str]:
+    """What was read as a name on the cards of everybody else.
+
+    One of this player's own spellings counts too when the picture shows the player on another card of the team."""
+
+    own, spelled, found = (player.side, player.agent), dict(player.spellings), set()
+    for row in readings:
+        here = any((card["side"], card["agent"]) == own for card in row["cards"])
+        found.update(card["name"] for card in row["cards"] if card["name"] and (card["side"], card["agent"]) != own
+                     and (card["name"] not in spelled or here and card["side"] == player.side))
+    return frozenset(found)
+
+
 @lru_cache(maxsize=256)
 def _players(path: Path, sha256: str, since_ms: int, until_ms: int, listed: tuple[RosterPlayer, ...]
-             ) -> tuple[tuple[player_cards.MapPlayer, ...], tuple[dict[str, Any], ...], frozenset[str], str | None]:
-    """The players of one map, the doubts about them, every text read as a name, and what to say when no card was read."""
+             ) -> tuple[tuple[player_cards.MapPlayer, ...], tuple[dict[str, Any], ...],
+                        tuple[tuple[str, frozenset[str]], ...], str | None]:
+    """The players of one map, the doubts about them, what other cards show as names, and what to say when no card was read.
+
+    With a list, the names on other cards do not matter."""
 
     saved = _load(path, sha256)
     readings = [row for row in saved["readings"] if since_ms <= row["at_ms"] <= until_ms]
@@ -528,11 +559,12 @@ def _players(path: Path, sha256: str, since_ms: int, until_ms: int, listed: tupl
             # An unknown screen layout is said once for the whole recording.
             unknown = any(row["what"] == player_cards.NO_PLACES for row in saved["doubts"])
             missing = "" if unknown else "the app did not read the player cards on this map."
-        return (), (), frozenset(), missing
+        return (), (), (), missing
     players, doubts = player_cards.decide_players(readings, listed)
     if _TEXT_FAILED in why:  # Then a name can be missing because nobody could read it.
         doubts = tuple(row for row in doubts if row["what"] not in (player_cards.NOT_SEEN, player_cards.FEW_PICTURES))
-    return players, doubts, frozenset(card["name"] for row in readings for card in row["cards"] if card["name"]), None
+    named = [row for row in readings if any(card["name"] for card in row["cards"])]
+    return players, doubts, () if listed else tuple((row.name, _on_other_cards(row, named)) for row in players), None
 
 
 def _round(row: Mapping[str, Any], fact: RoundFact) -> OfficialRound:
@@ -544,20 +576,23 @@ def _round(row: Mapping[str, Any], fact: RoundFact) -> OfficialRound:
         live_play_ms=row.get("live_play_ms"))
 
 
-def _sure_names(players: Iterable[player_cards.MapPlayer], target_place: int | None) -> tuple[RosterPlayer, ...]:
-    """The players whose names can be trusted without a list, as far as the cards alone can say."""
+def _certain(player: player_cards.MapPlayer) -> bool:
+    """Whether the name can be trusted without a list, as far as the cards alone can say."""
+
+    counts = Counter(dict(player.spellings))
+    return counts[player.name] >= _SAME_SPELLING * counts.total() and not _EASILY_MISREAD.search(player.name)
+
+
+def _mark(name: str | None, as_read: frozenset[str]) -> dict[str, bool]:
+    return {"as_read": True} if name in as_read else {}
+
+
+def _sure_players(players: Iterable[player_cards.MapPlayer], target_place: int | None) -> tuple[RosterPlayer, ...]:
+    """The players whose agent and side are sure, with their names as read."""
 
     if target_place is None:
         return ()
-    known = []
-    for row in players:
-        counts = Counter(dict(row.spellings))
-        name = row.name
-        # A name that mixes digits or capitals can have an O that is a 0, or an l that is a 1, however often it was read.
-        doubtful = name not in (name.lower(), name.upper(), name.capitalize()) or re.search(r"\d", name)
-        if row.sure and counts[name] >= _SAME_SPELLING * counts.total() and not (doubtful and re.search("[0O1Il]", name)):
-            known.append(RosterPlayer(name, _role_of(row.side, target_place), row.agent))
-    return tuple(known)
+    return tuple(RosterPlayer(row.name, _role_of(row.side, target_place), row.agent) for row in players if row.sure)
 
 
 def _role_of(side: str | None, target_place: int | None) -> TeamRole:
@@ -574,8 +609,9 @@ def _player(row: player_cards.MapPlayer, listed: Sequence[RosterPlayer], target_
             "team": {TeamRole.TARGET: TARGET, TeamRole.OPPONENT: OPPONENT}.get(role)}
 
 
-def _add_spike(row: dict[str, Any], fact: spike.SpikeFacts) -> None:
+def _add_spike(row: dict[str, Any], fact: spike.SpikeFacts, as_read: frozenset[str]) -> None:
     row["spike"] = {name: value for name, value in asdict(fact).items() if name != "number"}
+    row["spike"]["planter"].update(_mark(fact.planter.value, as_read))
     if (doubt := fact.disagreement) is None:
         return
     says = _ENDINGS[doubt.past_says]
@@ -589,10 +625,11 @@ def _add_spike(row: dict[str, Any], fact: spike.SpikeFacts) -> None:
         row["notices"].append({"kind": kind, "line": line_of(kind, text), "text": text})
 
 
-def _questions(doubts: Iterable[Mapping[str, Any]]) -> list[str]:
+def _questions(doubts: Iterable[Mapping[str, Any]], as_read: frozenset[str] = frozenset()) -> list[str]:
     """The doubts about the players of one map in words. Two that are one question are one text."""
 
     left, texts = list(doubts), []
+    called = lambda name: f"a player read as {name}" if name in as_read else name
 
     def take(what: str, **fields: Any) -> Mapping[str, Any] | None:
         found = next((row for row in left if row["what"] == what and all(
@@ -625,15 +662,16 @@ def _questions(doubts: Iterable[Mapping[str, Any]]) -> list[str]:
             else:
                 texts.append(f"the player cards show {row['name']} with {_agent(row['seen'])}, who is not in the match data. Check who played.")
         elif what == player_cards.FEW_PICTURES:
-            texts.append(f"the player cards show {player} in too few pictures to be sure of the agent.")
+            texts.append(f"the player cards show {called(player)} in too few pictures to be sure of the agent.")
         elif what == player_cards.OTHER_SIDE:
             texts.append(f"the player cards show {player} in the other team. Check which team {player} played for.")
         elif "players" in row:
-            texts.append(f"the player cards show {_agent(row['seen'])} for both {unfinished._listed(row['players'])}. Check who plays {_agent(row['seen'])}.")
+            texts.append(f"the player cards show {_agent(row['seen'])} for both {unfinished._listed([called(name) for name in row['players']])}. Check who plays {_agent(row['seen'])}.")
         else:
             agents = list(dict.fromkeys(_agent(agent) for _side, agent, _count in row["seen"]))
-            texts.append(f"the player cards show {player} with {' and '.join(agents)}. Check which agent is right." if len(agents) > 1
-                         else f"the player cards show {player} with {agents[0]} in both teams. Check which team {player} played for.")
+            texts.append(f"the player cards show {called(player)} with {' and '.join(agents)}. Check which agent is right." if len(agents) > 1
+                         else f"the player cards show {called(player)} with {agents[0]} in both teams. "
+                              f"Check which team {'this player' if player in as_read else player} played for.")
     return texts
 
 
