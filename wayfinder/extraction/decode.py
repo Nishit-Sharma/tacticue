@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import platform
 import queue
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 from bisect import bisect_left, bisect_right
@@ -31,6 +33,17 @@ _DECODERS = 2
 _PART_MS = 30_000
 # A decoder that is ahead waits here. One 1080p frame is 6 MB.
 _FRAMES_AHEAD = 32
+# A decoder is stuck when it gives no picture and hardly uses the processor for this long. One that works needs far more
+# than 0.1 s of processor time a minute, on a busy Mac too, and a disk that has to wake up answers within half a minute.
+_SILENT_S = 60
+_SIGN_OF_LIFE_S = 0.1
+_LOOK_EVERY_S = 5
+# One that stays busy without a picture may take ten times as long as the recording runs up to there, and at least this.
+_BUSY_S = 600
+# A killed ffmpeg ends at once, unless the system itself does not let go of it.
+_END_S = 10
+# The first errors name the cause. A damaged recording can give megabytes of them.
+_ERROR_BYTES = 2_000
 # Codecs hold back at most 16 pictures to reorder them. A picture further out of place means that the clock was reset.
 _MAX_REORDER = 32
 # OpenCV gives a picture's time as a rounded fraction of a millisecond.
@@ -544,41 +557,79 @@ def _read_picture_times(source: str, _file_state: tuple[int, ...]) -> _PictureTi
     )
 
 
+def _processor_seconds(pid: int) -> float | None:
+    """The processor time a program has used, 0 when it has ended, or None when the system does not say."""
+
+    try:
+        shown = subprocess.run(("ps", "-o", "time=", "-p", str(pid)), capture_output=True, text=True, timeout=_END_S).stdout
+        # Minutes and seconds, with hours before them on Linux or after a long run.
+        return sum(float(part) * 60**place for place, part in enumerate(reversed(shown.strip().split(":")))) if shown.strip() else 0
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+
+
 class _PartDecoder:
     """One ffmpeg process whose frames are collected on a thread until they are asked for."""
 
-    def __init__(self, command: Sequence[str], count: int, frame_size: int):
+    def __init__(self, command: Sequence[str], count: int, frame_size: int, length_s: float):
         self._count, self._frame_size = count, frame_size
+        self._busy_s = max(_BUSY_S, 10 * length_s)
         self._ready: queue.Queue[memoryview | Exception] = queue.Queue(_FRAMES_AHEAD)
         self._stopped = threading.Event()
-        self._process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # A file, because ffmpeg waits when a pipe is full, and this one would be read only after the last picture.
+        self._errors = tempfile.TemporaryFile()
+        try:
+            # Without an input of its own, ffmpeg takes keys typed in the terminal, which stops it in a background job.
+            self._process = subprocess.Popen(
+                command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=self._errors
+            )
+        except BaseException:
+            self._errors.close()
+            raise
         try:
             self._thread = threading.Thread(target=self._collect, daemon=True)
             self._thread.start()
         except BaseException:
-            with self._process:
+            with self._errors, self._process:
                 self._process.kill()
             raise
 
-    def frame(self) -> memoryview:
-        value = self._ready.get()
-        if isinstance(value, Exception):
-            raise value
-        return value
+    def frame(self, shown_ms: int) -> memoryview:
+        """The next picture. The caller is never left waiting for a decoder that will not give one."""
+
+        asked = alive = time.monotonic()
+        used = 0.0
+        while True:
+            try:
+                value = self._ready.get(timeout=_LOOK_EVERY_S)
+            except queue.Empty:
+                now, uses = time.monotonic(), _processor_seconds(self._process.pid)
+                if uses is None or uses - used >= _SIGN_OF_LIFE_S:
+                    alive, used = now, uses or used
+                if now - alive < _SILENT_S and now - asked < self._busy_s:
+                    continue
+                raise ContractError(
+                    f"the video decoder stopped answering at {shown_ms // 60_000}:{shown_ms // 1_000 % 60:02d} of the "
+                    f"recording: it gave no picture for {now - asked:.0f} s"
+                )
+            if isinstance(value, Exception):
+                raise value
+            return value
 
     def stop(self) -> None:
         self._stopped.set()
         self._process.kill()
-        self._thread.join()
+        self._thread.join(_END_S)
 
     def _collect(self) -> None:
-        with self._process as process:
+        with self._errors, self._process as process:
             try:
                 last = self._read(process)
             except Exception as error:  # Nobody else sees this thread, so the reader must get every error.
                 process.kill()
                 last = error
-        self._put(last)
+            # Given before the process is waited for, which can take forever.
+            self._put(last)
 
     def _read(self, process: subprocess.Popen) -> memoryview | ContractError:
         """Hand over every frame but the last, which waits for the exit code so a failed decoder never looks complete."""
@@ -587,9 +638,9 @@ class _PartDecoder:
             read += 1
             if read < self._count:
                 self._put(pixels)
-        stderr = process.stderr.read().decode("utf-8", errors="replace").strip()
         if process.wait() or read != self._count:
-            return ContractError(stderr or _UNREAD_PICTURES)
+            errors = os.pread(self._errors.fileno(), _ERROR_BYTES, 0).decode("utf-8", errors="replace").strip()
+            return ContractError(errors or _UNREAD_PICTURES)
         return pixels
 
     def _put(self, value: memoryview | Exception) -> None:
@@ -635,6 +686,7 @@ def _visit_videotoolbox(
 
     def start(group: tuple[int, ...]) -> _PartDecoder:
         # Pictures are chosen by their stored time, and only the first of two that share one.
+        seek_us = times.seek_us(group[0])
         wanted = _any_of([times.shown[index] for index in group])
         selector = f"(isnan(prev_selected_pts)+gt(pts\\,prev_selected_pts))*{wanted}"
         command = (
@@ -647,7 +699,7 @@ def _visit_videotoolbox(
             "videotoolbox_vld",
             "-copyts",
             "-ss",
-            f"{times.seek_us(group[0])}us",
+            f"{seek_us}us",
             "-i",
             str(source),
             "-vf",
@@ -662,7 +714,8 @@ def _visit_videotoolbox(
             "rgb24",
             "pipe:1",
         )
-        return _PartDecoder(command, len(group), frame_size)
+        length_s = float(times.shown[group[-1]] * times.tick - times.start) - seek_us / 1_000_000
+        return _PartDecoder(command, len(group), frame_size, length_s)
 
     waiting = deque(part for group in _seek_groups(indices, fps) for part in _parts(group, fps))
     running: deque[tuple[tuple[int, ...], _PartDecoder]] = deque()
@@ -673,13 +726,14 @@ def _visit_videotoolbox(
                 running.append((group, start(group)))
             group, decoder = running[0]
             for frame_index in group:
+                shown_ms = times.shown_ms(frame_index)
                 frame = Frame(
                     source_id=source_id or str(source),
-                    timestamp_ms=times.shown_ms(frame_index),
+                    timestamp_ms=shown_ms,
                     frame_index=frame_index,
                     width=width,
                     height=height,
-                    pixels=decoder.frame(),
+                    pixels=decoder.frame(shown_ms),
                     pixel_format="rgb24",
                     copy_count=1,
                 )

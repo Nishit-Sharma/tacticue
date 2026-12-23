@@ -4,6 +4,7 @@ import hashlib
 import itertools
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -138,6 +139,96 @@ class TwoPartDecodeTests(unittest.TestCase):
                 self.visit(1_000, lambda _frame: None)
         self.assertEqual(len(self.processes), 1)
         self.assertIsNotNone(self.processes[0].poll())
+
+
+# Stands in for ffmpeg: it runs the steps of a test, where picture() writes one picture.
+STAND_IN = """
+import os, sys, time
+count = int(sys.argv[1])
+def picture():
+    sys.stdout.buffer.write(bytes(320 * 180 * 3))
+    sys.stdout.flush()
+"""
+
+
+@unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "needs FFmpeg")
+class TroubledDecoderTests(unittest.TestCase):
+    """What a caller gets from an ffmpeg that is loud, silent, slow or does not end. No hardware decoder is used."""
+
+    def outcome(self, steps, survives_kill=False, silent_s=1.0):
+        """The pictures that were given and how the decode ended. After 20 s the caller counts as waiting forever."""
+        _directory, source = recording()
+        self.processes, seen, result, real = [], [], ["still waiting"], subprocess.Popen
+
+        def start(command, *args, **options):
+            if "rawvideo" not in command:
+                return real(command, *args, **options)
+            count = command[command.index("-frames:v") + 1]
+            process = real((sys.executable, "-c", STAND_IN + steps, count), *args, **options)
+            self.processes.append(process)
+            self.addCleanup(process.wait)
+            self.addCleanup(process.kill)
+            if survives_kill:
+                patch = mock.patch.object(process, "kill")
+                patch.start()
+                self.addCleanup(patch.stop)
+            return process
+
+        def call():
+            try:
+                visit_selective(source, DecodePlan.requested(timestamps_ms=range(0, (SECONDS - 1) * 1_000, 1_000)),
+                                lambda frame: seen.append(frame.timestamp_ms), backend="videotoolbox")
+                result[0] = "finished"
+            except Exception as error:
+                result[0] = str(error)
+
+        with (mock.patch.object(decode, "_videotoolbox_gate", return_value=(True, None)),
+              mock.patch.object(decode.subprocess, "Popen", start),
+              mock.patch.multiple(decode, _SILENT_S=silent_s, _LOOK_EVERY_S=0.1, _END_S=0.5)):
+            caller = threading.Thread(target=call, daemon=True)
+            caller.start()
+            caller.join(20)
+        return seen, result[0]
+
+    def test_more_errors_than_a_pipe_holds_do_not_stop_the_decode(self):
+        seen, result = self.outcome("sys.stderr.write('a bad picture\\n' * 50_000)\nfor _ in range(count): picture()")
+        self.assertEqual((len(seen), result), (SECONDS - 1, "finished"))
+
+    def test_a_decoder_that_fails_loudly_gives_its_first_errors(self):
+        seen, result = self.outcome("sys.stderr.write('the cause\\n' + 'more\\n' * 200_000)\nsys.exit(1)")
+        self.assertEqual(seen, [])
+        self.assertIn("the cause", result)
+        self.assertLess(len(result), 3_000)
+
+    def test_a_silent_decoder_ends_in_an_error_that_names_the_moment(self):
+        seen, result = self.outcome("for _ in range(5): picture()\ntime.sleep(600)")
+        self.assertEqual(len(seen), 5)
+        self.assertIn("stopped answering at 0:05 of the recording", result)
+        self.assertNotIn(None, [process.poll() for process in self.processes])
+
+    def test_a_decoder_that_does_not_end_after_its_last_picture_is_an_error(self):
+        seen, result = self.outcome("for _ in range(count): picture()\nsys.stdout.close(); os.close(1)\ntime.sleep(600)")
+        self.assertEqual(len(seen), 29)
+        self.assertIn("stopped answering at 0:28 of the recording", result)
+
+    def test_a_decoder_that_cannot_be_killed_does_not_hold_the_caller(self):
+        seen, result = self.outcome("for _ in range(5): picture()\ntime.sleep(600)", survives_kill=True)
+        self.assertEqual(len(seen), 5)
+        self.assertIn("stopped answering at 0:05", result)
+        self.assertIsNone(self.processes[0].poll())
+
+    def test_a_slow_decoder_that_works_is_waited_for(self):
+        # Linux shows whole seconds of processor time, so the limit is longer than one of them.
+        busy = "until = time.monotonic() + 5\nwhile time.monotonic() < until: pass\n"
+        seen, result = self.outcome(busy + "for _ in range(count): picture()", silent_s=3.0)
+        self.assertEqual((len(seen), result), (SECONDS - 1, "finished"))
+
+    def test_a_decoder_that_is_busy_forever_ends_in_an_error(self):
+        with mock.patch.object(decode, "_BUSY_S", 1):
+            decoder = decode._PartDecoder((sys.executable, "-c", "while True: pass"), 1, 1, 0)
+            self.addCleanup(decoder.stop)
+            with mock.patch.object(decode, "_LOOK_EVERY_S", 0.1), self.assertRaisesRegex(ContractError, "at 62:05 of the recording"):
+                decoder.frame(3_725_000)
 
 
 if __name__ == "__main__":
