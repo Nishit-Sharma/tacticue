@@ -650,9 +650,8 @@ class Report:
         map_games: Iterable[Mapping[str, Any]] = (),
     ) -> dict[str, Any]:
         analyses = [source["analysis"] for source in sources if isinstance(source.get("analysis"), Mapping)]
-        veto = reviewed_veto(
-            [{"veto": row["veto"]} for row in analyses if row.get("veto") is not None],
-            meta_window_id=meta_window_id, target_team=target_team, resolve=self.recorded_context.report_team)
+        # Two recordings of different matches can each have a veto, and that is no reason to refuse both.
+        veto, _said = self._veto((("a recording", row.get("veto")) for row in reversed(analyses)), target_team, meta_window_id)
         known_map_games = tuple(map_games)
         payload = self._assemble(
             rounds_of(analyses), veto=veto, target_team=target_team, meta_window_id=meta_window_id,

@@ -132,6 +132,17 @@ class GrowsTests(DeskCase):
                 path.write_bytes(content)
         self.assertEqual(self.desk.rounds(), whole)
 
+    def test_two_recordings_with_different_vetoes_can_come_in_one_batch(self):
+        for name, match in (("a.mp4", "one"), ("b.mp4", "two")):
+            self.desk.recording(name, match)
+        companion = self.desk.root / "b.mp4.wayfinder.json"
+        companion.write_text(companion.read_text().replace('["Ascent", "Bind", "Haven"]', '["Ascent", "Bind", "Split"]'))
+        batch = self.desk.run("a.mp4", "b.mp4")
+        self.assertEqual((batch["status"], batch["error"]), ("completed", None))
+        report = self.desk.report()
+        self.assertEqual(len(self.desk.rounds(report)), 4)
+        self.assertIn("The Veto Forecast is the one of b.mp4. a.mp4 has another one, which is not shown.", report["unknowns"])
+
     def test_running_a_recording_again_repairs_its_damaged_result(self):
         self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us", "them"]))
         self.desk.app_read("b.mp4", ("two", 1, "Bind", ["us", "them"]))
