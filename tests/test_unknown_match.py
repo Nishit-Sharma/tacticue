@@ -15,7 +15,7 @@ from unittest import mock
 from fastapi.testclient import TestClient
 from sqlalchemy import select, update
 
-from backend import match_search
+from backend import later_match, match_search
 from backend.later_match import KEPT_WITHOUT_MATCH
 from backend.workflow import LocalWorkflowService
 from tests.killfeed_video import players
@@ -477,6 +477,18 @@ class SearchAgainTests(unittest.TestCase):
                             self.assertEqual([(row.winner.casefold(), row.metadata_json["winner"].casefold(), row.metadata_json["side"])
                                               for row in session.get(MapGame, game_id).rounds],
                                              [(team, team, "defense") for team in ("fnatic", "koi")])
+
+    def test_published_rounds_get_the_right_winner_when_their_other_team_has_an_older_name(self):
+        # An answer that was changed but not published leaves the old name of the other team in the published rounds.
+        row = lambda winner: {"context": {"map_game_id": "2"}, "winner": winner, "side": "attack"}
+        saved = {"machine_read_rounds": [row(LEFT), row("fnatic"), row(None)], "notices": {}, "unknowns": [], "baselines": {},
+                 "official_record": []}
+        for turned, winners, side in ((False, ["KOI", "Fnatic", None], "attack"), (True, ["Fnatic", "KOI", None], "defense")):
+            with self.subTest(turned=turned):
+                new = {"map": "Bind", "team": "Fnatic", "opponent": "KOI", "before": RIGHT, "window": "event", "matched": True,
+                       "turned": turned}
+                rounds = later_match._analysis(saved, {"2": new}, only_these=False)["machine_read_rounds"]
+                self.assertEqual([(row["winner"], row["side"]) for row in rounds], [(winner, side) for winner in winners])
 
     def test_a_moved_map_is_analyzed_at_the_next_start_once_and_a_failing_one_ends(self):
         with setup(key=None) as built, doors(built) as ask:

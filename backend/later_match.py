@@ -124,9 +124,9 @@ def _other_team(context: RecordedContext, binding: SourceBinding, game: MapGame)
 
 def _rename(session: Any, context: RecordedContext, game: MapGame, binding: SourceBinding | None, window_id: str,
             turned: bool) -> dict[str, Any]:
-    """Give one map its report and, with a match, its official names. Returns them, with the team that had no name yet."""
+    """Give one map its report and, with a match, its official names. Returns them."""
 
-    series, before = game.series, game.series.opponent
+    series = game.series
     if binding is not None:
         # The saved rounds have the new answer already when it was changed and not published yet.
         rows_turned = turned != bool(game.metadata_json.get("teams_changed"))
@@ -138,17 +138,16 @@ def _rename(session: Any, context: RecordedContext, game: MapGame, binding: Sour
                               "teams_changed": False,
                               **({_MARK: True} if has_other_corrections(session, game.id) else {})}
         for row in game.rounds:
-            row.winner = _winner(row.winner, before, other, series.target_team, rows_turned)
+            row.winner = _winner(row.winner, series.target_team, other, rows_turned)
             row.metadata_json = {**row.metadata_json, "winner": row.winner, "side": _side(row.metadata_json.get("side"), rows_turned)}
     game.metadata_json = {**game.metadata_json, "meta_window_id": window_id}
-    return {"map": game.official_map, "team": series.target_team, "opponent": series.opponent, "before": before, "window": window_id,
+    return {"map": game.official_map, "team": series.target_team, "opponent": series.opponent, "window": window_id,
             "matched": binding is not None, "turned": turned}
 
 
-def _winner(winner: str | None, before: str, opponent: str, team: str, turned: bool) -> str | None:
-    if not winner:
-        return winner
-    return opponent if (winner.casefold() == before.casefold()) != turned else team if turned else winner
+def _winner(winner: str | None, team: str, opponent: str, turned: bool) -> str | None:
+    # The other team can still have an older name in the published rounds, so only the scouted one is looked for.
+    return winner and (team if (winner.casefold() == team.casefold()) != turned else opponent)
 
 
 def _side(side: str | None, turned: bool) -> str | None:
@@ -163,8 +162,9 @@ def _analysis(saved: Mapping[str, Any], renamed: Mapping[str, Mapping[str, Any]]
     for row in analysis["machine_read_rounds"]:
         if new := renamed.get(row["context"]["map_game_id"]):
             row["context"].update(meta_window_id=new["window"], official_map=new["map"], opponent=new["opponent"])
-            row["winner"] = _winner(row["winner"], new["before"], new["opponent"], new["team"], new["turned"])
-            row["side"] = _side(row["side"], new["turned"])
+            if new["matched"]:
+                row["winner"] = _winner(row["winner"], new["team"], new["opponent"], new["turned"])
+                row["side"] = _side(row["side"], new["turned"])
     gone = {text for text, about in analysis["notices"].items() if renamed.get(str(about.get("map_game_id")), {}).get("matched")
             or not kept(about.get("map_game_id"))}
     if all(new["matched"] for new in renamed.values()):  # Why there was no match then is not true any more.
