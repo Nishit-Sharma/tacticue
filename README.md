@@ -167,7 +167,7 @@ unknowns. Sometimes that is only a wall behind the killfeed.
   kills there may be missing. After a restart, only play after the last start counts.
 - **Which kill came first:** where a kill's time can be late and nothing else about the kills is
   open, the report asks a person which kill of the round came first. The answer settles only that,
-  not the times. When the round later shows other kills or times there, it is asked again.
+  not the times. When the round later shows something else there, it is asked again.
 - **The time of a missed kill:** pause a clip of the round when the kill line appears and press
   "Use this moment", or type the time.
 - **A side that could not be read:** in rounds 1 to 12 a team is on one side, and in rounds 13

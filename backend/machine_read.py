@@ -105,6 +105,7 @@ def machine_read_report(
     official: list[dict[str, Any]] = []
     facts: list[RoundFact] = []
     opponents: dict[str, str] = {}
+    scouted: dict[str, str] = {}
     to_check: list[dict[str, Any]] = []
     # The corrected maps that a newer reader can read again.
     read_again: list[dict[str, Any]] = []
@@ -188,7 +189,7 @@ def machine_read_report(
             (unmatched if teams["unknown"] else facts).extend(known)
             if teams["unknown"]:
                 recorded_twice[frozenset((teams["target_team"], teams["opponent"]))].add(recording)
-            opponents[str(game_id)] = teams["opponent"]
+            opponents[str(game_id)], scouted[str(game_id)] = teams["opponent"], teams["target_team"]
             unknowns.extend(gaps)
         for row in source.said:
             if row.game_id in source.teams_of:
@@ -221,10 +222,9 @@ def machine_read_report(
         shown_rounds = {(fact.map_key, fact.number) for fact in facts}
         once = one_per_round([*facts, *(fact for fact in said_elsewhere if (fact.map_key, fact.number) in shown_rounds)])
         part["claims"] = round_claims(once, every_map=every_map, other_event=any(elsewhere))
-    if facts:
-        # As the notices say it: the team's full name where the match is known.
-        shown_as = next(row["target_team"] for row in rounds if row["map_game_id"] == facts[0].map_game_id)
-        part["findings"] = round_findings(once, target_team=shown_as, opponents=opponents, meta_window_id=meta_window_id)
+    if facts and rounds:
+        # As the notices say it: the team's full name where the match is known. Every round of a map can be withheld.
+        part["findings"] = round_findings(once, target_team=scouted[facts[0].map_game_id], opponents=opponents, meta_window_id=meta_window_id)
     if unmatched:
         part["unknown_match"] = {
             "text": NOT_KNOWN, "map_game_ids": list(dict.fromkeys(fact.map_game_id for fact in unmatched)),

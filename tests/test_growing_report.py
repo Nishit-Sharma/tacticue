@@ -533,6 +533,24 @@ class HalvesTests(DeskCase):
 
 
 class AppReadTests(DeskCase):
+    def test_a_map_whose_rounds_are_all_withheld_costs_only_itself(self):
+        self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us", "us"]))
+        self.desk.app_read("b.mp4", ("two", 1, "Bind", ["us", "us"]))
+        report = self.desk.report()
+        clips = {sha for row in report["machine_read_rounds"]["rounds"] if row["official_map"] == "Ascent" for kill in row["kills"]
+                 for sha in kill["evidence_ids"]}
+        for sha in clips:
+            self.desk.service.evidence_artifact(sha)[0].write_bytes(b"other")
+        part = self.desk.report()["machine_read_rounds"]
+        self.assertEqual({row["official_map"] for row in part["rounds"]}, {"Bind"})
+        self.assertEqual(part["findings"]["counted"], 2)
+        # An answer about a round that the page showed before.
+        with self.assertRaisesRegex(ValueError, "This round has changed since the page was opened"):
+            self.desk.service.correct_reading(map_game_id=self.desk.game("a.mp4"), key="round:4500", change={"first": "kill:3000:Theirs 0"},
+                                              author="analyst", reason="seen")
+        self.desk.leave_out("b.mp4")
+        self.assertNotIn("findings", self.desk.report()["machine_read_rounds"])
+
     def counted(self, part):
         return {(row["official_map"], row["side"]): (row["count"], row["out_of"]) for row in part["claims"] if row["kind"] == "rounds_won"}
 

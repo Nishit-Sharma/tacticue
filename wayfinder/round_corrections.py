@@ -169,7 +169,7 @@ def first_in_doubt(key: str) -> str:
     """What to tell a person when only their word about the first kill of this round is not used."""
 
     return (f"Your correction at {clock_text(moment(key).ms)}, which kill came first, is no longer used, because the round now "
-            "shows other kills or times. Check it again.")
+            "shows something else. Check it again.")
 
 
 def both_in_doubt(key: str) -> str:
@@ -366,8 +366,11 @@ def correct_reading(
                         raise ValueError(_CHANGED)
                     # Whoever confirms the round says this side too, also when the page did not send it.
                     change = {**({"side": side_seen} if side_seen else {}), **change}
-            if (change or {}).get("first") and change["first"] not in round_shown(game).get("can_be_first", ()):
-                raise ValueError(_NOT_FIRST)
+            if (change or {}).get("first"):
+                now = round_shown(game)
+                if change["first"] not in now.get("can_be_first", ()):
+                    # A round that the report does not show any more says nothing about its kills.
+                    raise ValueError(_NOT_FIRST if now else _CHANGED)
             if change is None or not any(value is not None for value in change.values()):
                 # Taking back what nobody said leaves everything as it is.
                 if not (set(changes.get(key, ())) & set(_FIELDS[named.kind] if change is None else change)):
