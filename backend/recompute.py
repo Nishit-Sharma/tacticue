@@ -494,6 +494,9 @@ def _apply_vision_corrections(
             value.get("decision") == "reject" for value in detection_edits
         ):
             continue
+        if attributes.get("vision_kind") == "trade":
+            # The edit of a killfeed row describes that kill. A trade rests on two kills and stays a trade.
+            detection_edits = []
         changes: dict[str, Any] = {
             "reviewed": observation_edit.get("decision") in {"accept", "edit"}
             or observation.reviewed
@@ -521,7 +524,9 @@ def _apply_vision_corrections(
                 for field in fields:
                     attributes.pop(field, None)
                 attributes["vision_value"] = dict(raw_value) if isinstance(raw_value, Mapping) else {}
-                changes["player"] = raw_value.get("killer") if isinstance(raw_value, Mapping) and isinstance(raw_value.get("killer"), str) else None
+                # A trade names its player as the trader.
+                player = (raw_value.get("killer") or raw_value.get("trader")) if isinstance(raw_value, Mapping) else None
+                changes["player"] = player if isinstance(player, str) else None
             attributes["corrected_vision_fact"] = dict(edit)
         rows.append(replace(observation, attributes=attributes, **changes))
     return tuple(rows)
