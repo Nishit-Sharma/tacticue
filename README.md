@@ -109,7 +109,7 @@ of the Chinese league, from 2025 and 2026. It looks at about 150 pictures spread
 recording and uses a scoreboard only when it is certain. Otherwise it reads no rounds or
 kills, and the report says why: the scoreboard is not known, too little play was shown, or
 the picture has another size than 1920 by 1080 or 1280 by 720. Choose 1080p where you can.
-The decision is saved with the recording and used again until the rule changes.
+The decision is saved with the recording and used again until the version of the reader changes.
 
 Use the original full picture. One that was clearly moved, cropped or resized is refused, but
 a small change can pass. In tests on four recordings, some copies moved by up to 20 pixels
@@ -210,6 +210,22 @@ unknowns. Sometimes that is only a wall behind the killfeed.
   left out together with a kill it rests on. A reviewed event without a clip, or a file
   that no longer matches its recorded hash, stops the video instead.
 
+### After an update of the app
+
+Every saved result says which version of the reader made it. That version changes only when the
+app reads recordings differently, so after any other update the saved results stay in use and
+nothing is saved twice. When it has changed, the next run of a recording reads it again.
+
+- **Corrected maps:** you can run their recording again. A map that you corrected keeps the
+  readings your corrections were made on, and the report says that a newer reader exists. The
+  other maps of the recording get the new readings. If the new reader no longer finds the
+  corrected map in the same place, or finds another map in a part of it, the run stops and
+  the earlier result stays.
+- **An older app on the same data:** it does not replace what a newer one has read, and says
+  that it needs an update. Apps from before results had a version do not have this check.
+- **A page left open:** when a map was analyzed again since you opened the Review page, or the
+  app was updated, a correction from that page is refused. The form keeps what you wrote.
+
 ### Checking against the official record
 
 With your own [GRID Open Access](https://grid.gg/riot-open-access) key, the app finds the
@@ -301,6 +317,11 @@ The verification tool runs Python/API/end-to-end tests, Ground Truth validation,
 website tests, ESLint, the production build, and `npm audit`. The website remains on Next 15.5 and pins its vulnerable transitive
 PostCSS and Sharp packages to patched releases; `npm audit --audit-level=high` is a
 required gate.
+
+When a change makes the app read recordings differently, raise `READER_VERSION` in
+`wayfinder/reader_version.py` and save the new readings with
+`python -m tests.test_saved_readings --save`. `tests/test_saved_readings.py` fails when that was
+forgotten. It covers the scoreboard, the rounds and the killfeed, but not abilities or the spike.
 
 ## Tools
 
