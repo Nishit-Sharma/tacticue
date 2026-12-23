@@ -22,7 +22,7 @@ export function batchTone(status, recordings) {
 
 export function recordingsText({ total, done, failed }) {
   const counted = `${done} of ${total} ${total === 1 ? "recording" : "recordings"} done`;
-  return failed ? `${counted}, ${failed} failed` : counted;
+  return failed ? `${counted}, ${failed}\u00a0failed` : counted;
 }
 
 /** Patch and stage out of a Meta Window's id, or "" when the batch has none yet. */

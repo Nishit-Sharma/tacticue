@@ -19,7 +19,7 @@ test("every state of a batch has plain words, and a batch without one finished r
 
 test("recordings are counted as done, failed or neither", () => {
   assert.equal(recordingsText(count("running")), "0 of 1 recording done");
-  assert.equal(recordingsText(count("completed", "failed", "pending")), "1 of 3 recordings done, 1 failed");
+  assert.equal(recordingsText(count("completed", "failed", "pending")), "1 of 3 recordings done, 1\u00a0failed");
 });
 
 test("the links and the patch and stage come out of the saved batch", () => {
