@@ -256,6 +256,7 @@
   "tests.test_screen_readings.NormalRuns.test_a_recording_from_before_says_what_is_missing_and_a_new_run_reads_only_that": 13,
   "tests.test_screen_readings.NormalRuns.test_a_stop_inside_a_reader_goes_on_later_and_a_finished_one_stays_finished": 6,
   "tests.test_screen_readings.NormalRuns.test_the_same_recording_again_and_corrections_read_nothing": 10,
+  "tests.test_screen_readings.OnePass.test_a_silent_icon_server_costs_one_short_wait_in_a_run_and_nothing_else": 6,
   "tests.test_screen_readings.WithoutMatch.test_a_map_without_a_match_has_spike_facts_and_they_turn_with_its_teams": 14,
   "tests.test_screen_readings.WithoutMatch.test_a_match_found_later_turns_the_facts_and_nothing_is_read_again": 13,
   "tests.test_sides_of_halves.SideInTheReportTests": 30,

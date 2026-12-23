@@ -11,8 +11,11 @@ import hashlib
 import json
 import logging
 import re
+import threading
+import time
 from collections import Counter
 from dataclasses import asdict, replace
+from difflib import SequenceMatcher
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
@@ -26,7 +29,9 @@ from wayfinder.extraction import player_cards, spike
 from wayfinder.extraction.contract import ContractError, Frame
 from wayfinder.extraction.decode import DecodePlan, _picture_times, visit_selective
 from wayfinder.extraction.hud import HUDSignal
-from wayfinder.extraction.killfeed import RosterPlayer, TeamRole, prove_text_recognition
+from wayfinder.extraction.killfeed import (
+    MAX_WRONG_LETTERS, RosterPlayer, TeamRole, _identity, _wrong_letters, prove_text_recognition,
+)
 from wayfinder.extraction.layouts import frame_pixel_array
 from wayfinder.game_state import reconstruct_game_state
 from wayfinder.jobs import JobRunner
@@ -42,6 +47,9 @@ logger = logging.getLogger(__name__)
 # Abilities show at once when a round goes live, and some are used before the next whole second.
 _AFTER_START_MS = 500
 _TEXT_FAILED = "text_failed"
+# The rounds and kills wait for Riot's icons no longer than this. What came until then is kept for the next run.
+_ICONS_WITHIN_S = 60
+_this_run = threading.local()  # A run reads all of its recordings in one thread.
 
 
 # Reading ---------------------------------------------------------------------------------------
@@ -152,15 +160,16 @@ class ScreenReaders:
             return saved
         failed: dict[str, Exception] = {}
         asked: dict[str, tuple[str, list[tuple[int, int]]]] = {}
+        missing: list[Any] = []
         for reader in self.readers:
             try:
                 stretches = reader.stretches(scoreboard)
                 asked[reader.name] = _digest([reader.name, reader.version, source_sha256, scoreboard.layout.layout_id,
                                               reader.step_ms, stretches, scoreboard.key]), stretches
+                if not _finished(runner, artifacts, reader.stage_key, f"{reader.stage_key}:{asked[reader.name][0]}"):
+                    missing.append(reader)
             except Exception as error:
                 failed[reader.name] = error
-        missing = [reader for reader in self.readers if reader.name in asked
-                   and not _finished(runner, artifacts, reader.stage_key, f"{reader.stage_key}:{asked[reader.name][0]}")]
         results: dict[str, dict[str, Any] | Exception] = {}
 
         def result(reader: Any) -> ArtifactReference:
@@ -169,7 +178,11 @@ class ScreenReaders:
             found = results[reader.name]
             if isinstance(found, Exception):
                 raise found
-            reference = artifacts.put_bytes(json.dumps(found, sort_keys=True).encode(), f"application/vnd.wayfinder.{reader.stage_key}+json")
+            save = lambda: artifacts.put_bytes(json.dumps(found, sort_keys=True).encode(), f"application/vnd.wayfinder.{reader.stage_key}+json")
+            reference = save()
+            if file_sha256(path := artifacts.resolve(reference)) != reference.sha256:
+                path.unlink()  # The store leaves a file that is there as it is, also a damaged one.
+                save()
             if unread := sum(row["why"] == _TEXT_FAILED for row in found["not_read"]):
                 runner.store.register_artifact(reference)
                 raise _TextFailed(unread, reference)
@@ -244,6 +257,7 @@ def _read_together(readers: Sequence[Any], asked: Mapping[str, tuple[str, list[t
         track = attempt(reader.name, lambda: reader(scoreboard, asked[reader.name][1], pictures))
         if track is not None:
             tracks[reader.name] = track
+    looks: dict[str, Sequence[int]] = {}
     try:
         while tracks:
             looks = {name: times for name, track in list(tracks.items()) if (times := attempt(name, track.look))}
@@ -265,8 +279,9 @@ def _read_together(readers: Sequence[Any], asked: Mapping[str, tuple[str, list[t
             except _NobodyLeft:
                 pass
     except (ContractError, OSError) as error:  # The recording itself could not be read.
-        results.update(dict.fromkeys(tracks, error))
-        tracks.clear()
+        for name in tracks.keys() & looks.keys():  # A reader that wanted no more pictures has all of its own.
+            results[name] = error
+            del tracks[name]
     for name, track in list(tracks.items()):
         if (found := attempt(name, track.saved)) is not None:
             results[name] = found
@@ -292,6 +307,12 @@ def _finished(runner: JobRunner, artifacts: ArtifactStore, stage_key: str, key: 
     return False
 
 
+def new_run() -> None:
+    """Try to download the icons once more. Without this, one failure counts for every later recording."""
+
+    _this_run.no_icons = None
+
+
 def _icons(folder: Path) -> player_cards.Icons:
     """Riot's ability icons, each checked against its pinned hash. The other pictures of the catalog are not fetched."""
 
@@ -300,9 +321,16 @@ def _icons(folder: Path) -> player_cards.Icons:
     except PositionsUnavailable:
         from tools.positions import fetch
 
-        pins = json.loads(MANIFEST.read_text())
-        fetch(folder, pins["catalog_version"], {"agents": [], "maps": [], "abilities": pins["abilities"]})
-        return player_cards.Icons.fetched(folder)
+        if error := getattr(_this_run, "no_icons", None):
+            raise error
+        try:
+            pins = json.loads(MANIFEST.read_text())
+            fetch(folder, pins["catalog_version"], {"agents": [], "maps": [], "abilities": pins["abilities"]},
+                  tries=1, until=time.monotonic() + _ICONS_WITHIN_S)
+            return player_cards.Icons.fetched(folder)
+        except Exception as error:
+            _this_run.no_icons = error
+            raise
 
 
 def _places_known(reader: Any, scoreboard: Any) -> bool:
@@ -320,7 +348,7 @@ def _what_is_missing(readers: Sequence[Any], failed: Mapping[str, Exception], un
             because = "were only partly read, because text recognition failed on some pictures", "Run the recording again to read the rest."
         elif isinstance(error, PositionsUnavailable):
             because = ("were not read, because Riot's ability icons could not be downloaded",
-                       "Run the recording again with an internet connection.")
+                       "Check the internet connection and run the recording again.")
         elif error is not None:
             because = f"were not read, because {unfinished.reason_of(error)}", "Run the recording again."
         elif reader in unknown:
@@ -403,19 +431,21 @@ class ScreenFacts:
         rounds = tuple(_round(row, fact) for row, fact in zip(rows, facts, strict=True))
         texts: list[str] = []
         players: tuple[player_cards.MapPlayer, ...] = ()
+        names: frozenset[str] = frozenset()
         if cards := self._file(analysis, _Cards):
-            players, doubts, seen = _players(*cards, rounds[0].start_ms, rounds[-1].end_ms, tuple(listed))
-            if seen:
+            players, doubts, names, missing = _players(*cards, rounds[0].start_ms, rounds[-1].end_ms, tuple(listed))
+            if missing is None:
                 texts = [f"{label}: {text}" for text in _questions(doubts)]
                 self._players.append({
                     "map_game_id": shown[0]["map_game_id"] if shown else facts[0].map_game_id, "map_label": label,
                     "players": [_player(row, listed, target_place) for row in players]})
-            elif seen is not None:
-                texts = [f"{label}: the app did not find the player cards on screen, so agents and abilities are unknown on this map."]
+            elif missing:
+                texts = [f"{label}: {missing}"]
         if file := self._file(analysis, _Spike):
             known = tuple(listed) or _sure_names(players, target_place)
+            others = () if listed else tuple((row.name, names.difference(dict(row.spellings))) for row in players)
             found = {row.number: row for row in _spike_facts(
-                *file, rounds, known, SITES.get(official_map.casefold()), not listed)}
+                *file, rounds, known, SITES.get(official_map.casefold()), others)}
             for row in shown:
                 if (fact := found.get(row["round_number"])) is not None:
                     _add_spike(row, fact)
@@ -432,13 +462,19 @@ class ScreenFacts:
             return None
         file = self._artifacts.root / row["relative_path"], row["sha256"]
         try:
-            _load(*file)
-        except (OSError, ValueError):
+            state = file[0].stat()
+            return file if _whole(*file, (state.st_size, state.st_mtime_ns)) else None
+        except OSError:
             return None
-        return file
 
 
-@lru_cache(maxsize=16)
+@lru_cache(maxsize=256)
+def _whole(path: Path, sha256: str, _state: tuple[int, int]) -> bool:
+    return file_sha256(path) == sha256
+
+
+# The facts made from a file are kept, so the file itself, which is far larger, is not.
+@lru_cache(maxsize=2)
 def _load(path: Path, sha256: str) -> Mapping[str, Any]:
     content = path.read_bytes()
     if hashlib.sha256(content).hexdigest() != sha256:
@@ -448,31 +484,55 @@ def _load(path: Path, sha256: str) -> Mapping[str, Any]:
 
 @lru_cache(maxsize=256)
 def _spike_facts(path: Path, sha256: str, rounds: tuple[OfficialRound, ...], players: tuple[RosterPlayer, ...],
-                 site_count: int | None, exact_names: bool) -> tuple[spike.SpikeFacts, ...]:
+                 site_count: int | None, others: tuple[tuple[str, frozenset[str]], ...]) -> tuple[spike.SpikeFacts, ...]:
     readings = spike.SpikeReadings.from_dict(_load(path, sha256))
     found = spike.facts(readings, rounds, players, target=TARGET, site_count=site_count)
-    if not exact_names:
+    if not others:
         return found
-    # Without a list, the name on the card and the one beside the bar of the plant have to be spelled alike.
     lines = {row.time_ms: row.banner or "" for row in readings.readings}
+    others_of = dict(others)
     return tuple(
-        replace(row, planter=_UNKNOWN) if row.planter.value is not None and not re.search(
-            rf"(?<!\w){re.escape(str(row.planter.value))}(?!\w)", lines.get(row.planter.picture_ms, ""), re.IGNORECASE)
+        replace(row, planter=_UNKNOWN) if row.planter.value is not None and not _names_only(
+            lines.get(row.planter.picture_ms, ""), str(row.planter.value), others_of[str(row.planter.value)])
         else row for row in found)
+
+
+def _names_only(line: str, name: str, others: Iterable[str]) -> bool:
+    """Whether a line such as `TIG Zed PLANTING` names this player, spelled as on the card, and can name nobody else.
+
+    The first word is the team, and sometimes it is not read. others is every other text that a card showed as a name."""
+
+    said = re.split("[\u4e00-\u9fff]|PLANTING", line, maxsplit=1, flags=re.IGNORECASE)[0]
+    found = re.fullmatch(rf"\W*(?:(\w+)\W+)?{re.escape(name)}\W*", said, re.IGNORECASE)
+    if not found or any(_identity(other) == _identity(name) for other in others):
+        return False
+    first, whole = _identity(found[1] or ""), _identity(said)
+    if not first:
+        return len(name.split()) == 1  # In BIG Zed, the first word of Big Zed can be the team of Zed.
+    return not any(
+        _wrong_letters(first, _identity(other)[:len(first)], unlike=MAX_WRONG_LETTERS + 1) <= MAX_WRONG_LETTERS - 1
+        and SequenceMatcher(None, whole, _identity(other)).ratio() >= player_cards.MIN_SAME_NAME for other in others)
 
 
 @lru_cache(maxsize=256)
 def _players(path: Path, sha256: str, since_ms: int, until_ms: int, listed: tuple[RosterPlayer, ...]
-             ) -> tuple[tuple[player_cards.MapPlayer, ...], tuple[dict[str, Any], ...], bool | None]:
-    """The players of one map, the doubts about them, and whether any card was seen. None: nobody looked for one."""
+             ) -> tuple[tuple[player_cards.MapPlayer, ...], tuple[dict[str, Any], ...], frozenset[str], str | None]:
+    """The players of one map, the doubts about them, every text read as a name, and what to say when no card was read."""
 
     saved = _load(path, sha256)
     readings = [row for row in saved["readings"] if since_ms <= row["at_ms"] <= until_ms]
+    why = {row["why"] for row in saved["not_read"] if row["since_ms"] <= until_ms and row["until_ms"] >= since_ms}
     if not readings:
-        looked = any(row["why"] == player_cards.NOT_SHOWN and row["since_ms"] <= until_ms and row["until_ms"] >= since_ms
-                     for row in saved["not_read"])
-        return (), (), False if looked else None
-    return (*player_cards.decide_players(readings, listed), True)
+        missing = "the app did not find the player cards on screen."
+        if player_cards.NOT_SHOWN not in why:
+            # An unknown screen layout is said once for the whole recording.
+            unknown = any(row["what"] == player_cards.NO_PLACES for row in saved["doubts"])
+            missing = "" if unknown else "the app did not read the player cards on this map."
+        return (), (), frozenset(), missing
+    players, doubts = player_cards.decide_players(readings, listed)
+    if _TEXT_FAILED in why:  # Then a name can be missing because nobody could read it.
+        doubts = tuple(row for row in doubts if row["what"] not in (player_cards.NOT_SEEN, player_cards.FEW_PICTURES))
+    return players, doubts, frozenset(card["name"] for row in readings for card in row["cards"] if card["name"]), None
 
 
 def _round(row: Mapping[str, Any], fact: RoundFact) -> OfficialRound:
@@ -548,10 +608,10 @@ def _questions(doubts: Iterable[Mapping[str, Any]]) -> list[str]:
             listed, seen = _agent(row["listed"]), _agent(row["seen"])
             if other := take(what, listed=row["seen"], seen=row["listed"]):
                 texts.append(f"the match data says that {player} plays {listed} and {other['player']} plays {seen}, but on the player "
-                             "cards it is the other way round. The abilities follow the player cards. Check who plays which agent.")
+                             "cards it is the other way round. Check who plays which agent.")
             else:
-                texts.append(f"the match data says that {player} plays {listed}, but the player cards show {seen}. The abilities "
-                             "follow the player cards. Check which agent is right.")
+                texts.append(f"the match data says that {player} plays {listed}, but the player cards show {seen}. "
+                             "Check which agent is right.")
         elif what == player_cards.NOT_SEEN:
             if other := take(player_cards.NOT_LISTED, seen=row["listed"]):
                 texts.append(f"the match data lists {player} with {_agent(row['listed'])}, but the player cards show the name "
@@ -571,8 +631,9 @@ def _questions(doubts: Iterable[Mapping[str, Any]]) -> list[str]:
         elif "players" in row:
             texts.append(f"the player cards show {_agent(row['seen'])} for both {unfinished._listed(row['players'])}. Check who plays {_agent(row['seen'])}.")
         else:
-            agents = " and ".join(dict.fromkeys(_agent(agent) for _side, agent, _count in row["seen"]))
-            texts.append(f"the player cards show {player} with {agents}. Check which agent is right.")
+            agents = list(dict.fromkeys(_agent(agent) for _side, agent, _count in row["seen"]))
+            texts.append(f"the player cards show {player} with {' and '.join(agents)}. Check which agent is right." if len(agents) > 1
+                         else f"the player cards show {player} with {agents[0]} in both teams. Check which team {player} played for.")
     return texts
 
 

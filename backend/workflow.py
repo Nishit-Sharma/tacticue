@@ -1201,6 +1201,7 @@ class LocalWorkflowService:
         return remove_key()
 
     def _run_batch_locked(self, batch_id: str) -> None:
+        screen_readings.new_run()
         problems = self._find_matches(batch_id) if self.official is not None else []
         batch = self.batch(batch_id)
         job_key = self._batch_key(batch_id)

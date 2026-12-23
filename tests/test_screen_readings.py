@@ -4,7 +4,11 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
+import os
+import socket
 import tempfile
+import threading
+import time
 import unittest
 from contextlib import contextmanager
 from dataclasses import replace
@@ -15,6 +19,7 @@ from unittest import mock
 import cv2
 import numpy as np
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from backend import match_search, screen_readings
 from backend.screen_readings import ScreenFacts, ScreenReaders
@@ -29,9 +34,11 @@ from tests.test_official_workflow import setup
 from tests.test_round_corrections import ReportCase
 from tests.test_spike import Round as MadeUp
 from tests.test_unknown_match import LEFT, RIGHT, answer, doors, report_of, tagged, upload
+from tools import positions
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import StageRun
 from wayfinder.extraction import player_cards, spike
+from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.decode import visit_selective
 from wayfinder.extraction.killfeed import RosterPlayer, TeamRole, TextRecognitionUnavailable
 from wayfinder.extraction.vision import load_production_vision_adapters
@@ -199,7 +206,9 @@ class NormalRuns(unittest.TestCase):
             screen_readings._load.cache_clear()
             part = built.dossier()["machine_read_rounds"]
             self.assertIn("The Spike was read, but the saved file is missing or damaged.", part["screen_readings"][0]["text"])
+            screen_readings._this_run.no_icons = PositionsUnavailable("in the run before")
             built.analysis()
+            self.assertIsNone(screen_readings._this_run.no_icons)
             part = built.dossier()["machine_read_rounds"]
             self.assertEqual(([values(row) for row in spikes(part)], part.get("screen_readings")), ([NO_PLANT, PLANTED], None))
 
@@ -336,8 +345,8 @@ class OnePass(unittest.TestCase):
             ("stretches", crash, "were not read, because "), ("__init__", crash, "were not read, because "),
             ("look", crash, "were not read, because "), ("read", crash, "were not read, because "),
             ("saved", crash, "were not read, because "),
-            ("__init__", icons, "were not read, because Riot's ability icons could not be downloaded. Run the recording again with an "
-                                "internet connection."),
+            ("__init__", icons, "were not read, because Riot's ability icons could not be downloaded. Check the internet connection and "
+                                "run the recording again."),
             ("__init__", TextRecognitionUnavailable("Text recognition did not start."), "were not read, because "),
         ):
             with self.subTest(where=where, error=error), self.assertLogs("backend.screen_readings", "WARNING"):
@@ -348,6 +357,39 @@ class OnePass(unittest.TestCase):
                 self.assertNotIn("division", saved["text"])
         # It is read the next time, and the other one is not.
         self.assertEqual(self.read(reader("cards", [1_000]), reader("spike", [2_000]), key=f"read {crash}")[2], [[1_000]])
+
+    def test_a_damaged_file_is_written_again(self):
+        failed = [{"since_ms": 2_000, "until_ms": 2_000, "why": "text_failed", "who": None}]
+        for name, not_read in (("whole", []), ("partly", failed)):
+            with self.subTest(name):
+                cards = reader(name, [1_000], saved=lambda self: {"readings": self.got, "not_read": not_read})
+                path = self.artifacts.root / self.read(cards)[0]["files"][name]["relative_path"]
+                whole = path.read_bytes()
+                path.write_text("damaged")
+                self.assertEqual(self.read(cards)[1][name]["readings"], [1_000])
+                self.assertEqual(path.read_bytes(), whole)
+
+    def test_database_trouble_costs_only_the_readers(self):
+        with (mock.patch.object(screen_readings, "_finished", side_effect=OperationalError("x", {}, Exception("locked"))),
+              self.assertLogs("backend.screen_readings", "WARNING")):
+            self.assertIn("were not read", self.read(reader("cards", [1_000]))[0]["text"])
+
+    def test_a_reader_that_was_ready_keeps_its_readings_when_a_later_picture_is_lost(self):
+        class Lost(_Numbers):
+            def look(self):
+                if not self._looks:
+                    return ()
+                if len(self._looks) == 1:
+                    lose.start()
+                return super().look()
+
+        lose = mock.patch.object(screen_readings, "_picture_times", side_effect=ContractError("lost"))
+        self.addCleanup(mock.patch.stopall)
+        spikes = type("Spike", (Lost,), {"name": "spike", "stage_key": "spike_readings", "about": "the spike", "looks": ([2_000], [3_000])})
+        with self.assertLogs("backend.screen_readings", "WARNING"):
+            saved, files, _ = self.read(reader("cards", [1_000]), spikes)
+        self.assertEqual(files, {"cards": {"readings": [1_000], "not_read": []}})
+        self.assertTrue(saved["text"].startswith("The spike"), saved["text"])
 
     def test_a_recording_that_cannot_be_decoded_is_said_once_for_all_readers(self):
         with (mock.patch.object(screen_readings, "_picture_times", side_effect=OSError("gone")),
@@ -381,7 +423,7 @@ class OnePass(unittest.TestCase):
                 raise PositionsUnavailable("missing")
             return "icons"
 
-        def fetch(folder, version, rows):
+        def fetch(folder, version, rows, **_limits):
             asked.append((folder, version, {name: len(kept) for name, kept in rows.items()}))
             ready.append(True)
 
@@ -389,6 +431,45 @@ class OnePass(unittest.TestCase):
             self.assertEqual([screen_readings._icons(self.root) for _ in range(2)], ["icons"] * 2)
         (folder, version, rows), = asked
         self.assertEqual((folder, rows["agents"], rows["maps"], rows["abilities"] > 100), (self.root, 0, 0, True))
+
+    def test_a_silent_icon_server_costs_one_short_wait_in_a_run_and_nothing_else(self):
+        cards = reader("cards", [1_000], __init__=lambda self, *_: screen_readings._icons(self_root))
+        self_root, asked, stop = self.root / "riot", [], threading.Event()
+        with socket.create_server(("127.0.0.1", 0)) as silent:
+            silent.settimeout(0.1)
+
+            def accept():
+                kept = []
+                while not stop.is_set():
+                    try:
+                        kept.append(silent.accept())
+                        asked.append(1)
+                    except TimeoutError:
+                        pass
+
+            server = threading.Thread(target=accept)
+            server.start()
+            address = f"http://127.0.0.1:{silent.getsockname()[1]}/{{}}"
+            try:
+                with (mock.patch.object(positions, "CATALOG", address), mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"}),
+                      self.assertLogs("backend.screen_readings", "WARNING")):
+                    screen_readings.new_run()
+                    began = time.monotonic()
+                    for recording in ("one", "two"):
+                        saved, files, _ = self.read(cards, reader("spike", [2_000]), key=recording)
+                        self.assertEqual(set(files), {"spike"})
+                        self.assertIn("could not be downloaded", saved["text"])
+                    self.assertLess(time.monotonic() - began, 9)
+                    self.assertEqual(len(asked), 1)
+                    # The next run asks again, and the limit for everything ends it even sooner.
+                    screen_readings.new_run()
+                    with mock.patch.object(screen_readings, "_ICONS_WITHIN_S", 0.5):
+                        self.read(cards, key="three")
+                    self.assertEqual(len(asked), 2)
+            finally:
+                stop.set()
+                server.join()
+                screen_readings.new_run()
 
 
 class Facts(unittest.TestCase):
@@ -473,6 +554,50 @@ class Facts(unittest.TestCase):
                 saved = self.analysis(spike=round_.readings.to_dict(), player_cards=self.cards(card, "Paper"))
                 self.assertEqual(self.add(saved, round_.row, place=place)[0][0]["spike"]["planter"]["value"], planter)
 
+    def test_without_a_list_a_planter_is_named_only_when_the_line_can_mean_no_teammate(self):
+        big = ["Big Zed", "Big Zad", "Big Zcd", "Big Zod", "Big Zid", "Big Zed"]  # A name that is not sure.
+        for card, teammate, banner, planter in (
+            ("Zed", big, "TIG Big Zed PLANTING", None),
+            ("Zed", big, "Big Zed PLANTING", None),
+            ("Zed", big, "8ig Zed PLANTING", None),
+            ("Zed", "Paper", "TIG Big Zed PLANTING", None),  # The card of Big Zed was never read.
+            ("Zed", big, "TIG Zed PLANTING", "Zed"),
+            ("Zed", big, "Zed PLANTING", "Zed"),
+            ("Zed", "Bigfoot", "BIG Zed PLANTING", "Zed"),
+            ("Big Zed", ["Zed", "Zad", "Zcd", "Zod", "Zid", "Zed"], "BIG Zed PLANTING", None),
+            ("Big Zed", ["Zed", None, None, None, None, None], "BIG Zed PLANTING", None),
+            ("Big Zed", "Paper", "BIG Zed PLANTING", None),
+            ("Big Zed", "Paper", "BIG Big Zed PLANTING", "Big Zed"),
+            ("Zed", ["ZED", None, None, None, None, None], "TIG ZED PLANTING", None),
+            ("Zed", "Paper", "TIG Zed正在部署", "Zed"),
+        ):
+            with self.subTest(card=card, teammate=teammate, banner=banner):
+                round_ = MadeUp(60, plant_s=30, after="spike", banner=banner)
+                saved = self.analysis(spike=round_.readings.to_dict(), player_cards=self.cards(card, teammate))
+                self.assertEqual(self.add(saved, round_.row)[0][0]["spike"]["planter"]["value"], planter)
+
+    def test_names_that_failed_to_be_read_are_no_questions_about_who_played(self):
+        cards = self.cards(*[[None] * 6] * 2)
+        listed = (RosterPlayer("Zed", TeamRole.TARGET, "Sova"), RosterPlayer("Bo", TeamRole.OPPONENT, "Omen"))
+        asked = lambda: self.add(self.analysis(player_cards=cards), MadeUp(60).row, listed=listed)[1]
+        self.assertEqual(len(asked()), 2)
+        cards["not_read"] = [{"since_ms": 100_000, "until_ms": 105_000, "why": "text_failed", "who": None}]
+        self.assertEqual(asked(), [])
+        cards["not_read"][0].update(since_ms=500_000, until_ms=505_000)  # on another map
+        self.assertEqual(len(asked()), 2)
+
+    def test_the_large_files_of_many_recordings_are_not_kept_or_read_twice(self):
+        saved = [self.analysis(player_cards=self.cards(f"Zed{number}", "Paper")) for number in range(20)]
+        look = lambda: [self.add(analysis, MadeUp(60).row)[2] for analysis in saved]
+        first = look()
+        self.assertLessEqual(screen_readings._load.cache_info().currsize, 2)
+        with mock.patch.object(screen_readings.json, "loads", side_effect=AssertionError("read twice")):
+            self.assertEqual(look(), first)
+        # A file that changes later is seen, even one that was only just used.
+        row = saved[-1]["screen_readings"]["files"]["player_cards"]
+        (self.artifacts.root / row["relative_path"]).write_text("damaged")
+        self.assertIn("missing or damaged", look()[-1]["screen_readings"][0]["text"])
+
     def test_the_agent_on_screen_wins_over_the_list_and_the_difference_is_one_question(self):
         listed = (RosterPlayer("Zed", TeamRole.TARGET, "Omen"), RosterPlayer("Paper", TeamRole.TARGET, "Sova"),
                   RosterPlayer("Bench", TeamRole.OPPONENT, "Sage"))
@@ -486,11 +611,16 @@ class Facts(unittest.TestCase):
     def test_a_map_that_never_shows_a_card_says_so_once(self):
         never = {"readings": [], "not_read": [{"since_ms": 100_000, "until_ms": 160_000, "why": "not_shown", "who": None}], "doubts": []}
         _, texts, part = self.add(self.analysis(player_cards=never), MadeUp(60).row)
-        self.assertEqual(texts, ["Ascent: the app did not find the player cards on screen, so agents and abilities are unknown on this map."])
+        self.assertEqual(texts, ["Ascent: the app did not find the player cards on screen."])
         self.assertNotIn("players", part)
-        # Where nobody looked, that is no finding.
-        never["not_read"][0]["why"] = "not_read"
-        self.assertEqual(self.add(self.analysis(player_cards=never), MadeUp(60).row)[1], [])
+        # A picture of another shape, or a map without a known time of live play.
+        for not_read in ([{**never["not_read"][0], "why": "not_read"}], []):
+            unread = {**never, "not_read": not_read}
+            self.assertEqual(self.add(self.analysis(player_cards=unread), MadeUp(60).row)[1:],
+                             (["Ascent: the app did not read the player cards on this map."], {}))
+            # An unknown screen layout is already said once for the recording.
+            unread["doubts"] = [{"what": player_cards.NO_PLACES}]
+            self.assertEqual(self.add(self.analysis(player_cards=unread), MadeUp(60).row)[1:], ([], {}))
 
 
 class FilledSides(ReportCase):
@@ -506,10 +636,10 @@ class PlayerQuestions(unittest.TestCase):
         other = lambda player, listed, seen: {"what": "other_agent", "player": player, "listed": listed, "seen": seen}
         for doubts, expected in (
             ([other("Zed", "Sova", "sage"), other("Ana", "Sage", "sova")], [
-                "the match data says that Zed plays Sova and Ana plays Sage, but on the player cards it is the other way round. The "
-                "abilities follow the player cards. Check who plays which agent."]),
+                "the match data says that Zed plays Sova and Ana plays Sage, but on the player cards it is the other way round. "
+                "Check who plays which agent."]),
             ([other("Zed", "KAY/O", "sage")], [
-                "the match data says that Zed plays KAY/O, but the player cards show Sage. The abilities follow the player cards. "
+                "the match data says that Zed plays KAY/O, but the player cards show Sage. "
                 "Check which agent is right."]),
             ([{"what": "not_seen", "player": "Zed", "listed": "Sova"}, {"what": "not_listed", "name": "Bo", "side": "left", "seen": "sova"}],
              ["the match data lists Zed with Sova, but the player cards show the name Bo with that agent. Check who played."]),
@@ -519,6 +649,8 @@ class PlayerQuestions(unittest.TestCase):
              ["the player cards never show the name Zed. Check whether Zed played."]),
             ([{"what": "two_agents", "player": "Zed", "seen": [["left", "sova", 4], ["left", "kayo", 4]]}],
              ["the player cards show Zed with Sova and KAY/O. Check which agent is right."]),
+            ([{"what": "two_agents", "player": "Zed", "seen": [["left", "sova", 4], ["right", "sova", 4]]}],
+             ["the player cards show Zed with Sova in both teams. Check which team Zed played for."]),
             ([{"what": "two_agents", "players": ["Zed", "Ana"], "seen": "sova"}],
              ["the player cards show Sova for both Zed and Ana. Check who plays Sova."]),
             ([{"what": "few_pictures", "player": "Zed", "listed": "Sova", "seen": []}],
