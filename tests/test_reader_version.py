@@ -10,8 +10,12 @@ from sqlalchemy import select
 
 from backend import workflow
 from tests.recognized_video import LEAGUE, TYPES, unlisted_app
+from tests.test_scoreboard_rounds import COLORS, board, play
 from wayfinder import artifacts, reader_version
 from wayfinder.domain import StageRun
+from wayfinder.extraction import vision
+from wayfinder.game_state import reconstruct_game_state
+from wayfinder.scoreboard_rounds import read_timeline
 
 OLD = {name: hashlib.sha256(name.encode()).hexdigest() for name in (
     "scoreboard", "layout_recognition", "contract", "abilities", "killfeed", "champions_killfeed")}
@@ -55,6 +59,31 @@ class VersionTests(unittest.TestCase):
                       {**vision_input(), "detector_hashes": {"unknown": other}}, {}):
             with self.subTest(saved=saved):
                 self.assertEqual(reader_version.read_by(saved), "older")
+
+    def test_a_score_or_time_that_only_a_message_names_is_a_reading(self):
+        """The rounds of a map that ends with two readings of one score: neither is saved, and only the message has them."""
+        last = max(row.timestamp_ms for row in play(0, (0, 0, 1)))
+
+        def state(*scores):
+            rows = [row for row in play(0, (0, 0, 1)) if row.round_number != 3 or row.timer_seconds is not None]
+            rows += [board(last / 1_000 + number, 3, scores[number >= 8], None) for number in range(16)]
+            timeline = read_timeline(rows, start_ms=0, end_ms=rows[-1].timestamp_ms + 1_000, side_colors=COLORS,
+                                     resolve_team={"AAA": "alpha", "BBB": "beta"}.get, match_teams=("alpha", "beta"),
+                                     target="alpha")
+            return reconstruct_game_state(timeline.intervals, timeline.signals, gaps=timeline.gaps).to_dict()
+
+        first, second = state((2, 1), (3, 0)), state((3, 0), (2, 1))
+        self.assertIn("winner_not_shown", json.dumps(first))
+        self.assertTrue(reader_version.same_readings(first, state((2, 1), (3, 0))))
+        self.assertFalse(reader_version.same_readings(first, second))
+        said = lambda message: [{"code": "winner_not_shown", "message": message}]
+        self.assertTrue(reader_version.same_readings(said("Read as 3:0 at 0:12."), said("At last 3:0, seen at 0:12, was read")))
+        self.assertFalse(reader_version.same_readings(said("Read as 3:0 at 0:12."), said("Read as 3:0 at 0:13.")))
+
+    def test_the_reason_of_a_sample_is_a_reading(self):
+        rows = [[{"timestamp_ms": 1, "coverage": "unreadable", "reason": reason}] for reason in (
+            vision.KILLFEED_UNREADABLE, vision.NO_ABILITY_READER)]
+        self.assertFalse(reader_version.same_readings(*rows))
 
     def test_words_are_no_readings_but_codes_and_times_are(self):
         gap = {"code": "round_not_shown", "message": "The round is not shown.", "start_ms": 1, "round_number": 2}

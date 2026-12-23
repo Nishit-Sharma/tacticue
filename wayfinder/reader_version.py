@@ -6,6 +6,7 @@ in the readings that forgot to raise it.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Iterable, Literal, Mapping
 
 READER_VERSION = 1
@@ -18,8 +19,8 @@ LAST_RELEASE: dict[str, str] = {
 }
 # Where a saved result names one source file, and which one.
 _HASH_FIELDS = {"reader_sha256": "scoreboard", "rule_sha256": "layout_recognition", "contract_hash": "contract"}
-# Fields that hold words for a person. They can change while the readings stay the same.
-_WORDS = frozenset({"message", "reason"})
+# A number, score, time or clock in a message.
+_NUMBER = re.compile(r"\d+(?:[:.]\d+)*")
 
 
 def version_of(saved: Mapping[str, Any]) -> int:
@@ -72,12 +73,16 @@ def _data_files(saved: Mapping[str, Any]) -> tuple[Any, ...]:
 
 
 def same_readings(one: Any, other: Any) -> bool:
-    """Whether two saved results say the same, apart from the words that explain it."""
+    """Whether two saved results say the same, apart from the words of their messages.
+
+    The numbers in a message count, because a score that nothing settles is saved nowhere else. The reason of a sample
+    counts as a whole: it is one of a few fixed texts that say what happened, so it works as a code.
+    """
 
     return _without_words(one) == _without_words(other)
 
 
 def _without_words(value: Any) -> Any:
     if isinstance(value, Mapping):
-        return {key: _without_words(item) for key, item in value.items() if key not in _WORDS}
+        return {key: _NUMBER.findall(str(item)) if key == "message" else _without_words(item) for key, item in value.items()}
     return [_without_words(item) for item in value] if isinstance(value, (list, tuple)) else value
