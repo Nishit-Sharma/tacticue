@@ -170,3 +170,17 @@ pageTest("a finding shows how sure it is and the rounds behind it", async (t) =>
   assert.ok((await part.textContent()).includes((await report()).findings.why_none));
   assert.equal(await part.getByText("means").count(), 0);
 });
+
+pageTest("a highlight without a label is shown with the rounds to confirm", async (t) => {
+  await scene({ scene: "wins after" });
+  const { findings } = await report();
+  if (!findings) return t.skip("this backend has no findings");
+  const highlight = findings.highlights.find((row) => row.label === "");
+  assert.ok(highlight, "no highlight without a label");
+  const page = await open();
+  const shown = page.locator(".finding", { hasText: highlight.sentence }).first();
+  assert.ok((await shown.textContent()).includes(highlight.checked));
+  assert.equal(await shown.locator(".status-badge").count(), 0);
+  assert.equal(await shown.locator(".round-links a").count(), highlight.to_confirm.length);
+  assert.deepEqual(page.errors, []);
+});

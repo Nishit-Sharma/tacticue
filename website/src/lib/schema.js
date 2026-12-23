@@ -250,7 +250,7 @@ function isFindings(value) {
   return (
     ["highlights", "others"].every((name) => Array.isArray(value[name]) && value[name].every(isFinding)) &&
     // A highlight says what a person checked. The page has no words of its own for that.
-    value.highlights.every((row) => !isKnown(row) || (isFilled(row.checked) && isFilled(row.label))) &&
+    value.highlights.every((row) => !isKnown(row) || isFilled(row.checked)) &&
     (value.unanswered === undefined || (Array.isArray(value.unanswered) && value.unanswered.every((row) => (
       isRecord(row) && isText(row.text) && isLeftOut(row.left_out)
     )))) &&

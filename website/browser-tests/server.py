@@ -57,8 +57,8 @@ def small(first=((2, TARGET[0], OPPONENT[0]), (5, OPPONENT[1], TARGET[1])), seco
         round_(5, "us", fifth, kills=((3, TARGET[3], OPPONENT[2]),), notices=() if fifth else NO_SIDE)]
 
 
-def many(rounds: int, often: int):
-    """Three maps in which the scouted team has the first kill in `often` of ten rounds."""
+def many(rounds: int, often: int, wins_after: bool = False):
+    """Three maps in which the scouted team has the first kill in `often` of ten rounds, and with wins_after wins all those."""
 
     maps = []
     for place, name in enumerate(("Ascent", "Bind", "Haven")):
@@ -66,7 +66,7 @@ def many(rounds: int, often: int):
         for number in range(1, rounds + 1):
             ours = (number * 7 + place) % 10 < often
             killer, victim = (TARGET[number % 5], OPPONENT[number % 4]) if ours else (OPPONENT[number % 5], TARGET[number % 4])
-            winner, notices = "us" if number % 2 else "them", ()
+            winner, notices = "us" if number % 2 or wins_after and ours else "them", ()
             if number % 6 == 5:
                 winner, notices = None, NO_WINNER
             rows.append(round_(number, winner, "attack" if (number <= 12) == (place != 1) else "defense",
@@ -92,6 +92,7 @@ class Scenes:
         other = [round_(1, "them", kills=((3, OPPONENT[0], TARGET[0]),)), round_(2, "them", kills=((3, TARGET[1], OPPONENT[1]),))]
         maps = {
             "small": lambda: [("Ascent", small())], "big": lambda: many(24, 5), "habit": lambda: many(24, 9),
+            "wins after": lambda: many(24, 5, True),
             "one name": lambda: [("Ascent", same), ("Ascent", other)], "two recordings": lambda: [("Ascent", same), ("Ascent", other)],
             "one moment": lambda: [("Ascent", [round_(1, kills=((3, TARGET[0], OPPONENT[0]), (3, OPPONENT[1], TARGET[1])))])],
         }[name]()

@@ -75,7 +75,7 @@ test("a damaged finding is refused", () => {
   // A death can be in both lists, so their length says nothing about the count.
   assert.equal(read({ unit: "deaths", count: 5, out_of: 9, against: [0, 1] }), true);
   for (const damage of [
-    { count: 3 }, { rounds: [7] }, { rounds: [-1] }, { against: [0] }, { count: 2, rounds: [0, 0], out_of: 3 }, { unit: "" },  { sureness: "" }, { checked: "" }, { label: "" }, { reviewed: 3 }, { agrees: 3 },
+    { count: 3 }, { rounds: [7] }, { rounds: [-1] }, { against: [0] }, { count: 2, rounds: [0, 0], out_of: 3 }, { unit: "" },  { sureness: "" }, { checked: "" }, { label: null }, { reviewed: 3 }, { agrees: 3 },
     { to_confirm: null }, { side: "left" }, { unit: "deaths", count: 10, out_of: 9 }, { left_out: [{ reason: "", rounds: [2] }] },
   ]) assert.equal(read(damage), false, JSON.stringify(damage));
   assert.equal(read({}, { rounds: [round(1), round(2), round(3, null)], others: [{ ...finding, id: "b", rounds: [2] }] }), false, "a round without a clip");
@@ -107,4 +107,47 @@ test("a report that contradicts itself is refused, and one from a newer app open
   assert.equal(read({}, [listed(1, { end_ms: -1 }), listed(2), listed(3)]), false, "an end before the start");
   assert.equal(isDossier(reportWith({ claims: [{ kind: "plants", anything: 1 }], read_again: [{ map_game_id: "1", map_label: "Ascent" }] })), true);
   assert.equal(isDossier(reportWith({ read_again: [{ map_game_id: "1" }] })), false);
+});
+
+test("a highlight that is no tell has no label, and the report opens", () => {
+  // As the app wrote it about three invented maps of 24 rounds.
+  const highlight = {
+    id: "won_after_first_kill:general",
+    kind: "won_after_first_kill",
+    topic: "after_first_kill",
+    official_map: null,
+    side: null,
+    player: null,
+    sentence: "Harbor Foxes won 30 of 30 rounds in which it got the first kill.",
+    comparison: "River City: 18 of 30.",
+    sureness: "Unlikely to be luck (30 rounds on 3 maps). The true rate could be 9 to 10 in 10. But one or two misread rounds could undo this.",
+    checked: "A person reviewed 0 of the 30 rounds behind this. None was fully compared with the official record. No reviewed round counts for this. The app read rounds behind this that nobody reviewed. A person should confirm 3 more before you build on it.",
+    label: "",
+    suggestion: "Consider practising rounds that start with your first player lost, since they rarely let those go.",
+    tell: null,
+    stands_out: "often",
+    fragile: true,
+    reviewed_only: "nothing",
+    count: 30,
+    out_of: 30,
+    unit: "rounds",
+    maps: 3,
+    reviewed: 0,
+    agrees: 0,
+    rounds: [1, 2, 5, 8, 9, 11, 12, 15, 18, 19, 21, 26, 29, 30, 32, 33, 36, 39, 42, 43, 50, 51, 53, 54, 57, 60, 61, 63, 67, 71],
+    against: [],
+    to_confirm: [1, 2, 26],
+    left_out: [{"reason": "its winner is unknown", "rounds": [22, 40, 46, 64, 70]}],
+  };
+  const rounds = Array.from({ length: 72 }, (_, place) => ({ map_game_id: String(1 + Math.floor(place / 24)), round_number: 1 + place % 24 }));
+  const read = (damage) => isDossier(reportWith({
+    rounds: rounds.map((round) => listed(round.round_number, round)),
+    findings: {
+      rounds: rounds.map((round) => ({ ...round, official_map: "Ascent", clip: sha, reviewed: false, agrees: null })),
+      highlights: [{ ...highlight, ...damage }], others: [], unanswered: [], why_none: null, rule: "", counted: 72, maps: 3, compared: 5,
+    },
+  }));
+  assert.equal(read({}), true);
+  assert.equal(read({ label: null }), false);
+  assert.equal(read({ checked: "" }), false);
 });
