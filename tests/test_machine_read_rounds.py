@@ -4,10 +4,15 @@ from __future__ import annotations
 
 import random
 import unittest
+from functools import lru_cache
 from types import SimpleNamespace
+from unittest import mock
+
+import numpy as np
 
 from tests.test_killfeed_round_window import ALPHA, BLACK, BRAVO, CHARLIE, DELTA, FIRST, SECOND, SOURCE
 from tests.test_scoreboard_rounds import COLORS, SETUP_S, absent, hide, play
+from wayfinder.extraction import vision
 from wayfinder.extraction.broadcast_signals import BroadcastInterval, BroadcastState
 from wayfinder.extraction.contract import ContractError, CoverageState, Frame
 from wayfinder.extraction.killfeed import KillfeedRow, KillfeedSample
@@ -88,6 +93,16 @@ class MachineReadStateTests(unittest.TestCase):
 
 
 STEP_MS = 500
+
+
+@lru_cache
+def rows_in_black(shape, count):
+    return find_rows(np.zeros(shape, np.uint8), count)
+
+
+# Every picture in report() is black, so looking for killfeed rows in one of them is enough.
+find_rows = vision._localized_row_crops
+rows_once = mock.patch.object(vision, "_localized_row_crops", lambda pixels, count: rows_in_black(pixels.shape, count))
 LEFT_OUT = "Ascent: no kills were read that can be counted. The rounds say which kills were left out, and why."
 
 
@@ -95,6 +110,7 @@ def kills(rows, *shown):
     return report(rows, *shown)[:2]
 
 
+@rows_once
 def report(rows, *shown):
     """Show (pair, start, end) killfeed rows over the given scoreboard and return the kills found, and the unknowns."""
 

@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 
 from backend.workflow import LocalWorkflowService
-from tests.generated import made_once
+from tests.generated import decoded_once, made_once
 from tests.killfeed_video import _FEED_HEIGHT, _FEED_WIDTH, _FEED_X, _ROW_HEIGHT, ROOT, players, text_reader
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.extraction import killfeed
@@ -212,6 +212,7 @@ def app():
     with tempfile.TemporaryDirectory() as directory:
         built = App(Path(directory))
         with (
+            decoded_once(),
             mock.patch.object(killfeed, "_apple_vision_ocr", lambda pixels, roster: built.recognize(pixels, roster)),
             mock.patch("wayfinder.extraction.scoreboard._apple_vision_ocr", lambda pixels, roster: built.recognize(pixels, roster)),
             mock.patch("wayfinder.extraction.vision._layout_path", return_value=built.layouts),

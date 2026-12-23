@@ -39,7 +39,7 @@ else
   HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install "${packages[@]}" uv
   export UV_PYTHON_INSTALL_DIR="$tools/python" UV_LINK_MODE=copy
   uv venv --managed-python --python 3.12 "$tools/venv"
-  uv pip install --python "$tools/venv/bin/python" --compile-bytecode -r backend/requirements.txt
+  uv pip install --python "$tools/venv/bin/python" --compile-bytecode -r requirements-dev.txt
   (
     cd "$brew"
     {

@@ -3,11 +3,12 @@
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import React from "react";
+import { BatchBadge } from "@/components/batch-badge";
 import { MatchChoice, OfficialDataPanel } from "@/components/official-data";
+import { asksForBatchAgain, batchHref, batchStateText, countRecordings, dossierHref, isFinished, missingWindowText, windowText } from "@/lib/batch-state";
 import { needsChoice, searchStep } from "@/lib/official-search";
 import { isWorkflowBatch } from "@/lib/schema";
 
-const TERMINAL = new Set(["completed", "partial", "failed"]);
 const STAGE_LABELS = {
   source_probe: "Read source metadata",
   official_match: "Find the official match",
@@ -22,7 +23,7 @@ function StatusBadge({ status }) {
 }
 
 function SourceProgress({ row, batch, onChosen }) {
-  const finished = TERMINAL.has(batch.status);
+  const finished = isFinished(batch.status);
   const search = searchStep(row);
   return (
     <details className="source-row" open={finished && needsChoice(row.official_match) ? true : undefined}>
@@ -109,10 +110,10 @@ function UploadWorkflow() {
           signal: controller.signal,
         });
         const payload = await response.json();
-        if (response.status === 404) keepPolling = false;
+        keepPolling = asksForBatchAgain({ httpStatus: response.status });
         if (!response.ok) throw new Error(payload.detail || "Unable to refresh batch progress");
         if (!isWorkflowBatch(payload) || payload.id !== batchId) throw new Error("The local analyzer returned invalid batch progress");
-        keepPolling = !TERMINAL.has(payload.status);
+        keepPolling = asksForBatchAgain({ httpStatus: response.status, status: payload.status });
         if (!cancelled) {
           setBatch(payload);
           setProgressError("");
@@ -168,7 +169,7 @@ function UploadWorkflow() {
   function open(payload) {
     if (!isWorkflowBatch(payload)) return;
     setBatch(payload);
-    router.push(`/upload?batch=${encodeURIComponent(payload.id)}`, { scroll: false });
+    router.push(batchHref(payload.id), { scroll: false });
   }
 
   function openChosen(payload) {
@@ -185,8 +186,7 @@ function UploadWorkflow() {
   }
 
   const availableGames = Array.isArray(batch?.map_games) ? batch.map_games : [];
-  const batchWindow = metaWindows.find((row) => row.id === batch?.meta_window_id);
-  const dossierHref = `/dossier/${encodeURIComponent(batch?.target_team_name || batch?.target_team || targetTeam)}?meta_window_id=${encodeURIComponent(batch?.meta_window_id || metaWindow)}`;
+  const recordings = countRecordings(batch?.sources || []);
 
   return (
     <main id="main-content" className="workflow-page">
@@ -253,7 +253,7 @@ function UploadWorkflow() {
                   <option value="">Find it from the recording</option>
                   {metaWindows.map((row) => (
                     <option key={row.id} value={row.id}>
-                      {row.patch_window_id} × {row.competition_phase_id}
+                      {row.name || `${row.patch_window_id} × ${row.competition_phase_id}`}
                     </option>
                   ))}
                 </select>
@@ -286,11 +286,11 @@ function UploadWorkflow() {
           <section className="panel" aria-labelledby="progress-heading">
             <div className="panel-header status-line">
               <h2 id="progress-heading">Batch progress</h2>
-              <StatusBadge status={batch.status} />
+              <BatchBadge status={batch.status} recordings={recordings} />
               <span className="mono">{batch.progress}%</span>
             </div>
             <div className="panel-body stack">
-              <p className="muted">Keep this page’s address to reopen the batch. You can reload or leave while the local analyzer continues.</p>
+              <p className="muted">You can close or leave this page while the local analyzer continues. The home page lists your batches.</p>
               <div className="progress-track" role="progressbar" aria-label="Batch progress" aria-valuemin={0} aria-valuemax={100} aria-valuenow={batch.progress}>
                 <span style={{ width: `${batch.progress}%` }} />
               </div>
@@ -309,7 +309,7 @@ function UploadWorkflow() {
                 </div>
               ) : null}
               <div role="status" aria-live="polite" className="muted">
-                {batch.status === "processing" ? `Processing ${batch.sources.length} sources. ${batch.sources.some(searchStep) ? "Looking for the official match. " : ""}${availableGames.length} Map Games available.` : `Batch ${batch.status}. ${availableGames.length} Map Games available.`}
+                {batch.status === "processing" ? `Processing ${batch.sources.length} sources. ${batch.sources.some(searchStep) ? "Looking for the official match. " : ""}${availableGames.length} Map Games available.` : `${batchStateText(batch.status, recordings)}. ${availableGames.length} Map Games available.`}
               </div>
             </div>
           </section>
@@ -323,7 +323,7 @@ function UploadWorkflow() {
               </div>
               <div>
                 <div className="section-label">Meta Window</div>
-                <strong>{batchWindow ? `${batchWindow.patch_window_id} × ${batchWindow.competition_phase_id}` : batch.meta_window_id.split("@")[0].replace("&", " × ") || (TERMINAL.has(batch.status) ? "Not found" : "Being found from the recording")}</strong>
+                <strong>{windowText(batch) || missingWindowText(batch.status)}</strong>
               </div>
               {availableGames.length ? (
                 <ul className="plain-list">
@@ -337,9 +337,9 @@ function UploadWorkflow() {
                   ))}
                 </ul>
               ) : (
-                <div className="empty-state">{TERMINAL.has(batch.status) ? "No Map Games were indexed. Expand each source to check its status and errors." : "No Map Games yet. This list updates while the batch runs."}</div>
+                <div className="empty-state">{isFinished(batch.status) ? "No Map Games were indexed. Expand each source to check its status and errors." : "No Map Games yet. This list updates while the batch runs."}</div>
               )}
-              {batch.meta_window_id ? <Link href={dossierHref} className="primary-button">Open dossier</Link> : null}
+              {batch.meta_window_id ? <Link href={dossierHref(batch)} className="primary-button">Open dossier</Link> : null}
               {availableGames.some((game) => !game.ready) ? <Link href="/review" className="secondary-button">Review ambiguities</Link> : null}
             </div>
           </aside>

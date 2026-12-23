@@ -6,6 +6,7 @@ import logging
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
@@ -14,7 +15,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import Integer, LargeBinary, cast, delete, func, select, text, update
 from sqlalchemy.exc import OperationalError
 
 from wayfinder.analysis import (
@@ -121,6 +122,7 @@ from wayfinder.review import (
     _extracted_by,
     _published_analysis,
     _round_clip_bounds,
+    games_of_teams,
     published_extraction,
     published_maps,
     report_publication,
@@ -248,6 +250,8 @@ class LocalWorkflowService:
         self.ingestor = Ingestor(store=store, artifacts=artifacts)
         self._evidence_clip_cache: dict[str, EvidenceClip] = {}
         self._evidence_files: dict[str, VerifiedFile] = {}
+        self._result_sources: dict[int | None, int] = {}
+        self._shown: tuple[Any, dict[tuple[str, str], set[int]]] = None, {}
         self.recorded_context = recorded_context or default_recorded_context(
             Path(__file__).resolve().parents[1], official.matches if official else None
         )
@@ -291,10 +295,9 @@ class LocalWorkflowService:
         team = self.recorded_context.report_team
         with self.store.session() as session:
             corrected = set(session.scalars(select(GroundTruthCorrection.map_game_id)))
-            names = {game.series.target_team for game in session.scalars(select(MapGame))
+            names = {game.series.target_team for game in games_of_teams(session, lambda name: (
+                         name.casefold() != target_team.casefold() and team(name).casefold() == team(target_team).casefold()))
                      if game.metadata_json.get("meta_window_id") == meta_window_id
-                     and game.series.target_team.casefold() != target_team.casefold()
-                     and team(game.series.target_team).casefold() == team(target_team).casefold()
                      and (corrected_source is None
                           or game.id in corrected and game.series.segment.source_id == corrected_source)}
         return " and ".join(f'"{name}"' for name in sorted(names))
@@ -1171,24 +1174,9 @@ class LocalWorkflowService:
              "official_match": self._official_match(searches.get(int(run.stage_key.split(":", 1)[1])))}
             for run in source_runs
         ]
-        failed = sum(row["status"] == "failed" for row in sources)
-        completed = sum(row["status"] == "completed" for row in sources)
-        terminal = completed + failed
-        if batch_run.status == "failed":
-            status = "failed"
-        elif terminal < len(sources):
-            status = "processing" if batch_run.status == "running" or searches else "pending"
-        elif failed:
-            status = "partial"
-        else:
-            status = "completed"
-
-        team = str(batch_run.input_json.get("target_team", ""))
-        window = str(batch_run.input_json.get("meta_window_id", ""))
-        if not window:
-            window = next((row["official_match"]["meta_window_id"] for row in sources
-                           if row["official_match"] and row["official_match"]["meta_window_id"]), "")
-            team = self.recorded_context.report_team(team)
+        terminal = sum(row["status"] in {"completed", "failed"} for row in sources)
+        status = _batch_status(batch_run.status, [row["status"] for row in sources], bool(searches))
+        team, window = self._batch_scope(batch_run.input_json, (row["official_match"] for row in sources))
         return {
             "id": batch_id,
             "status": status,
@@ -1197,6 +1185,7 @@ class LocalWorkflowService:
             "target_team_name": self.recorded_context.team_name(
                 self.recorded_context.metadata.resolve_team(team) or team),
             "meta_window_id": window,
+            "meta_window_name": self.recorded_context.window_name(window),
             "partial": status == "partial",
             "sources": sources,
             "map_games": self._map_games(
@@ -1206,6 +1195,109 @@ class LocalWorkflowService:
             ),
             "error": batch_run.error,
         }
+
+    def _batch_scope(self, inputs: Mapping[str, Any], matches: Iterable[Mapping[str, Any] | None]) -> tuple[str, str]:
+        """The team and Meta Window of a batch. Without a chosen window, the first official match with one gives it."""
+
+        team, window = str(inputs.get("target_team", "")), str(inputs.get("meta_window_id", ""))
+        if window:
+            return team, window
+        window = next((match["meta_window_id"] for match in matches if match and match["meta_window_id"]), "")
+        return self.recorded_context.report_team(team), window
+
+    def recent_batches(self, limit: int) -> dict[str, Any]:
+        """The newest batches first, each with its state and how many of its recordings are finished."""
+
+        # A damaged row does not hide the others: its text is read with a mark for each bad byte, and its inputs as bytes.
+        with self.store.session() as session, _damaged_text(session):
+            total = session.scalar(select(func.count()).select_from(StageRun).where(StageRun.stage_key == "batch"))
+            batches = session.execute(
+                select(StageRun.job_key, StageRun.status, StageRun.created_at_ms,
+                       cast(StageRun.input_json, LargeBinary).label("inputs"))
+                .where(StageRun.stage_key == "batch").order_by(StageRun.id.desc()).limit(limit)).all()
+            parts: dict[str, list[Any]] = {row.job_key: [] for row in batches}
+            for part in session.execute(
+                    select(StageRun.job_key, StageRun.stage_key, StageRun.status, StageRun.output_artifact_id,
+                           cast(StageRun.input_json, LargeBinary).label("inputs"))
+                    .where(StageRun.job_key.in_(parts), StageRun.stage_key != "batch").order_by(StageRun.id)):
+                parts[part.job_key].append(part)
+        team_name = cache(lambda team: self.recorded_context.team_name(self.recorded_context.metadata.resolve_team(team) or team))
+        window_name = cache(self.recorded_context.window_name)
+        items = []
+        for row in batches:
+            item = {"id": row.job_key.removeprefix("batch:"),
+                    "started_at_ms": row.created_at_ms if type(row.created_at_ms) is int else None}
+            try:
+                self._batch_key(item["id"])
+                inputs = _saved_inputs(row.inputs)
+                if inputs is None or any(_saved_inputs(part.inputs) is None for part in parts[row.job_key]) or not (
+                        {row.status, *(part.status for part in parts[row.job_key])} <= {"pending", "running", "completed", "failed"}):
+                    raise ValueError("The batch cannot be read")
+                recordings = [part for part in parts[row.job_key] if part.stage_key.startswith("source:")]
+                states = [part.status for part in recordings]
+                searches = sorted((part for part in parts[row.job_key] if part.stage_key.startswith("official_match:")),
+                                  key=lambda part: int(part.stage_key.split(":", 1)[1]))
+                team, window = self._batch_scope(inputs, map(self._official_match, searches))
+                own = {self._result_source_id(part.output_artifact_id) for part in recordings
+                       if part.status == "completed" and part.output_artifact_id} - {None}
+                listed = {
+                    **item, "readable": True, "status": _batch_status(row.status, states, bool(searches)),
+                    "target_team": team, "target_team_name": team_name(team),
+                    "meta_window_id": window, "meta_window_name": window_name(window),
+                    "recordings": {"total": len(states), "done": states.count("completed"), "failed": states.count("failed")},
+                    "has_dossier": self._links_to_dossier(own, team_name(team) or team, window),
+                }
+                json.dumps(listed, ensure_ascii=False).encode()  # Half a character in a name cannot be sent.
+                items.append(listed)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                items.append({**item, "readable": False})
+        return {"items": items, "total": total}
+
+    def _result_source_id(self, artifact_id: int | None) -> int | None:
+        """The recording that a saved result is about. A result never changes, so it is opened once."""
+
+        if artifact_id not in self._result_sources:
+            result = self._artifact_json(artifact_id)
+            source_id = result.get("source_id") if isinstance(result, dict) else None
+            if type(source_id) is not int:
+                return None
+            self._result_sources[artifact_id] = source_id
+        return self._result_sources[artifact_id]
+
+    def _shown_sources(self, target_team: str, meta_window_id: str) -> set[int]:
+        """The recordings with a map in the report that dossier() opens. Only dossier() decides what that is.
+
+        The answer is kept until a publication, a correction, a report or a step of any map's analysis is saved or
+        withdrawn. A file changed on disk alone does not renew it."""
+
+        with self.store.session() as session:
+            version = (
+                session.execute(select(func.count(), func.max(StageRun.id), func.max(StageRun.updated_at_ms),
+                                       func.sum(cast(StageRun.stale, Integer)),
+                                       func.sum(cast(StageRun.status == "completed", Integer)))
+                                .where(StageRun.map_game_id.is_not(None) | (StageRun.stage_key == "dossier"))).one(),
+                session.execute(select(SourcePublication.id, SourcePublication.status, SourcePublication.result_artifact_id)
+                                .order_by(SourcePublication.id)).all(),
+                session.scalar(select(func.max(GroundTruthCorrection.id))))
+        kept = self._shown
+        if kept[0] != version:
+            kept = self._shown = version, {}
+        scope = target_team, meta_window_id
+        if scope not in kept[1]:
+            report = self.dossier(target_team=target_team, meta_window_id=meta_window_id)
+            maps = {int(game_id) for playbook in report["map_playbooks"] for game_id in playbook["map_games"]}
+            maps |= {int(row["map_game_id"]) for part in ("round_explorer", "machine_read_rounds") for row in report[part]["rounds"]}
+            with self.store.session() as session:
+                kept[1][scope] = set(session.scalars(select(Segment.source_id).join(Series, Series.segment_id == Segment.id)
+                                                     .join(MapGame, MapGame.series_id == Series.id).where(MapGame.id.in_(maps))))
+        return kept[1][scope]
+
+    def _links_to_dossier(self, own: set[int], target_team: str, meta_window_id: str) -> bool:
+        try:
+            return bool(own and meta_window_id) and not own.isdisjoint(self._shown_sources(target_team, meta_window_id))
+        except Exception as error:  # The page of the dossier fails the same way, so there is nothing to link to.
+            logger.warning("the dossier of %s does not open: %s", target_team, error)
+            return False
 
     def _official_match(self, search: StageRun | None) -> dict[str, Any] | None:
         """What the search for a recording's match found, with the match the recording has now."""
@@ -4034,6 +4126,38 @@ def _recording_names(session: Any, target_team: str, meta_window_id: str) -> dic
             names[source.id] = (name if len(sources) == 1 else f"{folder}/{name}" if len(set(folders)) == len(folders)
                                 else f"{name} (file {number} of {len(sources)} with this name)")
     return names
+
+
+def _batch_status(batch: str, sources: Sequence[str], searched: bool) -> str:
+    """The state of a batch, from its own run, those of its recordings, and whether a search for a match began."""
+
+    if batch == "failed":
+        return "failed"
+    unread = any(status not in {"completed", "failed"} for status in sources)
+    # The report is made after the last recording, and that can still fail.
+    if unread or batch != "completed":
+        return "processing" if batch == "running" or searched or not unread else "pending"
+    return "partial" if "failed" in sources else "completed"
+
+
+def _saved_inputs(saved: bytes | None) -> dict[str, Any] | None:
+    try:
+        inputs = json.loads(saved or b"")
+    except (RecursionError, ValueError):
+        return None
+    return inputs if isinstance(inputs, dict) else None
+
+
+@contextmanager
+def _damaged_text(session: Any) -> Iterator[None]:
+    """Read text that is not UTF-8 with a mark in it, where the database driver would refuse the whole answer."""
+
+    connection = session.connection().connection.driver_connection
+    usual, connection.text_factory = connection.text_factory, lambda saved: saved.decode("utf-8", "replace")
+    try:
+        yield
+    finally:
+        connection.text_factory = usual
 
 
 def _digest(value: str) -> str:
