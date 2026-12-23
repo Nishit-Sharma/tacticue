@@ -1,0 +1,305 @@
+"""Which player used which ability and when, from the charges on the player cards.
+
+`facts` joins the saved readings of `player_cards` with the rounds and the players. It opens no file and no picture.
+
+A use is a charge that goes away while its player is alive and play is live. One picture never decides that: the lower
+count has to stay in a later clear picture of the same player's life, because a card that fades in or out can look
+empty. A charge that comes back needs one picture only, when the whole card is clear: a fading card loses marks and
+never gains one, and a smoke or an ultimate can be used again within a second.
+
+An ability is "not used" only when its charge was there in the first picture, stayed there, and was watched to the
+player's death or the round's end. All else is "not seen", with the stretch and the reason.
+
+What the cards cannot show: a charge gone before the first picture (placed or used while buying, or never bought),
+abilities that run on fuel, Astra's stars, and what Clove does after death.
+"""
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+from typing import Any, Iterable, Mapping, Sequence
+
+from .player_cards import BULLETS, LEFT, LIVE, NOT_READ, NOT_SHOWN, RIGHT, SLOTS, TEXT_FAILED, MapPlayer
+
+USED, NOT_USED, NOT_SEEN = "used", "not_used", "not_seen"
+# Why an ability was not seen, besides the reasons of the saved readings.
+UNCLEAR, GONE_BEFORE, NO_CHARGE_SHOWN, AFTER_DEATH = "unclear", "gone_before", "no_charge_shown", "after_death"
+
+# A lower count has to stay this long. The cards are read once a second, give or take some milliseconds.
+HOLD_MS = 900
+# With clear pictures no further apart than this, a player counts as watched. No charge comes back faster.
+WATCHED_MS = 3_100
+# Shots of the one gun with bullets that are no further apart than this are one use.
+SPELL_MS = 5_000
+
+# Used without the loss of a charge: Viper's wall, Skye's healing, Neon's running. A charge that goes is still a use.
+FUEL = {("viper", "ability2"), ("skye", "grenade"), ("neon", "ability2")}
+# Abilities that can be taken back in live play, by Riot's descriptions. A second use may be the same device again.
+TAKEN_BACK = {
+    ("chamber", "grenade"), ("chamber", "ability2"), ("cypher", "grenade"), ("cypher", "ability2"),
+    ("deadlock", "ability1"), ("killjoy", "ability1"), ("killjoy", "ability2"), ("veto", "ability2"),
+    ("vyse", "ability2"),
+}
+ACTS_AFTER_DEATH = "clove"
+
+
+@dataclass(frozen=True)
+class RoundSpan:
+    """One round's live play. `None` is a time that is not known."""
+
+    number: int
+    live_start_ms: int | None
+    end_ms: int | None
+
+
+@dataclass(frozen=True)
+class _Look:
+    at_ms: int
+    card: Mapping[str, Any]
+
+
+@dataclass(frozen=True)
+class _Step:
+    """A count that changed and stayed changed, between the last picture before it and the first one after it."""
+
+    since_ms: int
+    at_ms: int
+    before: int
+    after: int
+
+
+def facts(readings: Mapping[str, Any], rounds: Iterable[Any], players: Sequence[MapPlayer]) -> list[dict[str, Any]]:
+    """What every player used in each round. `rounds` have a number, live_start_ms and end_ms, like `RoundSpan`.
+
+    A card belongs to the player who is sure to have its agent on its side of the screen, wherever the card stands.
+    An agent on screen without such a player gets a row with the player None.
+    """
+
+    named = {(player.side, player.agent): player.name for player in players if player.sure}
+    live = [row for row in readings["readings"] if row["phase"] == LIVE]
+    return [_round_facts(row, live, readings["not_read"], named) for row in rounds]
+
+
+def _round_facts(
+    row: Any, live: Sequence[Mapping[str, Any]], not_read: Sequence[Mapping[str, Any]],
+    named: Mapping[tuple[str, str], str],
+) -> dict[str, Any]:
+    start, end = row.live_start_ms, row.end_ms
+    known = start is not None and end is not None and start < end
+    pictures = [one for one in live if start <= one["at_ms"] < end] if known else []
+    taken = [one["at_ms"] for one in pictures]
+    looks: dict[tuple[str, str], list[_Look]] = {key: [] for key in named}
+    for one in pictures:
+        times = Counter((card["side"], card["agent"]) for card in one["cards"])
+        for card in one["cards"]:
+            key = card["side"], card["agent"]
+            if card["agent"] and times[key] == 1:
+                looks.setdefault(key, []).append(_Look(one["at_ms"], card))
+    order = {LEFT: 0, RIGHT: 1}
+    return {
+        "round": row.number,
+        "players": [
+            {"player": named.get(key), "side": key[0], "agent": key[1],
+             **(_Player(key[1], looks[key], start, end, taken, not_read).facts() if known else _nothing())}
+            for key in sorted(looks, key=lambda key: (order[key[0]], key[1]))
+        ],
+    }
+
+
+def _nothing() -> dict[str, Any]:
+    """The facts of a player in a round whose start or end is not known."""
+
+    unseen = [_unseen(None, None, NOT_READ)]
+    return {
+        "died_ms": None,
+        "abilities": {slot: {"state": NOT_SEEN, "uses": [], "back_ms": [], "not_seen": unseen} for slot in SLOTS},
+        "ultimate": {"ready_ms": None, "ready_at_start": None, "used_ms": [], "not_seen": unseen},
+    }
+
+
+class _Player:
+    """One player's cards in one round."""
+
+    def __init__(
+        self, agent: str, looks: Sequence[_Look], start_ms: int, end_ms: int, taken: Sequence[int],
+        not_read: Sequence[Mapping[str, Any]],
+    ) -> None:
+        self.agent, self.looks, self.start_ms, self.end_ms = agent, looks, start_ms, end_ms
+        self.taken = taken  # the times of all pictures, also those without this player's card
+        self.not_read = [row for row in not_read if row["why"] != TEXT_FAILED]  # that is about names only
+        self.lives, self.died_ms = self._lives()
+
+    def facts(self) -> dict[str, Any]:
+        return {
+            "died_ms": self.died_ms,
+            "abilities": {slot: self._ability(number, slot) for number, slot in enumerate(SLOTS)},
+            "ultimate": self._ultimate(),
+        }
+
+    def _lives(self) -> tuple[list[tuple[int, int]], int | None]:
+        """The stretches in which the player lived, and when the last one ended with a death.
+
+        A card that is dead in one picture and alive again in the next was covered, so that is no death.
+        """
+
+        states = [(look.at_ms, look.card["alive"]) for look in self.looks if look.card["alive"] is not None]
+        changes = _steps([(at, int(alive), False) for at, alive in states])[0]
+        # Dead in the last picture only: nothing later speaks against it, and no use depends on it.
+        if states and not states[-1][1] and (changes[-1].after if changes else int(states[0][1])):
+            at = states[-1][0]
+            changes.append(_Step(at, at, 1, 0))
+        alive = bool(states and states[0][1])
+        lives, since, died = [], self.start_ms if alive else None, None if alive else self.start_ms
+        for change in changes:
+            if change.after and since is None:
+                since, died = change.at_ms, None
+            elif not change.after and since is not None:
+                lives.append((since, change.at_ms))
+                since, died = None, change.at_ms
+        if since is not None:
+            lives.append((since, self.end_ms))
+        return lives, died if states else None
+
+    def _ability(self, number: int, slot: str) -> dict[str, Any]:
+        """The uses of one ability and every stretch in which one could have been missed."""
+
+        steps, unseen, stocked = [], [], False
+        for since, until in self.lives:
+            looks = [look for look in self.looks if since <= look.at_ms < until and look.card["alive"]]
+            clear = [(look.at_ms, look.card["charges"][number], _whole(look.card)) for look in looks]
+            clear = [one for one in clear if one[1] is not None]
+            # The first count has no picture before it, so it has to come from a whole card.
+            while clear and not clear[0][2]:
+                del clear[0]
+            if since == self.start_ms and clear:
+                stocked = clear[0][1] > 0
+            found, doubtful = _steps(clear)
+            steps += found
+            unseen += [_unseen(a, until if b is None else b, UNCLEAR) for a, b in doubtful]
+            unseen += self._gaps([one[0] for one in clear], since, until)
+        if not self.lives or not self.looks:
+            unseen = self._gaps([], self.start_ms, self.end_ms)
+        elif not stocked and not any(row["since_ms"] == self.start_ms for row in unseen):
+            first = steps[0].since_ms if steps else self.lives[-1][1]
+            unseen.append(_unseen(self.start_ms, first, GONE_BEFORE))
+        if (self.agent, slot) in FUEL:
+            unseen += [_unseen(since, until, NO_CHARGE_SHOWN) for since, until in self.lives]
+        if self.agent == ACTS_AFTER_DEATH and self.died_ms is not None:
+            unseen.append(_unseen(self.died_ms, self.end_ms, AFTER_DEATH))
+        uses = self._uses(steps, number, slot)
+        return {
+            "state": USED if uses else NOT_SEEN if unseen else NOT_USED,
+            "uses": uses,
+            "back_ms": [step.at_ms for step in steps if step.after > step.before],
+            "not_seen": _joined(unseen),
+        }
+
+    def _uses(self, steps: Sequence[_Step], number: int, slot: str) -> list[dict[str, Any]]:
+        uses: list[dict[str, Any]] = []
+        back = False
+        for step in steps:
+            if step.after > step.before:
+                back = True
+                continue
+            if uses and (self.agent, number) == BULLETS and step.at_ms - uses[-1]["last_ms"] <= SPELL_MS:
+                uses[-1].update(
+                    last_ms=step.at_ms, charges=uses[-1]["charges"] + step.before - step.after, left=step.after)
+                continue
+            uses.append({
+                "at_ms": step.at_ms,  # the first picture without the charge
+                "since_ms": step.since_ms,  # the last picture with it
+                "last_ms": step.at_ms,  # the last of several shots
+                "charges": step.before - step.after,
+                "left": step.after,
+                "maybe_same_device": back and (self.agent, slot) in TAKEN_BACK,
+            })
+        return uses
+
+    def _ultimate(self) -> dict[str, Any]:
+        """When the ultimate was ready and when it was used. A dead player's card shows it too."""
+
+        clear = [(look.at_ms, look.card["ultimate_ready"], _whole(look.card)) for look in self.looks]
+        clear = [(at, int(ready), whole) for at, ready, whole in clear if ready is not None]
+        steps, doubtful = _steps(clear)
+        unseen = [_unseen(a, self.end_ms if b is None else b, UNCLEAR) for a, b in doubtful]
+        unseen += self._gaps([one[0] for one in clear], self.start_ms, self.end_ms)
+        ready, used = [], []
+        for step in steps:
+            if step.after:
+                ready.append(step.at_ms)
+            elif self.agent == ACTS_AFTER_DEATH or any(a <= step.since_ms and step.at_ms < b for a, b in self.lives):
+                used.append(step.at_ms)
+            else:
+                unseen.append(_unseen(step.since_ms, step.at_ms, UNCLEAR))
+        at_start = bool(clear[0][1]) if clear else None
+        return {
+            "ready_ms": clear[0][0] if at_start else ready[0] if ready else None,
+            "ready_at_start": at_start,
+            "used_ms": used,
+            "not_seen": _joined(unseen),
+        }
+
+    def _gaps(self, times: Sequence[int], since: int, until: int) -> list[dict[str, Any]]:
+        """The stretches without a clear picture that are too long to say that nothing happened."""
+
+        edges = [since, *times, until]
+        return [_unseen(a, b, self._why(a, b))
+                for a, b in zip(edges, edges[1:]) if b - a > WATCHED_MS or not times]
+
+    def _why(self, since: int, until: int) -> str:
+        if any(since < look.at_ms < until for look in self.looks):
+            return UNCLEAR
+        near = [row for row in self.not_read if row["since_ms"] <= until and row["until_ms"] >= since]
+        if near:
+            return max(near, key=lambda row: min(until, row["until_ms"]) - max(since, row["since_ms"]))["why"]
+        return NOT_SHOWN if any(since < at < until for at in self.taken) else NOT_READ
+
+
+def _whole(card: Mapping[str, Any]) -> bool:
+    return None not in (*card["charges"], card["ultimate_ready"]) or card["alive"] is False
+
+
+def _unseen(since: int | None, until: int | None, why: str) -> dict[str, Any]:
+    return {"since_ms": since, "until_ms": until, "why": why}
+
+
+def _joined(unseen: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The stretches in order of time, those that overlap for one reason as one."""
+
+    joined: list[dict[str, Any]] = []
+    for row in sorted(unseen, key=lambda row: (row["since_ms"], row["until_ms"])):
+        same = next((one for one in joined if one["why"] == row["why"] and one["until_ms"] >= row["since_ms"]), None)
+        if same:
+            same["until_ms"] = max(same["until_ms"], row["until_ms"])
+        else:
+            joined.append(row)
+    return joined
+
+
+def _steps(clear: Sequence[tuple[int, int, bool]]) -> tuple[list[_Step], list[tuple[int, int | None]]]:
+    """The changes of a count that are sure, and the stretches with a change that is not.
+
+    `clear` has the time, the count and whether the whole card was clear. A stretch ends with None when no later
+    picture settles it.
+    """
+
+    steps: list[_Step] = []
+    doubtful: list[tuple[int, int | None]] = []
+    if not clear:
+        return steps, doubtful
+    last, level, _ = clear[0]
+    for index, (at, count, whole) in enumerate(clear[1:], 1):
+        if count != level:
+            stays = next((k for k in range(index, len(clear)) if clear[k][0] - at >= HOLD_MS), None)
+            later = [one[1] for one in clear[index : stays + 1]] if stays is not None else []
+            if later and max(later) < level:
+                new = max(later)
+            elif count > level and whole or later and min(later) > level:
+                new = count if whole else min(later)
+            else:
+                doubtful.append((last, clear[index + 1][0] if index + 1 < len(clear) else None))
+                continue
+            steps.append(_Step(last, at, level, new))
+            level = new
+        last = at
+    return steps, doubtful
