@@ -32,6 +32,7 @@ from tests.test_machine_read_report import correct, games
 from wayfinder.domain import Round
 from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.vision import load_production_vision_adapters
+from wayfinder.notices import Notice, NoticeKind
 from wayfinder.recorded_context import RecordedContext, default_recorded_context
 from wayfinder.review import ReviewService
 from wayfinder.reviewed_manifest import NO_COMPANION
@@ -125,7 +126,7 @@ class OfficialWorkflowTests(unittest.TestCase):
 
         def with_a_gap(service, **kwargs):
             *rest, unread = extract(service, **kwargs)
-            return *rest, (*unread, "Earlier gap")
+            return *rest, (*unread, Notice(NoticeKind.MAP, "Ascent", "Earlier gap"))
 
         def stopped(stop):
             owner, name, error = self.STOPS[stop]
@@ -154,12 +155,12 @@ class OfficialWorkflowTests(unittest.TestCase):
             self.assertEqual(batch["status"], "completed", batch["sources"][0]["error"])
             window = batch["meta_window_id"]
             before = report()
-            self.assertLessEqual({"Earlier note", "Earlier gap"} if companion else {NO_COMPANION}, set(before["unknowns"]))
+            self.assertLessEqual({"Earlier note", "Ascent: Earlier gap"} if companion else {NO_COMPANION}, set(before["unknowns"]))
             self.assertIn("Earlier gap", json.dumps(before))
             if companion:
                 file.write_text(json.dumps({**manifest, "unknowns": ["New note"]}))
             else:
-                stack.enter_context(mock.patch("backend.workflow._unmatched_scoreboard", return_value=["New note"]))
+                stack.enter_context(mock.patch("backend.workflow._unmatched_scoreboard", return_value={"New note": ""}))
             built.window = window if new_event else ""
             for stop in stops:
                 with self.subTest(companion=companion, first_event=first_event, new_event=new_event, stop=stop):

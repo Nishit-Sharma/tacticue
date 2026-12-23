@@ -12,6 +12,11 @@ export function patternState(dossier) {
   return unknowns.length ? "not_checked" : "evaluated";
 }
 
+// Strengths and weaknesses come from the results of reviewed rounds, which need no further review.
+export function resultState(dossier) {
+  return rows(dossier?.round_explorer?.rounds).length ? "evaluated" : "not_checked";
+}
+
 export function emptyPatternText(state, subject, nothingFound) {
   if (state === "evaluated") return nothingFound;
   if (state === "awaiting_review") {
@@ -73,12 +78,29 @@ export function killCountText(kills) {
   return kills.length ? `${kills.length} ${kills.length === 1 ? "kill" : "kills"}` : "No kills read";
 }
 
-// Why a map has no kills at all. Where several maps have one name, the reason names its recording and stays in the list.
+// Why a map has no kills at all. No other map in the report has the same label.
 export function noKillsReason(part, rounds) {
-  const name = rounds[0].official_map;
-  const same = roundsByMap(part.rounds).filter(([round]) => round.official_map === name);
-  if (same.length > 1 || rounds.some((round) => round.kills.length)) return null;
-  return rows(part.unknowns).find((text) => text.startsWith(`${name}: no kills were read`)) ?? null;
+  if (rounds.some((round) => round.kills.length)) return null;
+  return rows(part.unknowns).find((text) => text.startsWith(`${rounds[0].map_label}: no kills were read`)) ?? null;
+}
+
+// Reports of older analyses do not know what kind their notices are.
+export function isPartlyRead(round) {
+  return round.partly_read ?? round.unknowns.length > 0;
+}
+
+// The notices of one map's rounds with one line per kind. A notice without a line of its own kind stands there in full.
+export function missingLines(rounds) {
+  const lines = new Map();
+  for (const round of rounds) {
+    for (const { kind, line, text } of rows(round.notices)) {
+      const key = line ? `kind:${kind}` : `text:${text}`;
+      if (!lines.has(key)) lines.set(key, { key, text: (line ?? text).replace(/\.$/, ""), rounds: [] });
+      const found = lines.get(key).rounds;
+      if (!found.includes(round)) found.push(round);
+    }
+  }
+  return [...lines.values()];
 }
 
 // end_ms is the last moment the round was seen, which is not its end.

@@ -76,6 +76,8 @@
   "tests.test_machine_read_report.MissingFactsTests.test_a_round_without_kills_says_why": 2,
   "tests.test_machine_read_report.MissingFactsTests.test_what_was_not_shown_stays_unknown_and_its_reason_is_with_its_round": 2,
   "tests.test_machine_read_report.ReportTests": 6,
+  "tests.test_notices.RoundNoticeTests": 4,
+  "tests.test_notices.TwoMapsWithOneNameTests": 6,
   "tests.test_observations.ObservationExtractionTests.test_unaligned_clip_excludes_the_frame_after_its_interval": 2,
   "tests.test_partial_corrected_dossier.PartialCorrectedDossierTests.test_reviewed_rounds_survive_incomplete_map_but_not_stale_or_critical_gates": 2,
   "tests.test_picture_times.PictureTimeTests.test_recordings_that_start_late": 8,

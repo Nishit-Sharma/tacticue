@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterable, Mapping
 
 from ..artifacts import file_sha256, is_sha256, resolve_hashed_cache_file
 from ..maps import UnknownMapRevision
+from ..notices import Notice, NoticeKind
 from ..rounds import MapGameState
 from ..vision_release import (
     load_promoted_ability_release,
@@ -477,9 +478,12 @@ class VisionExtractionResult:
     observations: tuple[ExtractedObservation, ...]
     coverage: tuple[Mapping[str, Any], ...]
     provenance: Mapping[str, Any]
-    unknowns: tuple[str, ...] = ()
+    unknowns: tuple[Notice, ...] = ()
 
     def __post_init__(self) -> None:
+        # Not a ContractError: that would pass for a video that cannot be read.
+        if not all(isinstance(row, Notice) for row in self.unknowns):
+            raise TypeError("every notice needs its kind: use wayfinder.notices.Notice")
         if not all(isinstance(row, DetectedFact) for row in self.facts):
             raise ContractError("vision facts must be DetectedFact values")
         if not all(isinstance(row, ExtractedObservation) for row in self.observations):
@@ -601,7 +605,7 @@ def extract_candidate(
             )
             return VisionExtractionResult(
                 (), (), compress_coverage(coverage), provenance_value,
-                (f"{official_map}: {NOT_LOOKED_AT} {_NO_ROUND_SHOWN}",),
+                (Notice(NoticeKind.MAP, official_map, f"{NOT_LOOKED_AT} {_NO_ROUND_SHOWN}"),),
             )
         except (ContractError, OSError, RuntimeError, ValueError) as error:
             return unavailable(
@@ -675,7 +679,7 @@ class UnnamedRows:
         bands = sum(shortest <= end - start <= longest for start, end in _localized_row_crops(pixels, self.ROWS)[1])
         self._samples.append((sample.timestamp_ms, bands, len(sample.rows), (round_number, live_from_ms)))
 
-    def notices(self, official_map: str, named: Iterable[tuple[int, int]]) -> tuple[str, ...]:
+    def notices(self, official_map: str, named: Iterable[tuple[int, int]]) -> tuple[Notice, ...]:
         """Name each time with more bands than rows. `named` holds when each row that was ever read was on screen."""
 
         named = tuple(named)
@@ -693,8 +697,8 @@ class UnnamedRows:
             if end - start >= self.MIN_MS:
                 rounds.setdefault(number, []).append(f"{clock_text(start)} to {clock_text(end)}")
         return tuple(
-            f"{official_map} round {number}: what looks like a killfeed row could not be read "
-            f"from {', '.join(times)}, so a kill there may be missing"
+            Notice(NoticeKind.ROW_UNREAD, official_map, "what looks like a killfeed row could not be read "
+                   f"from {', '.join(times)}, so a kill there may be missing", number)
             for number, times in sorted(rounds.items())
         )
 
@@ -865,7 +869,7 @@ class VisionAccumulator:
         owner = round_at(self.game_state, timestamp_ms)
         return owner is not None and in_kill_window(owner, timestamp_ms)
 
-    def _late_kills(self) -> tuple[str, ...]:
+    def _late_kills(self) -> tuple[Notice, ...]:
         """Name the counted kills that the second look had no picture for, so they keep the time of their first read."""
 
         rounds: dict[int, list[str]] = {}
@@ -876,12 +880,13 @@ class VisionAccumulator:
                     f"{fact.value.killer} killing {fact.value.victim} at {moment_text(fact.timestamp_ms)}"
                 )
         return tuple(
-            f"{self.context.official_map} round {number}: the first moment of a killfeed row could not be found, "
-            f"so these times can be up to {LOOK_BACK_MS // 1_000} seconds late: {', '.join(kills)}"
+            Notice(NoticeKind.KILL_TIME_LATE, self.context.official_map,
+                   "the first moment of a killfeed row could not be found, "
+                   f"so these times can be up to {LOOK_BACK_MS // 1_000} seconds late: {', '.join(kills)}", number)
             for number, kills in sorted(rounds.items())
         )
 
-    def _settle_kills(self) -> tuple[str, ...]:
+    def _settle_kills(self) -> tuple[Notice, ...]:
         """Keep the kills of each Round, and name every other row that no counted kill explains."""
 
         self.facts.extend(self.killfeed.flush())
@@ -901,20 +906,25 @@ class VisionAccumulator:
         )
         self.facts = list(kept)
         return tuple(
-            f"{self.context.official_map} round {row.round_number}: a killfeed row that shows "
-            f"{row.fact.value.killer} killing {row.fact.value.victim} at {moment_text(row.fact.timestamp_ms)} "
-            f"was left out because {row.reason}"
-            + (
-                f", so the kill happened at some moment between {moment_text(row.since_ms)} "
-                f"and {moment_text(row.fact.timestamp_ms)}"
-                if row.since_ms is not None
-                else ""
+            Notice(
+                NoticeKind.ROW_LEFT_OUT,
+                self.context.official_map,
+                f"a killfeed row that shows {row.fact.value.killer} killing {row.fact.value.victim} at "
+                f"{moment_text(row.fact.timestamp_ms)} was left out because {row.reason}"
+                + (
+                    f", so the kill happened at some moment between {moment_text(row.since_ms)} "
+                    f"and {moment_text(row.fact.timestamp_ms)}"
+                    if row.since_ms is not None
+                    else ""
+                ),
+                row.round_number,
             )
             for row in left_out
         ) + (
             (
-                f"{self.context.official_map}: the second look at the killfeed failed ({self.look_back_error}), "
-                "so kill times are less exact: each is the first sampled frame that could be read",
+                Notice(NoticeKind.MAP, self.context.official_map,
+                       f"the second look at the killfeed failed ({self.look_back_error}), "
+                       "so kill times are less exact: each is the first sampled frame that could be read"),
             )
             if self.look_back_error is not None
             else ()
@@ -929,7 +939,7 @@ class VisionAccumulator:
         observations = extract_observations(facts, context=self.context, game_state=self.game_state)
         unread = self._unread_killfeed()
         if not any(isinstance(row.value, CombatEvent) for row in observations):
-            reason = self._no_kills(any(" was left out because " in text for text in left_out))
+            reason = self._no_kills(any(row.kind is NoticeKind.ROW_LEFT_OUT for row in left_out))
             # When nothing was looked at, the reason for the map says it for all its rounds.
             unread = (reason, *(() if NOT_LOOKED_AT in reason else unread))
         return VisionExtractionResult(
@@ -945,7 +955,7 @@ class VisionAccumulator:
             ),
         )
 
-    def _no_kills(self, left_out: bool) -> str:
+    def _no_kills(self, left_out: bool) -> Notice:
         """Say why this map has no kills at all."""
 
         live = [row for row in self.coverage if row["lane"] == "killfeed" and row["_scope"][0] is not None]
@@ -961,12 +971,12 @@ class VisionAccumulator:
         elif all(row["reason"] == KILLFEED_UNREADABLE for row in live if row["layout_id"]):
             cause = "text recognition failed on every picture of the killfeed. Run it again."
         else:
-            return f"{self.context.official_map}: {NO_KILLS} " + (
+            return Notice(NoticeKind.MAP, self.context.official_map, f"{NO_KILLS} " + (
                 "that can be counted. The rounds say which kills were left out, and why." if left_out else
-                "in the killfeed, although the app looked at it. There may have been some.")
-        return f"{self.context.official_map}: {NOT_LOOKED_AT} {cause}"
+                "in the killfeed, although the app looked at it. There may have been some."))
+        return Notice(NoticeKind.MAP, self.context.official_map, f"{NOT_LOOKED_AT} {cause}")
 
-    def _unread_killfeed(self) -> tuple[str, ...]:
+    def _unread_killfeed(self) -> tuple[Notice, ...]:
         """Say which part of each Round had no text recognition, so it never reads as no kills."""
 
         sampled: dict[int, list[Mapping[str, Any]]] = {}
@@ -978,11 +988,10 @@ class VisionAccumulator:
         for number, rows in sorted(sampled.items()):
             failed = [row["timestamp_ms"] for row in rows if row["reason"] == KILLFEED_UNREADABLE]
             if failed:
-                unknowns.append(
-                    f"{self.context.official_map} round {number}: text recognition failed on "
-                    f"{len(failed)} of {len(rows)} killfeed frames between {clock_text(min(failed))} and "
-                    f"{clock_text(max(failed))}, so kills there may be missing"
-                )
+                unknowns.append(Notice(
+                    NoticeKind.TEXT_FAILED, self.context.official_map,
+                    f"text recognition failed on {len(failed)} of {len(rows)} killfeed frames between "
+                    f"{clock_text(min(failed))} and {clock_text(max(failed))}, so kills there may be missing", number))
         return tuple(unknowns)
 
     def _cover_all(self, frame: Frame, state: CoverageState, reason: str) -> None:
@@ -1174,7 +1183,7 @@ def unavailable(source_sha256: str, provenance_value: Mapping[str, Any], timesta
     """Give a map without any reading: `reason` is for its coverage, `cause` tells a coach why it has no kills."""
 
     timestamp_ms = max(0, timestamp_ms)
-    return VisionExtractionResult((), (), tuple({"timestamp_ms": timestamp_ms, "end_ms": timestamp_ms + 1, "lane": lane, "coverage": CoverageState.UNREADABLE.value, "reason": reason, "layout_id": None, "layout_version": None} for lane in ("side_rail", "killfeed", "objective")), provenance_value, (f"{official_map}: {NOT_LOOKED_AT} {cause}",))
+    return VisionExtractionResult((), (), tuple({"timestamp_ms": timestamp_ms, "end_ms": timestamp_ms + 1, "lane": lane, "coverage": CoverageState.UNREADABLE.value, "reason": reason, "layout_id": None, "layout_version": None} for lane in ("side_rail", "killfeed", "objective")), provenance_value, (Notice(NoticeKind.MAP, official_map, f"{NOT_LOOKED_AT} {cause}"),))
 
 
 def analysis_value(observation: ExtractedObservation) -> tuple[str, str, str, str | None, str | None] | None:

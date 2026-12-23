@@ -190,7 +190,8 @@ class NoKillsReasonTests(unittest.TestCase):
                 window = built.run()["meta_window_id"]
             self.assertEqual(built.run(second)["sources"][0]["status"], "completed")
             texts = built.service().dossier(target_team="Fnatic", meta_window_id=window)["machine_read_rounds"]["unknowns"]
-            self.assertTrue(self.only_reason(texts).startswith("Ascent in map.mp4: no kills were read, because the video"), texts)
+            self.assertTrue(self.only_reason(texts).startswith(
+                "Ascent in map.mp4 from 0:00:02 to 0:00:34: no kills were read, because the video"), texts)
 
             # The first recording has no round at all, so only its reason names the map.
             read = machine_read._published_analysis
@@ -203,7 +204,8 @@ class NoKillsReasonTests(unittest.TestCase):
             with mock.patch.object(machine_read, "_published_analysis", no_rounds):
                 part = built.service().dossier(target_team="Fnatic", meta_window_id=window)["machine_read_rounds"]
             self.assertEqual({row["recording"] for row in part["rounds"]}, {"second.mp4"})
-            self.assertTrue(self.only_reason(part["unknowns"]).startswith("Ascent in map.mp4: no kills were read"), part["unknowns"])
+            self.assertTrue(self.only_reason(part["unknowns"]).startswith(
+                "Ascent in map.mp4 from 0:00:02 to 0:00:34: no kills were read"), part["unknowns"])
 
 
 if __name__ == "__main__":

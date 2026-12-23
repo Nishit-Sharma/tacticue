@@ -6,8 +6,8 @@ import React from "react";
 import { flushSync } from "react-dom";
 import { evidenceArtifactHref, isDossier } from "@/lib/schema";
 import {
-  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPlainClick, killCountText, noKillsReason, patternState,
-  roundIdFromHash, roundsByMap, roundTimesText, scoreText, teamFromAddress, winnerText,
+  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPartlyRead, isPlainClick, killCountText, missingLines,
+  noKillsReason, patternState, resultState, roundIdFromHash, roundsByMap, roundTimesText, scoreText, teamFromAddress, winnerText,
 } from "./page-state";
 
 const STAGE_ORDER = ["setup", "opening", "mid_round", "commitment", "resolution"];
@@ -44,6 +44,24 @@ function openRoundCard(id) {
   return true;
 }
 
+function RoundLink({ row, children }) {
+  const id = roundAnchorId(row);
+  return (
+    <a
+      href={`#${id}`}
+      onClick={(event) => {
+        if (!isPlainClick(event) || !document.getElementById(id)) return;
+        event.preventDefault();
+        // Before the jump, so that Back returns to this link.
+        window.history.pushState(null, "", `#${id}`);
+        openRoundCard(id);
+      }}
+    >
+      {children}
+    </a>
+  );
+}
+
 function SupportingRounds({ rows }) {
   const reviewed = React.useContext(ReviewedRounds);
   if (!list(rows).length) return <div className="muted">No supporting Round is linked</div>;
@@ -51,21 +69,9 @@ function SupportingRounds({ rows }) {
     <ul className="evidence-list">
       {list(rows).map((row) => {
         const label = `${row.map_game_id} · Round ${row.round_number}`;
-        const id = roundAnchorId(row);
         return (
           <li key={roundKey(row)} className="mono">
-            {reviewed.has(roundKey(row)) ? (
-              <a
-                href={`#${id}`}
-                onClick={(event) => {
-                  if (!isPlainClick(event) || !openRoundCard(id)) return;
-                  event.preventDefault();
-                  window.history.pushState(null, "", `#${id}`);
-                }}
-              >
-                Open {label} in Round explorer
-              </a>
-            ) : <>{label} <span className="muted">· not in Round explorer; round outcome and evidence unavailable</span></>}
+            {reviewed.has(roundKey(row)) ? <RoundLink row={row}>Open {label} in Round explorer</RoundLink> : <>{label} <span className="muted">· not in Round explorer; round outcome and evidence unavailable</span></>}
           </li>
         );
       })}
@@ -154,7 +160,8 @@ function Unknowns({ values }) {
   return list(values).length ? <div className="alert" data-tone="warning"><strong>Unknown</strong><EvidenceList values={values} /></div> : null;
 }
 
-function BriefColumn({ title, rows, empty = `No evidence-backed ${title.toLowerCase()} in this Meta Window.` }) {
+function BriefColumn({ title, rows, state }) {
+  const empty = emptyPatternText(state, title, `No evidence-backed ${title.toLowerCase()} in this Meta Window.`);
   return (
     <section className="stack">
       <h3>{title}</h3>
@@ -163,16 +170,16 @@ function BriefColumn({ title, rows, empty = `No evidence-backed ${title.toLowerC
   );
 }
 
-function EmergencyBrief({ brief, patterns }) {
+function EmergencyBrief({ brief, patterns, results }) {
   return (
     <section id="brief" className="panel dossier-section" aria-labelledby="brief-heading">
       <div className="panel-header"><div className="section-label">Start here</div><h2 id="brief-heading">Emergency brief</h2></div>
       <div className="panel-body stack">
         <div className="workflow-grid">
           <div className="stack">
-            <BriefColumn title="Strengths" rows={brief?.strengths} />
-            <BriefColumn title="Weaknesses" rows={brief?.weaknesses} />
-            <BriefColumn title="Tells" rows={brief?.tells} empty={emptyPatternText(patterns, "Tells", "No evidence-backed tells in this Meta Window.")} />
+            <BriefColumn title="Strengths" rows={brief?.strengths} state={results} />
+            <BriefColumn title="Weaknesses" rows={brief?.weaknesses} state={results} />
+            <BriefColumn title="Tells" rows={brief?.tells} state={patterns} />
           </div>
           <aside className="stack" aria-labelledby="counterplay-heading">
             <h3 id="counterplay-heading">Ranked counterplay</h3>
@@ -376,6 +383,7 @@ function AppRoundCard({ round, playing, setPlaying }) {
   }
   return (
     <details
+      id={roundAnchorId(round)}
       className="round-card app-round"
       onToggle={(event) => {
         if (!event.currentTarget.open && round.kills.some((kill) => kill.id === playing)) setPlaying(null);
@@ -391,7 +399,7 @@ function AppRoundCard({ round, playing, setPlaying }) {
         <span className="muted">{killCountText(round.kills)}</span>
         <span className="status-line">
           {round.official?.differences.length ? <span className="status-badge" data-status="failed">Differs</span> : null}
-          {round.unknowns.length ? <span className="status-badge" data-status="unknown">Partly read</span> : null}
+          {isPartlyRead(round) ? <span className="status-badge" data-status="unknown">Partly read</span> : null}
         </span>
       </summary>
       <div className="detail-body stack">
@@ -415,6 +423,28 @@ function AppRoundCard({ round, playing, setPlaying }) {
   );
 }
 
+function MissingOnMap({ rounds }) {
+  const lines = missingLines(rounds);
+  if (!lines.length) return null;
+  return (
+    <details className="claim missing-on-map">
+      <summary><strong>What may be missing on {rounds[0].map_label}</strong></summary>
+      <ul className="plain-list">
+        {lines.map((line) => (
+          <li key={line.key}>
+            {line.text}: {line.rounds.length === 1 ? "round" : "rounds"}{" "}
+            <span className="round-links">
+              {line.rounds.map((round) => (
+                <RoundLink key={round.round_number} row={round}><span className="sr-only">Round </span>{round.round_number}</RoundLink>
+              ))}
+            </span>
+          </li>
+        ))}
+      </ul>
+    </details>
+  );
+}
+
 function AppRounds({ part }) {
   const [playing, setPlaying] = React.useState(null);
   const maps = roundsByMap(part.rounds).map((rounds) => ({ rounds, noKills: noKillsReason(part, rounds) }));
@@ -433,7 +463,7 @@ function AppRounds({ part }) {
           return (
             <article key={first.map_game_id} className="stack">
               <div>
-                <h3>{first.official_map}: {first.target_team} vs {first.opponent}</h3>
+                <h3>{first.map_label}: {first.target_team} vs {first.opponent}</h3>
                 <p className="muted">{rounds.length} {rounds.length === 1 ? "round" : "rounds"}, {killCountText(Array(kills).fill(null)).toLowerCase()}. Times are positions in {first.recording}.</p>
               </div>
               {noKills ? <div className="alert" data-tone="warning">{noKills}</div> : null}
@@ -443,6 +473,7 @@ function AppRounds({ part }) {
                   <div>{official.teams.join(" vs ")}, {official.event}, {official.date}</div>
                 </div>
               ) : null}
+              <MissingOnMap rounds={rounds} />
               <div className="app-round-list">
                 {rounds.map((round) => <AppRoundCard key={round.round_number} round={round} playing={playing} setPlaying={setPlaying} />)}
               </div>
@@ -583,7 +614,7 @@ export default function DossierPage() {
           {dossier.saved_elsewhere ? <div className="alert" data-tone="warning">{dossier.saved_elsewhere}</div> : null}
           {nothingToShow ? <Unknowns values={dossier.unknowns} /> : null}
           {appRounds === "first" ? <AppRounds part={dossier.machine_read_rounds} /> : null}
-          <EmergencyBrief brief={dossier.emergency_brief} patterns={patterns} />
+          <EmergencyBrief brief={dossier.emergency_brief} patterns={patterns} results={resultState(dossier)} />
           <MapPlaybooks playbooks={dossier.map_playbooks} patterns={patterns} />
           <PatternLibrary library={dossier.pattern_library} patterns={patterns} />
           <RoundExplorer explorer={dossier.round_explorer} />
