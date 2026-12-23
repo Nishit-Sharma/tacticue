@@ -26,6 +26,7 @@ from tests.test_official_several_maps import STARTS, add, matched, recording
 from tests.test_official_workflow import second_recording, setup
 from wayfinder.domain import GroundTruthCorrection, MapGame, SourcePublication, StageRun
 from wayfinder.extraction.killfeed import OCRBox
+from wayfinder.store import WayfinderStore
 from wayfinder.extraction.hud import HUDSignal
 from wayfinder.indexer import MetadataCatalog
 from wayfinder.recorded_context import NOT_KNOWN_WINDOW, SCRIM_WINDOW as WINDOW
@@ -156,6 +157,18 @@ class TeamQuestionTests(unittest.TestCase):
                 self.assertNotIn("corrections_to_check", part)
             # The answer was for this typed name only.
             self.assertEqual(upload(ask, built, "Somebody", WINDOW)["sources"][0]["team_questions"][0]["chosen"], None)
+
+    def test_a_changed_answer_that_is_not_published_yet_shows_the_rounds_of_the_old_one(self):
+        with app() as built, doors(built) as ask:
+            built.match_known, built.recognize = False, tagged("RVN", "WLV")
+            first = answer(ask, upload(ask, built, "Wolves", WINDOW), ["RVN", "WLV"], "RVN")
+            before = results(report_of(ask, first)["machine_read_rounds"])
+            again = built.service().choose_team(first["id"], 0, ["RVN", "WLV"], "WLV")
+            with mock.patch.object(WayfinderStore, "set_source_publication", side_effect=RuntimeError("the disk is full")):
+                built.service().run_batch(again["id"])
+            self.assertEqual(results(report_of(ask, first)["machine_read_rounds"]), before)
+            upload(ask, built, "Wolves", WINDOW)
+            self.assertEqual(results(report_of(ask, first)["machine_read_rounds"]), rounds_of("WLV", "RVN"))
 
     def test_a_name_fits_only_when_it_is_the_same_or_recorded_for_that_team(self):
         catalog = MetadataCatalog({"fnatic": ("fnatic",), "fnc": ("fnatic", "other"), "": ("",)}, ())
@@ -316,6 +329,26 @@ class MatchFoundLaterTests(unittest.TestCase):
 
 
 class SearchAgainTests(unittest.TestCase):
+    def test_both_teams_of_one_recording_get_their_kills_when_the_match_is_found(self):
+        with setup(key=None) as built, doors(built) as ask:
+            teams = "Fnatic", "Movistar KOI"
+            for team in teams:
+                upload(ask, built, team)
+            built.key = KEY
+            with doors(built) as ask:
+                ask("POST", "/workflow/match-search", json={"target_team": teams[0], "meta_window_id": NOT_KNOWN_WINDOW, "again": True})
+                window = built.service().recorded_context.source_window(built.digest).id
+                for team in teams:
+                    part = report_of(ask, {"target_team": team, "meta_window_id": window})["machine_read_rounds"]
+                    self.assertEqual([len(row["kills"]) for row in part["rounds"]], [1, 1], team)
+
+    def test_a_recording_that_a_person_calls_a_scrim_leaves_the_match_the_app_found(self):
+        with setup() as built, doors(built) as ask:
+            found = upload(ask, built, "Fnatic")
+            scrim = upload(ask, built, "Fnatic", WINDOW)
+            self.assertEqual((scrim["status"], len(report_of(ask, scrim)["machine_read_rounds"]["rounds"])), ("completed", 2))
+            self.assertEqual(report_of(ask, found)["machine_read_rounds"]["rounds"], [])
+
     def test_grid_without_an_answer_is_asked_again_by_itself_once_an_hour_and_a_scrim_never(self):
         with setup() as built, doors(built) as ask:
             built.grid.fault = "timeout"

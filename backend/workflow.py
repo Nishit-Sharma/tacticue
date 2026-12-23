@@ -452,6 +452,8 @@ class LocalWorkflowService:
             if game is not None and game.metadata_json.get("teams_changed"):
                 round_corrections.change_teams(session, game_id)
                 game.metadata_json = {**game.metadata_json, "teams_changed": False}
+            if game is not None and game.metadata_json.get(unknown_match.NOT_READ_YET):
+                game.metadata_json = {**game.metadata_json, unknown_match.NOT_READ_YET: False}
             if game is not None and (state := game.metadata_json.get("machine_state")):
                 # Kept beside the result, so that it still counts when the file of the result is damaged.
                 game.metadata_json = {**game.metadata_json, "machine_state": {
@@ -559,6 +561,10 @@ class LocalWorkflowService:
         elif known and not self.recorded_context.is_official(sha256):
             with self.store.process_lock("source", sha256):
                 result = self._kept(sha256, self.recorded_context)
+        elif self.recorded_context.is_official(sha256) and str(inputs["meta_window_id"]) == unknown_match.SCRIM_WINDOW:
+            with self.store.process_lock("source", sha256):
+                self._forget_match(sha256)
+            result = _nothing_found(unknown_match.SCRIM)
         elif not known and str(inputs["meta_window_id"]) == unknown_match.SCRIM_WINDOW:
             result = _nothing_found(unknown_match.SCRIM)
         else:
@@ -583,7 +589,7 @@ class LocalWorkflowService:
                             path, sha256, scoreboard, team, str(inputs["meta_window_id"]), checked=checked)
                 except OfficialDataUnavailable as error:
                     result = _nothing_found(str(error))
-                match_search.note(self, sha256, team, str(inputs["meta_window_id"]), result["reason"] or "")
+                match_search.note(self, sha256, team, str(inputs["meta_window_id"]), _why_missing(result))
                 # A recording whose saved matches were refused is not one without a match.
                 result["scoreboard_read"] = not result.get("refused")
             elif known:
@@ -616,7 +622,7 @@ class LocalWorkflowService:
                 result = self._save_match(path, sha256, scoreboard, team, window_id)
             except OfficialDataUnavailable as error:
                 return str(error)
-        return result["reason"] or next((part["reason"] for part in result.get("maps") or () if part["reason"]), "")
+        return _why_missing(result)
 
     def _save_match(self, path: Path, sha256: str, scoreboard: _Scoreboard, team: str, window_id: str, *,
                     choice: tuple[str, int, int | None] | None = None, before: Mapping[str, Any] | None = None,
@@ -946,6 +952,36 @@ class LocalWorkflowService:
                 # The match is right already. The next run of any recording in that report makes it again.
                 logger.warning("a report without the earlier match was not made: %s", error)
 
+    def _forget_match(self, sha256: str) -> None:
+        """Take a recording that a person calls a scrim out of every official report. Its rounds are read again without a match."""
+
+        with self.store.session() as session:
+            session.execute(text("BEGIN IMMEDIATE"))
+            source_id = session.scalar(select(Source.id).where(Source.content_sha256 == sha256))
+            games = [game for game in session.scalars(select(MapGame).join(Series).join(Segment).where(Segment.source_id == source_id))
+                     if not unknown_match.is_unknown(game.series.external_id)]
+            for game in games:
+                try:
+                    _refuse_reviewed(session, game)
+                except RuntimeError:
+                    raise ValueError(f"A person has corrected or reviewed {game.official_map} in the official match of this recording, "
+                                     "so it stays there. Take those corrections back first") from None
+            scopes = {(game.series.target_team.casefold(), game.metadata_json.get("meta_window_id")): game.series.target_team for game in games}
+            for row in list(session.scalars(select(SourcePublication).where(SourcePublication.source_id == source_id))):
+                if (row.target_team, row.meta_window_id) in scopes:
+                    session.delete(row)
+            removed = [game.id for game in games]
+            for run in list(session.scalars(select(StageRun).where(StageRun.stage_key == "dossier"))):
+                if not set(removed).isdisjoint(self._reported_maps(run)):
+                    session.delete(run)
+            session.flush()
+            self._delete_games(session, removed, sha256)
+            (self.official.matches / f"{sha256}.json").unlink(missing_ok=True)
+        with self._context_lock:
+            self.recorded_context = self.recorded_context.reloaded()
+        for (_team, window), team in scopes.items():
+            self._rebuild_report(team, window)
+
     def finish_match_changes(self) -> None:
         """Take earlier matches out of the reports where the app stopped between saving a match and doing so."""
 
@@ -1049,6 +1085,12 @@ class LocalWorkflowService:
             raise ValueError("Choose one of the teams that the scoreboard of this recording shows")
         with self.store.session() as session:
             sha256 = session.scalar(select(Source.content_sha256).where(Source.id == source["source_id"]))
+            for game in session.scalars(select(MapGame).join(Series).join(Segment).where(Segment.source_id == source["source_id"])):
+                if (unknown_match.is_unknown(game.series.external_id) and game.series.target_team.casefold() == batch["target_team"].casefold()
+                        and has_other_corrections(session, game.id) and unknown_match.scouted_name(
+                            game.metadata_json.get("identity_evidence") or ()) in set(names) - {team}):
+                    raise ValueError("A person has corrected the name of this map or of a team, and that belongs to the team chosen "
+                                     "before. Take that correction back first, and then choose the other team")
         saved = {"target_team": batch["target_team"], "team": team, "names": list(names)}
         self.runner.run_stage(
             job_key=f"recording:{sha256}", stage_key="scouted_team", idempotency_key=f"scouted-team:{uuid.uuid4()}", input_json=saved,
@@ -4033,6 +4075,10 @@ def _refuse_newer(saved: Mapping[str, Any]) -> None:
     """Stop this version of the app from replacing what a newer one has read."""
     if reader_version.read_by(saved) == "newer":
         raise ValueError(_NEWER_READER)
+
+
+def _why_missing(result: Mapping[str, Any]) -> str:
+    return result["reason"] or next((part["reason"] for part in result.get("maps") or () if part.get("reason")), "")
 
 
 def _refuse_reviewed(session: Any, game: MapGame, *, replacing: bool = False) -> None:

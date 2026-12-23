@@ -19,7 +19,7 @@ from wayfinder.indexer import SourceBinding
 from wayfinder.official_match import same_part
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis
-from wayfinder.unknown_match import is_unknown, still_unknown
+from wayfinder.unknown_match import NOT_READ_YET, is_unknown, still_unknown
 
 KEPT_WITHOUT_MATCH = ("a person corrected this map before the app knew its match, so it keeps the rounds that the corrections "
                       "were made on. Its kills were not read, and it is not compared with the official record.")
@@ -101,7 +101,7 @@ def _rename(session: Any, context: RecordedContext, game: MapGame, binding: Sour
         facts, other = context.map_game_context(binding.series_key, binding.map_ordinal), _other_team(context, binding, game)
         series.external_id, series.opponent = binding.series_key, other
         game.ordinal, game.official_map = binding.map_ordinal, facts["official_map"]
-        game.metadata_json = {**game.metadata_json, "competitive_context": facts, "identity_evidence": list(binding.evidence),
+        game.metadata_json = {**game.metadata_json, "competitive_context": facts, "identity_evidence": list(binding.evidence), NOT_READ_YET: True,
                               **({_MARK: True} if has_other_corrections(session, game.id) else {})}
         for row in game.rounds:
             if (row.winner or "").casefold() == before.casefold():
@@ -123,6 +123,8 @@ def _analysis(saved: Mapping[str, Any], renamed: Mapping[str, Mapping[str, Any]]
                 row["winner"] = new["opponent"]
     gone = {text for text, about in analysis["notices"].items() if renamed.get(str(about.get("map_game_id")), {}).get("matched")
             or not kept(about.get("map_game_id"))}
+    if all(new["matched"] for new in renamed.values()):  # Why there was no match then is not true any more.
+        gone |= {text for text in analysis["unknowns"] if text.startswith("The app did not compare ")}
     return {**{name: value for name, value in analysis.items() if name != "team_questions"},
             "baselines": {game_id: stages for game_id, stages in analysis["baselines"].items() if kept(game_id)},
             "official_record": [row for row in analysis["official_record"] if kept(row["map_game_id"])],

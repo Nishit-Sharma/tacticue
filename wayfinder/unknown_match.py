@@ -25,6 +25,9 @@ NOT_KNOWN = "The match is not known. Teams are named as on the scoreboard."
 SCRIM = "You chose \"No official match\", so the app did not look for one"
 _NO_NAMES = "that needs the names of the players, which the app cannot read yet."
 _SCOUTED = "provider_game_id:"
+# On a map whose match was found after its rounds were saved, until the analysis with the match is published.
+NOT_READ_YET = "not_read_with_match"
+READ_NEXT = "the match of this map is known now, but its kills were not read yet. They are read when this recording is analyzed again."
 
 
 @dataclass(frozen=True)

@@ -26,7 +26,7 @@ from wayfinder.reviewed_manifest import NO_COMPANION
 from wayfinder.round_corrections import READING_CORRECTION, changes_for, corrected, state_of
 from wayfinder.round_facts import RoundFact, kill_key, one_per_round, round_facts, round_key
 from wayfinder.scoreboard_rounds import KILLS_MISSING
-from wayfinder.unknown_match import NOT_KNOWN, is_unknown, scouted_name
+from wayfinder.unknown_match import NOT_KNOWN, NOT_READ_YET, READ_NEXT, is_unknown, scouted_name
 
 _ROLES = ("target_team", "opponent")
 # What can still be said about a round after a person said that it is right and that no kill is missing.
@@ -158,6 +158,8 @@ def machine_read_report(
                 kinds_known="notices" in source.analysis,
                 record=played, unplaced=source.unplaced(read[0]["context"]["official_map"]))
             rounds.extend(shown)
+            if game.metadata_json.get(NOT_READ_YET):
+                unknowns.append(f"{label}: {READ_NEXT}")
             (unmatched if teams["unknown"] else facts).extend(known)
             if teams["unknown"]:
                 recorded_twice[frozenset((teams["target_team"], teams["opponent"]))].add(recording)
@@ -418,10 +420,12 @@ def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: s
     key = lambda name: (context.metadata.resolve_team(name) or name).casefold()
     target_key = key(target_team)
     if is_unknown(game.series.external_id):
+        scouted, other = scouted_name(game.metadata_json.get("identity_evidence") or ()) or target_team, game.series.opponent
+        if game.metadata_json.get("teams_changed"):
+            scouted, other = other, scouted  # Until the new analysis is published, the report has the rounds of the old answer.
         return {
-            "key": target_key, "opponent_key": game.series.opponent, "unknown": True,
-            "target_team": scouted_name(game.metadata_json.get("identity_evidence") or ()) or target_team,
-            "opponent": corrected.get("opponent", game.series.opponent), "read_opponent": game.series.opponent,
+            "key": target_key, "opponent_key": other, "unknown": True, "target_team": scouted,
+            "opponent": corrected.get("opponent", other), "read_opponent": other,
             "official_map": corrected.get("official_map", game.official_map),
             "corrected": not corrected.keys().isdisjoint({"opponent", "official_map"}),
             "changed": "opponent" in corrected and key(corrected["opponent"]) == target_key,

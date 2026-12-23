@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import re
+import time
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Optional
@@ -228,6 +229,8 @@ def search_match_again(payload: MatchSearch, background_tasks: BackgroundTasks):
     """What the app knows about the missing matches of one report. Opening its page looks again for those that are due."""
 
     jobs = match_search.due(workflow, (payload.target_team, payload.meta_window_id), at_once=payload.again)
+    if payload.again and jobs:
+        workflow.official.newer_than = time.time()
     background_tasks.add_task(match_search.look, workflow, jobs)
     return {"items": match_search.state(workflow, payload.target_team, payload.meta_window_id)}
 

@@ -14,8 +14,9 @@ from typing import Any, Iterable, NamedTuple
 from sqlalchemy import select
 
 from wayfinder.domain import MapGame, Segment, Series, Source, StageRun, now_ms
+from wayfinder.official_data import NO_KEY
 from wayfinder.recorded_context import NOT_KNOWN_WINDOW, SCRIM_WINDOW
-from wayfinder.unknown_match import SERIES
+from wayfinder.unknown_match import NOT_READ_YET, SERIES
 
 EVERY_MS = 3_600_000
 _STAGE = "match_search"
@@ -27,6 +28,8 @@ class Job(NamedTuple):
     locator: str
     team: str
     window: str
+    # Its match is known, and only the analysis with it is missing.
+    matched: bool = False
 
 
 def note(service: Any, sha256: str, team: str, window: str, reason: str, batch_id: str | None = None) -> None:
@@ -42,8 +45,12 @@ def _without_match(service: Any, report: tuple[str, str] | None) -> list[Job]:
     with service.store.session() as session:
         rows = session.execute(select(Source.content_sha256, Source.locator, Series.target_team, MapGame.metadata_json)
                                .join(Segment, Segment.source_id == Source.id).join(Series, Series.segment_id == Segment.id)
-                               .join(MapGame, MapGame.series_id == Series.id).where(Series.external_id.startswith(SERIES))).all()
-    jobs = dict.fromkeys(Job(sha, locator, team, str(data.get("meta_window_id"))) for sha, locator, team, data in rows)
+                               .join(MapGame, MapGame.series_id == Series.id).where(
+                                   Series.external_id.startswith(SERIES) | MapGame.metadata_json[NOT_READ_YET].as_boolean().is_(True))).all()
+        waiting = {str(row.input_json.get("recording")) for row in session.scalars(select(StageRun).where(
+            StageRun.stage_key.like("source:%"), StageRun.status.in_(("pending", "running"))))}
+    jobs = dict.fromkeys(Job(sha, locator, team, str(data.get("meta_window_id")), bool(data.get(NOT_READ_YET))) for sha, locator, team, data in rows
+                         if not (data.get(NOT_READ_YET) and sha in waiting))
     return [job for job in jobs if job.window != SCRIM_WINDOW and (
         report is None or (job.team.casefold(), job.window) == (service.recorded_context.report_team(report[0]).casefold(), report[1]))]
 
@@ -57,9 +64,11 @@ def due(service: Any, report: tuple[str, str] | None = None, *, at_once: bool = 
 
     jobs = []
     for job in _without_match(service, report) if service.official is not None else ():
-        last = max((run.created_at_ms for run in _searches(service, job.sha256)), default=0)
         with service._context_lock:
-            if job.sha256 not in service.looking and (at_once or now_ms() - last >= EVERY_MS):
+            last = max(_searches(service, job.sha256), key=lambda run: run.id, default=None)
+            old = last is None or now_ms() - last.created_at_ms >= EVERY_MS or (
+                last.input_json["reason"] == NO_KEY and service.official.has_key())
+            if job.sha256 not in service.looking and (at_once or old or job.matched and report is None):
                 service.looking.add(job.sha256)
                 jobs.append(job)
     return jobs
@@ -73,8 +82,8 @@ def look(service: Any, jobs: Iterable[Job] | None = None) -> None:
         try:
             window = "" if job.window == NOT_KNOWN_WINDOW else job.window
             before = service.recorded_context.source_maps(job.sha256)
-            reason = service.find_match_again(job.sha256, job.team, window)
-            if service.recorded_context.source_maps(job.sha256) != before:
+            reason = "" if job.matched else service.find_match_again(job.sha256, job.team, window)
+            if job.matched or service.recorded_context.source_maps(job.sha256) != before:
                 batch = service.submit_batch(sources=[job.locator], target_team=job.team, meta_window_id=window,
                                              match_known=True, recording=job.sha256)["id"]
             note(service, job.sha256, job.team, job.window, reason, batch)
@@ -85,17 +94,19 @@ def look(service: Any, jobs: Iterable[Job] | None = None) -> None:
             service.looking.discard(job.sha256)
         if batch:
             service.run_batch(batch)
+            if jobs is None or not job.matched:  # The same recording can be in the report of its other team too.
+                look(service, [row for row in _without_match(service, None) if row.matched and row.sha256 == job.sha256 and row.team != job.team])
 
 
 def state(service: Any, target_team: str, window: str) -> list[dict[str, Any]]:
     """Every recording of this report without its match, and those that left it because their match was found."""
 
     team = service.recorded_context.report_team(target_team).casefold()
-    waiting = {job.sha256: job.locator for job in _without_match(service, (target_team, window))}
+    waiting = {job.sha256: job.locator for job in _without_match(service, (target_team, window)) if not job.matched}
     with service.store.session() as session:
         found = [run for run in session.scalars(select(StageRun).where(StageRun.stage_key == _STAGE).order_by(StageRun.id))
                  if run.input_json["batch_id"] and run.input_json["meta_window_id"] == window
-                 and run.input_json["target_team"].casefold() == team]
+                 and run.input_json["target_team"].casefold() == team and window == NOT_KNOWN_WINDOW]
         names = dict(session.execute(select(Source.content_sha256, Source.locator)).tuples().all())
     items = {run.job_key.partition(":")[2]: {"batch_id": run.input_json["batch_id"], "looking": False, "reason": ""} for run in found}
     for sha256 in waiting:
