@@ -148,14 +148,16 @@ class RecentBatchesTests(unittest.TestCase):
 
     def test_a_damaged_row_hides_no_other_batch(self):
         inputs = ("{not json", "[]", "null", "", "5", b"{\xff}", "[" * 100_000)
-        damaged, recording, whole = [self.submit() for _ in inputs], self.submit("a.mp4", "b.mp4"), self.submit()
+        damaged, recording, search, whole = [self.submit() for _ in inputs], self.submit("a.mp4", "b.mp4"), self.submit(), self.submit()
         game = self.recording(whole)
         self.put("completed", whole, "source:0", "batch")
+        self.store.get_or_create_stage_run(job_key=f"batch:{search}", stage_key="official_match:0", idempotency_key="search")
         with sqlite3.connect(self.root / "db.sqlite3") as database:
             change = "UPDATE stage_runs SET input_json = CAST(? AS TEXT) WHERE stage_key = ? AND job_key = ?"
             for batch, saved in zip(damaged, inputs):
                 database.execute(change, (saved, "batch", f"batch:{batch}"))
             database.execute(change, (b"{\xff}", "source:1", f"batch:{recording}"))
+            database.execute(change, ("[]", "official_match:0", f"batch:{search}"))
             database.execute("INSERT INTO stage_runs (job_key, stage_key, idempotency_key, status, input_json, stale, created_at_ms,"
                              " updated_at_ms) VALUES ('batch:no-id', 'batch', 'no-id', 'pending', '{}', 0, 'no time', 1)")
         self.report("whole", map_game_ids=[game])
@@ -169,7 +171,7 @@ class RecentBatchesTests(unittest.TestCase):
                     database.execute(change, (saved, "dossier", f"damaged {number}"))
         rows = self.listed()["items"]
         self.assertEqual([(row["id"], row["readable"]) for row in rows],
-                         [("no-id", False), (whole, True), (recording, False), *((batch, False) for batch in damaged[::-1])])
+                         [("no-id", False), (whole, True), (search, False), (recording, False), *((batch, False) for batch in damaged[::-1])])
         self.assertIsNone(rows[0]["started_at_ms"])
         self.assertTrue(rows[1]["has_dossier"])
 

@@ -31,7 +31,7 @@ export default function Home() {
           <li>
             <div>
               <h3>Read the dossier</h3>
-              <p>The dossier is the scouting report. This page lists every batch you start, with a link to its dossier once there is something to read.</p>
+              <p>The dossier is the scouting report. This page lists every batch you start, and links to the dossier from each batch that is in it.</p>
             </div>
           </li>
         </ol>

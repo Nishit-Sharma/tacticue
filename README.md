@@ -47,7 +47,7 @@ not part of the local runtime.
 Open [http://localhost:3000/upload](http://localhost:3000/upload). Add one local path or supported YouTube/Twitch URL per line, enter the Target Team by any recorded name (`FNC`, `Fnatic`, `Movistar KOI`), then submit. With a GRID key the app finds the match and its Meta Window from the recording. Without one, choose one exact Meta Window recorded from the checked-in VLR and rib.gg provider snapshots. The page reports every source/stage independently and exposes associated Map Games without waiting for the rest of a long broadcast. Free text is not accepted as proof of an exact Patch Window x Competition Phase.
 
 Submitting opens `/upload?batch=<batch-id>`. The home page lists the saved batches,
-newest first, with a link to each one and to its dossier. Reopening reads its existing state without
+newest first, with a link to each one, and to the dossier from each batch that is in it. Reopening reads its existing state without
 resubmitting sources. Progress requests run one at a time, recover after a local
 connection interruption, and stop when the batch finishes. An unavailable batch
 has inline retry and start-over controls. The progress API retains source stages,
