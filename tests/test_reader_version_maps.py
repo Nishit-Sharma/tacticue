@@ -19,6 +19,7 @@ from wayfinder.domain import (
     Detection, GroundTruthCorrection, MapGame, Observation, RawSample, Round, SourcePublication, StageRun,
 )
 from wayfinder.extraction import vision
+from wayfinder.review import ReviewService
 from wayfinder.store import WayfinderStore
 
 BOARD = maps_board(*STARTS[:2], other=recap)
@@ -250,6 +251,35 @@ class OlderAppTests(TwoMaps):
         before, state = self.published(), (self.readings(self.ascent)[0], self.readings(self.bind)[0], self.rows())
         self.assert_refused(self.built.run(), before)
         self.assertEqual((self.readings(self.ascent)[0], self.readings(self.bind)[0], self.rows()), state)
+
+
+class PageTests(TwoMaps):
+    def test_a_map_correction_is_refused_only_for_the_map_whose_result_was_replaced(self):
+        self.correct_ascent()
+        pages = {game_id: self.page(game_id) for game_id in (self.ascent, self.bind)}
+        with self.version(2, OTHER_READER):
+            self.assertIsNone(self.analyze()["error"])
+        with self.assertRaisesRegex(ValueError, "analyzed again after you opened this page.*Copy what you wrote"):
+            self.rename(self.bind, pages[self.bind])
+        self.assertEqual(self.rows()[5], 1)
+        # The corrected map kept its result, so a page that shows it is still right.
+        self.rename(self.ascent, pages[self.ascent])
+        self.rename(self.bind, self.page(self.bind))
+        self.assertEqual(self.rows()[5], 3)
+
+    def test_a_correction_of_a_map_that_is_gone_is_refused_in_the_same_words(self):
+        page = self.page(self.bind)
+        self.built.service()._remove_games([self.bind], self.built.digest)
+        with self.assertRaisesRegex(ValueError, "analyzed again after you opened this page"):
+            self.rename(self.bind, page)
+
+    def page(self, game_id):
+        return ReviewService(self.built.store, self.built.artifacts).review_list(map_game_id=game_id)[0].shown_result
+
+    def rename(self, game_id, page):
+        self.built.service().apply_correction(
+            correction_kind="map_revision", map_game_id=game_id, target_id=game_id, replacement={"official_map": "Split"},
+            reason="seen in the recording", author="analyst", shown_result=page)
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ from sqlalchemy import select
 
 from backend.workflow import LocalWorkflowService
 from tests.killfeed_video import analyzed
-from wayfinder.domain import Detection, Observation, RawSample, StageRun
+from wayfinder.domain import Detection, Observation, RawSample, Round, StageRun
 from wayfinder.extraction.vision import load_production_vision_adapters
 from wayfinder.review import ReviewService
 
@@ -53,6 +53,22 @@ def vision_items(service, game_id):
             fact.get("original", {}).get("value_json", {}).pop("vision_provenance", None)
         items.append(replace(item, competing_facts=tuple(facts)))
     return items
+
+
+@contextmanager
+def browser(service, directory):
+    """The app over this service, as a page asks it."""
+
+    if "backend.main" not in sys.modules:
+        with mock.patch.dict(os.environ, {"WAYFINDER_DB_PATH": f"{directory}/http.sqlite3",
+                                          "WAYFINDER_ARTIFACTS_PATH": f"{directory}/http-artifacts"}):
+            importlib.import_module("backend.main")
+    main, app = sys.modules["backend.main"], LocalWorkflowService(service.store, service.artifacts)
+    with (
+        mock.patch.multiple(main, store=service.store, artifact_store=service.artifacts, workflow=app),
+        TestClient(main.app, base_url="http://localhost") as client,
+    ):
+        yield client
 
 
 class SavedVisionRowTests(unittest.TestCase):
@@ -162,16 +178,7 @@ class SavedVisionRowTests(unittest.TestCase):
             with service.store.session() as session:
                 saved = session.scalar(select(StageRun.input_json).where(StageRun.stage_key == "vision_detections"))
             self.assertEqual(set(saved["model_hashes"]), {"ability_classifier", "minimap_detector"})
-            if "backend.main" not in sys.modules:
-                with mock.patch.dict(os.environ, {"WAYFINDER_DB_PATH": f"{directory}/http.sqlite3",
-                                                  "WAYFINDER_ARTIFACTS_PATH": f"{directory}/http-artifacts"}):
-                    importlib.import_module("backend.main")
-            main = sys.modules["backend.main"]
-            app = LocalWorkflowService(service.store, service.artifacts)
-            with (
-                mock.patch.multiple(main, store=service.store, artifact_store=service.artifacts, workflow=app),
-                TestClient(main.app, base_url="http://localhost") as client,
-            ):
+            with browser(service, directory) as client:
                 def opened(path, **query):
                     answer = client.get(path, params=query)
                     self.assertEqual(answer.status_code, 200, answer.text)
@@ -214,6 +221,31 @@ class SavedVisionRowTests(unittest.TestCase):
                     refused = self.rerun(service, batch)
                 self.assertIn("its report keeps the analysis they were made on", refused["sources"][0]["error"])
                 self.assertEqual(saved_rows(service), saved)
+
+    def test_a_round_correction_from_a_page_with_a_replaced_result_is_refused(self):
+        with self.saved(older=False) as (service, batch, _dossier, game_id, _before), tempfile.TemporaryDirectory() as directory:
+            with service.store.session() as session:
+                round_id = session.scalar(select(Round.id).where(Round.map_game_id == game_id).order_by(Round.number))
+            persist = service.persist_vision_result
+            changed = lambda map_game_id, result: persist(map_game_id, replace(result, coverage=result.coverage[:-1]))
+            with browser(service, directory) as client:
+                shown = lambda: client.get("/workflow/review").json()["items"][0]
+                correction = lambda **page: client.post("/workflow/review/corrections", json={
+                    "correction_kind": "side", "map_game_id": game_id, "target_id": round_id,
+                    "replacement": {"side": "defense"}, "reason": "Seen in the recording", "author": "analyst", **page})
+                opened = shown()
+                self.assertEqual(self.rerun(service, batch)["status"], "completed")
+                self.assertEqual(shown()["shown_result"], opened["shown_result"], "the same readings are the same result")
+                with mock.patch.object(service, "persist_vision_result", side_effect=changed):
+                    self.assertEqual(self.rerun(service, batch)["status"], "completed")
+                # The second page is from before the app sent a name for what it shows.
+                for page in ({"shown_result": opened["shown_result"]}, {"review_item_key": opened["key"]}):
+                    answer = correction(**page)
+                    self.assertEqual((answer.status_code, answer.json()["detail"]), (400, (
+                        "This map was analyzed again after you opened this page, so your correction was not saved. "
+                        "Copy what you wrote, reload the page and check the new result.")))
+                self.assertEqual(service.store.corrections_for_map_game(game_id), [])
+                self.assertEqual(correction(shown_result=shown()["shown_result"]).status_code, 200)
 
     def test_the_review_items_change_only_when_a_new_extraction_is_published(self):
         for older in (False, True):

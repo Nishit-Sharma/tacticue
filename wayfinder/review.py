@@ -41,6 +41,10 @@ from .corrections import (
 )
 
 
+RESULT_REPLACED = ("This map was analyzed again after you opened this page, so your correction was not saved. "
+                   "Copy what you wrote, reload the page and check the new result.")
+
+
 @dataclass(frozen=True)
 class ReviewItem:
     key: str
@@ -69,6 +73,8 @@ class ReviewItem:
     detection_key: str | None = None
     # What was already decided about the detection this was made from, and what the report does with it.
     note: str | None = None
+    # Names the result that this item is from. A correction gives it back, so that it never lands on another one.
+    shown_result: str | None = None
 
     @property
     def resolved(self) -> bool:
@@ -97,6 +103,7 @@ class ReviewItem:
             "frame_count": self.frame_count,
             "keys": list(self.keys or (self.key,)),
             "note": self.note,
+            "shown_result": self.shown_result,
         }
 
 
@@ -156,12 +163,22 @@ class ReviewService:
         author: str,
         review_item_key: str | None = None,
         supersedes_id: int | None = None,
+        shown_result: str | None = None,
     ) -> GroundTruthCorrection:
+        """shown_result is the one of the review item that the person saw. A replaced result is not corrected."""
         target_type = correction_policy(correction_kind).target_type
         if not reason.strip() or not author.strip():
             raise ValueError("correction reason and author are required")
         replacement_json = dict(replacement)
         _validate_replacement(correction_kind, replacement_json)
+
+        if shown_result is not None:
+            with self.store.session() as session:
+                try:
+                    _load_target(session, "map_games", map_game_id)
+                    _load_target(session, target_type, target_id)
+                except ValueError:
+                    raise ValueError(RESULT_REPLACED) from None
 
         def validate_locked(session: Any) -> None:
             game = session.get(MapGame, map_game_id)
@@ -175,6 +192,8 @@ class ReviewService:
             if ((built_from.input_json if built_from else {}).get("rounds_revision", 0)
                     != (game.metadata_json.get("machine_state") or {}).get("revision", 0)):
                 raise ValueError("This map is being analyzed again. Correct it when that analysis has finished.")
+            if shown_result is not None and shown_result != _result_name(game, published[game.id]):
+                raise ValueError(RESULT_REPLACED)
             target = _load_target(session, target_type, target_id)
             _validate_scope(session, game, target_type, target)
             corrections = list(session.scalars(select(GroundTruthCorrection).where(
@@ -589,7 +608,18 @@ def _review_items(
             game.id, resolved, extraction, _extracted_by(extraction, detections[game.id]), artifact_sha256, round_numbers,
             corrections,
         ))
-    return [replace(item, round_number=round_numbers.get(item.round_id)) for item in items]
+    names = {game.id: _result_name(game, published.get(game.id)) for game in games}
+    return [replace(item, round_number=round_numbers.get(item.round_id), shown_result=names[item.map_game_id]) for item in items]
+
+
+def _result_name(game: MapGame, stages: Mapping[str, int] | None) -> str:
+    """One name for the published result of a map: which match and Rounds it has, and the stages it was built from.
+
+    The database can give the number of a removed map to another one, so the number alone does not tell them apart.
+    """
+    state = game.metadata_json.get("machine_state") or {}
+    return _item_key(game.id, game.series.external_id, game.ordinal, state.get("sha256"), state.get("revision"),
+                     None if stages is None else sorted(stages.items()))
 
 
 def _round_numbers(games: Iterable[MapGame], corrections: list[GroundTruthCorrection]) -> dict[int, int]:

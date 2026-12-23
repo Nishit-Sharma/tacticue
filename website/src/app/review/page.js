@@ -100,6 +100,7 @@ function ReviewItem({ item, onSaved }) {
           reason,
           author,
           review_item_key: item.key,
+          shown_result: item.shown_result,
         }),
       });
       const payload = await response.json();
