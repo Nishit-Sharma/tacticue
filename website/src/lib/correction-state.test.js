@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 
 import {
   confirmation,
+  hasClipTimes, momentInClip, timeText,
   allFirstKills, changeBack, changeToKeep, countTables, countText, isAddedKill, killChange, killChanges, killFields, killNow, knownPlayers,
   leftOutRounds, mapsToReadAgain, onlyThisChange, placeOfCheck, questions, refusalText, whyNothing, withoutNewKinds,
   savedText, sendCorrection, timeFromText, timeProblem,
@@ -250,4 +251,17 @@ test("whoever confirms a round also says the side that it got from somewhere els
   assert.deepEqual(confirmation(round), { complete: true, side: "attack" });
   assert.deepEqual(confirmation({ ...round, side_from: undefined }), { complete: true });
   assert.deepEqual(changeToKeep({ key: round.key, text: "" }, { round }), { complete: true, side: "attack" });
+});
+
+test("a moment in a clip becomes a moment in the recording only when the place of the clip is known", () => {
+  const round = { round_number: 2, start_ms: 3_000, end_ms: 9_000, clip_starts: { end: 5_017, kill: 0 } };
+  assert.equal(momentInClip(round, "end", 1.2345), 6_252);
+  assert.equal(momentInClip(round, "kill", 0), 0);
+  for (const [other, sha, seconds] of [[round, "other", 1], [round, "toString", 1], [round, "end", NaN], [{ ...round, clip_starts: undefined }, "end", 1]]) {
+    assert.equal(momentInClip(other, sha, seconds), null);
+  }
+  assert.deepEqual([hasClipTimes(round), hasClipTimes({ clip_starts: {} }), hasClipTimes({})], [true, false, false]);
+  for (const ms of [0, 7, 6_252, 59_999, 3_600_000, 3_725_040]) assert.equal(timeFromText(timeText(ms)), ms);
+  assert.match(timeProblem(momentInClip(round, "end", 3.99), round), /Give a time in it/);
+  assert.equal(timeProblem(momentInClip(round, "end", 3.9), round), null);
 });

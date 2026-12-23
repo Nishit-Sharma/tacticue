@@ -511,6 +511,8 @@ def _map_rounds(
             .join(SourceEvidence, SourceEvidence.artifact_id == Artifact.id)
             .where(SourceEvidence.source_id == source.id, SourceEvidence.source_sha256 == source.content_sha256)):
         bounds[sha].append((start_ms, end_ms))
+    # Where each clip starts in the recording. The same pictures at two places say nothing about which one a clip shows.
+    starts = {sha: spans[0][0] for sha, spans in bounds.items() if sha in unchanged and len({start for start, _end in spans}) == 1}
     shown, unknowns = [], []
     withheld: set[int] = set()
     # When the killfeed of the whole map was not looked at, a round that says "may be missing" sounds as if the rest was.
@@ -583,6 +585,9 @@ def _map_rounds(
             "rejected_kills": row.get("rejected_kills", []),
             "state": state,
             "kills": found,
+            # Only the clips whose place is saved. A moment in one of them is a moment in the recording.
+            "clip_starts": {sha: starts[sha] for sha in (row.get("clip"), *(sha for kill in found for sha in kill["evidence_ids"]))
+                            if sha in starts},
             "unknowns": list(notices),
             # Older analyses did not save the kinds, so their report stays as it was.
             **({"notices": [{"kind": kind, "line": line_of(kind, text, killfeed_read=not unread), "text": text}

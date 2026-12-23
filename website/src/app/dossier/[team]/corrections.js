@@ -2,8 +2,8 @@
 
 import React from "react";
 import {
-  clipsByRound, isAddedKill, killChange, killChanges, killFields, killNow, killText, killValues, knownPlayers, onlyThisChange, refusalText,
-  roundId, roundNow, roundsById, savedText, sendCorrection, teamName, timeFromText, timeProblem,
+  clipsByRound, hasClipTimes, isAddedKill, killChange, killChanges, killFields, killNow, killText, killValues, knownPlayers, momentInClip, onlyThisChange,
+  refusalText, roundId, roundNow, roundsById, savedText, sendCorrection, teamName, timeFromText, timeProblem, timeText,
 } from "./correction-state";
 import { clock } from "./page-state";
 
@@ -129,6 +129,7 @@ function NameDialog({ asking, onAnswer }) {
 /** What every part of the rounds shares: the clips, the one clip that plays, and the way to save a correction. */
 export function CorrectionsProvider({ part, reload, children }) {
   const [playing, setPlaying] = React.useState(null);
+  const usedClip = React.useRef(null);
   const [said, setSaid] = React.useState({ text: "", turn: 0 });
   const [name, setName] = React.useState("");
   const [asking, setAsking] = React.useState(false);
@@ -188,7 +189,7 @@ export function CorrectionsProvider({ part, reload, children }) {
   }, [name, askName, correctNow]);
 
   const value = React.useMemo(() => ({
-    part, rounds: roundsById(part), clips: clipsByRound(part), playing, setPlaying, correct, say, name, askName, drafts,
+    part, rounds: roundsById(part), clips: clipsByRound(part), playing, setPlaying, usedClip, correct, say, name, askName, drafts,
   }), [part, playing, correct, say, name, askName, drafts]);
   return (
     <Corrections.Provider value={value}>
@@ -325,7 +326,7 @@ const TEAMS = ["target_team", "opponent"];
 
 /** The names and teams of one kill. Without a kill, it adds one that the app missed. */
 export function KillForm({ round, kill, isGone = false, autoFocus = true, onSaved, onCancel }) {
-  const { part, drafts } = useCorrections();
+  const { part, drafts, say, usedClip } = useCorrections();
   const state = useSave();
   const id = React.useId();
   const formRef = React.useRef(null);
@@ -351,6 +352,16 @@ export function KillForm({ round, kill, isGone = false, autoFocus = true, onSave
   function refuse(name, message) {
     setWrong({ name, message });
     formRef.current.querySelector(`[name="${name}"]`)?.focus();
+  }
+  function takeMoment() {
+    const { sha, video } = usedClip.current ?? {};
+    const ms = video?.isConnected ? momentInClip(round, sha, video.currentTime) : null;
+    if (ms === null) return refuse("time", "Play a clip of this round and pause it at the kill first.");
+    video.pause();
+    choose("time", timeText(ms));
+    const problem = timeProblem(ms, round);
+    if (problem) refuse("time", problem);
+    else say(`Time set to ${timeText(ms)}.`);
   }
   function submit(event) {
     event.preventDefault();
@@ -398,6 +409,12 @@ export function KillForm({ round, kill, isGone = false, autoFocus = true, onSave
           <small id={`${id}-time-help`}>From {clock(round.start_ms)} to {clock(round.end_ms)}. Two kills in one second? Add tenths, such as {clock(round.start_ms)}.5.</small>
         </label>
       )}
+      {!kill && hasClipTimes(round) ? (
+        <div className="form-actions">
+          <button type="button" className="secondary-button" aria-describedby={`${id}-moment-help`} onClick={takeMoment}>Use this moment</button>
+          <small id={`${id}-moment-help`} className="muted">Pause a clip of this round when the kill line appears, then press this. It gives the time of that picture to about a tenth of a second.</small>
+        </div>
+      ) : null}
       <div className="kill-fields">
         {field("killer", "Killer")}{team("killer_role", "Team of the killer")}
         {field("victim", "Killed player")}{team("victim_role", "Team of the killed player")}

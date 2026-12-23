@@ -298,6 +298,7 @@ function isMachineReadPart(value) {
     orNull(Number.isFinite)(round.resolution_ms) &&
     Array.isArray(round.unknowns) &&
     orAbsent(isFilled)(round.side_from) &&
+    (round.clip_starts === undefined || (isRecord(round.clip_starts) && Object.values(round.clip_starts).every(isCount))) &&
     (round.notices === undefined || hasEveryNotice(round)) &&
     (round.official == null || (isRecord(round.official) && Array.isArray(round.official.differences) && round.official.differences.every(isText))) &&
     Array.isArray(round.kills) &&

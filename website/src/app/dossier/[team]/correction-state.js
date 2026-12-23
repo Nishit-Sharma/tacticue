@@ -190,6 +190,22 @@ export function timeFromText(text) {
   return (Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds)) * 1000 + Number(part.padEnd(3, "0"));
 }
 
+/** The same moment as text that timeFromText reads back without losing anything. */
+export function timeText(ms) {
+  return `${clock(ms)}.${String(ms % 1000).padStart(3, "0")}`;
+}
+
+/** Whether the report knows where a clip of this round starts in the recording. */
+export function hasClipTimes(round) {
+  return Object.keys(round.clip_starts ?? {}).length > 0;
+}
+
+/** The moment in the recording that a clip of this round shows, or null when nobody knows where that clip starts. */
+export function momentInClip(round, sha, seconds) {
+  const start = Object.hasOwn(round.clip_starts ?? {}, sha) ? round.clip_starts[sha] : null;
+  return start === null || !Number.isFinite(seconds) ? null : start + Math.round(seconds * 1000);
+}
+
 /** Why a missed kill cannot be saved at this moment, or null. The round and its kills say what fits. */
 export function timeProblem(ms, round) {
   if (ms === null) return "Give the time in the recording, such as 0:12:03.";

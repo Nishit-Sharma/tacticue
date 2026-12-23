@@ -7,7 +7,10 @@ import { useCorrections } from "./corrections";
 
 /** One clip that can be played on the page. */
 export function ClipVideo({ sha, start, label, autoPlay = false }) {
+  const { usedClip } = useCorrections();
   const [failed, setFailed] = React.useState(false);
+  // The clip that somebody played or moved last is the one they are looking at.
+  const use = (event) => { usedClip.current = { sha, video: event.currentTarget }; };
   return failed ? (
     <div role="alert" className="alert stack" data-tone="error">
       <div>This clip could not be played. Check that the app is running, then load it again.</div>
@@ -21,6 +24,9 @@ export function ClipVideo({ sha, start, label, autoPlay = false }) {
       playsInline
       preload="metadata"
       aria-label={`Clip: ${label}`}
+      onPlay={use}
+      onPause={use}
+      onSeeked={use}
       onError={() => setFailed(true)}
     />
   );

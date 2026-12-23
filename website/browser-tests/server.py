@@ -25,7 +25,7 @@ from backend import machine_read
 from backend.workflow import _KEPT_FOR_CORRECTION
 from tests.parts import OPPONENT, TARGET, round_, save_rounds
 from tests.scoreboard_video import app as recording
-from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Series, SourcePublication
+from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Series, SourceEvidence, SourcePublication
 from wayfinder.unknown_match import SERIES
 
 US, THEM = ["Kestrel", "Juno", "Tamsin", "Bramble", "Oslo"], ["Quill", "Vesper", "Marrow", "Pike", "Dune"]
@@ -79,6 +79,9 @@ def many(rounds: int, often: int, wins_after: bool = False):
 class Scenes:
     def __init__(self, built) -> None:
         self.built, self.state, self.twins, self.ids = built, {}, False, []
+        with built.store.session() as session:
+            self.read = session.scalars(select(SourcePublication)).one().result_artifact_id
+            self.clips = set(session.scalars(select(SourceEvidence.id)))
 
     def clear(self) -> None:
         with self.built.store.session() as session:
@@ -113,6 +116,17 @@ class Scenes:
                 for game in session.scalars(select(MapGame)):
                     game.series = first.series
 
+    def as_read(self) -> None:
+        """The rounds and clips that the app itself made from the recording, without invented ones."""
+
+        self.clear()
+        with self.built.store.session() as session:
+            session.scalars(select(SourcePublication)).one().result_artifact_id = self.read
+            for row in session.scalars(select(SourceEvidence).where(SourceEvidence.id.not_in(self.clips))):
+                session.delete(row)
+            # Every scene gives the maps other names.
+            session.scalars(select(MapGame).order_by(MapGame.id)).first().official_map = "Ascent"
+
     def read_again(self) -> None:
         """Another reading of the small scene, in which corrected kills have other names or are gone."""
 
@@ -144,7 +158,9 @@ class Scenes:
         return change
 
     def answer(self, query) -> bytes:
-        if "scene" in query:
+        if query.get("scene") == "as read":
+            self.as_read()
+        elif "scene" in query:
             self.show(query["scene"])
         if "read_again" in query:
             self.read_again()
