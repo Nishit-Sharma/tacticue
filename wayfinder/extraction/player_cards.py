@@ -205,9 +205,15 @@ class CardReader:
             if health is None and abilities[:, agent].mean() < 0.35:
                 alive = False
         name = self.icons.agents[agent]
+        dark, bright = np.percentile(_cut(light, *circle, _ULTIMATE_BOX, _ULTIMATE_BOX).ravel()[_ROUND], (20, 95))
+        # What is behind a card that fades can pass for its bar, or for no marks. And a dead player's card keeps the
+        # name, so without one something covers the card. An unclear card says only whose it may be.
+        faint = bright - dark < MIN_CONTRAST
+        if alive is None or faint or not alive and not _has_name(_name_cell(style, light, side, place)):
+            return Card(side, place, name), float(ultimate[agent])
         ready = self._ready(light, *circle, style.ring)
         if not alive:
-            return Card(side, place, name, alive, ultimate_ready=ready), float(ultimate[agent])
+            return Card(side, place, name, False, ultimate_ready=ready), float(ultimate[agent])
         charges = (None, None, None) if name == STARS else tuple(
             self._charges(style, light, x, style.marks_y + down, (name, number) == BULLETS)
             for number, x in enumerate(order))
@@ -258,14 +264,12 @@ class CardReader:
         self, style: Style, strips: Mapping[str, np.ndarray], cards: Sequence[Card]
     ) -> dict[tuple[str, int], str]:
         # All ten on one sheet, because one request takes about as long for ten names as for one.
-        left, top, wide, tall = style.name
+        tall = style.name[3]
         lines = []
         for card in cards:
             line = np.zeros((64, 400), np.uint8)
             if card.shown:
-                start = left if card.side == LEFT else _STRIP - left - wide
-                down = top + card.place * style.pitch - _TOP
-                cell = strips[card.side].min(2)[down : down + tall, start : start + wide].astype(np.float32)
+                cell = _name_cell(style, strips[card.side].min(2), card.side, card.place).astype(np.float32)
                 dark, bright = float(np.median(cell)), float(cell.max())
                 cell = np.clip((cell - dark) / max(bright - dark, 1) * 255, 0, 255).astype(np.uint8)
                 cell = cv2.resize(cell, None, fx=52 / tall, fy=52 / tall, interpolation=cv2.INTER_CUBIC)
@@ -299,6 +303,17 @@ def _strip(picture: np.ndarray, side: str) -> np.ndarray:
     if scale == 1:
         return part
     return cv2.resize(np.ascontiguousarray(part), (_STRIP, 1080 - _TOP), interpolation=cv2.INTER_CUBIC)
+
+
+def _name_cell(style: Style, light: np.ndarray, side: str, place: int) -> np.ndarray:
+    left, top, wide, tall = style.name
+    start = left if side == LEFT else _STRIP - left - wide
+    down = top + place * style.pitch - _TOP
+    return light[down : down + tall, start : start + wide]
+
+
+def _has_name(cell: np.ndarray) -> bool:
+    return float(np.percentile(cell, 98) - np.median(cell)) >= MIN_NAME_CONTRAST
 
 
 def _ring(light: np.ndarray, x: float, y: float, radius: int) -> np.ndarray:

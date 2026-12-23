@@ -60,6 +60,9 @@ def draw(layout: str, cards, *, look: int = 0, height: int = 1080, style=None) -
             turn = (0, 360) if ready else (part * 60 + 10, part * 60 + 50)
             color = (250, 250, 250) if ready or part < 4 else (70, 70, 70)
             cv2.ellipse(picture, center, (style.ring, style.ring), 0, *turn, color, 3)
+        left, top, wide, tall = style.name
+        cv2.putText(picture, "PLAYER", (left if side == LEFT else 1920 - left - wide, top + down + tall - 8),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (240, 240, 240), 2)
         if not alive:
             continue
         start, end, line = style.bar
@@ -97,6 +100,7 @@ TEAMS = [
     (RIGHT, 3, "ash", True, (3, 0, 1), False, 10),
     (RIGHT, 4, "birch", True, (0, 0, 0), False, 100),
 ]
+LIVING = [(side, place, "ash", True, (1, 2, 3), False, 100) for side in (LEFT, RIGHT) for place in range(5)]
 
 
 def names_of(texts):
@@ -143,6 +147,28 @@ class Cards(unittest.TestCase):
         picture[style.bar[2] - 3 : style.bar[2] + 3, 60:340] = GROUND
         card = CardReader(layout, ICONS).read(picture)[0]
         self.assertEqual((card.agent, card.alive, card.charges), ("ash", None, (None, None, None)))
+
+    def test_a_covered_card_is_not_dead(self) -> None:
+        for layout, (style, *_) in STYLES.items():
+            picture = draw(layout, LIVING)
+            edge = round(style.ultimate[0]) + style.ring + 3
+            picture[:, edge : 1920 - edge] = 30
+            for card in CardReader(layout, ICONS).read(picture):
+                with self.subTest(layout, side=card.side, place=card.place):
+                    self.assertEqual((card.alive, card.ultimate_ready), (None, None))
+
+    def test_a_faint_card_states_nothing(self) -> None:
+        random = np.random.default_rng(1)
+        ground = cv2.GaussianBlur(random.normal(size=(270, 480, 3)).astype(np.float32), (0, 0), 6)
+        ground = cv2.resize(ground / ground.std() * 53 + 120, (1920, 1080), interpolation=cv2.INTER_CUBIC)
+        ground = np.uint8(np.clip(ground, 0, 255))
+        for layout in STYLES:
+            reader, picture = CardReader(layout, ICONS), draw(layout, LIVING)
+            for share in (0.1, 0.2, 0.3):
+                for card in reader.read(cv2.addWeighted(picture, share, ground, 1 - share, 0)):
+                    with self.subTest(layout, share=share, side=card.side, place=card.place):
+                        self.assertEqual((card.alive, card.health, card.charges, card.ultimate_ready),
+                                         (None, None, (None, None, None), None))
 
     def test_marks_of_astra_are_no_charges(self) -> None:
         layout = "vct-scoreboard-2025-league"
