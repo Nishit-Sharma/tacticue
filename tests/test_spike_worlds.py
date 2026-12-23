@@ -27,7 +27,7 @@ TROUBLES = ("none", "replay over a plant", "replay", "board away", "clock not re
             "no end", "no winner", "a round left out")
 NO_LABEL, SCORE_OF_NOW = "replay over a plant, its round label not read", "replay after an explosion, under the score of now"
 # Numbers of worlds in which the replay gives a wrong fact as soon as the rule against it is gone.
-REPLAYS = {"replay over a plant": (9_000_002, 9_000_019, 9_000_036), NO_LABEL: (9_000_002, 9_000_019, 9_000_036),
+REPLAYS = {"replay over a plant": (9_000_002, 9_000_019, 9_000_036), NO_LABEL: (9_000_002, 9_000_019, 9_000_036, 9_000_175),
            SCORE_OF_NOW: (9_000_000, 9_000_001, 9_000_002)}
 
 
