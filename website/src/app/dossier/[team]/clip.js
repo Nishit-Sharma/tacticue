@@ -85,8 +85,8 @@ function MadeClip({ stretch, say, ...video }) {
   );
 }
 
-/** A button that opens a clip below the row it is in. Only one of them plays at a time. Without sha, stretch says what to cut. */
-export function ClipToggle({ sha, stretch, round, start, label, name }) {
+/** A button that opens a clip below the row it is in. Only one of them plays at a time. Without sha, stretch says what to cut. children take the place of the words on the button, and className of its look. */
+export function ClipToggle({ sha, stretch, round, start, label, name, children, className = "secondary-button" }) {
   const { playing, setPlaying } = useCorrections();
   const id = React.useId();
   const open = playing === id;
@@ -103,8 +103,8 @@ export function ClipToggle({ sha, stretch, round, start, label, name }) {
   React.useEffect(() => () => setPlaying((current) => (current === id ? null : current)), [id, setPlaying]);
   return (
     <>
-      <button type="button" className="secondary-button" aria-expanded={open} aria-controls={open ? id : undefined} onClick={toggle}>
-        {open ? "Close clip" : "Play clip"}<span className="sr-only"> of {name}</span>
+      <button type="button" className={className} aria-expanded={open} aria-controls={open ? id : undefined} onClick={toggle}>
+        {children ?? <>{open ? "Close clip" : "Play clip"}<span className="sr-only"> of {name}</span></>}
       </button>
       {open ? <div id={id} className="kill-clip">{sha
         ? <ClipVideo sha={sha} start={start} label={label} autoPlay />

@@ -6,7 +6,7 @@ from __future__ import annotations
 import logging
 import subprocess
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
@@ -34,10 +34,12 @@ class NoClip(ValueError):
 
 
 class OpenedClips:
-    def __init__(self, store: WayfinderStore, artifacts: ArtifactStore, look: Mapping[str, Any]) -> None:
-        """look is how large a clip is, and how many pictures a second it has."""
+    def __init__(self, store: WayfinderStore, artifacts: ArtifactStore, look: Mapping[str, Any],
+                 copy_of: Callable[[str], Path]) -> None:
+        """look is how large a clip is, and how many pictures a second it has. copy_of gives the app's copy of a recording
+        by its SHA-256, or raises a ValueError in words for the page."""
 
-        self._store, self._artifacts, self._look = store, artifacts, dict(look)
+        self._store, self._artifacts, self._look, self._copy_of = store, artifacts, dict(look), copy_of
         self._runner = JobRunner(store, artifacts)
         # Reading a whole recording takes seconds. Each one is read once, and again only when its file changed.
         self._recordings: dict[Path, VerifiedFile] = {}
@@ -115,20 +117,16 @@ class OpenedClips:
         return clip
 
     def _recording(self, source: Source) -> VerifiedFile:
-        """The app's own copy of the recording, or the file it was made from. It has to be the one that was read."""
+        """The app's copy of the recording. It has to be the one that was read."""
 
-        with self._store.session() as session:
-            copy = session.scalar(select(Artifact.relative_path).where(Artifact.sha256 == source.content_sha256))
-        places = [self._artifacts.root / copy] if copy else []
-        if source.kind == "local_file":
-            places.append(Path(source.locator))
-        found = [path for path in places if path.is_file()]
-        for path in found:
-            file = self._recordings.setdefault(path, VerifiedFile(path))
-            if file.sha256() == source.content_sha256:
-                return file
-        raise NoClip(_CHANGED if found else _GONE)
+        try:
+            path = self._copy_of(source.content_sha256)
+        except ValueError as error:  # The copy is missing, and the error says what to do.
+            raise NoClip(str(error)) from error
+        recording = self._recordings.setdefault(path, VerifiedFile(path))
+        if recording.sha256() != source.content_sha256:
+            raise NoClip(_CHANGED)
+        return recording
 
 
-_CHANGED = "The recording has changed since the app read it, so no clip can be made. Put the original file back."
-_GONE = "The recording is no longer there, so no clip can be made. Put the file back where it was."
+_CHANGED = "The app's copy of this recording was changed or damaged, so no clip can be made."

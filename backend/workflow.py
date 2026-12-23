@@ -321,7 +321,7 @@ class LocalWorkflowService:
         self.looking: set[str] = set()
         self._evidence_clip_cache: dict[str, EvidenceClip] = {}
         self._evidence_files: dict[str, VerifiedFile] = {}
-        self.opened_clips = OpenedClips(store, artifacts, _SMALL_CLIP)
+        self.opened_clips = OpenedClips(store, artifacts, _SMALL_CLIP, self._source_artifact_path)
         self._result_summaries: dict[int, tuple[Path, _ResultSummary]] = {}
         self._in_reports: dict[int, _Shown] = {}
         self._shown: tuple[Any, dict[tuple[str, str], _InReport]] = None, {}

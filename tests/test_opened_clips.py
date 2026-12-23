@@ -20,6 +20,7 @@ from sqlalchemy import select
 from backend import opened_clips, screen_readings, workflow
 from backend.opened_clips import NoClip, OpenedClips
 from backend.screen_readings import ScreenReaders
+from backend.workflow import LocalWorkflowService
 from tests.test_scoreboard_rounds import COLORS, absent, play
 from tests.test_screen_readings import screen_app, spikes, stages
 from tests.test_unknown_match import doors, report_of, upload
@@ -31,8 +32,6 @@ from wayfinder.game_state import reconstruct_game_state
 from wayfinder.scoreboard_rounds import read_timeline
 from wayfinder.store import WayfinderStore
 
-LOOK = {"max_height": 720, "max_rate": 30}
-
 
 class OpenedClipTests(unittest.TestCase):
     @classmethod
@@ -40,7 +39,7 @@ class OpenedClipTests(unittest.TestCase):
         folder = tempfile.TemporaryDirectory()
         cls.addClassCleanup(folder.cleanup)
         cls.video = Path(folder.name) / "video.mp4"
-        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=128x72:r=30:d=20", "-c:v", "libx264", "-preset",
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=640x400:r=30:d=20", "-c:v", "libx264", "-preset",
                         "ultrafast", "-pix_fmt", "yuv420p", str(cls.video)], check=True)
 
     def setUp(self):
@@ -64,7 +63,7 @@ class OpenedClipTests(unittest.TestCase):
         self.enterContext(mock.patch.object(opened_clips, "regenerate_clip", cut))
 
     def app(self):
-        return OpenedClips(self.store, self.artifacts, LOOK)
+        return LocalWorkflowService(self.store, self.artifacts).opened_clips
 
     def file(self, clip):
         return self.artifacts.root / clip["sha256"][:2] / clip["sha256"][2:4] / clip["sha256"]
@@ -93,6 +92,30 @@ class OpenedClipTests(unittest.TestCase):
         with self.store.session() as session:
             self.assertEqual(sorted(session.execute(select(SourceEvidence.start_ms, SourceEvidence.end_ms)).tuples()),
                              [(2_000, 5_000), (2_100, 5_000)])
+
+    def test_a_clip_that_comes_out_with_other_bytes_takes_the_place_of_the_lost_one(self):
+        """Another version of the video tool can write other bytes for the same pictures."""
+
+        first = self.opened.clip(self.source, 2_000, 5_000)
+        self.file(first).unlink()
+        with mock.patch.object(opened_clips, "regenerate_clip", lambda *args, **options: regenerate_clip(
+                *args, **{**options, "max_height": 200})):
+            second = self.opened.clip(self.source, 2_000, 5_000)
+        self.assertNotEqual(second["sha256"], first["sha256"])
+        self.assertEqual((self.app().clip(self.source, 2_000, 5_000), len(self.cut)), (second, 1))
+
+    def test_a_kept_clip_does_not_wait_for_those_that_are_being_cut(self):
+        kept = self.opened.clip(self.source, 0, 1_000)
+        go_on, started = threading.Event(), threading.Semaphore(0)
+        self.stop = lambda _spec: (started.release(), go_on.wait(20))
+        with ThreadPoolExecutor(9) as pool:
+            for at in range(1, 9):  # Enough to fill both lines.
+                pool.submit(self.opened.clip, self.source, at * 1_000, at * 1_000 + 500)
+            try:
+                self.assertTrue(started.acquire(timeout=10) and started.acquire(timeout=10))
+                self.assertEqual(pool.submit(self.opened.clip, self.source, 0, 1_000).result(5), kept)
+            finally:
+                go_on.set()
 
     def test_the_bytes_are_those_of_the_same_clip_from_a_run(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -136,17 +159,15 @@ class OpenedClipTests(unittest.TestCase):
             for at in (0, 1_000, 2_000):
                 self.opened.clip(self.source, at, at + 1_000)
             self.assertEqual(read, [self.copy.resolve()])
-        # Without the app's copy, the file it was made from does as well.
-        self.copy.unlink()
-        self.assertEqual(self.opened.clip(self.source, 3_000, 4_000)["start_ms"], 3_000)
-        whole = self.place.read_bytes()
-        self.place.write_bytes(whole + b"more")
+        whole = self.copy.read_bytes()
+        self.cut.clear()
+        self.copy.write_bytes(whole + b"more")
         self.refused(opened_clips._CHANGED, 5_000, 6_000)
-        self.place.unlink()
-        self.refused(opened_clips._GONE, 5_000, 6_000)
+        self.copy.unlink()
+        self.refused("The app's copy of this recording is missing from its data folder. Run the recording again.", 5_000, 6_000)
         # What was opened before still plays, and the rest comes back with the recording.
-        self.assertEqual(self.opened.clip(self.source, 3_000, 4_000)["start_ms"], 3_000)
-        self.place.write_bytes(whole)
+        self.assertEqual((self.opened.clip(self.source, 2_000, 3_000)["start_ms"], self.cut), (2_000, []))
+        self.copy.write_bytes(whole)
         self.assertEqual(self.opened.clip(self.source, 5_000, 6_000)["start_ms"], 5_000)
 
     def test_a_recording_that_changes_while_a_clip_is_cut_gives_none(self):
