@@ -67,6 +67,13 @@ class EndClipTests(unittest.TestCase):
         self.assertEqual((second["observations"], self.spans(second["clip"])), ([], [(28_000, 32_000)]))
         self.assertEqual(len(cut), 3)
 
+    def test_a_round_that_began_out_of_sight_says_since_when(self):
+        analysis = self.analyzed(hidden=((16, 24),))
+        first, second = analysis["machine_read_rounds"]
+        notice, = (row for row in analysis["notices"].values() if row["kind"] == "live_start_not_shown")
+        self.assertEqual((notice["round_number"], notice["since_ms"]), (2, first["end_ms"]))
+        self.assertGreater(second["start_ms"], 23_000)
+
     def test_a_kill_clip_that_ends_right_after_the_end_is_not_lent(self):
         # The clip of a kill at 0:10.5 goes to 0:14.5, so the new score is there for only half a second.
         first = self.analyzed(((10.5, 15),))["machine_read_rounds"][0]
@@ -319,7 +326,7 @@ class NoticeTimeTests(unittest.TestCase):
         missing = 0
         for seed in range(120):
             pick = random.Random(seed)
-            start = pick.randrange(0, 60)
+            start = pick.choice((pick.randrange(0, 60), pick.randrange(33, 45)))
             hidden = start, start + pick.randrange(1, 18)
             # Play is from 0:10 to 0:30 in round 1 and from 0:45 to 1:05 in round 2.
             kills = [(number, pair, onset) for number, live_ms in ((1, 10_000), (2, 45_000))
