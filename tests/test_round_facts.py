@@ -204,7 +204,9 @@ class OfficialRecordTests(FactCase):
                 ("another side", {"side": "defense"}, (), {}, "A", {"side": side}, False),
                 ("no winner and no side", {"winner": None, "side": None}, (), {}, "A", {}, True),
                 ("a kill more in the record", {}, (), {"kills": three}, facts.KILLS_DIFFER, {}, False),
-                ("a kill more in the record, and a hidden start", {"gaps": hidden}, (), {"kills": three}, facts.KILLS_DIFFER, {}, None),
+                ("a kill more in the record, and a hidden start", {"gaps": hidden}, (), {"kills": three}, facts.KILL_MISSING, {}, None),
+                ("another killer, and a hidden start", {"gaps": hidden, "kills": [kill(30, "C", "v"), kill(40, "w", "B")]}, (), {"kills": three},
+                 facts.KILLS_DIFFER, {}, False),
                 ("another killer", {"kills": [kill(30, "C", "v"), kill(40, "w", "B")]}, (), {}, facts.KILLS_DIFFER, {}, False),
                 ("a kill without a name", {"kills": [kill(30, None, "v"), kill(40, "w", "B")]}, (), {}, facts.KILLS_DIFFER, {}, False),
                 ("no kill", {"kills": ()}, (), {}, facts.NO_KILL, {}, None),
@@ -268,7 +270,7 @@ class OfficialRecordTests(FactCase):
         # The app read no winner, and the one that was filled in is from a match that nobody stands for any more.
         self.assertEqual((filled.won, dict(filled.unknown)), (None, {"winner": facts.OTHER_MATCH}))
         # The record had more kills than were read. Which of them came first was not known then either.
-        self.assertEqual((fewer.won, dict(fewer.unknown)), (True, {"first_kill": facts.KILLS_DIFFER}))
+        self.assertEqual((fewer.won, dict(fewer.unknown)), (True, {"first_kill": facts.KILL_MISSING}))
         confirmed, = read({**checked[3], "person": {"complete": True}})
         self.assert_first(confirmed, "A")
 
@@ -286,7 +288,7 @@ class OfficialRecordTests(FactCase):
         self.assertEqual((fact.agrees, fact.reviewed), (False, False))
         # One kill less than in the record, but the person says that none is missing.
         lines = {"kills": [kill(40, "w", "B")], "gaps": [gap(NoticeKind.START_UNKNOWN, 0, 50)]}
-        self.assert_first(self.compare(row(**lines))[0], facts.KILLS_DIFFER)
+        self.assert_first(self.compare(row(**lines))[0], facts.KILL_MISSING)
         fact, = self.compare(row(**lines, person={"complete": True}))
         self.assert_first(fact, "w")
         self.assertIn("A person confirmed the kills of round 1.", fact.notes["first_kill"])

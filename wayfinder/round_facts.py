@@ -35,6 +35,7 @@ AFTER_THE_END = "the first kill that was read came after the round was decided"
 LATE_TIME = "the time of a kill is not exact, so another one may have been first"
 LATE_CONFIRMED = "a person confirmed the kills, but one of them may be late, so the order is not certain"
 KILLS_DIFFER = "its kills differ from the official record"
+KILL_MISSING = "a kill may be missing"
 DIFFERS = "it differs from the official record"
 RECORDINGS_DIFFER = "two recordings of it disagree"
 NEVER_SHOWN = "the scoreboard never shows it"
@@ -202,6 +203,7 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
     complete = bool(person.get("complete"))
     compared = played is not None and record.get("kills_compared", True) and bool(kills)
     same = compared and _same_kills(kills, corrected, played)
+    fewer = compared and _only_hidden(kills, row, played) or record is None and bool(compared_before.get("unread"))
     exact = same and not _uneven(kills, played)
     until: int | None = None
     why = ""
@@ -210,7 +212,7 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         kills = tuple(replace(kill, certain=True) for kill in kills)
     if not complete:
         if refused or compared and not same or record is None and compared_before.get("unread"):
-            until, why = 0, refused or KILLS_DIFFER
+            until, why = 0, refused or (KILL_MISSING if fewer else KILLS_DIFFER)
         else:
             late = _late(kills)
             until, why = min([*([] if same else _missing(row, said)), *late], key=lambda item: item[0], default=(None, ""))
@@ -222,7 +224,7 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         notes["first_kill"] = (f"A person {'confirmed' if complete else 'corrected'} the kills of round {number}. They differ "
                                "from the official record, and the person's are counted.")
     differs = refused not in ("", NEVER_SHOWN) or "winner" in notes or "side" in notes or (
-        compared and not exact and not _only_hidden(kills, row, played))
+        compared and not exact and not fewer)
     return RoundFact(
         key=round_key(row), map_game_id=str(context["map_game_id"]),
         map_key=str(context["map_game_id"]) if map_key is None else map_key,
