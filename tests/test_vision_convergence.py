@@ -1,22 +1,17 @@
 import json
 import tempfile
 import unittest
-from hashlib import sha256
+from dataclasses import asdict
 from pathlib import Path
-from types import SimpleNamespace
 
-from tools.benchmark_m5 import benchmark_source
 from wayfinder.artifacts import file_sha256
-from wayfinder.accel.coreml import write_coreml_classifier_artifact_manifest
-from wayfinder.extraction import AnnotationRow
-from wayfinder.extraction.contract import Frame
+from wayfinder.extraction.ability_corpus import AnnotationRow
 from wayfinder.extraction.layouts import Crop
 from wayfinder.extraction.observations import IdentityBinding, TeamRole
 from wayfinder.extraction.vision import (
     load_production_vision_adapters,
     preprocess_ability_slot,
 )
-from tools.vision import train_fixed_roi
 
 
 def _write_json(path, value):
@@ -91,7 +86,7 @@ def _runtime_contract():
 
 
 def _parity_evidence(checkpoint_sha, coreml_sha, runtime):
-    from wayfinder.vision_release import ability_runtime_contract_sha256
+    from wayfinder.extraction.ability_release import ability_runtime_contract_sha256
 
     return {
         "status": "passed",
@@ -156,7 +151,7 @@ def _promoted_bundle(root):
         ),
     )
     corpus.write_text(
-        "".join(json.dumps(row.to_dict(), sort_keys=True) + "\n" for row in rows),
+        "".join(json.dumps(asdict(row), sort_keys=True) + "\n" for row in rows),
         encoding="utf-8",
     )
     corpus_sha = file_sha256(corpus)
@@ -304,123 +299,7 @@ class PromotedAbilityRuntimeTests(unittest.TestCase):
                 )
 
 
-class WholeSlotTrainingTests(unittest.TestCase):
-    def test_two_ability_rows_become_one_whole_slot_training_sample(self):
-        import cv2
-        import numpy as np
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            cache = root / "crops"
-            cache.mkdir()
-            rows = []
-            for index, split, series, package, states in (
-                (10, "train", "series-a", "package-a", ("available:2", "available:1")),
-                (11, "train", "series-a", "package-a", ("spent", "available:1")),
-                (20, "validation", "series-b", "package-b", ("available:2", "available:1")),
-                (21, "validation", "series-b", "package-b", ("spent", "available:1")),
-                (30, "test", "series-c", "package-c", ("spent", "spent")),
-            ):
-                ok, encoded = cv2.imencode(
-                    ".png", np.full((2, 3, 3), index, dtype=np.uint8)
-                )
-                self.assertTrue(ok)
-                content = encoded.tobytes()
-                digest = sha256(content).hexdigest()
-                (cache / f"{digest}.png").write_bytes(content)
-                rows.extend(
-                    (
-                        _annotation(
-                            index,
-                            series=series,
-                            package=package,
-                            ability="Dark Cover",
-                            state=states[0],
-                            crop_sha256=digest,
-                            split=split,
-                        ),
-                        _annotation(
-                            index,
-                            series=series,
-                            package=package,
-                            ability="Paranoia",
-                            state=states[1],
-                            crop_sha256=digest,
-                            split=split,
-                        ),
-                    )
-                )
-            annotations = root / "annotations.jsonl"
-            annotations.write_text(
-                "".join(json.dumps(row.to_dict(), sort_keys=True) + "\n" for row in rows),
-                encoding="utf-8",
-            )
-            baseline = root / "baseline.json"
-            _write_json(
-                baseline,
-                {
-                    "schema_version": "1.0",
-                    "status": "failed",
-                    "baseline": {
-                        "kind": "template_ocr_transition",
-                        "status": "measured",
-                        "learned_fallback": False,
-                        "components": {
-                            "template": "measured",
-                            "transition": "measured",
-                            "tesseract": "unavailable",
-                        },
-                    },
-                    "split": "validation",
-                    "truth_count": 4,
-                    "prediction_count": 0,
-                    "sampling_interval_ms": 1000,
-                    "coverage": {},
-                    "capabilities": {"ability_state": {"status": "failed"}},
-                    "capability_flags": {},
-                    "critical_errors": {},
-                    "timing": {},
-                    "review_burden": {},
-                    "parity": {},
-                },
-            )
-            captured = {}
-
-            def trainer(samples, labels, _schedule):
-                captured["samples"] = samples
-                captured["labels"] = labels
-                return b"safe-torchscript-fixture", {"validation_accuracy": 1.0}
-
-            result = train_fixed_roi(
-                capability="ability_state",
-                annotations_path=annotations,
-                baseline_path=baseline,
-                crop_cache=cache,
-                output=root / "candidate",
-                trainer=trainer,
-            )
-            card = json.loads(Path(result["model_card"]).read_text())
-
-            self.assertEqual(len(captured["samples"]), 4)
-            self.assertEqual(len(captured["labels"]), 2)
-            classes = card["runtime_contract"]["classes"]
-            self.assertEqual(len(classes), 2)
-            self.assertTrue(
-                all(
-                    [ability["ability"] for ability in row["abilities"]]
-                    == ["Dark Cover", "Paranoia"]
-                    for row in classes
-                )
-            )
-            self.assertEqual(
-                card["runtime_contract"]["package_ids"], ["package-a", "package-b"]
-            )
-            metadata = json.loads(Path(result["cpu_metadata"]).read_text())
-            self.assertEqual(metadata["runtime_contract"], card["runtime_contract"])
-            self.assertEqual(metadata["review_status"], "unreviewed")
-
-
-class FixedROICoreMLBenchmarkTests(unittest.TestCase):
+class AbilitySlotPixelsTests(unittest.TestCase):
     def test_runtime_preprocessing_is_color_order_independent(self):
         import numpy as np
 
@@ -433,120 +312,6 @@ class FixedROICoreMLBenchmarkTests(unittest.TestCase):
             preprocess_ability_slot(bgr, _runtime_contract(), pixel_format="bgr24"),
             preprocess_ability_slot(rgb, _runtime_contract(), pixel_format="rgb24"),
         )
-
-    def test_coreml_logits_metadata_benchmarks_the_reviewed_side_rail_crop(self):
-        import numpy as np
-
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            source = root / "broadcast.mp4"
-            source.write_bytes(b"reviewed source")
-            source_sha = file_sha256(source)
-            pixels = np.arange(4 * 4 * 3, dtype=np.uint8).reshape(4, 4, 3)
-            frame = Frame(source_sha, 0, 0, 4, 4, pixels=pixels, pixel_format="bgr24")
-            stats = SimpleNamespace(
-                planned_frames=1,
-                frames_read=1,
-                decode_ms=10.0,
-                backend="videotoolbox",
-                optimized=True,
-                hardware_decode=True,
-                copies=1,
-                seeks=1,
-                fallback_reason=None,
-            )
-            decoded = SimpleNamespace(stats=stats, fps=30.0, frames=(frame,))
-            registry = root / "layouts.json"
-            registry_sha = _write_json(
-                registry,
-                {
-                    "schema_version": "1.0",
-                    "layouts": [
-                        {
-                            "layout_id": "reviewed-layout",
-                            "layout_version": "1",
-                            "package_id": "package-a",
-                            "width": 4,
-                            "height": 4,
-                            "source_sha256": [source_sha],
-                            "regions": {"side_rail:0": [0.5, 0, 0.5, 1]},
-                        }
-                    ],
-                },
-            )
-            runtime = _runtime_contract()
-            runtime["package_ids"] = ["package-a"]
-            checkpoint = root / "model.torchscript"
-            checkpoint.write_bytes(b"reviewed torchscript")
-            checkpoint_sha = file_sha256(checkpoint)
-            cpu_metadata = root / "cpu.json"
-            _write_json(
-                cpu_metadata,
-                {
-                    "schema_version": "1.0",
-                    "review_status": "reviewed",
-                    "artifact_format": "torchscript",
-                    "artifact_sha256": checkpoint_sha,
-                    "checkpoint_sha256": checkpoint_sha,
-                    "model_id": "ability-state",
-                    "model_version": "1",
-                    "provider": "pytorch-cpu-fp32",
-                    "precision": "fp32",
-                    "runtime_contract": runtime,
-                    "provenance": "reviewed test",
-                },
-            )
-            coreml = root / "model.mlpackage"
-            coreml.write_bytes(b"reviewed mlprogram")
-            coreml_metadata = write_coreml_classifier_artifact_manifest(
-                coreml,
-                checkpoint_sha256=checkpoint_sha,
-                model_id="ability-state",
-                model_version="1",
-                runtime_contract=runtime,
-                provenance="reviewed test export",
-                review_status="reviewed",
-            )
-            expected = preprocess_ability_slot(pixels[:, 2:4], runtime)
-
-            def runner(sample):
-                np.testing.assert_allclose(sample, expected)
-                return [0.9, 0.1]
-
-            report = benchmark_source(
-                source,
-                timestamps_ms=(0,),
-                decode=lambda *_args, **_kwargs: decoded,
-                host={
-                    "system": "Darwin",
-                    "release": "25",
-                    "machine": "arm64",
-                    "processor": "Apple M5 Pro",
-                    "target_m5_pro": True,
-                    "memory_bytes": 24 * 1024**3,
-                },
-                cpu_artifact=checkpoint,
-                cpu_metadata=cpu_metadata,
-                cpu_metadata_sha256=file_sha256(cpu_metadata),
-                coreml_artifact=coreml,
-                coreml_metadata=coreml_metadata,
-                coreml_metadata_sha256=file_sha256(coreml_metadata),
-                layout_registry=registry,
-                layout_registry_sha256=registry_sha,
-                layout_id="reviewed-layout",
-                rail_slot=0,
-                cpu_runner=runner,
-                coreml_runner=runner,
-            )
-
-            self.assertEqual(report["inference_roi"]["region"], "side_rail:0")
-            self.assertEqual(report["inference_roi"]["source_xywh"], [2, 0, 2, 4])
-            self.assertEqual(report["parity"]["status"], "passed")
-            self.assertEqual(report["parity"]["checkpoint_sha256"], checkpoint_sha)
-            self.assertEqual(
-                report["parity"]["coreml_artifact_sha256"], file_sha256(coreml)
-            )
-
 
 if __name__ == "__main__":
     unittest.main()

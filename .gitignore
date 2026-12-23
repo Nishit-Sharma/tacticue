@@ -17,5 +17,3 @@ website/.env.local
 .env
 .DS_Store
 .venv/
-*.onnx
-*.engine

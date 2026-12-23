@@ -4,12 +4,8 @@ Ideas and known debt that nobody has started. Finished plans are in the git hist
 
 ## Deferred but credible backlog
 
-- Fix benchmark warm-run semantics and enforce manifest-owned budgets
-  (`tools/benchmark.py:35,170-176`).
 - Add FastAPI request contracts, analyst-workflow UI smoke coverage, one CI
   workflow, full-tree ESLint/JavaScript checking, and a pinned Python static lane.
-- Complete platform-specific ONNX/NVIDIA install validation; inheritance of the
-  pinned baseline alone does not establish accelerator compatibility or quality.
 - Mark the original implementation map as historical after the new Wayfinder
   tickets are appended; its baseline/current-code sections no longer describe
   the implemented branch.

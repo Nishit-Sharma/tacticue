@@ -1,7 +1,9 @@
+"""The reviewed rows that a released ability model was tested on. ability_release.py checks a release against them."""
+
 from __future__ import annotations
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 from typing import Iterable, Mapping, Tuple
@@ -118,10 +120,6 @@ class AnnotationRow:
             if value is not None and (not isinstance(value, str) or not value.strip()):
                 raise ContractError(f"annotation {name} must be non-empty text or None")
 
-    def to_dict(self) -> dict[str, object]:
-        return _jsonable(asdict(self))
-
-
 def load_annotations(path: str | Path) -> Tuple[AnnotationRow, ...]:
     rows = []
     try:
@@ -141,23 +139,6 @@ def load_annotations(path: str | Path) -> Tuple[AnnotationRow, ...]:
     result = tuple(rows)
     validate_split_groups(result)
     return result
-
-
-def write_annotations(path: str | Path, rows: Iterable[AnnotationRow]) -> None:
-    checked = tuple(rows)
-    if not all(isinstance(row, AnnotationRow) for row in checked):
-        raise ContractError("annotation output accepts only validated AnnotationRow values")
-    validate_split_groups(checked)
-    ordered = sorted(checked, key=_sort_key)
-    content = "".join(
-        json.dumps(row.to_dict(), sort_keys=True, separators=(",", ":")) + "\n"
-        for row in ordered
-    )
-    destination = Path(path)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    temporary = destination.with_suffix(destination.suffix + ".tmp")
-    temporary.write_text(content, encoding="utf-8")
-    temporary.replace(destination)
 
 
 def validate_split_groups(rows: Iterable[AnnotationRow]) -> None:
@@ -187,26 +168,3 @@ def _row_from_mapping(value: Mapping[str, object]) -> AnnotationRow:
         return AnnotationRow(**value)
     except TypeError as error:
         raise ContractError(f"invalid annotation fields: {error}") from error
-
-
-def _sort_key(row: AnnotationRow) -> tuple[object, ...]:
-    timestamp = row.timestamp_ms if row.timestamp_ms is not None else row.start_ms
-    return (
-        row.split.value,
-        row.series_id,
-        row.broadcast_id,
-        row.source_sha256,
-        timestamp,
-        row.region,
-        -1 if row.slot is None else row.slot,
-        row.round_id or "",
-        row.crop_sha256,
-    )
-
-
-def _jsonable(value):
-    if isinstance(value, Enum):
-        return value.value
-    if isinstance(value, dict):
-        return {key: _jsonable(item) for key, item in value.items()}
-    return value
