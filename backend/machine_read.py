@@ -7,11 +7,12 @@ from __future__ import annotations
 
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Sequence
 
 from sqlalchemy import select
 
+from wayfinder.analysis.round_claims import round_claims, rounds_text as _rounds
 from wayfinder.corrections import effective_replacement
 from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, SourceEvidence, SourcePublication
 from wayfinder.extraction.vision import NO_KILLS, NOT_LOOKED_AT, clock_text
@@ -19,7 +20,7 @@ from wayfinder.notices import NoticeKind, line_of
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
-from wayfinder.round_facts import kill_key, round_key
+from wayfinder.round_facts import RoundFact, kill_key, one_per_round, round_facts, round_key
 from wayfinder.scoreboard_rounds import KILLS_MISSING
 
 _ROLES = ("target_team", "opponent")
@@ -84,6 +85,7 @@ def machine_read_report(
     rounds: list[dict[str, Any]] = []
     unknowns: list[str] = []
     official: list[dict[str, Any]] = []
+    facts: list[RoundFact] = []
     for source in recordings:
         recording = source.name
         records = {str(row["map_game_id"]): row for row in source.analysis.get("official_record", ())}
@@ -113,15 +115,19 @@ def machine_read_report(
                         "teams": record["teams"], "event": record["event"], "date": record["date"],
                         "complete": len(record["agreed"]) == record["rounds"], "text": _agreement(record),
                     })
-            shown, gaps = _map_rounds(session, game, rows, own, teams, label, recording, intact,
-                                      kinds_known="notices" in source.analysis)
+            shown, gaps, known = _map_rounds(
+                session, game, rows, own, teams, label, recording, intact, kinds_known="notices" in source.analysis,
+                record=None if teams["corrected"] else _official_map(context, game, record))
             rounds.extend(shown)
+            facts.extend(known)
             unknowns.extend(gaps)
         for row in source.said:
             if row.game_id in source.teams_of:
                 continue
             unknowns.append(source.named(row, names, several))
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns))}
+    if rounds:
+        part["claims"] = round_claims(one_per_round(facts))
     if any(source.analysis.get("official_record") for source in recordings):
         part["official_record"] = official
     said_as: dict[str, list[str]] = {row.text: [] for source in recordings for row in source.said}
@@ -152,6 +158,9 @@ class _Said:
     body: str = ""
     # The part of the recording it is about.
     place: str = ""
+    # When it is about, up to but not including the end. An analysis can lack it.
+    since_ms: int | None = None
+    until_ms: int | None = None
 
     def about(self, label: str, teams: Mapping[str, Any]) -> str:
         """The notice under the name that its map has in this report."""
@@ -220,7 +229,7 @@ def _said(analysis: Mapping[str, Any], by_game: Mapping[int, list[Mapping[str, A
             fact = saved.get(text, {})
             game_id = fact.get("map_game_id")
             rows.append(_Said(text, fact.get("kind"), None if game_id is None else int(game_id), fact.get("round_number"),
-                              fact.get("body", ""), fact.get("place", "")))
+                              fact.get("body", ""), fact.get("place", ""), fact.get("since_ms"), fact.get("until_ms")))
         return rows
     # Older analyses say what a notice is about only in its first words.
     found: dict[str, _Said] = {}
@@ -275,19 +284,6 @@ def _agreement(record: Mapping[str, Any]) -> str:
     return " ".join(parts)
 
 
-def _rounds(numbers: Sequence[int]) -> str:
-    runs: list[list[int]] = []
-    for number in numbers:
-        if runs and number == runs[-1][-1] + 1:
-            runs[-1].append(number)
-        else:
-            runs.append([number])
-    parts = [text for run in runs for text in (map(str, run) if len(run) < 3 else [f"{run[0]} to {run[-1]}"])]
-    if len(numbers) == 1:
-        return f"Round {parts[0]}"
-    return "Rounds " + " and ".join(filter(None, [", ".join(parts[:-1]), parts[-1]]))
-
-
 def name_scores(rows: Sequence[Mapping[str, Any]], target_key: str) -> list[tuple[Score, Score]]:
     """Say which team has which number in each Round's saved scores, or None when that is not proven.
 
@@ -334,6 +330,16 @@ def opponent_name(context: RecordedContext, game: MapGame, target_key: str) -> s
     return context.team_name(others[0]) if len(recorded) == 2 and len(others) == 1 else game.series.opponent
 
 
+def _official_map(context: RecordedContext, game: MapGame, summary: Mapping[str, Any] | None) -> dict[str, Any] | None:
+    """The official map that this one was compared with, or None when another one has taken its place since."""
+
+    record = summary and context.official_record(game.series.segment.source.content_sha256, game.series.external_id, game.ordinal)
+    if not record or len(record["rounds"]) != summary["rounds"] or any(
+            record[name] != summary[name] for name in ("official_map", "teams", "event", "date")):
+        return None
+    return {**record, "kills_compared": summary["kills_compared"]}
+
+
 def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: str) -> dict[str, Any]:
     corrected = effective_replacement(
         session.scalars(select(GroundTruthCorrection).where(GroundTruthCorrection.map_game_id == game.id)),
@@ -341,11 +347,14 @@ def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: s
     key = lambda name: (context.metadata.resolve_team(name) or name).casefold()
     target_key = key(target_team)
     recorded = next((row.teams for row in context.metadata.series if row.key == game.series.external_id), ())
+    read_opponent = opponent_name(context, game, target_key)
     return {
         "key": target_key,
+        # Nothing, when the app does not know the team: then every other winner is taken for it.
+        "opponent_key": context.metadata.resolve_team(read_opponent),
         "target_team": context.team_name(target_key) if target_key in recorded else target_team,
-        "opponent": corrected.get("opponent", opponent_name(context, game, target_key)),
-        "read_opponent": opponent_name(context, game, target_key),
+        "opponent": corrected.get("opponent", read_opponent),
+        "read_opponent": read_opponent,
         "official_map": corrected.get("official_map", game.official_map),
         # With the target team itself named as the opponent, nothing says whose rounds and kills these are.
         "corrected": not corrected.keys().isdisjoint({"opponent", "official_map"}),
@@ -356,9 +365,11 @@ def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: s
 def _map_rounds(
     session: Any, game: MapGame, rows: list[Mapping[str, Any]], said: list[_Said], teams: Mapping[str, Any],
     label: str, recording: str, intact: Callable[[set[str]], set[str]], *, kinds_known: bool,
-) -> tuple[list[dict[str, Any]], list[str]]:
+    record: Mapping[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[str], list[RoundFact]]:
     kills = [_kills(row) for row in rows]
     clips = {sha for found in kills for kill in found for sha in kill["evidence_ids"]}
+    clips |= {row["clip"] for row in rows if row.get("clip")}
     unchanged = intact(clips)
     bounds: dict[str, list[tuple[int, int]]] = defaultdict(list)
     source = game.series.segment.source
@@ -368,6 +379,7 @@ def _map_rounds(
             .where(SourceEvidence.source_id == source.id, SourceEvidence.source_sha256 == source.content_sha256)):
         bounds[sha].append((start_ms, end_ms))
     shown, unknowns = [], []
+    withheld: set[int] = set()
     # When the killfeed of the whole map was not looked at, a round that says "may be missing" sounds as if the rest was.
     unread = any(row.body.startswith(NOT_LOOKED_AT) for row in said)
     for row, found, (before, after) in zip(rows, kills, name_scores(rows, teams["key"])):
@@ -390,6 +402,7 @@ def _map_rounds(
         if any(kill["clip_start_ms"] is None or not unchanged.issuperset(kill["evidence_ids"]) for kill in found):
             unknowns.append(f"{label} round {number} is not shown, because the clip of a kill in it is missing or "
                             "was changed after it was saved.")
+            withheld.add(number)
             continue
         unnamed = [f"{score[0]}:{score[1]}" for score, name in (
             (row["score_before"], before), (row["score_after"], after)) if score is not None and name is None]
@@ -441,9 +454,16 @@ def _map_rounds(
                 "used_for": [name for name in ("winner", "score_before", "score_after") if official[name]],
             },
         })
+    facts = round_facts(
+        [{**row, "clip": sha if (sha := row.get("clip")) in unchanged else None,
+          "official": None if teams["corrected"] else row.get("official")} for row in rows],
+        said=said, record=record, target_key=teams["key"], opponent_key=teams["opponent_key"],
+        map_key=_map_key(game), official_map=teams["official_map"])
+    # A round that is not shown is not counted either, for want of a clip that proves it.
+    facts = [replace(fact, clip=None) if fact.number in withheld else fact for fact in facts]
     # What is left is about the whole map, whose name a person may have corrected since.
     numbers = {row["number"] for row in rows}
-    return shown, [*unknowns, *(row.about(label, teams) for row in said if row.round_number not in numbers)]
+    return shown, [*unknowns, *(row.about(label, teams) for row in said if row.round_number not in numbers)], facts
 
 
 def _official_score(score: Mapping[str, int] | None, target_key: str) -> Score:

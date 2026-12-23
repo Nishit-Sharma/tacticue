@@ -135,6 +135,10 @@ class ReportTests(unittest.TestCase):
                     path.write_bytes(content)
                 self.assertEqual([row["round_number"] for row in damaged["rounds"]], [1])
                 self.assertEqual(damaged["unknowns"], [reason, *others])
+                for claim in damaged["claims"]:
+                    self.assertEqual([[row["round_number"] for row in claim[name]] for name in ("rounds", "against", "left_out")],
+                                     [[1], [], [2]])
+                    self.assertIn("no clip", claim["left_out"][0]["reason"])
                 self.assertEqual([row["round_number"] for row in report()["rounds"]], [1, 2])
 
     def test_unchanged_clips_are_read_once(self):

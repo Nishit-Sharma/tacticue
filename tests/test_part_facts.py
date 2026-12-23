@@ -7,7 +7,7 @@ import unittest
 
 import cv2
 
-from tests.parts import OPPONENT, TARGET, PartCase, first_kill, round_, save_rounds, waits_for
+from tests.parts import OPPONENT, TARGET, PartCase, first_kill, round_, save_rounds
 from tests.scoreboard_video import _CELLS, KILL_ROWS, app, board_at, layout_file, recognize, write_video
 from tests.test_official_workflow import second_recording, setup
 
@@ -23,7 +23,6 @@ class SavedRoundTests(PartCase):
         cls.built = cls.enterClassContext(app())
         cls.built.analysis()
 
-    @waits_for("facts")
     def test_a_first_kill_counts_only_when_nothing_before_it_can_be_missing(self):
         cases = (
             ("nothing is missing", {}, True),
@@ -60,7 +59,6 @@ class OfficialRecordTests(PartCase):
         self.built, built.window = built, batch["meta_window_id"]
         return built
 
-    @waits_for("facts")
     def test_a_winner_that_differs_from_the_official_record_is_never_counted_as_read(self):
         built = self.analyzed()
         self.assertEqual(self.counted(self.claim("rounds_won"))[:4], (1, 2, [1], [2]))
@@ -75,15 +73,18 @@ class OfficialRecordTests(PartCase):
         claim = self.claim("rounds_won", part=part)
         self.assertEqual(self.counted(claim)[:4], (1, 2, [2], [1]))
         self.assertTrue(all(row["official"]["differences"] for row in part["rounds"]))
+        self.assertIn("The official record says", claim["text"])
+        # When another match takes the place of the one it was compared with, a difference no longer says who won.
+        value["record"]["date"] = "2030-01-01"
+        saved.write_text(json.dumps(value))
+        self.assertEqual(self.counted(self.claim("rounds_won", side="defense")), (0, 0, [], [], [1, 2]))
 
-    @waits_for("facts")
     def test_a_kill_that_only_the_official_record_has_leaves_the_first_kill_unknown(self):
         pairs = list(zip(TARGET, OPPONENT))
         self.analyzed(kills=[[pairs[0], pairs[2]], [pairs[1]]])
         self.assert_no_first_kill_counted(1)
         self.assertEqual(self.counted(self.claim("first_kills", player=SECOND))[:3], (1, 1, [2]))
 
-    @waits_for("facts")
     def test_two_recordings_of_one_map_count_each_round_once(self):
         built = self.analyzed()
         second, _digest = second_recording(built)
@@ -140,7 +141,6 @@ class SideTests(PartCase):
         built.recognize = recognize(KILL_ROWS, board=halves(first), **read)
         built.analysis()
 
-    @waits_for("facts")
     def test_the_side_changes_at_half_time(self):
         self.recording(12)
         part = self.part()
@@ -148,14 +148,12 @@ class SideTests(PartCase):
         self.assertEqual(self.counted(self.claim("rounds_won", side="defense", part=part))[:4], (1, 1, [12], []))
         self.assertEqual(self.counted(self.claim("rounds_won", side="attack", part=part))[:4], (0, 1, [], [13]))
 
-    @waits_for("facts")
-    def test_overtime_changes_sides_and_stays_out_of_the_counts(self):
+    def test_overtime_changes_sides_and_counts_like_any_other_round(self):
         self.recording(24)
         part = self.part()
         self.assertEqual([(row["round_number"], row["side"]) for row in part["rounds"]], [(24, "defense"), (25, "attack")])
         self.assertEqual(self.counted(self.claim("rounds_won", side="defense", part=part))[:4], (1, 1, [24], []))
-        counted = [row["round_number"] for claim in part["claims"] for row in (*claim["rounds"], *claim["against"])]
-        self.assertNotIn(25, counted)
+        self.assertEqual(self.counted(self.claim("rounds_won", side="attack", part=part))[:4], (0, 1, [], [25]))
 
 
 if __name__ == "__main__":
