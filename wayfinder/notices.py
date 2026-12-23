@@ -50,6 +50,9 @@ class NoticeKind(Enum):
     # From the clip of the end of a round, which shows who won it.
     ROUND_WITHOUT_CLIP = "round_without_clip", "The end of the round has no clip"
 
+    # From the pictures of the Spike.
+    SPIKE_DISAGREES = "spike_disagrees", "Two places on screen disagree about the plant or how the round ended"
+
     # From the comparison with the official record.
     PLAY_HIDDEN = "play_hidden", "Part of the play is hidden, kills are missing"
     OFFICIAL_WINNER = "winner_from_official_record", "The winner is from the official record"
