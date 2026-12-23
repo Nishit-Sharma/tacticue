@@ -12,18 +12,25 @@ from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Seq
 
 from sqlalchemy import select
 
+from wayfinder import reader_version
 from wayfinder.analysis.round_claims import round_claims, rounds_text as _rounds
 from wayfinder.corrections import effective_replacement
-from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, SourceEvidence, SourcePublication
+from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Source, SourceEvidence, SourcePublication, StageRun
 from wayfinder.extraction.vision import NO_KILLS, NOT_LOOKED_AT, clock_text
 from wayfinder.notices import NoticeKind, line_of
+from wayfinder.official_match import check_rounds
 from wayfinder.recorded_context import RecordedContext
 from wayfinder.review import _published_analysis, report_scope_games
 from wayfinder.reviewed_manifest import NO_COMPANION
+from wayfinder.round_corrections import READING_CORRECTION, changes_for, corrected, state_of
 from wayfinder.round_facts import RoundFact, kill_key, one_per_round, round_facts, round_key
 from wayfinder.scoreboard_rounds import KILLS_MISSING
 
 _ROLES = ("target_team", "opponent")
+# What can still be said about a round after a person said that it is right and that no kill is missing.
+_AFTER_CONFIRMING = {kind.value for kind in (
+    NoticeKind.WINNER_UNKNOWN, NoticeKind.SIDE_UNKNOWN, NoticeKind.SCORE_WITHOUT_TEAMS, NoticeKind.OFFICIAL_WINNER,
+    NoticeKind.OFFICIAL_SCORE, NoticeKind.KILL_TIME_LATE)}
 Score = Mapping[str, int] | None
 
 
@@ -45,11 +52,12 @@ def machine_read_report(
     intact: Callable[[set[str]], set[str]],
     recording_names: Mapping[int, str],
     persons_notes: Callable[[Mapping[str, Any]], Collection[str] | None],
+    has_recording: Callable[[Source], bool],
 ) -> MachineReadReport:
     """Return the part itself, and what the rest of the report has to say differently because of it.
 
     intact is asked for the clips that still match their recorded hash. recording_names has a name of its own for every
-    recording. persons_notes gives what a person wrote into an analysis, or None when that cannot be told.
+    recording. has_recording tells whether a recording can still be read. persons_notes gives what a person wrote into an analysis, or None when that cannot be told.
     """
     games = {game.id: game for game in report_scope_games(session, target_team, meta_window_id)}
     reviewed_ids = set(reviewed_game_ids)
@@ -69,7 +77,9 @@ def machine_read_report(
             notes, known = persons_notes(analysis), analysis.get("notices") or {}
             said = [row for row in said if (row.text in known if notes is None else row.text not in notes)]
         # A map without any round is known only by what is said about it.
-        ids = dict.fromkeys([*by_game, *(row.game_id for row in said if row.game_id is not None)])
+        ids = dict.fromkeys([*by_game, *(row.game_id for row in said if row.game_id is not None),
+                             # With neither, a person's corrections still have to be named.
+                             *(game_id for game_id in (sorted(games) if app_read else ()) if changes_for(session, game_id))])
         teams_of = {game_id: _teams(session, context, game, target_team) for game_id in ids
                     if (game := games.get(game_id)) and game.series.segment.source_id == publication.source_id}
         (recordings if app_read else reviewed_recordings).append(_Recording(
@@ -86,6 +96,9 @@ def machine_read_report(
     unknowns: list[str] = []
     official: list[dict[str, Any]] = []
     facts: list[RoundFact] = []
+    to_check: list[dict[str, Any]] = []
+    # The corrected maps that a newer reader can read again.
+    read_again: list[dict[str, Any]] = []
     for source in recordings:
         recording = source.name
         records = {str(row["map_game_id"]): row for row in source.analysis.get("official_record", ())}
@@ -94,6 +107,16 @@ def machine_read_report(
             own = [row for row in source.said if row.game_id == game_id]
             shown_map = teams["official_map"]
             label = source.label(game_id, names)
+            changes = changes_for(session, game_id)
+            laid = corrected(rows, changes, target_key=teams["key"], opponent_key=teams["opponent_key"],
+                             record_shown=not teams["corrected"])
+            for key, text in {**laid.lost, **laid.doubtful}.items():
+                unknowns.append(f"{label}: {text}")
+                to_check.append({"map_game_id": str(game_id), "map_label": label, "key": key, "text": text,
+                                 "state": str(changes[key]["id"])})
+            if changes and older_reader(session, source.analysis, game_id) is not None and not has_other_corrections(
+                    session, game_id) and has_recording(game.series.segment.source):
+                read_again.append({"map_game_id": str(game_id), "map_label": label})
             if not rows:
                 unknowns.extend(row.about(label, teams) for row in own)
                 continue
@@ -105,7 +128,16 @@ def machine_read_report(
                 unknowns.append(f"{label}: the rounds the app read are not shown, because a person changed which "
                                 "teams play on this map.")
                 continue
-            if record := records.get(str(game_id)):
+            read, record = rows, records.get(str(game_id))
+            played = None if teams["corrected"] else _official_map(context, game, record)
+            rows = laid.rows
+            if changes and played:
+                # A person's version is held against the record, not what the app had read.
+                target_key = next((team for team in played["team_keys"] if team.casefold() == teams["key"]), teams["key"])
+                compared, summary = check_rounds(rows, played, target_key, kills_read=record["kills_compared"], name_of={
+                    key: context.team_name(key) for key in played["team_keys"]})
+                rows, record = compared, {**record, **summary, "kills_compared": record["kills_compared"]}
+            if record:
                 if teams["corrected"]:
                     unknowns.append(f"{label}: the comparison with the official record is not shown, because a person "
                                     "corrected this map.")
@@ -116,9 +148,9 @@ def machine_read_report(
                         "complete": len(record["agreed"]) == record["rounds"], "text": _agreement(record),
                     })
             shown, gaps, known = _map_rounds(
-                session, game, rows, own, teams, label, recording, intact, kinds_known="notices" in source.analysis,
-                record=None if teams["corrected"] else _official_map(context, game, record),
-                unplaced=source.unplaced(rows[0]["context"]["official_map"]))
+                session, game, read, rows, [state_of(row) for row in laid.rows], own, teams, label, recording, intact,
+                kinds_known="notices" in source.analysis,
+                record=played, unplaced=source.unplaced(read[0]["context"]["official_map"]))
             rounds.extend(shown)
             facts.extend(known)
             unknowns.extend(gaps)
@@ -128,9 +160,11 @@ def machine_read_report(
             unknowns.append(source.named(row, names, several))
     not_read = [source.named(row, names, several) for source in recordings for row in source.said
                 if row.text == (source.analysis.get("stopped") or {}).get("text")]
-    part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns))}
+    part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns)), "read_again": read_again}
     if rounds:
         part["claims"] = round_claims(one_per_round(facts), every_map=not not_read)
+    if to_check:
+        part["corrections_to_check"] = to_check
     if not_read:
         part["maps_not_read"] = not_read
     if any(source.analysis.get("official_record") for source in recordings):
@@ -193,8 +227,9 @@ class _Recording:
         name, rows = self.teams_of[game_id]["official_map"], self.by_game.get(game_id)
         if names[name] <= 1:
             return name
-        place = map_place(rows) if rows else next(row.place for row in self.said if row.game_id == game_id)
-        return f"{name} in {self.name} {place}"
+        place = map_place(rows) if rows else next(
+            (row.place for row in self.said if row.game_id == game_id), "")
+        return f"{name} in {self.name} {place}".rstrip()
 
     def unplaced(self, name: str) -> list[_Said]:
         """Notices of an older analysis that fit several maps with this name. Each of the maps may be meant.
@@ -377,11 +412,48 @@ def _teams(session: Any, context: RecordedContext, game: MapGame, target_team: s
     }
 
 
+def older_reader(session: Any, published: Mapping[str, Any], game_id: int) -> int | None:
+    """The version of the reader that read this map of a published analysis, or None when it is not an older one."""
+
+    stages = (published.get("baselines") or {}).get(str(game_id))
+    if stages is None:
+        return None
+    kept = published.get("kept_maps") or {}
+    if str(game_id) in kept:
+        saved = {"reader_version": kept[str(game_id)]}
+    elif "reader_version" in published:
+        saved = published
+    else:
+        run = session.get(StageRun, stages.get("vision_detections", 0))
+        saved = run.input_json if run is not None else {}
+    return reader_version.version_of(saved) if reader_version.read_by(saved) == "older" else None
+
+
+def has_other_corrections(session: Any, map_game_id: int) -> bool:
+    """Whether a person corrected more on this map than what the app read. Then it cannot be read again."""
+
+    return session.scalar(select(GroundTruthCorrection.id).where(
+        GroundTruthCorrection.map_game_id == map_game_id,
+        GroundTruthCorrection.correction_kind != READING_CORRECTION).limit(1)) is not None
+
+
+def team_keys(session: Any, context: RecordedContext, game: MapGame) -> tuple[str, str | None, dict[str, str], bool]:
+    """The keys of the Target Team and its opponent, as the saved Rounds name them, and their full names by role."""
+
+    teams = _teams(session, context, game, game.series.target_team)
+    return teams["key"], teams["opponent_key"], {role: teams[role] for role in _ROLES}, not teams["corrected"]
+
+
 def _map_rounds(
-    session: Any, game: MapGame, rows: list[Mapping[str, Any]], said: list[_Said], teams: Mapping[str, Any],
-    label: str, recording: str, intact: Callable[[set[str]], set[str]], *, kinds_known: bool,
+    session: Any, game: MapGame, read: list[Mapping[str, Any]], rows: list[Mapping[str, Any]], states: list[str],
+    said: list[_Said], teams: Mapping[str, Any], label: str, recording: str, intact: Callable[[set[str]], set[str]], *, kinds_known: bool,
     record: Mapping[str, Any] | None, unplaced: Sequence[_Said],
 ) -> tuple[list[dict[str, Any]], list[str], list[RoundFact]]:
+    """read are the Rounds as the app saved them, and rows the same ones with a person's corrections. states name what a
+    person sees of each."""
+
+    # The winners that the app read prove which team has which number, and a person's would turn that around.
+    scores = name_scores(read, teams["key"])
     kills = [_kills(row) for row in rows]
     clips = {sha for found in kills for kill in found for sha in kill["evidence_ids"]}
     clips |= {row["clip"] for row in rows if row.get("clip")}
@@ -397,17 +469,19 @@ def _map_rounds(
     withheld: set[int] = set()
     # When the killfeed of the whole map was not looked at, a round that says "may be missing" sounds as if the rest was.
     unread = any(row.body.startswith(NOT_LOOKED_AT) for row in said)
-    for row, found, (before, after) in zip(rows, kills, name_scores(rows, teams["key"])):
-        number = row["number"]
+    for row, found, (before, after), state in zip(rows, kills, scores, states):
+        number, person = row["number"], row.get("person") or {}
         official = None if teams["corrected"] else row.get("official")
-        filled = official and official["winner"]
+        filled = official and "winner" not in person and official["winner"]
         # The kind of each notice, by its text.
         notices: dict[str, str | None] = {_renamed(gap["message"], teams): gap["code"] for gap in row["critical_ambiguities"]}
         for notice in said:
             if notice.round_number == number:
                 notices.setdefault(_renamed(notice.body, teams), notice.kind)
-        if filled:
-            notices = {text: kind for text, kind in notices.items() if kind != NoticeKind.WINNER_UNKNOWN.value}
+        settled = {kind.value for name, kind in (("winner", NoticeKind.WINNER_UNKNOWN), ("side", NoticeKind.SIDE_UNKNOWN))
+                   if name in person or name == "winner" and filled}
+        notices = {text: kind for text, kind in notices.items()
+                   if kind not in settled and (not person.get("complete") or kind in _AFTER_CONFIRMING)}
         if unread:
             notices = {text.replace(f" {KILLS_MISSING}", ""): kind for text, kind in notices.items()}
         for kill in found:
@@ -448,14 +522,20 @@ def _map_rounds(
             "opponent": teams["opponent"],
             "round_number": number,
             "side": row["side"] if row["side"] in ("attack", "defense") else None,
-            "winner": None if winner is None else _ROLES[winner.casefold() != teams["key"]],
+            "winner": _role(winner, teams["key"]),
             "score_before": before,
             "score_after": after,
             "start_ms": row["start_ms"],
             "live_start_ms": row["live_start_ms"],
             "resolution_ms": row["resolution_ms"],
             "end_ms": row["end_ms"],
-            "reviewed": False,
+            "reviewed": bool(person.get("complete")),
+            "corrected": "correction_id" in row or bool(row.get("rejected_kills")) or any(kill["corrected"] for kill in found),
+            # What the app read, where a person said something else.
+            "read": {name: _role(value, teams["key"]) if name == "winner" else value
+                     for name, value in person.items() if name != "complete"},
+            "rejected_kills": row.get("rejected_kills", []),
+            "state": state,
             "kills": found,
             "unknowns": list(notices),
             # Older analyses did not save the kinds, so their report stays as it was.
@@ -480,6 +560,10 @@ def _map_rounds(
     return shown, [*unknowns, *(row.about(label, teams) for row in said if row.round_number not in numbers)], facts
 
 
+def _role(winner: str | None, target_key: str) -> str | None:
+    return None if winner is None else _ROLES[winner.casefold() != target_key]
+
+
 def _official_score(score: Mapping[str, int] | None, target_key: str) -> Score:
     return score and {_ROLES[key.casefold() != target_key]: number for key, number in score.items()}
 
@@ -500,5 +584,7 @@ def _kills(row: Mapping[str, Any]) -> list[dict[str, Any]]:
             "killer_team": role if (role := value.get("killer_role")) in _ROLES else None,
             "victim_team": role if (role := value.get("victim_role")) in _ROLES else None,
             "evidence_ids": list(observation["evidence_ids"]),
+            "corrected": "correction_id" in observation,
+            **({"read": observation["read"]} if "correction_id" in observation else {}),
         })
     return kills

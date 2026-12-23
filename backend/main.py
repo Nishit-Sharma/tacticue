@@ -1,10 +1,12 @@
 import asyncio
+import json
 import logging
+import math
 import os
 import re
 from pathlib import Path
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Annotated, Any, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -74,7 +76,33 @@ def only_json(request: Request) -> None:
         raise HTTPException(status_code=415, detail="Send this request as application/json")
 
 
-app = FastAPI(title="TactiCue", version="0.2.0", lifespan=lifespan, dependencies=[Depends(only_json)])
+async def only_plain_values(request: Request) -> None:
+    """Refuse a body with a value that the database or an answer cannot hold: half a character, a number that is too long
+    or not a number at all, or lists within lists without end."""
+
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return
+    try:
+        left = [(json.loads(await request.body()), 0)]
+    except RecursionError:
+        raise HTTPException(status_code=400, detail="Something in this request cannot be saved. Check what you typed.") from None
+    except ValueError:
+        return  # Every route refuses a body that is not JSON itself.
+    while left:
+        value, depth = left.pop()
+        if isinstance(value, (dict, list)) and depth < _DEEPEST:
+            left += [(each, depth + 1) for each in (value if isinstance(value, list) else (*value, *value.values()))]
+        elif (isinstance(value, (dict, list)) or isinstance(value, str) and _HALF_CHARACTER.search(value)
+              or isinstance(value, float) and not math.isfinite(value) or isinstance(value, int) and abs(value) > _LARGEST):
+            raise HTTPException(status_code=400, detail="Something in this request cannot be saved. Check what you typed.")
+
+
+# What one number in the database can hold, and how deep the values of a request may lie in each other.
+_LARGEST, _DEEPEST = 2**63 - 1, 20
+_HALF_CHARACTER = re.compile("[\ud800-\udfff]")
+
+app = FastAPI(title="TactiCue", version="0.2.0", lifespan=lifespan,
+              dependencies=[Depends(only_json), Depends(only_plain_values)])
 
 CORS_ORIGINS = [o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000").split(",") if o.strip()]
 
@@ -108,6 +136,10 @@ class LocalHostOnly:
 # Added last, so that it comes before everything else.
 app.add_middleware(LocalHostOnly)
 
+# What names a row, or a moment: one number that the database can hold.
+Number = Annotated[int, Field(ge=-_LARGEST, le=_LARGEST)]
+
+
 # Schemas
 class BatchSubmit(BaseModel):
     sources: list[str] = Field(min_length=1, max_length=100)
@@ -117,23 +149,38 @@ class BatchSubmit(BaseModel):
 
 
 class MatchChoice(BaseModel):
-    source: int = Field(ge=0)
+    source: int = Field(ge=0, le=_LARGEST)
     series_id: str = Field(min_length=1, max_length=64)
     ordinal: int = Field(ge=1, le=9)
     # Where the map starts in a recording with several.
-    start_ms: int | None = Field(default=None, ge=0)
+    start_ms: int | None = Field(default=None, ge=0, le=_LARGEST)
 
 
 class CorrectionSubmit(BaseModel):
     correction_kind: str
-    map_game_id: int
-    target_id: int
+    map_game_id: Number
+    target_id: Number
     replacement: dict[str, Any] = Field(min_length=1)
     reason: str = Field(min_length=1)
     author: str = Field(min_length=1)
     review_item_key: Optional[str] = None
-    supersedes_id: Optional[int] = None
+    supersedes_id: Optional[Number] = None
     shown_result: Optional[str] = None
+
+class ReadingCorrection(BaseModel):
+    map_game_id: Number
+    # A round or a kill, as the report names it. kill:<milliseconds>: with no victim is one that the app missed.
+    key: str = Field(min_length=1, max_length=256)
+    # None takes the correction back.
+    change: Optional[dict[str, Any]]
+    reason: str = Field(min_length=1)
+    author: str = Field(min_length=1)
+    # The state of the round that the page showed.
+    saw: Optional[str] = None
+
+
+class ReadAgain(BaseModel):
+    map_game_id: Number
 
 # Endpoints
 
@@ -221,7 +268,7 @@ def remove_official_data_key():
 
 
 @app.get("/workflow/review")
-def workflow_review(map_game_id: Optional[int] = None):
+def workflow_review(map_game_id: Optional[int] = Query(default=None, ge=1, le=_LARGEST)):
     try:
         items = ReviewService(store).review_list(map_game_id=map_game_id)
     except ValueError as error:
@@ -243,6 +290,24 @@ def workflow_apply_correction(payload: CorrectionSubmit):
         return workflow.apply_correction(**payload.model_dump())
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/workflow/readings/corrections")
+def correct_reading(payload: ReadingCorrection):
+    try:
+        return workflow.correct_reading(**payload.model_dump(), from_page=True)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/workflow/readings/newer-reader", status_code=202)
+def read_map_again(payload: ReadAgain, background_tasks: BackgroundTasks):
+    try:
+        batch = workflow.read_again(payload.map_game_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    background_tasks.add_task(workflow.run_batch, batch["id"])
+    return batch
 
 
 @app.get("/workflow/dossiers/{target_team:path}")

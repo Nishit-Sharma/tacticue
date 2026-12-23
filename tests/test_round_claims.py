@@ -124,6 +124,8 @@ class WordTests(unittest.TestCase):
                          "rounds. A person counts first, then the official record, then what the app read.")
         for line, note in ((row(winner="them"), app), (row(number=2, winner="them", person={"winner": "us"}), person)):
             self.assertTrue(self.one(round_claims(read(line, record=full)))["text"].endswith(f" on attack. {note}"), note)
+        twice = self.one(round_claims(read(row(winner="them", side="defense"), record=full)))["text"]
+        self.assertIn("The sources disagree about one of these rounds.", twice)
         self.assertNotIn("record", self.one(claims, "first_kills", player="A")["text"])
         claims = round_claims([*read(row(winner="them"), record=full), *games(("Bind", [row()]))])
         self.assertIn(f"Ascent: {app}", self.one(claims, official_map=None)["text"])

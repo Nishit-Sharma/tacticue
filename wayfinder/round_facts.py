@@ -5,6 +5,7 @@ Every fact comes from its best source: a person, then the official record, then 
 """
 from __future__ import annotations
 
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 from typing import Any, Iterable, Mapping, Protocol, Sequence
@@ -139,7 +140,8 @@ def round_facts(rows: Iterable[Mapping[str, Any]], *, said: Iterable[Said], reco
     record is the official map with its rounds, and says in kills_compared whether its kills can be held against these.
     Without it, a comparison that is saved with a row can only leave the round out: its match no longer counts for this map.
     A row that a person corrected has the new values, and in person what the app had read: {"winner": ..., "side": ...}
-    for what was changed, and "complete" when the person said that the round is right. A kill that a person changed or
+    for what was changed, and "complete" when the person said that the round is right. Then confirmed has the winner and the
+    side that they were shown. A kill that a person changed or
     added has a true person in its observation. A key in the row or the observation stays what it is.
     """
 
@@ -154,6 +156,9 @@ def round_facts(rows: Iterable[Mapping[str, Any]], *, said: Iterable[Said], reco
 def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], record: Mapping[str, Any] | None, target: str,
           opponent: str | None, map_key: Any, official_map: str | None) -> RoundFact:
     number, context, person = row["number"], row["context"], row.get("person") or {}
+    # What a person was shown and called right, beside what they changed.
+    confirmed = {name: value for name, value in (row.get("confirmed") or {}).items() if value}
+    said_by_person = {*person, *confirmed} - {"complete"}
     played = _recorded(record, number, target)
     compared_before = row.get("official") or {}
     # Why neither the app nor the record can be believed about this round.
@@ -162,28 +167,28 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         refused = NEVER_SHOWN
     elif record is not None and played is None:
         refused = f"the official record has only {len(record['rounds'])} rounds"
-    elif record is None and compared_before.get("differences"):
+    elif record is None and not _settled(compared_before.get("differences") or (), {*person, *confirmed}):
         refused = DIFFERS  # Without the record itself, nothing says what the difference means.
     unknown: dict[str, str] = {}
     notes: dict[str, str] = {}
 
-    read = (row["winner"] or "").casefold() or None
+    read = (row["winner"] or confirmed.get("winner") or "").casefold() or None
     recorded = played and played["winner"]
-    winner = read if "winner" in person else None if refused else recorded or read
+    winner = read if "winner" in said_by_person else None if refused else recorded or read
     won = True if winner == target else False if winner and opponent in (None, winner) else None
     if won is None:
         filled = record is None and not read and compared_before.get("winner")
         unknown["winner"] = refused or (OTHER_MATCH if filled else NO_WINNER)
     if read and recorded and read != recorded:
-        notes["winner"] = _winner_note("winner" in person, number, _names(record), read, recorded)
+        notes["winner"] = _winner_note("winner" in said_by_person, number, _names(record), read, recorded)
 
     read = row["side"] if row["side"] in SIDES else None
     recorded = played and played["side"]
-    side = read if "side" in person else None if refused else recorded or read
+    side = read if "side" in said_by_person else None if refused else recorded or read
     if side is None:
         unknown["side"] = refused or NO_SIDE
     if read and recorded and read != recorded:
-        notes["side"] = _side_note("side" in person, number, read, recorded)
+        notes["side"] = _side_note("side" in said_by_person, number, read, recorded)
 
     seen = [item for item in row["observations"] if item["attributes"].get("vision_kind") == "kill"]
     corrected = {item["id"] for item in seen if item.get("person")}
@@ -217,8 +222,19 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         live_start_ms=row["live_start_ms"], end_ms=row["resolution_ms"], kills=kills, kills_known_until_ms=until,
         unknown=unknown, clip=row.get("clip") or next((sha for kill in reversed(kills) for sha in kill.evidence_ids), None),
         notes=notes, reviewed=complete, agrees=False if differs else True if exact else None,
-        by_person=frozenset(person) - {"complete"} | ({"kills"} if corrected or complete else set()),
+        by_person=frozenset(said_by_person) | ({"kills"} if corrected or complete else set()),
     )
+
+
+def _settled(differences: Iterable[str], by_person: set[str]) -> bool:
+    """Whether a person has said something about all that differs. The words are those of official_match.check_rounds.
+
+    A wrong winner makes the score after the round wrong too, so who gives the winner settles both.
+    """
+
+    said = {"winner": "winner" in by_person, "side": "side" in by_person, "kills": "complete" in by_person}
+    return all(said["winner" if re.search(r" as the winner, but in | this round, but in ", text) else
+                    "side" if text.endswith((" on attack", " on defense")) else "kills"] for text in differences)
 
 
 def _bodies(said: Iterable[Said], kind: NoticeKind) -> list[str]:
@@ -263,7 +279,10 @@ def _missing(row: Mapping[str, Any], said: Sequence[Said]) -> list[tuple[int, st
 
 
 def _late(kills: Sequence[Kill], notices: Sequence[str]) -> list[tuple[int, str]]:
-    """From when on another kill than the first one may have happened, when its time is too late."""
+    """From when on another kill than the first one may have happened, when its time is too late.
+
+    That a person corrected its names does not make its time exact.
+    """
 
     late = [kill for text in notices for kill in ([kill for kill in kills if moment_text(kill.time_ms) in text] or kills)]
     return [(max(kill.time_ms - LOOK_BACK_MS, 0), LATE_TIME) for kill in late if kill is not kills[0]]
