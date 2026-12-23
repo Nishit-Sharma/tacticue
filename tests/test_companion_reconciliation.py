@@ -14,6 +14,7 @@ from backend.workflow import LocalWorkflowService
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
 from wayfinder.domain import GroundTruthCorrection, MapGame, Round, StageRun, StateInterval
+from wayfinder.notices import Notice, NoticeKind
 from wayfinder.store import WayfinderStore
 
 
@@ -142,7 +143,7 @@ class CompanionReconciliationTests(unittest.TestCase):
 
         def with_a_gap(service, **kwargs):
             *rest, unread = extract(service, **kwargs)
-            return *rest, (*unread, 'Earlier gap')
+            return *rest, (*unread, Notice(NoticeKind.MAP, 'Ascent', 'Earlier gap'))
 
         for kept_apart in (True, False):
             with self.subTest(kept_apart=kept_apart):
@@ -164,7 +165,7 @@ class CompanionReconciliationTests(unittest.TestCase):
                 self.assertEqual(self.run_batch()['status'], 'completed')
                 shown = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)['unknowns']
                 self.assertLessEqual({'Initial analyst note', f'Middle note {kept_apart}', 'Newest note'}, set(shown))
-                self.assertEqual('Earlier gap' in shown, not kept_apart)
+                self.assertEqual('Ascent: Earlier gap' in shown, not kept_apart)
 
     def test_a_new_note_waits_until_its_analysis_is_published(self):
         before = self.service.dossier(target_team='Fnatic', meta_window_id=self.window)

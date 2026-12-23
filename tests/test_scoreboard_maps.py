@@ -119,7 +119,7 @@ class MissingStartTests(unittest.TestCase):
                 facts, found = read(rows)
                 self.assertEqual(truth, facts)
                 said, *others = found.unknowns
-                self.assertEqual(said, f"The first score read is {score[0]}-{score[1]}, at 0:00:05. {missing} played before that, "
+                self.assertEqual(said, f"The first score read is alpha {score[0]}, beta {score[1]}, at 0:00:05. {missing} played before that, "
                                        "but not shown in this recording, or could not be read.")
                 # The end has its own notice.
                 self.assertIn("The last score read is", others[0])
@@ -130,7 +130,27 @@ class MissingStartTests(unittest.TestCase):
         rows, _truth = play(0, [0, 1], first=3, score=(1, 1))
         facts, found = read(rows[SETUP_S + 40:])
         self.assertEqual([3, 4], sorted(facts))
-        self.assertIn("The first score read is 2-1, at 0:01:08. Rounds 1 and 2 were played before that", found.unknowns[0])
+        self.assertIn("The first score read is alpha 2, beta 1, at 0:01:08. Rounds 1 and 2 were played before that", found.unknowns[0])
+
+    def test_a_score_names_its_teams_or_says_that_it_is_in_the_order_on_screen(self):
+        rows, _truth = play(0, [0, 1], first=4, score=(2, 1))
+        nameless = [replace(row, left_team_name=None, right_team_name=None) for row in rows]
+        # Only names as alike as these can change places without looking like the start of another map.
+        alike = [replace(row, left_team_name=names[0], right_team_name=names[1]) for row in rows
+                 for names in [("KOI A", "KOI B")[::-1 if row.round_number == 5 else 1]]]
+        full = {"alpha": "Paper Rex", "beta": "KRÜ Visa"}
+        for name, shown_rows, target, first, last in (
+            ("left", rows, "alpha", "Paper Rex 2, KRÜ Visa 1", "Paper Rex 3, KRÜ Visa 2"),
+            ("right", rows, "beta", "KRÜ Visa 1, Paper Rex 2", "KRÜ Visa 2, Paper Rex 3"),
+            ("no names", nameless, "alpha", "2-1 in the order on screen", "3-2 in the order on screen"),
+            ("the teams change places", alike, "alpha", "2-1 in the order on screen", "3-2 in the order on screen"),
+        ):
+            with self.subTest(name):
+                found = read_timeline(
+                    shown_rows, start_ms=0, end_ms=rows[-1].timestamp_ms + 1_000, side_colors=COLORS, team_name=full.get,
+                    resolve_team={"AAA": "alpha", "BBB": "beta", "KOI A": "alpha", "KOI B": "beta"}.get, match_teams=("alpha", "beta"), target=target)
+                self.assertIn(f"The first score read is {first}, at ", found.unknowns[0])
+                self.assertIn(f"The last score read is {last}, at ", " ".join(found.unknowns[1:]))
 
     def test_without_any_score_the_first_round_is_named(self):
         rows, _truth = play(0, [0, 1], first=4, score=(2, 1))
@@ -277,7 +297,7 @@ class OneMapTests(unittest.TestCase):
         rows, _truth = play(0, [0, 1, 0])
         _facts, found = read(rows)
         said, = found.unknowns
-        self.assertIn(f"The last score read is 2-1, at 0:03:{rows[-1].timestamp_ms // 1_000 - 180:02d}. That is not a final", said)
+        self.assertIn(f"The last score read is alpha 2, beta 1, at 0:03:{rows[-1].timestamp_ms // 1_000 - 180:02d}. That is not a final", said)
         self.assertEqual((), read(self.rows)[1].unknowns)
 
     def test_twelve_twelve_and_a_lead_of_one_in_overtime_are_unfinished(self):
@@ -463,7 +483,7 @@ class WrongScoreTests(unittest.TestCase):
         # Nothing after it can tell whether the score is right.
         live = [row for row in self.rows if row.timestamp_ms < self.truth[21][1]]
         _facts, found = read(misread(live, self.truth[21][1] // 1_000 - 3, 3, (13, 8)))
-        self.assertIn("The last score, 13-8, was read for only 3 seconds. If it was misread", " ".join(found.unknowns))
+        self.assertIn("The last score, alpha 13, beta 8, was read for only 3 seconds. If it was misread", " ".join(found.unknowns))
 
     def test_a_last_score_misread_up_to_the_end_names_no_wrong_winner(self):
         # The last round ends 13-9, but 12-10 is read right before its end.
@@ -510,7 +530,7 @@ class WrongScoreTests(unittest.TestCase):
         facts, found = read(misread(self.rows, end_of(self.rows) - 3, 3, (12, 10)))
         self.assertIsNone(facts[22][4])
         said, = found.unknowns
-        self.assertIn("The last score was read as 13-9 and as 12-10.", said)
+        self.assertIn("The last score was read as alpha 13, beta 9 and as alpha 12, beta 10.", said)
 
     def test_another_match_at_the_other_possible_score_right_after_the_end_leaves_the_winner_known(self):
         # The map ends 13-9, and another match is shown at 12-10.
@@ -599,7 +619,7 @@ class WrongScoreTests(unittest.TestCase):
     def test_a_recap_one_round_ahead_after_an_unfinished_map_is_named(self):
         rows = [row for row in self.rows if row.timestamp_ms < self.truth[20][1] + AFTER_S * 1_000]
         _facts, found = read(rows + [shown(end_of(rows) + 20 + i, 21, (13, 8), None) for i in range(20)])
-        self.assertIn("The last score, 13-8, was read for only 20 seconds. If it was misread or is from an earlier map",
+        self.assertIn("The last score, alpha 13, beta 8, was read for only 20 seconds. If it was misread or is from an earlier map",
                       " ".join(found.unknowns))
 
     def test_a_final_score_makes_no_other_round_however_long_it_stays(self):

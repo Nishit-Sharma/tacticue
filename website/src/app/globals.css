@@ -564,6 +564,27 @@ button:disabled {
   gap: 0.4rem;
 }
 
+.missing-on-map > .plain-list {
+  margin: 0;
+  padding: 0 0.75rem 0.75rem 2rem;
+}
+
+.round-links {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  vertical-align: middle;
+}
+
+.round-links > a {
+  min-width: 1.75rem;
+  padding: 0.15rem 0.35rem;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
 .app-round > summary {
   display: grid;
   grid-template-columns: 0.75rem 12rem minmax(8rem, 1fr) minmax(12rem, 1.4fr) 6.5rem 7rem;
