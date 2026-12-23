@@ -159,7 +159,9 @@ def run_python_tests(jobs: int, time_limit: float, part: int, parts: int) -> dic
             code = first.stop()
             for process in others:
                 process.stop()
-            raise SystemExit(f"{first.output()}\nFAILED: the backend tests could not be listed, exit code {code}, see above")
+            output = first.output()
+            hint = ". The packages that the tests need are in requirements-dev.txt" if "No module named" in output else ""
+            raise SystemExit(f"{output}\nFAILED: the backend tests could not be listed, exit code {code}, see above{hint}")
         shares = share_out(found, parts)
         waiting = iter(shares[part - 1])
 
