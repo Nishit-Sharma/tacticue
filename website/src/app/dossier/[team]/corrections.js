@@ -1,6 +1,7 @@
 "use client";
 
 import React from "react";
+import { plantStretch } from "@/lib/spike-facts";
 import {
   clipsByRound, hasClipTimes, isAddedKill, killChange, killChanges, killFields, killNow, killText, killValues, knownPlayers, momentInClip, onlyThisChange,
   refusalText, roundId, roundNow, roundsById, savedText, sendCorrection, teamName, timeFromText, timeProblem, timeText,
@@ -354,9 +355,11 @@ export function KillForm({ round, kill, isGone = false, autoFocus = true, onSave
     formRef.current.querySelector(`[name="${name}"]`)?.focus();
   }
   function takeMoment() {
-    const { sha, video } = usedClip.current ?? {};
+    const { sha, video, round: of, shownFrom } = usedClip.current ?? {};
+    // The report does not know where a clip starts that was cut after it was made.
+    const known = of && roundId(of) === roundId(round) ? { clip_starts: { [sha]: shownFrom } } : round;
     // Without a picture on screen, nobody has seen this moment. Then readyState is below 2.
-    const ms = video?.isConnected && video.readyState >= 2 ? momentInClip(round, sha, video.currentTime) : null;
+    const ms = video?.isConnected && video.readyState >= 2 ? momentInClip(known, sha, video.currentTime) : null;
     if (ms === null) return refuse("time", "Play a clip of this round and pause it at the kill first.");
     video.pause();
     choose("time", timeText(ms));
@@ -410,7 +413,7 @@ export function KillForm({ round, kill, isGone = false, autoFocus = true, onSave
           <small id={`${id}-time-help`}>From {clock(round.start_ms)} to {clock(round.end_ms)}. Two kills in one second? Add tenths, such as {clock(round.start_ms)}.5.</small>
         </label>
       )}
-      {!kill && hasClipTimes(round) ? (
+      {!kill && (hasClipTimes(round) || plantStretch(round)) ? (
         <div className="form-actions">
           <button type="button" className="secondary-button" aria-describedby={`${id}-moment-help`} onClick={takeMoment}>Use this moment</button>
           <small id={`${id}-moment-help`} className="muted">Pause a clip of this round when the kill line appears, then press this. It gives the time of that picture to about a tenth of a second.</small>

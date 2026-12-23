@@ -25,21 +25,98 @@ pageTest("a round says what is known about its Spike, and its closed row has a s
   assert.deepEqual(page.errors, []);
 });
 
-pageTest("the clip of a plant opens with the keyboard, and a name that was only read is not certain", async () => {
+const withStretch = (end_ms = 8_000) => (part) => {
+  part.rounds[0].spike.stretch = { source_id: 1, start_ms: 2_000, end_ms };
+  part.rounds[2].spike.stretch = { source_id: 1, start_ms: 18_000, end_ms: 26_000 };
+  part.rounds[0].spike.planter.as_read = true;
+};
+const plays = (page) => page.waitForFunction(() => document.querySelector("video[aria-label='Clip: the plant in round 1 on Ascent']")?.readyState >= 2);
+
+pageTest("the clip of a plant is made when it is opened with the keyboard, and a name that was only read is not certain", async () => {
   await scene({ scene: "spikes" });
-  const page = await open({ change: (part) => {
-    part.rounds[0].spike.clip = part.rounds[0].kills[0].evidence_ids[0];
-    part.rounds[2].spike.clip = null;
-    part.rounds[0].spike.planter.as_read = true;
-  } });
+  const page = await open({ change: withStretch() });
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const asked = [];
+  await page.route("**/api/workflow/clips", async (route) => { asked.push(route.request().postDataJSON()); await held; await route.continue(); });
+  await page.setViewportSize({ width: 1440, height: 700 });
   const card = await openRound(page, 1);
   assert.match(await facts(card).textContent(), /by Kestrel \(name not certain\) at 0:00:05/);
-  const button = card.getByRole("button", { name: "Play clip of the plant in round 1", exact: true });
-  await button.focus();
+  await card.getByRole("button", { name: "Play clip of the plant in round 1", exact: true }).focus();
   await page.keyboard.press("Enter");
-  await page.waitForFunction(() => document.querySelector("video[aria-label='Clip: the plant in round 1 on Ascent']")?.readyState >= 2);
+  await card.getByText("Making the clip…", { exact: true }).waitFor();
+  await facts(card).locator("[role=status]", { hasText: /^Making the clip$/ }).waitFor({ state: "attached" });
   assert.equal(await focused(page), "Close clip of the plant in round 1");
+  release();
+  await plays(page);
+  assert.equal(await facts(card).getByRole("status").textContent(), "The clip is ready");
+  // The clip is taller than the words before it, and all of it is on screen.
+  assert.ok(await card.locator("video").evaluate((clip) => clip.getBoundingClientRect().bottom <= window.innerHeight + 1));
+  assert.equal(await card.getByText("Making the clip…").count(), 0);
+  assert.equal(await focused(page), "Close clip of the plant in round 1");
+  assert.deepEqual(asked, [{ source_id: 1, start_ms: 2_000, end_ms: 8_000 }]);
   assert.equal(await page.getByRole("button", { name: /the plant in round/ }).count(), 1);
+
+  // Its moment is a moment of the recording, but only for the round it is about.
+  const video = card.locator("video");
+  await video.evaluate((clip) => new Promise((resolve) => { clip.pause(); clip.addEventListener("seeked", resolve, { once: true }); clip.currentTime = 1.5; }));
+  await card.getByRole("button", { name: /^Add a missed kill/ }).click();
+  await card.getByRole("button", { name: "Use this moment" }).click();
+  assert.equal(await card.getByLabel("Time in the recording").inputValue(), "0:00:03.500");
+  const other = await openRound(page, 3);
+  await other.getByRole("button", { name: /^Add a missed kill/ }).click();
+  await other.getByRole("button", { name: "Use this moment" }).click();
+  assert.match(await other.getByRole("alert").textContent(), /Play a clip of this round/);
+  assert.deepEqual(page.errors, []);
+});
+
+pageTest("a clip that cannot be made says why in its place and can be tried again", async () => {
+  await scene({ scene: "spikes" });
+  const page = await open({ change: withStretch() });
+  const gone = "The app's copy of this recording is missing from its data folder. Run the recording again.";
+  let answer = (route) => route.fulfill({ status: 400, json: { detail: gone } });
+  await page.route("**/api/workflow/clips", (route) => answer(route));
+  const card = await openRound(page, 1);
+  await card.getByRole("button", { name: "Play clip of the plant in round 1", exact: true }).click();
+  const told = facts(card).getByRole("alert");
+  const again = told.getByRole("button", { name: "Try again" });
+  await told.getByText(gone, { exact: true }).waitFor();
+  answer = (route) => route.abort();
+  await again.click();
+  await told.getByText("The app did not answer, so there is no clip yet. Check that the app is running.", { exact: true }).waitFor();
+  assert.equal(await card.getByText(gone).count(), 0);
+  answer = (route) => route.continue();
+  // The clip is made, and its file is lost before it plays.
+  await page.route("**/evidence/**", (route) => route.fulfill({ status: 404, json: { detail: "Evidence artifact not found" } }));
+  await again.focus();
+  await page.keyboard.press("Enter");
+  await told.getByText(/could not be played/).waitFor();
+  assert.notEqual(await page.evaluate(() => document.activeElement.tagName), "BODY");
+  await page.unroute("**/evidence/**");
+  await told.getByRole("button", { name: "Load the clip again" }).click();
+  await plays(page);
+  // The rest of the report was there all the time.
+  assert.equal(await page.locator(".app-round").count(), 5);
+  assert.deepEqual(page.errors, []);
+});
+
+pageTest("a clip that is closed while it is made does not come back, and a refusal of the app is shown as it is", async () => {
+  await scene({ scene: "spikes" });
+  const page = await open({ change: withStretch(30_000) });
+  const card = await openRound(page, 1);
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await page.route("**/api/workflow/clips", async (route) => { await held; await route.continue(); });
+  await card.getByRole("button", { name: "Play clip of the plant in round 1", exact: true }).click();
+  await card.getByText("Making the clip…").waitFor();
+  await card.getByRole("button", { name: "Close clip of the plant in round 1", exact: true }).click();
+  const answered = page.waitForResponse("**/api/workflow/clips");
+  release();
+  await answered;
+  assert.equal(await facts(card).getByRole("status").textContent(), "");
+  assert.equal(await facts(card).locator("video, .alert").count(), 0);
+  await card.getByRole("button", { name: "Play clip of the plant in round 1", exact: true }).click();
+  await facts(card).getByRole("alert").getByText("A clip can be at most 15 seconds long.", { exact: true }).waitFor();
   assert.deepEqual(page.errors, []);
 });
 

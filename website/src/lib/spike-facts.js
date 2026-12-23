@@ -1,5 +1,4 @@
 import { clock } from "../app/dossier/[team]/page-state.js";
-import { evidenceArtifactHref } from "./schema.js";
 
 const ROUND_CLOCK_MS = 100_000;
 // Each of them follows "because".
@@ -86,9 +85,13 @@ export function plantMark(round) {
   return ["Plant", valueOf(spike, "site")].filter(Boolean).join(" ");
 }
 
-export function plantClip(round) {
+/** The part of the recording that shows the plant, or null. The app cuts a clip of it when somebody opens it. */
+export function plantStretch(round) {
   const { spike } = round;
-  return spike && valueOf(spike, "planted") === true && evidenceArtifactHref(spike.clip) ? spike.clip : null;
+  const stretch = spike?.stretch;
+  if (!stretch || valueOf(spike, "planted") !== true) return null;
+  const { source_id: sourceId, start_ms: startMs, end_ms: endMs } = stretch;
+  return [sourceId, startMs, endMs].every(Number.isInteger) && startMs >= 0 && startMs < endMs ? stretch : null;
 }
 
 /** One line for a map where it is not known for most rounds whether the Spike was planted, or null. */

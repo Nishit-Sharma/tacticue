@@ -323,6 +323,7 @@ The API and the website answer only when they are opened as `localhost`, `127.0.
 | `POST` | `/workflow/readings/newer-reader` | Read the recording of `map_game_id` again with the newest reader and keep the corrections of its rounds. |
 | `POST` | `/workflow/recordings/left-out` | Leave the recording `source_id` out of the report of `target_team` and `meta_window_id`, or take it back, with `left_out` true or false. Nothing is deleted. |
 | `GET` | `/workflow/dossiers/{target_team}?meta_window_id=...` | Read the latest matching completed dossier or an explicit partial/unknown contract. |
+| `POST` | `/workflow/clips` | Get the clip of any stretch of a recording, of at most 15 seconds: `source_id`, `start_ms` and `end_ms`. It is cut now, unless it was opened before. The answer has its `sha256` for the address below, and the `start_ms` and `end_ms` that its pictures show. |
 | `GET` | `/workflow/evidence/{sha256}` | Read a persisted evidence frame or clip by content hash. Original source media, unsafe MIME types, and paths outside the artifact root are rejected. |
 
 Interactive API documentation is available at [http://127.0.0.1:8000/docs](http://127.0.0.1:8000/docs).
