@@ -25,6 +25,10 @@ PLAYERS = (RosterPlayer("Zed", TeamRole.TARGET), RosterPlayer("Boaster", TeamRol
 # Not here: a recording that leaves out a few seconds just before a Round's end, which nothing in it shows.
 TROUBLES = ("none", "replay over a plant", "replay", "board away", "clock not read", "clock misread", "end moved",
             "no end", "no winner", "a round left out")
+NO_LABEL, SCORE_OF_NOW = "replay over a plant, its round label not read", "replay after an explosion, under the score of now"
+# Numbers of worlds in which the replay gives a wrong fact as soon as the rule against it is gone.
+REPLAYS = {"replay over a plant": (9_000_002, 9_000_019, 9_000_036), NO_LABEL: (9_000_002, 9_000_019, 9_000_036),
+           SCORE_OF_NOW: (9_000_000, 9_000_001, 9_000_002)}
 
 
 @dataclass
@@ -74,7 +78,7 @@ class World:
         self.away, self.lag_ms, self.unread, self.misread = (0, 0), 0, (0, 0), {}
         row = rng.choice([one for one in self.rounds if one.plant] or self.rounds)
         near = rng.choice((row.over, row.scored, row.plant or row.over)) + rng.randrange(-6_000, 6_000)
-        if trouble == "replay over a plant":
+        if trouble in ("replay over a plant", NO_LABEL):
             near = (row.plant or row.over) - rng.randrange(6_000)
             self.away = near, (row.plant or row.over) + rng.randrange(500, 6_000)
         elif trouble in ("replay", "board away"):
@@ -85,6 +89,11 @@ class World:
             self.misread[near // 1_000 * 1_000] = float(rng.randrange(100))
         if trouble.startswith("replay"):
             self.lag_ms = rng.randrange(2_000, 15_000)
+        if trouble == SCORE_OF_NOW:
+            row = next((one for one in self.rounds if one.ending == "detonation"), row)
+            near = row.over + rng.randrange(1_000, 5_000)
+            self.away = near, near + rng.randrange(1_500, 7_000)
+            self.lag_ms = near - row.over + rng.randrange(1_000, 12_000)
 
     def round_at(self, time_ms):
         return next((row for row in reversed(self.rounds) if row.buy <= time_ms), self.rounds[0])
@@ -128,8 +137,8 @@ class World:
         return read
 
     def board(self, at_ms):
-        if self.away[0] <= at_ms < self.away[1]:
-            return HUDSignal(at_ms, overlay_present=False)
+        if self.away[0] <= at_ms < self.away[1] and self.trouble != SCORE_OF_NOW:
+            return HUDSignal(at_ms, overlay_present=None if self.trouble == NO_LABEL else False)
         row, read = self.round_at(at_ms), self.reading(at_ms)
         won = at_ms >= row.scored
         return HUDSignal(
@@ -155,7 +164,7 @@ class World:
         return [replace(row, **change(row)) for row in rounds
                 if not (self.trouble == "a round left out" and row.number == 7)]
 
-    def facts(self):
+    def facts(self, bar=True):
         def visit(_source, plan, visitor, **_):
             for time_ms in plan.timestamps_ms:
                 visitor(SimpleNamespace(timestamp_ms=time_ms))
@@ -165,13 +174,16 @@ class World:
                 spike.SpikeReader, "read", lambda _self, _picture, time_ms: self.reading(time_ms)):
             readings = spike.read_spikes("x", source_sha256="x", layout_id="vct-scoreboard-2025-league",
                                          scoreboard=scoreboard, ocr=lambda *_: ())
+        if not bar:
+            readings = replace(readings, readings=tuple(
+                replace(row, past=None, past_attackers_won=None) for row in readings.readings))
         return spike.facts(readings, self.saved_rounds(scoreboard), PLAYERS, target="TIG", site_count=2)
 
-    def compare(self):
+    def compare(self, bar=True):
         """How many facts are known, and every known one that is wrong, as (round, fact, said, true)."""
 
         known, wrong = 0, []
-        for fact in self.facts():
+        for fact in self.facts(bar):
             row = next(row for row in self.rounds if row.number == fact.number)
             for name, true in (("planted", row.plant is not None), ("plant_ms", row.plant), ("site", row.site),
                                ("planter", row.planter), ("ending", row.ending)):
@@ -194,6 +206,13 @@ class SpikeWorldsTest(unittest.TestCase):
                 self.assertEqual([], wrong)
         # Saying nothing would be right as well.
         self.assertGreater(known, 1_500)
+
+    def test_a_replay_gives_no_wrong_fact(self):
+        for trouble, numbers in REPLAYS.items():
+            for number in numbers:
+                # The bar of past rounds, when it was read, corrects some of these.
+                with self.subTest(number=number, trouble=trouble):
+                    self.assertEqual([], World(number, trouble).compare(bar=False)[1])
 
 
 if __name__ == "__main__":

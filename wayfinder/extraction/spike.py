@@ -503,7 +503,7 @@ def _board_away(scoreboard: Sequence[HUDSignal], time_ms: int) -> bool:
     """Whether the board is away just before or after this moment. A replay then shows the clock of an earlier one."""
 
     after = bisect_left(scoreboard, time_ms, key=lambda row: row.timestamp_ms)
-    return any(row.overlay_present is False for row in scoreboard[max(0, after - 1):after + 1])
+    return any(row.overlay_present is not True for row in scoreboard[max(0, after - 1):after + 1])
 
 
 def join_readings(scoreboard: Sequence[HUDSignal], read: Iterable[SpikeReading]) -> SpikeReadings:
@@ -889,8 +889,11 @@ class _RoundReadings:
     def _still_shown(self) -> SpikeReading | None:
         if self.end_ms is None:
             return None
+        # A Spike that comes back after another clock is in a replay.
+        clock = next((row.time_ms for row in self.after
+                      if row.clock in (RUNNING, STOPPED) and row.time_ms >= self.end_ms), math.inf)
         return next((row for row in self.after
-                     if row.clock == SPIKE and row.time_ms >= self.end_ms + _STILL_SHOWN_MS), None)
+                     if row.clock == SPIKE and self.end_ms + _STILL_SHOWN_MS <= row.time_ms < clock), None)
 
     def ending(self, plant: Fact) -> Fact:
         if self.attackers_won is None:
