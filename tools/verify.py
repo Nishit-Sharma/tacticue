@@ -34,6 +34,8 @@ KNOWN_SKIPS = {
 }
 # How long the slow units took on GitHub, only to share the work out evenly.
 TEST_SECONDS = Path(__file__).with_name("test_seconds.json")
+# A unit that takes longer than this needs a line there, or one part gets too many slow ones.
+NOTED_FROM_SECONDS = 5
 # A test process loads every test file once and then runs one unit after another, so that Python and the
 # libraries do not start again for each file. A unit is one test, or all tests that share a setUpClass or setUpModule.
 TEST_PROCESS = """
@@ -101,7 +103,9 @@ class TestProcess:
         self.log = Path(log)
         self.ran: list[str] = []
         self.process = subprocess.Popen(
-            [sys.executable, "-c", TEST_PROCESS, log, str(time_limit)], cwd=ROOT, env={**os.environ, "OMP_NUM_THREADS": "2"},
+            [sys.executable, "-c", TEST_PROCESS, log, str(time_limit)], cwd=ROOT,
+            # The processes share the recordings that the tests draw and decode, see tests/generated.py.
+            env={**os.environ, "OMP_NUM_THREADS": "2", "TACTICUE_TEST_SHARED": str(directory)},
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
         )
 
@@ -131,10 +135,14 @@ class TestProcess:
         return self.process.wait()
 
 
+def noted_seconds() -> dict[str, float]:
+    return json.loads(TEST_SECONDS.read_text(encoding="utf-8")) if TEST_SECONDS.is_file() else {}
+
+
 def share_out(found: dict[str, int], parts: int) -> list[list[str]]:
     """Give each part about the same work, slowest first. A unit without a known time counts as one second."""
 
-    known = json.loads(TEST_SECONDS.read_text(encoding="utf-8")) if TEST_SECONDS.is_file() else {}
+    known = noted_seconds()
     shares: list[list[str]] = [[] for _ in range(parts)]
     load = [0.0] * parts
     for unit in sorted(found, key=lambda name: (-known.get(name, 1), name)):
@@ -159,7 +167,9 @@ def run_python_tests(jobs: int, time_limit: float, part: int, parts: int) -> dic
             code = first.stop()
             for process in others:
                 process.stop()
-            raise SystemExit(f"{first.output()}\nFAILED: the backend tests could not be listed, exit code {code}, see above")
+            output = first.output()
+            hint = ". The packages that the tests need are in requirements-dev.txt" if "No module named" in output else ""
+            raise SystemExit(f"{output}\nFAILED: the backend tests could not be listed, exit code {code}, see above{hint}")
         shares = share_out(found, parts)
         waiting = iter(shares[part - 1])
 
@@ -201,6 +211,11 @@ def run_python_tests(jobs: int, time_limit: float, part: int, parts: int) -> dic
         with ThreadPoolExecutor(jobs) as pool:
             list(pool.map(work, (first, *others)))
     missing = set(shares[part - 1]) - {row["name"] for row in rows}
+    seconds = {row["name"]: round(row["seconds"], 1) for row in sorted(rows, key=lambda row: -row["seconds"])}
+    noted = noted_seconds()
+    slow = {unit: value for unit, value in seconds.items() if value > NOTED_FROM_SECONDS and unit not in noted}
+    for unit, value in slow.items():
+        print(f"NOTE   {unit} took {value} s and has no line in tools/{TEST_SECONDS.name}", flush=True)
     return {
         "part": f"{part}/{parts}",
         # Equal in all parts only when they shared out the same tests in the same way.
@@ -210,7 +225,8 @@ def run_python_tests(jobs: int, time_limit: float, part: int, parts: int) -> dic
         "ran": sum(row["ran"] for row in rows),
         "skipped": dict(skip for row in rows for skip in row["skipped"]),
         "failed": sorted(failed) + [f"{unit} was not run" for unit in sorted(missing)],
-        "seconds": {row["name"]: round(row["seconds"], 1) for row in sorted(rows, key=lambda row: -row["seconds"])},
+        "slow_without_noted_seconds": slow,
+        "seconds": seconds,
     }
 
 

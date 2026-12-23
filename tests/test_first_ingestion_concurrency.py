@@ -15,6 +15,7 @@ from pathlib import Path
 from sqlalchemy import delete, select
 
 from backend.workflow import LocalWorkflowService
+from tests.generated import decoded_once
 from tests.test_end_to_end import _reviewed_manifest, _video
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import GroundTruthCorrection, MapGame, RawSample, Round, Source, SourcePublication, StateInterval
@@ -141,6 +142,8 @@ def two_map_manifest(sha):
 
 class FirstIngestionTests(unittest.TestCase):
     def setUp(self):
+        # The processes that a test starts decode for themselves.
+        self.enterContext(decoded_once())
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)
         self.source = self.root / 'match.mp4'

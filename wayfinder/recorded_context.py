@@ -184,6 +184,7 @@ class RecordedContext:
         return [
             {
                 "id": row.id,
+                "name": self.window_name(row.id),
                 "patch_window_id": row.patch_window_id,
                 "competition_phase_id": row.competition_phase_id,
                 "start": row.start.isoformat(),
@@ -305,6 +306,23 @@ class RecordedContext:
             if fact.entity_type == "team" and fact.entity_key == team_key and fact.field == "name"
         }
         return names.pop() if len(names) == 1 else team_key
+
+    def window_name(self, window_id: str) -> str:
+        """Event, stage and patch of a Meta Window by their recorded names. A part without one name keeps its id."""
+
+        patch, _, phase = window_id.partition("@")[0].partition("&")
+        series = {fact.entity_key for fact in self.context.facts
+                  if (fact.entity_type, fact.field, fact.value) == ("series", "competition_phase_id", phase)}
+        found: dict[str, set[str]] = {"event": set(), "competition_phase": set(), "patch_window": set()}
+        for fact in self.context.facts:
+            if fact.entity_type == "series" and fact.field == "event" and fact.entity_key in series:
+                found["event"].add(str(fact.value))
+            elif fact.field == "name" and (fact.entity_type, fact.entity_key) in {
+                    ("competition_phase", phase), ("patch_window", patch)} and fact.value != fact.entity_key:
+                found[fact.entity_type].add(str(fact.value))
+        event, stage, version = (names.pop() if len(names) == 1 else fallback
+                                 for names, fallback in zip(found.values(), ("", phase, patch)))
+        return ", ".join(dict.fromkeys(part for part in (event, stage, version) if part))
 
     def _validate_maps(self) -> None:
         unknown = _referenced_maps(self.context) - self.maps.map_ids

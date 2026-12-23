@@ -427,29 +427,34 @@ class PicturesTest(unittest.TestCase):
         reading = reader.read(drawn(FIT, HALLS), TEAM, reader.ground(FIT), live=True)
         self.assertEqual([p.player for p in reading.places], TEAM)
 
-    def test_training_ends_by_itself_and_leaves_no_worker_behind(self) -> None:
-        def group_is_gone(group: int, seconds: float) -> bool:
-            end = time.monotonic() + seconds
-            while time.monotonic() < end:
-                try:
-                    os.killpg(group, 0)
-                except (ProcessLookupError, PermissionError):
-                    return True
-                time.sleep(0.2)
-            return False
+    def group_is_gone(self, group: int, seconds: float) -> bool:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            try:
+                os.killpg(group, 0)
+            except (ProcessLookupError, PermissionError):
+                return True
+            time.sleep(0.2)
+        return False
 
+    def start_training(self, steps: str, **options) -> subprocess.Popen:
         script = Path(tool.__file__).resolve()
         command = [sys.executable, str(script), "train", str(self.cache), str(self.weights), "--manifest", str(self.manifest),
-                   "--workers", "2", "--device", "cpu", "--steps"]
-        done = subprocess.Popen([*command, "2"], stdout=subprocess.PIPE, text=True, start_new_session=True)
-        self.addCleanup(lambda: group_is_gone(done.pid, 0.1) or os.killpg(done.pid, signal.SIGKILL))
+                   "--workers", "2", "--device", "cpu", "--steps", steps]
+        started = subprocess.Popen(command, start_new_session=True, **options)
+        self.addCleanup(lambda: self.group_is_gone(started.pid, 0.1) or os.killpg(started.pid, signal.SIGKILL))
+        return started
+
+    # Two tests, so that they can run at the same time: most of each is starting Python with PyTorch.
+    def test_training_ends_by_itself_and_leaves_no_worker_behind(self) -> None:
+        done = self.start_training("2", stdout=subprocess.PIPE, text=True)
         printed, _ = done.communicate(timeout=240)
         self.assertEqual(done.returncode, 0)
         self.assertIn(hashlib.sha256(self.weights.read_bytes()).hexdigest(), printed)
-        self.assertTrue(group_is_gone(done.pid, 20))
+        self.assertTrue(self.group_is_gone(done.pid, 20))
 
-        killed = subprocess.Popen([*command, "100000"], stdout=subprocess.DEVNULL, start_new_session=True)
-        self.addCleanup(lambda: group_is_gone(killed.pid, 0.1) or os.killpg(killed.pid, signal.SIGKILL))
+    def test_a_killed_training_leaves_no_worker_behind(self) -> None:
+        killed = self.start_training("100000", stdout=subprocess.DEVNULL)
         workers = ["pgrep", "-P", str(killed.pid), "-f", "spawn_main"]
         end = time.monotonic() + 120
         while len(subprocess.run(workers, capture_output=True, text=True).stdout.split()) < 2 and time.monotonic() < end:
@@ -457,7 +462,7 @@ class PicturesTest(unittest.TestCase):
         self.assertLess(time.monotonic(), end)
         killed.kill()
         killed.wait()
-        self.assertTrue(group_is_gone(killed.pid, 60))
+        self.assertTrue(self.group_is_gone(killed.pid, 60))
 
     def test_scenes_label_players_only(self) -> None:
         kit = Kit(Pictures(self.cache, self.manifest), withheld=("gum",))

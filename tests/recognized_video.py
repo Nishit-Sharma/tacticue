@@ -16,6 +16,7 @@ from unittest import mock
 import cv2
 import numpy as np
 
+from tests.generated import decoded_once, made_once
 from tests.killfeed_video import ROOT, players
 from tests.scoreboard_video import App, board_at
 from wayfinder.extraction import killfeed
@@ -87,12 +88,19 @@ def draw(second: float, *, regions, rows=(), size=(1280, 720), shift=(0, 0), boa
     return frame
 
 
-def write_video(path: Path, **drawing) -> None:
+def write_video(path: Path, *, board=board_at, **drawing) -> None:
+    """Draw the recording with what the board shows in each picture."""
+
+    _write_video(path, tuple(board(index / 10) for index in range(SECONDS * 10)), **drawing)
+
+
+@made_once
+def _write_video(path: Path, shown, **drawing) -> None:
     size = drawing.get("size", (1280, 720))
     writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, size)
     try:
         for index in range(SECONDS * 10):
-            writer.write(draw(index / 10, **drawing))
+            writer.write(draw(index / 10, board=lambda _second: shown[index], **drawing))
     finally:
         writer.release()
 
@@ -181,6 +189,7 @@ def unlisted_app(*, rows=(), board=board_at, failed=(), chinese=None, **drawing)
             chinese=chinese,
         )
         with (
+            decoded_once(),
             mock.patch.object(killfeed, "_apple_vision_ocr", lambda *args: built.reader(*args)),
             mock.patch("wayfinder.extraction.scoreboard._apple_vision_ocr", lambda *args: built.reader(*args)),
             mock.patch("wayfinder.extraction.automatic_broadcast._tesseract", return_value=""),

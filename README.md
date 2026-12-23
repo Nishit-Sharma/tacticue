@@ -44,8 +44,8 @@ not part of the local runtime.
 
 Open [http://localhost:3000/upload](http://localhost:3000/upload). Add one local path or supported YouTube/Twitch URL per line, enter the Target Team by any recorded name (`FNC`, `Fnatic`, `Movistar KOI`), then submit. With a GRID key the app finds the match and its Meta Window from the recording. Without one, choose one exact Meta Window recorded from the checked-in VLR and rib.gg provider snapshots. The page reports every source/stage independently and exposes associated Map Games without waiting for the rest of a long broadcast. Free text is not accepted as proof of an exact Patch Window x Competition Phase.
 
-Submitting opens `/upload?batch=<batch-id>`. Keep that address to reopen the saved
-batch after a reload or navigation. Reopening reads its existing state without
+Submitting opens `/upload?batch=<batch-id>`. The home page lists the saved batches,
+newest first, with a link to each one, and to the dossier from each batch that is in it. Reopening reads its existing state without
 resubmitting sources. Progress requests run one at a time, recover after a local
 connection interruption, and stop when the batch finishes. An unavailable batch
 has inline retry and start-over controls. The progress API retains source stages,
@@ -271,7 +271,10 @@ Interactive API documentation is available at [http://127.0.0.1:8000/docs](http:
 
 ## Verification
 
+The tests need the packages in `requirements-dev.txt` too:
+
 ```bash
+pip install -r requirements-dev.txt
 python tools/verify.py --output data/verification-report.json
 ```
 
@@ -283,8 +286,10 @@ the base does not. Run some of the checks with `--only`, for example
 `python tools/verify.py --only python_tests --jobs 8`.
 
 The backend tests are shared out over five Macs by the times in `tools/test_seconds.json`.
-A test that is not in that file still runs; it counts as one second. The file is only worth
-renewing when one Mac takes much longer than the others: each report lists the seconds.
+A test that is not in that file still runs; it counts as one second. Each report lists the seconds,
+and names every test that took more than 5 seconds and is not in the file: add those.
+The test processes of one run share the recordings that the tests draw, and what the app decoded
+from them (`tests/generated.py`), so the first test that uses a recording takes longer than the others.
 Python, FFmpeg and Tesseract come from a cache that the run on main saves
 (`.github/mac-tools.sh`). A pull request that changes only Markdown files does not run
 the backend tests. So that no test can depend on one, the other runs delete them first.

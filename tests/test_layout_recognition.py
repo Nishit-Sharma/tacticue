@@ -41,9 +41,17 @@ def recorded(built):
 
 
 class RecognizedRecordingTests(unittest.TestCase):
+    # Two tests, so that they can run at the same time.
     def test_each_type_is_recognized_and_its_rounds_kills_crops_and_clips_are_saved(self):
+        self.check_types([name for name in TYPES if TYPES[name] not in CHINESE])
+
+    def test_each_chinese_type_is_recognized_and_its_rounds_kills_crops_and_clips_are_saved(self):
+        self.check_types([name for name in TYPES if TYPES[name] in CHINESE])
+
+    def check_types(self, names):
         pairs = list(zip(*players()))
-        for name in TYPES:
+        self.assertTrue(names)
+        for name in names:
             with self.subTest(name=name), unlisted_app(rows=ROWS, regions=TYPES[name]) as built:
                 analysis = built.analysis()
                 rounds = analysis["machine_read_rounds"]
