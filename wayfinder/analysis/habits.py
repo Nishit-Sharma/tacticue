@@ -61,7 +61,7 @@ NO_END = "the moment the round was decided is not known"
 NOT_ANSWERABLE = "no teammate could have answered the team's first death"
 CAME_BACK = "a player died twice, so the number of players left is not certain"
 ONE_MAP = "This was seen on one map only"
-ONE_MAP_OF_BOTH = "Only one map has such rounds of both teams"
+ONE_MAP_OF_BOTH = "Fewer than two maps show a difference between the teams"
 ONLY_COUNTED = "This is only counted"
 SITES_ONLY_COUNTED = "This is only counted: a team can like one site on one day"
 CUT_SHORT = "the round was over before 5 seconds had passed"
@@ -729,6 +729,14 @@ def _against(ours: _Count, theirs: _Count, group: Callable[[_View], object]) -> 
     return _same_rate(tables, sum(row[0] for row in both))
 
 
+def _maps_that_tell(ours: _Count, theirs: _Count) -> int:
+    """How many Map Games have such rounds of both teams, and not the same answer in all of them."""
+
+    mine, other, yes, no = ({view.ref.map_game_id for view in views} for views in (
+        (*ours.yes, *ours.no), (*theirs.yes, *theirs.no), (*ours.yes, *theirs.yes), (*ours.no, *theirs.no)))
+    return len(mine & other & yes & no)
+
+
 def _paired(ours: _Count, theirs: _Count) -> Optional[_Tails]:
     """Compare both teams in the same rounds: only rounds where one did it and the other did not say anything."""
 
@@ -990,8 +998,8 @@ def _finding(kind: _Kind, scope: Scope, ours: Sequence[_View], theirs: Sequence[
         return _Tested(finding, not_compared=ONE_MAP)
     if kind.only_counted:
         return _Tested(finding, not_compared=kind.only_counted)
-    # A map without such rounds of the opponent says nothing about luck, so all would rest on the other one.
-    if kind.name in UNCHECKED_KINDS and len(set.intersection(*({view.ref.map_game_id for view in (*row.yes, *row.no)} for row in (mine, other)))) < 2:
+    # A map on which one team has no such round, or where every one was the same, says nothing about luck.
+    if kind.name in UNCHECKED_KINDS and _maps_that_tell(mine, other) < 2:
         return _Tested(finding, not_compared=ONE_MAP_OF_BOTH)
     # The rounds won over all maps or on one of them are the score. One good day can decide it, and the coach knows it.
     score = kind.name == "rounds_won" and not scope.side

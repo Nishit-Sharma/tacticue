@@ -742,6 +742,13 @@ class PlantTests(unittest.TestCase):
                 both = [*first, *(replace(line, context=replace(line.context, map_game_id="g2")) for line in one[12:])]
                 self.assertEqual(found(both, kind, "side=attack").stands_out, "often")
 
+    def test_a_second_map_on_which_everybody_planted_does_not_carry_a_highlight(self):
+        half = lambda game, side, count, found_: [round_(n + 12 * (side == "defense"), game=game, side=side, plant=found_) for n in range(1, count + 1)]
+        one = [*half("g1", "attack", 12, plant()), *half("g1", "defense", 12, NO_PLANT)]
+        row = found([*one, *half("g2", "attack", 3, plant()), *half("g2", "defense", 3, plant())], "planted", "side=attack")
+        self.assertEqual((row.maps, row.stands_out), (2, None))
+        self.assertIn(ONE_MAP_OF_BOTH, row.sureness)
+
     def test_both_winning_lines_are_one_question_and_what_followed_is_only_counted(self):
         """They win every round with a plant, on both sides, and the opponent loses every one."""
 
