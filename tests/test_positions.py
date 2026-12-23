@@ -13,10 +13,12 @@ import threading
 import time
 import unittest
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import BytesIO
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 import cv2
@@ -510,6 +512,27 @@ class DownloadTest(unittest.TestCase):
         with socket.create_server(("127.0.0.1", 0)) as silent, mock.patch.object(tool, "MAX_SECONDS", 1):
             with self.assertRaisesRegex(PositionsUnavailable, "timed out"):
                 tool._curl(f"http://127.0.0.1:{silent.getsockname()[1]}/catalog.zip")
+
+    def test_two_fetches_at_once_do_not_take_each_others_files(self) -> None:
+        data = b"an icon" * 50
+        pin = {"id": "1", "files": {"icon": "1.png"}, "sha256": {"icon": hashlib.sha256(data).hexdigest()}}
+        both, write = threading.Barrier(2, timeout=10), Path.write_bytes
+
+        def written(path: Path, content: bytes) -> int:
+            done = write(path, content)
+            both.wait()  # Both have written their part before one of them gives it its name.
+            return done
+
+        def fetch(_) -> None:
+            tool.fetch(Path(self.folder.name), "3.00", {"agents": [], "maps": [], "abilities": [pin]})
+
+        packed = SimpleNamespace(infolist=lambda: [SimpleNamespace(filename="1.png")])
+        with (mock.patch.object(tool, "_member", lambda *_: data), mock.patch.object(tool, "_Remote"),
+              mock.patch.object(tool.io, "BufferedReader"), mock.patch.object(tool.zipfile, "ZipFile") as opened,
+              mock.patch.object(Path, "write_bytes", written), mock.patch("builtins.print"), ThreadPoolExecutor(2) as pool):
+            opened.return_value.__enter__.return_value = packed
+            list(pool.map(fetch, range(2)))
+        self.assertEqual([path.name for path in (Path(self.folder.name) / "3.00").iterdir()], ["1.png"])
 
     def test_fetches_pinned_files_and_names_one_that_is_gone(self) -> None:
         packed = BytesIO()

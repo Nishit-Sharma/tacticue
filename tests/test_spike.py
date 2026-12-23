@@ -437,6 +437,30 @@ class SpikeFactsTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(((None,) * 5, why), (self.values(round_.facts()), round_.facts().planted.why))
 
+    def test_a_plant_and_an_end_among_missing_pictures_are_unknown_whatever_the_reason(self):
+        def missing(round_, until_ms, why, failed=False):
+            """No picture from 139 600 ms on. `failed` keeps the pictures, but their text could not be read."""
+
+            gone = [row.time_ms for row in round_.readings.readings if 139_600 <= row.time_ms < until_ms]
+            rows = [row for row in round_.readings.readings if row.time_ms not in gone]
+            if failed:
+                rows += [SpikeReading(at, phase="live", text_failed=True) for at in gone]
+            round_.readings = SpikeReadings(tuple(sorted(rows, key=lambda row: row.time_ms)),
+                                            tuple(NotRead(at, at, why) for at in gone if why))
+            return round_.facts()
+
+        for why, failed in (("not_shown", False), ("unclear", False), ("text_failed", False), ("text_failed", True),
+                            (None, False)):
+            with self.subTest(why=why, failed=failed):
+                # The Spike lay from 139.6 s on, and the pictures come back with the countdown.
+                facts = missing(Round(40, plant_s=39.6), 143_000, why, failed)
+                self.assertEqual(((None,) * 5, why or "not_read"), (self.values(facts), facts.planted.why))
+        # In a single unread second there is no room for a plant.
+        for why, failed in (("unclear", False), ("text_failed", True), (None, False)):
+            with self.subTest("one second", why=why, failed=failed):
+                self.assertEqual((False, None, None, None, "elimination"),
+                                 self.values(missing(Round(40), 140_600, why, failed)))
+
     def test_a_recording_that_skips_the_end_of_a_round_leaves_it_unknown(self):
         def skips(round_, first):
             return round_.change(lambda row: {"clock": "running", "seconds": float(first - (row.time_ms - round_.end_ms) // 1_000)}

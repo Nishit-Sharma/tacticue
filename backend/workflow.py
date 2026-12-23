@@ -159,7 +159,7 @@ from backend.recompute import recompute_correction, saved_observation
 from backend.left_out import every_choice, leave_out, move_choice, recordings_left_out
 from backend.report import Opened, Report, dossier_map_game_ids
 from backend.report_recordings import recordings, saved_runs
-from backend import match_search, unfinished
+from backend import match_search, screen_readings, unfinished
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
 from wayfinder.stage_input import StageInput
@@ -300,9 +300,12 @@ class LocalWorkflowService:
         vision_adapters: Mapping[str, Any] | None = None,
         reviewed_companions: Mapping[str, Path] | None = None,
         official: OfficialData | None = None,
+        screen: screen_readings.ScreenReaders | None = None,
     ):
-        """Without official, the app looks for no match itself and asks no service."""
+        """Without official, the app looks for no match itself and asks no service. Without screen, it reads only the
+        scoreboard and the killfeed."""
 
+        self.screen = screen
         self.official = official
         # The searches that run now, by batch and recording, with how many matches they have looked at.
         self._searched: dict[tuple[str, int], tuple[int, int] | None] = {}
@@ -340,6 +343,7 @@ class LocalWorkflowService:
         cache_root: Path | None = None,
         reviewed_companions: Mapping[str, Path] | None = None,
         official: OfficialData | None = None,
+        screen: screen_readings.ScreenReaders | None = None,
     ) -> "LocalWorkflowService":
         return cls(
             store,
@@ -352,6 +356,7 @@ class LocalWorkflowService:
             ),
             reviewed_companions=reviewed_companions,
             official=official,
+            screen=screen,
         )
 
     def meta_windows(self) -> list[dict[str, Any]]:
@@ -526,7 +531,7 @@ class LocalWorkflowService:
         with self.store.session() as session:
             game_ids = set(session.scalars(select(MapGame.id).join(Series).join(Segment).where(Segment.source_id == source_id)))
             runs = list(session.scalars(select(StageRun).where(StageRun.status == "running")))
-            source_stages = {"reviewed_override_manifest", "reviewed_companion_revision", "scoreboard_layout", "scoreboard_readings", "broadcast_index", "automatic_broadcast_index"}
+            source_stages = {"reviewed_override_manifest", "reviewed_companion_revision", "scoreboard_layout", "scoreboard_readings", "broadcast_index", "automatic_broadcast_index", *screen_readings.STAGE_KEYS}
             map_stages = {"canonical_game_state", "deep_observations", "tactical_claims", "tactical_baseline", "vision_detections", "vision_observations"}
             for run in runs:
                 inputs = run.input_json or {}
@@ -1219,6 +1224,7 @@ class LocalWorkflowService:
         return remove_key()
 
     def _run_batch_locked(self, batch_id: str) -> None:
+        screen_readings.new_run()
         problems = self._find_matches(batch_id) if self.official is not None else []
         batch = self.batch(batch_id)
         job_key = self._batch_key(batch_id)
@@ -2818,9 +2824,14 @@ class LocalWorkflowService:
                 )
                 if stage_key == "tactical_claims":
                     baselines[game_id]["tactical"] = stage.run.id
+        # Last, so that nothing it does can cost a round, a kill or a clip.
+        seen = self.screen.read(
+            self.runner, self.artifacts, source_path, source_id=source_id, source_sha256=source_sha256, job_key=job_key,
+            scoreboard=scoreboard) if self.screen is not None and reviewed_override is None else None
         return {
             "review_status": manifest["review_status"],
             "reader_version": reader_version.READER_VERSION,
+            **({"screen_readings": seen} if seen else {}),
             **({"kept_maps": {str(game_id): version for game_id, version in keep.items() if game_id in baselines}}
                if keep else {}),
             "baselines": {str(game_id): stages for game_id, stages in baselines.items()},
