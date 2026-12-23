@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import random
 import sys
 from collections import Counter
@@ -40,6 +41,7 @@ class Style:
     # Not habits: both teams have these alike.
     defense_edge: float = 1.12
     streak_edge: float = 1.15  # For the winner of the round before, as money gives it.
+    day: float = 0.0  # How much better one team is on one map, and the other on the next: 0.43 gives 13 to 7 on average.
     opener_share: float | None = None  # Share of the first kills, and of the first deaths, of one player in each team.
 
 
@@ -54,7 +56,7 @@ PLANTED = {
 
 
 def play_round(rng: random.Random, start: int, attacker: str, style: Style, last_winner: str | None,
-               name: str) -> tuple[list[HabitKill], bool, int]:
+               name: str, better: float = 1.0) -> tuple[list[HabitKill], bool, int]:
     """Kills, whether the Target Team won, and when the round was decided. Defence and the last winner have an edge."""
 
     alive = {role: list(names) for role, names in PLAYERS.items()}
@@ -80,7 +82,7 @@ def play_round(rng: random.Random, start: int, attacker: str, style: Style, last
 
     while alive[TARGET] and alive[OPPONENT]:
         edge = {role: len(alive[role]) * (style.defense_edge if role == defender else 1.0) * (style.streak_edge if role == last_winner else 1.0)
-                for role in alive}
+                * (better if role == TARGET else 1.0) for role in alive}
         chance = edge[TARGET] / (edge[TARGET] + edge[OPPONENT])
         if not kills and attacker == TARGET and style.attack_first_kill is not None:
             chance = style.attack_first_kill
@@ -110,6 +112,7 @@ def play_map(rng: random.Random, game: str, official_map: str, attacks_first: bo
 
     rounds: list[HabitRound] = []
     score, last = [0, 0], None
+    better = math.exp(rng.gauss(0, style.day)) if style.day else 1.0
     while max(score) < 13 or abs(score[0] - score[1]) < 2:
         number = len(rounds) + 1
         if last_round and number > last_round:
@@ -118,7 +121,8 @@ def play_map(rng: random.Random, game: str, official_map: str, attacks_first: bo
         if number in (1, 13) or number > 24:
             last = None
         start = number * 140_000
-        kills, won, end = play_round(rng, start, TARGET if first_side else OPPONENT, style, last, f"{game}-{number}")
+        kills, won, end = play_round(rng, start, TARGET if first_side else OPPONENT, style, last, f"{game}-{number}",
+                                    better)
         score[0 if won else 1] += 1
         last = TARGET if won else OPPONENT
         kept = tuple(kill for kill in kills if rng.random() >= missed)
@@ -156,6 +160,8 @@ def _all(jobs: list[tuple[int, int, Style, dict[str, float]]]) -> list[tuple[lis
 
 
 def luck(reports: int) -> None:
+    # As one-sided as the six map scores in data/competitive, whose losers won 7.0 rounds on average.
+    days = Style(day=0.43)
     uneven, openers = Style(defense_edge=1.4, streak_edge=1.4), Style(opener_share=0.4)
     cases = (
         ("1 map", 1, NO_HABIT, {}),
@@ -168,6 +174,9 @@ def luck(reports: int) -> None:
         ("10 maps, about 1 of 4 rounds complete, fewer when many die", 10, NO_HABIT, {"busy_lost": 0.2}),
         ("1 map, strong defence and long streaks", 1, uneven, {}),
         ("3 maps, strong defence and long streaks", 3, uneven, {}),
+        ("1 map, one-sided", 1, days, {}),
+        ("3 maps, one-sided", 3, days, {}),
+        ("10 maps, one-sided", 10, days, {}),
         ("3 maps, one player of each team opens 40 % of the fights", 3, openers, {}),
         ("3 maps, the same with about 1 of 4 rounds complete", 3, openers, {"busy_lost": 0.2}),
     )
@@ -205,7 +214,6 @@ details{background:var(--card);border:1px solid var(--line);border-radius:.5rem;
 summary{cursor:pointer;font-weight:600}details li{padding:.6rem 0;border-top:1px solid var(--line)}
 details ol{gap:0;margin-top:.5rem}
 """
-TELLS = {"candidate_tell": "Candidate Tell", "confirmed_tell": "Confirmed Tell"}
 
 
 def page(report: HabitReport, rounds: list[HabitRound]) -> str:
@@ -225,14 +233,15 @@ def page(report: HabitReport, rounds: list[HabitRound]) -> str:
         return f'<p class="soft">{escape(text)}</p>' if text else ""
 
     def shown(row: Finding, top: bool = False) -> str:
-        tell = f'<p class="tell">{TELLS[row.tell]}</p>' if row.tell else ""
+        tell = f'<p class="tell">{escape(row.label)}</p>' if row.label else ""
         left_out = "; ".join(f"{count} because {reason}" for reason, count in row.left_out)
+        gaps = "Rounds with deaths left out" if row.unit == "deaths" else "Rounds left out"
         parts = [f"<p>{escape(row.sentence)}</p>", tell, soft(row.comparison), soft(row.sureness)]
         if top:
             parts += [soft(f"Rounds that show it: {places(row.pattern_rounds)}."), soft(row.checked)]
             if row.to_confirm:
                 parts.append(soft(f"Open these to confirm it: {places(row.to_confirm)}."))
-        parts.append(soft(f"Rounds left out: {left_out}." if left_out else ""))
+        parts.append(soft(f"{gaps}: {left_out}." if left_out else ""))
         if row.suggestion:
             parts.append(f'<p class="advice"><b>Suggestion.</b> {escape(row.suggestion)}</p>')
         return f"<li{' class=top' if top else ''}>{''.join(parts)}</li>"

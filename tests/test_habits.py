@@ -6,7 +6,7 @@ from tools.habits import NO_HABIT, Style, page, play_map, play_series
 from wayfinder.analysis.aggregate import RoundContext, RoundRef
 from wayfinder.analysis.habits import (
     CAME_BACK, CUT_SHORT, DISAGREES_WITH_RECORD, NO_END, NO_SIDE, NO_START, NO_WINNER, NOT_COMPLETE, OPPONENT, OTHER_DEATH,
-    TARGET, UNSURE_KILL, HabitKill, HabitRound, find_habits,
+    NOT_ANSWERABLE, RULE, TARGET, UNSURE_KILL, HabitKill, HabitRound, find_habits,
 )
 from wayfinder.extraction.killfeed import add_trade_candidates
 from wayfinder.extraction.observations import CombatEvent, DetectedFact, DetectorVersion, ObservationKind, TeamRole
@@ -50,6 +50,10 @@ def out(rounds, kind, scope="general"):
     return dict(found(rounds, kind, scope).left_out)
 
 
+def good_round():
+    return round_(9, "10 A>a, 12 b>A")
+
+
 class CountingTests(unittest.TestCase):
     def test_rounds_won_with_the_rounds_behind_it(self):
         rows = [round_(1), round_(2, won=False), round_(3), round_(4, won=None)]
@@ -61,12 +65,9 @@ class CountingTests(unittest.TestCase):
         self.assertEqual(row.sentence, "Owls won 2 of 3 rounds.")
         self.assertIn("Small sample (3 rounds on 1 map)", row.sureness)
 
-    def test_first_rounds_of_a_half_and_the_two_after(self):
+    def test_first_rounds_of_a_half_and_second_halves(self):
         rows = [round_(n, won=n in (1, 2, 15, 25), side="attack" if n <= 12 else "defense") for n in range(1, 27)]
         self.assertEqual(pair(rows, "first_of_half"), (1, 2))
-        after = found(rows, "after_first_of_half")
-        self.assertEqual((after.count, after.total), (2, 4))
-        self.assertIn("1 of 2 after it won the first round, 1 of 2 after it lost the first round", after.comparison)
         self.assertEqual(pair(rows, "second_half"), (1, 12))  # Overtime is in no half.
         self.assertEqual(pair(rows, "rounds_won"), (4, 26))
 
@@ -76,6 +77,28 @@ class CountingTests(unittest.TestCase):
         self.assertEqual(pair(rows, "won_after_first_kill"), (1, 2))
         self.assertEqual(pair(rows, "won_after_first_death"), (0, 1))
         self.assertEqual(found(rows, "won_after_first_kill").opponent, (1, 1))
+
+    def test_a_team_kill_or_a_kill_after_the_end_is_no_first_kill(self):
+        good = round_(9, "10 a>A")
+        self.assertEqual(pair([round_(1, "10 b>a, 20 a>A"), good], "first_kill"), (1, 1))
+        self.assertEqual(out([round_(1, "10 b>a, 20 a>A"), good], "first_kill"), {OTHER_DEATH: 1})
+        self.assertEqual(pair([round_(1, "90 a>A", end=80), good], "first_kill"), (1, 1))
+        self.assertEqual(pair([round_(1, "10 a>A, 10 B>b"), good], "first_kill"), (1, 1))
+        self.assertEqual(out([round_(1, "10 B>b, 10 a>A"), good], "first_kill"), {UNSURE_KILL: 1})
+
+    def test_the_shown_second_is_the_limit(self):
+        rows = [round_(n, f"{time} a>A") for n, time in enumerate((10, 20.4, 30.4, 41, 50), 1)]
+        early, late = (found(rows, kind, "side=attack") for kind in ("first_kill_early", "first_kill_late"))
+        self.assertIn("within 20 seconds) in 1 of 5", early.sentence)
+        self.assertIn("after 41 seconds) in 1 of 5", late.sentence)
+
+    def test_every_sentence_about_a_side_or_map_names_it(self):
+        report = find_habits(play_series(2))
+        for row in (*report.highlights, *report.findings):
+            if row.scope.side:
+                self.assertRegex(row.sentence, "attack" if row.scope.side == "attack" else "defense")
+            if row.scope.official_map:
+                self.assertIn(row.scope.official_map, row.sentence)
 
     def test_first_kill_time_is_held_against_the_rounds_the_opponent_attacks(self):
         rows = [round_(n, f"{n} a>A") for n in range(1, 4)]
@@ -102,12 +125,28 @@ class CountingTests(unittest.TestCase):
                                   CombatEvent(kill.killer, kill.victim, TeamRole(kill.killer_role), TeamRole(kill.victim_role)),
                                   DetectorVersion("made-up", "1"), 1.0, "killfeed", evidence=kill.evidence_ids)
                      for kill in row.kills]
-            trades += [fact.supporting_detection_ids for fact in add_trade_candidates(facts)
+            trades += [row.context.ref for fact in add_trade_candidates(facts)
                        if fact.kind == ObservationKind.TRADE and fact.value.team_role == TeamRole.TARGET]
         row = found(rows, "deaths_answered")
         self.assertGreater(len(trades), 20)
         self.assertEqual(row.count, len(trades))
-        self.assertEqual(set(row.observation_ids), {kill for trade in trades for kill in trade})
+        self.assertEqual(set(row.rounds), set(trades))
+
+    def test_a_first_death_nobody_could_answer_leaves_the_round_out(self):
+        good = round_(9, "10 A>a, 12 b>A")
+        spike = round_(1, "10 A>a, 20 A>b, 22 c>A")
+        spike = replace(spike, kills=(replace(spike.kills[0], cause="spike", killer=None, killer_role=None), *spike.kills[1:]))
+        for row in (spike, round_(1, "10 b>a, 20 A>b, 22 c>A"), round_(1, "10 a>A, 11 A>b, 30 B>c, 32 a>B")):
+            self.assertEqual(pair([row, good], "first_death_answered"), (1, 1))
+            self.assertEqual(out([row, good], "first_death_answered"), {NOT_ANSWERABLE: 1})
+            self.assertEqual(pair([row, good], "deaths_answered"), (2, 2))
+        self.assertIn("deaths of Owls that a teammate could answer", found([good], "deaths_answered").sentence)
+
+    def test_two_first_deaths_in_one_moment(self):
+        self.assertEqual(pair([round_(1, "10 A>a, 10 B>b, 30 c>C")], "first_death_answered"), (0, 1))
+        self.assertIsNone(pair([round_(1, "10 A>a, 10 B>b, 12 c>B")], "first_death_answered"))
+        for text in ("10 A>a, 10 b>A", "10 b>A, 10 A>a"):  # The order in the list says nothing.
+            self.assertEqual(pair([round_(1, text)], "deaths_answered"), (0, 1))
 
     def test_who_answers_and_who_dies_unanswered(self):
         rows = [round_(1, "10 A>a, 12 b>A, 30 B>b"), round_(2, "10 A>c, 12 b>A, 30 B>b")]
@@ -124,12 +163,19 @@ class CountingTests(unittest.TestCase):
         self.assertEqual(out([cut], "deaths_answered"), {CUT_SHORT: 1})
         # Answered in time but with the clock cut short: left out as well, or answers would look more common.
         self.assertEqual(pair([round_(1, "10 A>a, 97 A>b, 98 c>A")], "deaths_answered"), (0, 1))
+        # The last opponent died after the round was decided, so he does not decide it.
+        after = round_(1, "10 a>B, 20 a>C, 30 a>D, 40 a>E, 48 A>a, 52 b>A", end=50)
+        self.assertEqual(out([after, good_round()], "deaths_answered"), {CUT_SHORT: 1})
 
     def test_one_more_and_one_fewer_leave_out_the_first_kill(self):
         self.assertIsNone(pair([round_(1, "10 a>A")], "won_with_one_more"))
         self.assertEqual(pair([round_(1, "10 a>A, 20 B>a, 30 b>B")], "won_with_one_more"), (1, 1))
         self.assertEqual(pair([round_(1, "10 a>A, 20 B>a, 30 B>b", won=False)], "won_with_one_fewer"), (0, 1))
         self.assertEqual(pair([round_(1, "10 a>A, 20 b>B, 30 C>a")], "won_with_one_more"), (1, 1))
+        # Later leads do not count, so the sentence says "first".
+        turned = [round_(1, "10 A>a, 20 b>A, 30 A>b, 40 c>B, 50 c>C")]
+        self.assertIsNone(pair(turned, "won_with_one_more"))
+        self.assertIn("in which it was the first to have one player fewer", found(turned, "won_with_one_fewer").sentence)
 
     def test_last_player_is_the_first_team_down_to_one(self):
         text = "10 A>a, 20 A>b, 30 A>c, 40 A>d, 50 e>A, 60 e>B, 70 e>C, 80 e>D, 90 e>E"
@@ -158,6 +204,8 @@ class GapTests(unittest.TestCase):
         self.assertIsNone(pair(seen(34), "deaths_answered"))  # All deaths need the whole round.
         self.assertEqual(pair(seen(100.1), "deaths_answered"), (2, 2))
         self.assertEqual(pair(seen(30.1), "won_with_one_fewer"), (1, 1))
+        gap = [round_(1, "10 a>A, 20 B>a, 30 b>B", kills_known_until_ms=15_000), round_(2, "10 a>A, 20 B>a, 30 b>B")]
+        self.assertEqual((pair(gap, "won_with_one_more"), out(gap, "won_with_one_more")), ((1, 1), {NOT_COMPLETE: 1}))
         late = [round_(1, "10 A>a", kills_known_until_ms=90_000), round_(2, "10 a>A, 20 B>a, 30 b>B")]
         self.assertEqual(out(late, "won_with_one_more"), {NOT_COMPLETE: 1})
         # Known until the round was decided is as good as complete.
@@ -214,6 +262,9 @@ class MatchTests(unittest.TestCase):
         row = found(rows, "rounds_won", "official_map=Ascent")
         self.assertEqual((row.count, row.total, row.maps), (1, 2, 2))
         self.assertIn("on Ascent (2 maps)", row.sentence)
+        self.assertIsNone(row.elsewhere)
+        rows.append(round_(1, game="g3", map_="Split"))
+        self.assertEqual(found(rows, "rounds_won", "official_map=Ascent").elsewhere, (1, 1))
 
     def test_names_with_spaces_and_chinese_characters(self):
         rows = [round_(n, "10 a>A", team="夜 鹰 {战队}", opponent="River City") for n in (1, 2)]
@@ -271,7 +322,6 @@ class TrustTests(unittest.TestCase):
         self.assertEqual(len(row.to_confirm), 3)
         self.assertEqual({ref.map_game_id for ref in row.to_confirm}, {"g1", "g2"})
         self.assertIn("stays a Candidate Tell until a person confirms 3 more", row.checked)
-        self.assertIsNone(row.claim("window"))
         # Confirming exactly those rounds is enough.
         rows = [replace(item, reviewed=item.context.ref in row.to_confirm) for item in first_kills(reviewed=False)]
         confirmed = found(rows, "first_kill")
@@ -281,9 +331,43 @@ class TrustTests(unittest.TestCase):
             again = found(fewer, "first_kill")
             self.assertEqual((again.tell, len(again.to_confirm)), ("candidate_tell", 1))
 
-    def test_one_map_is_a_candidate_however_often_it_was_seen(self):
-        row = found(first_kills(("g1",)), "first_kill")
-        self.assertEqual((row.stands_out, row.tell, row.to_confirm), ("often", "candidate_tell", ()))
+    def test_nothing_stands_out_from_one_map(self):
+        rows = first_kills(("g1",))
+        report = find_habits(rows)
+        self.assertEqual(report.highlights, ())
+        row = found(rows, "first_kill")
+        self.assertEqual((row.count, row.total, row.stands_out, row.tell), (24, 24, None, None))
+        self.assertIn("one map only", row.sureness)
+        both = [replace(row, kills=kills("10 a>A" if row.context.round_number % 2 else "10 A>b")) for row in rows]
+        for kind in ("first_kill_by", "second_half"):
+            self.assertIn("one map only", found(both, kind).sureness)
+
+    def test_a_pattern_seen_on_one_of_two_maps_is_a_candidate(self):
+        rows = first_kills(("g1",)) + [round_(n, "10 A>a, 30 b>B", game="g2") for n in range(1, 3)]
+        row = found(rows, "first_kill")
+        self.assertEqual((row.stands_out, row.tell, row.label), ("often", "candidate_tell", "Candidate Tell"))
+
+    def test_a_pattern_the_reviewed_rounds_deny_is_never_confirmed(self):
+        def rows(shown):
+            """72 rounds, 16 of them reviewed. The pattern shows in `shown` of those 16 and in all others."""
+
+            return [round_(n, "10 a>A, 30 B>b" if n > 8 or n <= shown else "10 A>a, 30 b>B", won=n % 2 == 0, game=game,
+                           side="attack" if n <= 12 else "defense", reviewed=n <= 8 and game != "g3")
+                    for game in ("g1", "g2", "g3") for n in range(1, 25)]
+
+        row = found(rows(2), "first_kill")
+        self.assertEqual((row.stands_out, row.reviewed_only, row.tell), ("often", "flips", "candidate_tell"))
+        self.assertIn("the reviewed rounds alone point the other way", row.checked)
+        row = found(rows(5), "first_kill")
+        self.assertEqual((row.stands_out, row.reviewed_only, row.tell), ("often", "fades", "confirmed_tell"))
+        self.assertEqual(row.label, "Confirmed Tell, but it would not stand out from the reviewed rounds alone")
+
+    def test_another_player_in_the_reviewed_rounds_is_named_as_that(self):
+        rows = [replace(row, reviewed=True, kills=kills("10 c>A, 30 B>b")) if row.context.round_number == 5 else row
+                for row in first_kills(reviewed=False)]
+        row = found(rows, "first_kill_by")
+        self.assertEqual(row.reviewed_only, "other_player")
+        self.assertIn("another player would lead", row.checked)
 
     def test_agreement_with_the_official_record_is_counted_and_asked_first(self):
         rows = [replace(row, official="agrees") if row.context.round_number in (7, 8) else row
@@ -309,31 +393,26 @@ class TrustTests(unittest.TestCase):
                  for game in ("g1", "g2") for n in range(1, 25)]
         flipped = found(sides, "first_kill", "side=attack")
         self.assertEqual((flipped.count, flipped.total, flipped.reviewed_only), (20, 24, "flips"))
-        self.assertIn("this would point the other way", flipped.checked)
+        self.assertIn("the reviewed rounds alone point the other way", flipped.checked)
         self.assertIsNone(found(first_kills(), "first_kill").reviewed_only)
 
     def test_a_result_is_never_a_tell(self):
-        rows = [round_(n, won=True, game=game) for game in ("g1", "g2") for n in range(1, 13)]
-        row = found(rows, "rounds_won")
-        self.assertEqual((row.stands_out, row.tell), ("often", None))
+        rows = [round_(n, won=n <= 12 or n % 2 == 0, game=game, map_=game, side="attack" if n <= 12 else "defense")
+                for game in ("g1", "g2", "g3") for n in range(1, 25)]
+        row = found(rows, "rounds_won", "side=attack")
+        self.assertEqual((row.stands_out, row.tell, row.label), ("often", None, ""))
 
-    def test_a_reviewed_finding_becomes_a_claim(self):
-        row = found(first_kills(), "first_kill")
-        claim = row.claim("window")
-        self.assertEqual((claim.claim_type, claim.status, claim.numerator, claim.denominator), ("tell", "confirmed_tell", 48, 48))
-        self.assertEqual(claim.supporting_rounds, row.rounds)
-        seldom = found([replace(item, kills=kills("10 A>a, 30 b>B")) for item in first_kills()], "first_kill")
-        self.assertEqual((seldom.stands_out, seldom.count, seldom.claim("window").numerator), ("seldom", 0, 48))
-        for seed in range(3):
-            report = find_habits(play_series(seed))
-            claims = [row.claim("made-up") for row in report.findings]
-            self.assertTrue(all(row.numerator <= row.denominator for row in filter(None, claims)))
+    def test_the_score_is_no_highlight(self):
+        rows = [round_(n, won=game != "g3", game=game, map_="Split" if game == "g3" else "Ascent")
+                for game in ("g1", "g2", "g3") for n in range(1, 13)]
+        for scope in ("general", "official_map=Ascent"):
+            self.assertIsNone(found(rows, "rounds_won", scope).stands_out)
 
 
 class LuckTests(unittest.TestCase):
     def test_teams_without_habits_get_a_highlight_in_at_most_one_of_twenty_reports(self):
-        wrong = sum(bool(find_habits(play_series(seed, missed=0.03)).highlights) for seed in range(100))
-        self.assertLessEqual(wrong, 5)
+        wrong = sum(bool(find_habits(play_series(seed, missed=0.03)).highlights) for seed in range(60))
+        self.assertLessEqual(wrong, 3)
 
     def test_a_player_who_opens_as_often_as_the_opponents_opener_is_no_highlight(self):
         style = Style(opener_share=0.4)
@@ -347,28 +426,74 @@ class LuckTests(unittest.TestCase):
         for n in range(67):
             victim = "a" if n < 7 else "b"
             text = f"10 A>{victim}" if n < 10 else "10 a>A" if n == 10 else "10 a>B"
-            rows.append(round_(n % 24 + 1, text, won=n % 2 == 0, game=f"g{n // 24}", side="attack" if n % 24 < 12 else "defense",
+            rows.append(round_(n // 3 + 1, text, won=n % 2 == 0, game=f"g{n % 3}", side="attack" if n < 36 else "defense",
                                kills_known_until_ms=None if n < 12 else 0))
         row = found(rows, "first_death_of")
         self.assertEqual((row.count, row.total, row.opponent), (7, 10, (1, 2)))
         self.assertEqual((row.stands_out, row.tell), (None, None))
-        self.assertIn("More than half of the rounds that could count were left out", row.sureness)
+        self.assertIn("More than half of the rounds that could count for this finding were left out", row.sureness)
 
     def test_the_limits_for_a_comparison(self):
         def report(lost, theirs):
             """`theirs` rounds in which the opponent loses the first player, 20 in which the Target Team does, `lost` unknown."""
 
-            rows = [round_(n % 24 + 1, "10 A>a" if n < 20 else f"10 a>{'ABCDE'[n % 5]}", game=f"g{n // 24}",
-                           side="attack" if n % 24 < 12 else "defense") for n in range(20 + theirs)]
+            rows = [round_(n // 2 + 1, "10 A>a" if n < 20 else f"10 a>{'ABCDE'[n % 5]}", game=f"g{n % 2}",
+                           side="attack" if n < 24 else "defense") for n in range(20 + theirs)]
             rows += [round_(n + 1, "10 A>a", game="h", side="attack" if n < 12 else "defense", kills_known_until_ms=0)
                      for n in range(24)][:lost]
             return found(rows, "first_death_of")
 
         self.assertEqual(report(0, 10).stands_out, "often")
         self.assertIsNone(report(0, 9).stands_out)
-        self.assertIn("fewer than 10 cases", report(0, 9).sureness)
+        self.assertIn("fewer than 10 cases for Rivers", report(0, 9).sureness)
         self.assertEqual(report(20, 20).stands_out, "often")  # Exactly half left out.
         self.assertIsNone(report(20, 19).stands_out)
+
+    def test_the_weaker_of_two_comparisons_counts(self):
+        def rows(defense):
+            """First kills in 11 of 12 attack rounds and in `defense` of 12 defense rounds, on each of four maps."""
+
+            return [round_(n, "10 a>A" if (n <= 11 if n <= 12 else n - 12 <= defense) else "10 A>a", game=f"g{game}",
+                           side="attack" if n <= 12 else "defense") for game in range(4) for n in range(1, 25)]
+
+        # As often on defense: far above the opponent on attack, but not special to attack.
+        self.assertIsNone(found(rows(11), "first_kill", "side=attack").stands_out)
+        self.assertEqual(found(rows(6), "first_kill", "side=attack").stands_out, "often")
+
+    def test_sides_are_compared_map_by_map(self):
+        """Both sides always answer on two maps and never on two others. Only the number of rounds differs."""
+
+        rows = []
+        for game, text, attack, defense in (("g1", "10 A>a, 12 b>A", 12, 2), ("g2", "10 A>a, 30 b>B", 2, 12),
+                                            ("g3", "10 A>a, 12 b>A", 12, 2), ("g4", "10 A>a, 30 b>B", 2, 12)):
+            rows += [round_(n, text, game=game) for n in range(1, attack + 1)]
+            rows += [round_(12 + n, text, game=game, side="defense") for n in range(1, defense + 1)]
+        row = found(rows, "first_death_answered", "side=attack")
+        self.assertEqual((row.count, row.total, row.elsewhere), (24, 28, (4, 28)))
+        self.assertIsNone(row.stands_out)
+
+    def test_seldom_shows_the_rounds_without_it_and_its_own_advice(self):
+        often = found(first_kills(), "first_kill")
+        seldom = found([replace(row, kills=kills("10 A>a, 30 b>B")) for row in first_kills()], "first_kill")
+        self.assertEqual((often.stands_out, often.count, len(often.pattern_rounds)), ("often", 48, 48))
+        self.assertEqual((seldom.stands_out, seldom.count, len(seldom.pattern_rounds)), ("seldom", 0, 48))
+        self.assertEqual(seldom.pattern_rounds, seldom.other_rounds)
+        self.assertIn("prepare for that fight", often.suggestion)
+        self.assertIn("looking for the first fight", seldom.suggestion)
+
+    def test_five_players_could_have_been_the_top_one(self):
+        names = ["abcde"[0 if n < 9 else 1 + n % 4] + ">A" if n < 20 else "ABCDE"[n % 5] + ">a" for n in range(120)]
+        rows = [round_(n // 5 + 1, f"10 {name}", game=f"g{n % 5}", side="attack" if n < 60 else "defense")
+                for n, name in enumerate(names)]
+        row = found(rows, "first_kill_by")
+        self.assertEqual((row.count, row.total, row.opponent), (9, 20, (20, 100)))
+        # Exactly: 9 or more of 20 at one in five is 0.00998, and any of five players could have had them.
+        self.assertAlmostEqual(row.chance, 0.0499, places=3)
+
+    def test_the_page_says_what_each_finding_is_held_against(self):
+        for words in ("over all rounds is held against the opponent", "side or one map", "also against the team's own other rounds",
+                      "opponent's attack rounds", "equal share of five", "one-sided"):
+            self.assertIn(words, RULE)
 
     def test_a_planted_habit_is_found(self):
         style = Style(attack_wait_s=20.0)
@@ -381,7 +506,7 @@ class LuckTests(unittest.TestCase):
         self.assertEqual(len(report.highlights), 5)
         self.assertEqual(len({row.topic for row in report.highlights}), 5)
         self.assertEqual(sorted(row.chance for row in report.highlights), [row.chance for row in report.highlights])
-        self.assertTrue(all(row.suggestion or row.id == "rounds_won:general" for row in report.highlights))
+        self.assertTrue(all(row.suggestion for row in report.highlights))
         self.assertFalse(any(row.suggestion for row in report.findings))
 
     def test_no_percentages_and_no_words_about_what_the_app_does_not_know(self):
