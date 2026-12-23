@@ -18,6 +18,10 @@ class ArtifactReference:
     media_type: Optional[str] = None
 
 
+# Results, clips and pictures are smaller than this, and recordings are larger.
+_READ_AGAIN_BYTES = 64 * 1024 * 1024
+
+
 class ArtifactStore:
     def __init__(self, root: Path | str):
         self.root = Path(root).expanduser().resolve()
@@ -52,7 +56,7 @@ class ArtifactStore:
             relative = Path(sha256[:2]) / sha256[2:4] / sha256
             destination = self.root / relative
             destination.parent.mkdir(parents=True, exist_ok=True)
-            if destination.exists():
+            if _holds(destination, sha256, size):
                 temp_path.unlink()
             else:
                 os.replace(temp_path, destination)
@@ -61,6 +65,14 @@ class ArtifactStore:
         finally:
             if temp_path is not None:
                 temp_path.unlink(missing_ok=True)
+
+
+def _holds(path: Path, sha256: str, size: int) -> bool:
+    """Whether this file has the content that its name promises. One that was damaged is written again.
+
+    A whole recording is only compared by its size, because reading it again takes too long."""
+
+    return path.exists() and path.stat().st_size == size and (size > _READ_AGAIN_BYTES or file_sha256(path) == sha256)
 
 
 def file_sha256(path: Path | str) -> str:

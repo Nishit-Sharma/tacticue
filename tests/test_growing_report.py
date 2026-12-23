@@ -5,6 +5,7 @@ import itertools
 import json
 import multiprocessing
 import sqlite3
+import threading
 import unittest
 from unittest import mock
 
@@ -15,6 +16,7 @@ from tests.official_matches import KEY
 from tests.report_desk import TEAM, desk
 from tests.test_official_workflow import setup
 from tests.test_unknown_match import doors, report_of, upload
+from wayfinder import store as store_module
 from wayfinder.artifacts import ArtifactStore
 from wayfinder.domain import GroundTruthCorrection, MapGame, Source
 from wayfinder.recorded_context import NOT_KNOWN_WINDOW, SCRIM_WINDOW
@@ -129,6 +131,17 @@ class GrowsTests(DeskCase):
                 self.assertEqual(self.desk.listed(report)["b.mp4"]["state"], "damaged")
                 path.write_bytes(content)
         self.assertEqual(self.desk.rounds(), whole)
+
+    def test_running_a_recording_again_repairs_its_damaged_result(self):
+        self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us", "them"]))
+        self.desk.app_read("b.mp4", ("two", 1, "Bind", ["us", "them"]))
+        path = self.desk.result_file("a.mp4")
+        content = path.read_bytes()
+        for damaged in (b"{}", content[:-1] + b" "):
+            path.write_bytes(damaged)
+            self.assertEqual({row["official_map"] for row in self.desk.report()["machine_read_rounds"]["rounds"]}, {"Bind"})
+            self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us", "them"]))
+            self.assertEqual({row["official_map"] for row in self.desk.report()["machine_read_rounds"]["rounds"]}, {"Ascent", "Bind"})
 
     def test_a_lost_clip_costs_only_its_own_map(self):
         for name, match in (("a.mp4", "one"), ("b.mp4", "two")):
@@ -311,6 +324,21 @@ class LeaveOutTests(DeskCase):
 
         with mock.patch.object(LocalWorkflowService, "_analyze_source", meanwhile):
             self.assertEqual(self.desk.run("b.mp4")["status"], "completed")
+        self.assertEqual(self.shown(), {self.a})
+
+    def test_a_choice_made_while_the_app_notes_a_new_place_of_the_file_is_kept(self):
+        merge, others = store_module._merge_source, []
+
+        def meanwhile(source, *args):
+            # The saved values are read already, and are written back after this.
+            others.append(threading.Thread(target=self.desk.leave_out, args=("b.mp4",)))
+            others[-1].start()
+            others[-1].join(0.5)
+            merge(source, *args)
+
+        with mock.patch.object(store_module, "_merge_source", meanwhile):
+            self.desk.store.get_or_create_source(kind="local_file", locator="new place", content_sha256=self.desk.history.sha("b.mp4"))
+        others[0].join()
         self.assertEqual(self.shown(), {self.a})
 
     def test_two_programs_that_write_about_one_recording_at_once_lose_nothing(self):

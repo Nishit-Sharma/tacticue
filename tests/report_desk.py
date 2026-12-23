@@ -10,13 +10,13 @@ import random
 from contextlib import contextmanager
 from pathlib import Path
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from tests.test_end_to_end import _reviewed_manifest
 from tests.test_publication_sequences import TEAM, opened
 from wayfinder import reader_version
 from wayfinder.indexer import _identity
-from wayfinder.domain import MapGame, Round, Segment, Series, Source, SourceEvidence, SourcePublication
+from wayfinder.domain import GroundTruthCorrection, MapGame, Round, Segment, Series, Source, SourceEvidence, SourcePublication
 
 SERIES = "vct-emea-2025-stage2-fnatic-giantx"
 ROUND_MS = 9_000
@@ -132,9 +132,12 @@ class Desk:
         game = self.game(name)
         with self.store.session() as session:
             target = session.scalar(select(Round.id).where(Round.map_game_id == game, Round.number == number))
-        kind = "side" if "side" in replacement else "winner"
+            kind = "side" if "side" in replacement else "winner"
+            earlier = session.scalar(select(func.max(GroundTruthCorrection.id)).where(
+                GroundTruthCorrection.target_type == "rounds", GroundTruthCorrection.target_id == target,
+                GroundTruthCorrection.correction_kind == kind))
         return self.service.apply_correction(correction_kind=kind, map_game_id=game, target_id=target, replacement=replacement,
-                                             reason="seen on the recording", author="analyst")
+                                             reason="seen on the recording", author="analyst", supersedes_id=earlier)
 
     def result_file(self, name):
         with self.store.session() as session:

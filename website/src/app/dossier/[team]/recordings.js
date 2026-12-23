@@ -56,7 +56,7 @@ export function Recordings({ rows, team, window: metaWindow, reload }) {
                 <div className="stack">
                   <div className="status-line"><strong>{row.name}</strong><span className="status-badge" data-status={state.tone}>{state.word}</span></div>
                   <div className="muted">{row.maps.length ? `${mapsText(row.maps)} · ` : ""}Added {DAY.format(row.added_at_ms)}</div>
-                  <div>{row.text}</div>
+                  {row.text === `${state.word}.` ? null : <div>{row.text}</div>}
                   {failure && failure.id === row.source_id ? <div role="alert" className="alert" data-tone="error">{failure.text}</div> : null}
                 </div>
                 {row.source_id === null ? null : (
