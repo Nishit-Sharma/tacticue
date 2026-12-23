@@ -163,6 +163,10 @@ class RoundNoticeTests(unittest.TestCase):
         part = self.part()
         with changed_analysis(newer):
             changed = self.part()
+        # The counts stay too. Only the reason for a round that is left out cannot say more than that something was not read.
+        for report in (changed, part):
+            for claim in report["claims"]:
+                claim["left_out"] = [(row["round_number"], bool(row.pop("reason"))) for row in claim["left_out"]]
         self.assertEqual(plain(changed), plain(part))
         for row in changed["rounds"]:
             self.assertIn({"kind": "a_newer_kind", "line": None, "text": row["unknowns"][0]}, row["notices"])

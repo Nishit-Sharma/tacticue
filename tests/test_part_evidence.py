@@ -5,7 +5,7 @@ import unittest
 
 from sqlalchemy import select
 
-from tests.parts import TARGET, PartCase, waits_for
+from tests.parts import TARGET, PartCase
 from tests.scoreboard_video import KILL_ROWS, app, recognize, show_rows
 from wayfinder.domain import Artifact, SourceEvidence
 
@@ -21,7 +21,6 @@ class EvidenceTests(PartCase):
         built.analysis()
         return self.part()
 
-    @waits_for("evidence")
     def test_a_round_without_any_kill_is_counted_with_a_clip_of_its_end(self):
         part = self.analyzed(KILL_ROWS[:1])
         self.assertEqual([len(row["kills"]) for row in part["rounds"]], [1, 0])
@@ -33,12 +32,10 @@ class EvidenceTests(PartCase):
                     Artifact, SourceEvidence.artifact_id == Artifact.id).where(Artifact.sha256 == shown["clip"])).all()
                 self.assertTrue(any(start <= row["resolution_ms"] < end for start, end in spans), (shown, spans))
 
-    @waits_for("evidence")
     def test_an_unread_kill_line_after_the_first_kill_leaves_it_counted(self):
         part = self.second_round((25, 29), unread=(27, 29.8))
         self.assertEqual(self.claim("first_kills", player=SECOND, part=part)["count"], 1)
 
-    @waits_for("evidence")
     def test_an_unread_kill_line_before_the_first_kill_leaves_it_unknown(self):
         part = self.second_round((27, 29.9), unread=(22.6, 24.2))
         self.assert_no_first_kill_counted(2, part=part)

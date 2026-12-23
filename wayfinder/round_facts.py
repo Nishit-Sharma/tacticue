@@ -1,0 +1,388 @@
+"""What is known about each Round that the app read, and what is not.
+
+The rows of a saved analysis go in, one RoundFact for each comes out. Nothing here reads a database, a file or a page.
+Every fact comes from its best source: a person, then the official record, then the app's own reading.
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field, replace
+from typing import Any, Iterable, Mapping, Protocol, Sequence
+
+from .extraction.killfeed_onset import LOOK_BACK_MS
+from .extraction.vision import moment_text
+from .notices import NoticeKind
+from .official_match import _HIDDEN_PLAY, _plain
+from .scoreboard_rounds import KILLS_MISSING
+
+TARGET, OPPONENT = "target_team", "opponent"
+SIDES = ("attack", "defense")
+# What KILLS_MISSING says: kills in the two seconds before a gap may be missing too.
+BEFORE_GAP_MS = 2_000
+# In the notice for a whole map whose kill times are only those of the first picture that could be read.
+LESS_EXACT = "kill times are less exact"
+
+NO_WINNER = "its winner is unknown"
+NO_SIDE = "its side is unknown"
+NO_KILL = "no kill was read"
+NO_NAME = "the first killer's name could not be read"
+NO_TEAM = "the first killer's team is unknown"
+NOT_A_KILL = "the first death was not a kill by the other team"
+NOT_CERTAIN = "it is not certain that the first kill was one"
+SAME_MOMENT = "two kills came at the same moment"
+AFTER_THE_END = "the first kill that was read came after the round was decided"
+LATE_TIME = "the time of a kill is not exact, so another one may have been first"
+KILLS_DIFFER = "its kills differ from the official record"
+DIFFERS = "it differs from the official record"
+RECORDINGS_DIFFER = "two recordings of it disagree"
+NEVER_SHOWN = "the scoreboard never shows it"
+OTHER_MATCH = "its winner came from a match that no longer counts for this map"
+HIDDEN_START = "its start is hidden"
+HIDDEN_PLAY = "part of the play is hidden"
+NOT_READ = "part of it could not be read"
+
+# Notices that say nothing about a missing kill. Every other one, and one of a kind that is not known here, does.
+_NO_KILL_MISSING = {kind.value for kind in (
+    NoticeKind.ROUND_RESTARTED, NoticeKind.WINNER_UNKNOWN, NoticeKind.SIDE_UNKNOWN, NoticeKind.SCORE_WITHOUT_TEAMS,
+    NoticeKind.MAY_HAVE_COME_BACK, NoticeKind.KILL_TIME_LATE, NoticeKind.OFFICIAL_WINNER, NoticeKind.OFFICIAL_SCORE,
+)} | {"round_without_clip"}
+_REASONS = {
+    NoticeKind.ROW_UNREAD.value: "a kill line could not be read",
+    NoticeKind.ROW_LEFT_OUT.value: "a kill line was left out",
+    NoticeKind.WITHOUT_CLIP.value: "a kill line was left out",
+    NoticeKind.TEAMMATES_IN_ROW.value: "a kill line shows two teammates",
+    NoticeKind.TEXT_FAILED.value: "text recognition failed on part of the killfeed",
+    NoticeKind.START_UNKNOWN.value: HIDDEN_START,
+    **{kind.value: HIDDEN_PLAY for kind in (
+        NoticeKind.ROUND_NOT_SHOWN, NoticeKind.PLAY_NOT_SHOWN, NoticeKind.END_UNKNOWN, NoticeKind.AFTER_END,
+        NoticeKind.VIEW_INTERRUPTED)},
+    "correction_unclear": "a correction of it fits more than one kill",
+}
+
+
+class Said(Protocol):
+    """A saved notice of the map. The times are None when it does not say when."""
+
+    kind: str | None
+    round_number: int | None
+    body: str
+    since_ms: int | None
+    until_ms: int | None
+
+
+@dataclass(frozen=True)
+class Kill:
+    key: str
+    id: str
+    time_ms: int
+    killer: str | None
+    victim: str | None
+    killer_role: str | None
+    victim_role: str | None
+    # False while somebody still has to check whether it was a kill.
+    certain: bool = True
+    cause: str = "kill"  # or "spike" or "other"
+    evidence_ids: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class RoundFact:
+    key: str
+    map_game_id: str
+    # The same map in every recording of its series.
+    map_key: Any
+    official_map: str
+    number: int
+    # Whether the Target Team won.
+    won: bool | None
+    side: str | None
+    live_start_ms: int | None
+    # When the round was decided.
+    end_ms: int | None
+    # In order of time.
+    kills: tuple[Kill, ...]
+    # Every kill before this moment is in kills. None: no kill is missing.
+    kills_known_until_ms: int | None
+    # Why the winner, the side or the first_kill is not known.
+    unknown: Mapping[str, str] = field(default_factory=dict)
+    # A clip of the round, or None. A round without one is never counted.
+    clip: str | None = None
+    # Where the best source and another one differ, in words, for the winner, the side and the first_kill.
+    notes: Mapping[str, str] = field(default_factory=dict)
+    # A person said that this round is right and complete.
+    reviewed: bool = False
+    # Whether winner, side and kills are those of the official record. None: not compared, or not all of it.
+    agrees: bool | None = None
+    # What a person said: winner, side or kills.
+    by_person: frozenset[str] = frozenset()
+
+    @property
+    def first_kill(self) -> Kill | None:
+        return None if "first_kill" in self.unknown else self.kills[0]
+
+
+def round_key(row: Mapping[str, Any]) -> str:
+    """What a correction calls this round: a moment in the middle of it, so that it is found after another reading."""
+
+    return row.get("key") or f"round:{(row['start_ms'] + row['end_ms']) // 2}"
+
+
+def kill_key(observation: Mapping[str, Any]) -> str:
+    victim = observation["attributes"]["vision_value"].get("victim") or ""
+    return observation.get("key") or f"kill:{observation['timestamp_ms']}:{victim}"
+
+
+def round_facts(rows: Iterable[Mapping[str, Any]], *, said: Iterable[Said], record: Mapping[str, Any] | None, target_key: str,
+                opponent_key: str | None, map_key: Any = None, official_map: str | None = None) -> list[RoundFact]:
+    """The facts of one map's rounds, from the rows saved as machine_read_rounds.
+
+    record is the official map with its rounds, and says in kills_compared whether its kills can be held against these.
+    Without it, a comparison that is saved with a row can only leave the round out: its match no longer counts for this map.
+    A row that a person corrected has the new values, and in person what the app had read: {"winner": ..., "side": ...}
+    for what was changed, and "complete" when the person said that the round is right. A kill that a person changed or
+    added has a true person in its observation. A key in the row or the observation stays what it is.
+    """
+
+    about = defaultdict(list)
+    for notice in said:
+        about[notice.round_number].append(notice)
+    vague = [notice.body for notice in about[None] if LESS_EXACT in notice.body]
+    return [_fact(row, about[row["number"]], vague, record, target_key.casefold(), opponent_key and opponent_key.casefold(),
+                  map_key, official_map) for row in rows]
+
+
+def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], record: Mapping[str, Any] | None, target: str,
+          opponent: str | None, map_key: Any, official_map: str | None) -> RoundFact:
+    number, context, person = row["number"], row["context"], row.get("person") or {}
+    played = _recorded(record, number, target)
+    compared_before = row.get("official") or {}
+    # Why neither the app nor the record can be believed about this round.
+    refused = ""
+    if any(gap["code"] == NoticeKind.ROUND_NOT_SHOWN.value for gap in row["critical_ambiguities"]):
+        refused = NEVER_SHOWN
+    elif record is not None and played is None:
+        refused = f"the official record has only {len(record['rounds'])} rounds"
+    elif record is None and compared_before.get("differences"):
+        refused = DIFFERS  # Without the record itself, nothing says what the difference means.
+    unknown: dict[str, str] = {}
+    notes: dict[str, str] = {}
+
+    read = (row["winner"] or "").casefold() or None
+    recorded = played and played["winner"]
+    winner = read if "winner" in person else None if refused else recorded or read
+    won = True if winner == target else False if winner and opponent in (None, winner) else None
+    if won is None:
+        filled = record is None and not read and compared_before.get("winner")
+        unknown["winner"] = refused or (OTHER_MATCH if filled else NO_WINNER)
+    if read and recorded and read != recorded:
+        notes["winner"] = _winner_note("winner" in person, number, _names(record), read, recorded)
+
+    read = row["side"] if row["side"] in SIDES else None
+    recorded = played and played["side"]
+    side = read if "side" in person else None if refused else recorded or read
+    if side is None:
+        unknown["side"] = refused or NO_SIDE
+    if read and recorded and read != recorded:
+        notes["side"] = _side_note("side" in person, number, read, recorded)
+
+    seen = [item for item in row["observations"] if item["attributes"].get("vision_kind") == "kill"]
+    corrected = {item["id"] for item in seen if item.get("person")}
+    kills = _kills(seen, _bodies(said, NoticeKind.MAY_HAVE_COME_BACK), corrected)
+    complete = bool(person.get("complete"))
+    compared = played is not None and record.get("kills_compared", True) and bool(kills)
+    same = compared and _same_kills(kills, corrected, played)
+    exact = same and not _uneven(kills, played)
+    until: int | None = None
+    why = ""
+    if same or complete:
+        # Whoever says that no kill is missing also says that each of these is one.
+        kills = tuple(replace(kill, certain=True) for kill in kills)
+    if not complete:
+        if refused or compared and not same or record is None and compared_before.get("unread"):
+            until, why = 0, refused or KILLS_DIFFER
+        else:
+            late = _late(kills, [*_bodies(said, NoticeKind.KILL_TIME_LATE), *vague])
+            until, why = min([*([] if same else _missing(row, said)), *late], key=lambda item: item[0], default=(None, ""))
+    if reason := not complete and refused or _first_kill_unknown(kills, until, why, row["resolution_ms"]):
+        unknown["first_kill"] = reason
+    if compared and not exact and (complete or same):
+        notes["first_kill"] = (f"A person {'confirmed' if complete else 'corrected'} the kills of round {number}. They differ "
+                               "from the official record, and the person's are counted.")
+    differs = refused not in ("", NEVER_SHOWN) or "winner" in notes or "side" in notes or (
+        compared and not exact and not _only_hidden(kills, row, played))
+    return RoundFact(
+        key=round_key(row), map_game_id=str(context["map_game_id"]),
+        map_key=str(context["map_game_id"]) if map_key is None else map_key,
+        official_map=official_map or context["official_map"], number=number, won=won, side=side,
+        live_start_ms=row["live_start_ms"], end_ms=row["resolution_ms"], kills=kills, kills_known_until_ms=until,
+        unknown=unknown, clip=row.get("clip") or next((sha for kill in reversed(kills) for sha in kill.evidence_ids), None),
+        notes=notes, reviewed=complete, agrees=False if differs else True if exact else None,
+        by_person=frozenset(person) - {"complete"} | ({"kills"} if corrected or complete else set()),
+    )
+
+
+def _bodies(said: Iterable[Said], kind: NoticeKind) -> list[str]:
+    return [notice.body for notice in said if notice.kind == kind.value]
+
+
+def _kills(seen: Iterable[Mapping[str, Any]], doubts: Sequence[str], corrected: set[str]) -> tuple[Kill, ...]:
+    seen = sorted(seen, key=lambda item: (item["timestamp_ms"], item["id"]))
+    doubted = [_named_in(doubt, seen) or {item["id"] for item in seen} for doubt in doubts]
+    kills = []
+    for item in seen:
+        value = item["attributes"]["vision_value"]
+        kills.append(Kill(
+            key=kill_key(item), id=item["id"], time_ms=item["timestamp_ms"], killer=value.get("killer") or None,
+            victim=value.get("victim") or None,
+            killer_role=role if (role := value.get("killer_role")) in (TARGET, OPPONENT) else None,
+            victim_role=role if (role := value.get("victim_role")) in (TARGET, OPPONENT) else None,
+            certain=item["id"] in corrected or not any(item["id"] in ids for ids in doubted),
+            cause="spike" if item["attributes"].get("cause") == "spike_detonation" else "other" if value.get("environmental") else "kill",
+            evidence_ids=tuple(item["evidence_ids"]),
+        ))
+    return tuple(kills)
+
+
+def _named_in(text: str, seen: Iterable[Mapping[str, Any]]) -> set[str]:
+    """The kills that a notice gives by their time."""
+
+    return {item["id"] for item in seen if moment_text(item["timestamp_ms"]) in text}
+
+
+def _missing(row: Mapping[str, Any], said: Sequence[Said]) -> list[tuple[int, str]]:
+    """From when on a kill can be missing, and why. A notice that does not say when can be about the first moment."""
+
+    timed = {notice.body: notice.since_ms for notice in said if notice.since_ms is not None}
+    gaps = {gap["message"] for gap in row["critical_ambiguities"]}
+    codes = {gap["code"] for gap in row["critical_ambiguities"]}
+    found = [(gap["code"], timed.get(gap["message"], gap["start_ms"] - BEFORE_GAP_MS * (KILLS_MISSING in gap["message"])))
+             for gap in row["critical_ambiguities"]]
+    # The gaps are saved as notices too.
+    found += [(notice.kind, notice.since_ms or 0) for notice in said if notice.kind not in codes and notice.body not in gaps]
+    return [(max(since_ms, 0), _REASONS.get(kind, NOT_READ)) for kind, since_ms in found if kind not in _NO_KILL_MISSING]
+
+
+def _late(kills: Sequence[Kill], notices: Sequence[str]) -> list[tuple[int, str]]:
+    """From when on another kill than the first one may have happened, when its time is too late."""
+
+    late = [kill for text in notices for kill in ([kill for kill in kills if moment_text(kill.time_ms) in text] or kills)]
+    return [(max(kill.time_ms - LOOK_BACK_MS, 0), LATE_TIME) for kill in late if kill is not kills[0]]
+
+
+def _first_kill_unknown(kills: Sequence[Kill], until: int | None, why: str, end_ms: int | None) -> str | None:
+    if not kills:
+        return NO_KILL
+    first = kills[0]
+    if until is not None and first.time_ms >= until:
+        return why
+    if any(kill.time_ms == first.time_ms and _name(kill.killer) != _name(first.killer) for kill in kills):
+        return SAME_MOMENT
+    if not first.certain:
+        return NOT_CERTAIN
+    if first.cause != "kill" or first.killer_role is not None and first.killer_role == first.victim_role:
+        return NOT_A_KILL
+    if not first.killer:
+        return NO_NAME
+    if first.killer_role is None:
+        return NO_TEAM
+    return AFTER_THE_END if end_ms is not None and first.time_ms > end_ms else None
+
+
+def _recorded(record: Mapping[str, Any] | None, number: int, target: str) -> dict[str, Any] | None:
+    """One round of the official record, with its teams by name."""
+
+    if record is None or not 1 <= number <= len(record["rounds"]):
+        return None
+    played, keys = record["rounds"][number - 1], [key.casefold() for key in record["team_keys"]]
+    side = dict(zip(keys, played["sides"])).get(target)
+    return {**played, "winner": keys[played["winner"]], "side": side if side in SIDES else None}
+
+
+def _names(record: Mapping[str, Any]) -> dict[str, str]:
+    return {key.casefold(): name for key, name in zip(record["team_keys"], record["teams"])}
+
+
+def _winner_note(by_person: bool, number: int, names: Mapping[str, str], read: str, recorded: str) -> str:
+    read, recorded = names.get(read, read), names[recorded]
+    if by_person:
+        return f"A person says that {read} won round {number}. The official record says {recorded}, and {read} is counted."
+    return f"The app read {read} as the winner of round {number}. The official record says {recorded}, and that is counted."
+
+
+def _side_note(by_person: bool, number: int, read: str, recorded: str) -> str:
+    if by_person:
+        return f"A person puts them on {read} in round {number}. The official record says {recorded}, and {read} is counted."
+    return f"The app read them on {read} in round {number}. The official record says {recorded}, and that is counted."
+
+
+def _counts(kills: Iterable[Kill]) -> dict[str, Counter[str]]:
+    kills = list(kills)
+    return {"kills": Counter(_plain(kill.killer) for kill in kills if kill.killer),
+            "deaths": Counter(_plain(kill.victim) for kill in kills if kill.victim)}
+
+
+def _uneven(kills: Iterable[Kill], played: Mapping[str, Any]) -> bool:
+    """Whether a player has more or fewer kills or deaths than in the official record."""
+
+    return any(count != _official(played, name) for name, count in _counts(kills).items())
+
+
+def _same_kills(kills: Sequence[Kill], corrected: set[str], played: Mapping[str, Any]) -> bool:
+    """Whether as many kills were read as the record has, and only a person's own ones are of other players."""
+
+    all_kills, own = _counts(kills), _counts(kill for kill in kills if kill.id not in corrected)
+    return all(all_kills[name].total() == _official(played, name).total() and own[name] <= _official(played, name)
+               for name in all_kills)
+
+
+def _only_hidden(kills: Iterable[Kill], row: Mapping[str, Any], played: Mapping[str, Any]) -> bool:
+    """Whether the record has only more kills than were read, in a round that is partly hidden."""
+
+    return any(gap["code"] in _HIDDEN_PLAY for gap in row["critical_ambiguities"]) and all(
+        count <= _official(played, name) for name, count in _counts(kills).items())
+
+
+def _official(played: Mapping[str, Any], name: str) -> Counter[str]:
+    return Counter({_plain(player): count for player, count in played[name].items() if count})
+
+
+def _name(player: str | None) -> str | None:
+    return player and player.casefold()
+
+
+def one_per_round(facts: Iterable[RoundFact]) -> list[RoundFact]:
+    """Each round of each map once, also when several recordings show it.
+
+    What only one recording shows is taken from that one. Where two disagree and no person settled it, it is unknown.
+    """
+
+    same: dict[tuple[Any, int], list[RoundFact]] = {}
+    for fact in facts:
+        same.setdefault((fact.map_key, fact.number), []).append(fact)
+    return [rows[0] if len(rows) == 1 else _merged(rows) for rows in same.values()]
+
+
+def _merged(rows: Sequence[RoundFact]) -> RoundFact:
+    # The kills belong to one recording, as their times do.
+    base = min(rows, key=lambda row: (row.clip is None, "first_kill" in row.unknown, "kills" not in row.by_person))
+    unknown, notes, values = {}, {}, {}
+    for name, by_person, value_of in (
+            ("winner", "winner", lambda row: row.won), ("side", "side", lambda row: row.side),
+            ("first_kill", "kills", lambda row: (_name(row.first_kill.killer), row.first_kill.killer_role))):
+        known = [row for row in rows if name not in row.unknown]
+        known = [row for row in known if row.reviewed or by_person in row.by_person] or known
+        if name == "first_kill" and known and base not in known:
+            known.append(base)
+        found = {value_of(row) for row in known if name not in row.unknown}
+        if len(found) == 1 and not (name == "first_kill" and name in base.unknown):
+            values[name], = found
+            notes.update({name: row.notes[name] for row in known if name in row.notes})
+        else:
+            unknown[name] = RECORDINGS_DIFFER if len(found) > 1 else base.unknown[name]
+    agrees = {row.agrees for row in rows}
+    return replace(
+        base, won=values.get("winner"), side=values.get("side"), unknown=unknown, notes=notes,
+        kills_known_until_ms=0 if unknown.get("first_kill") == RECORDINGS_DIFFER else base.kills_known_until_ms,
+        reviewed=any(row.reviewed for row in rows), agrees=False if False in agrees else True if True in agrees else None,
+        by_person=frozenset().union(*(row.by_person for row in rows)),
+    )

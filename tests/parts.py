@@ -96,8 +96,8 @@ def _saved(template, kill, game_id, name, row, start_ms):
                                "end_ms": moment(until), "round_number": row["number"]} for kind, since, until in row["gaps"]])
     if any(kind == "live_start_not_shown" for kind, *_times in row["gaps"]):
         saved["live_start_ms"] = None
-    for name in ("official", "clip"):
-        saved.pop(name, None)
+    for field in ("official", "clip"):
+        saved.pop(field, None)
     saved["context"].update(map_game_id=str(game_id), official_map=name, round_number=row["number"], side=row["side"] or "unknown",
                             observed_at_ms=moment(8), won=None if winner is None else winner == "fnatic")
     saved["observations"] = []
