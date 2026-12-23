@@ -212,6 +212,12 @@ class LeaveOut(BaseModel):
     # What the person wants from now on, so sending it twice changes nothing.
     left_out: bool
 
+
+class OpenedStretch(BaseModel):
+    source_id: Number
+    start_ms: Number
+    end_ms: Number
+
 # Endpoints
 
 @app.get("/health")
@@ -375,6 +381,16 @@ def workflow_dossier(target_team: str, meta_window_id: str):
 def leave_recording_out(payload: LeaveOut):
     try:
         return workflow.leave_out(**payload.model_dump())
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/workflow/clips")
+def open_clip(payload: OpenedStretch):
+    """The clip of any stretch of a recording. It is cut now, unless somebody opened it before."""
+
+    try:
+        return workflow.opened_clips.clip(**payload.model_dump())
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
 

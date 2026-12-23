@@ -160,6 +160,7 @@ from backend.left_out import every_choice, leave_out, move_choice, recordings_le
 from backend.report import Opened, Report, dossier_map_game_ids
 from backend.report_recordings import recordings, saved_runs
 from backend import match_search, screen_readings, unfinished
+from backend.opened_clips import OpenedClips
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
 from wayfinder.stage_input import StageInput
@@ -182,7 +183,8 @@ _HASH_WORKERS = 8
 _END_CLIP_MS = 2_000
 _END_SHOWN_MS = 1_000
 # It only has to show the score, and one that takes longer than this is given up.
-_END_CLIP_OPTIONS = {"max_height": 720, "max_rate": 30, "timeout_s": 60}
+_SMALL_CLIP = {"max_height": 720, "max_rate": 30}
+_END_CLIP_OPTIONS = {**_SMALL_CLIP, "timeout_s": 60}
 # Beside a hidden scoreboard, a kill can be missing from so long before it. KILLS_MISSING says the same to a coach.
 _MISSED_BEFORE_MS = 2_000
 _MISSED_BEFORE = {NoticeKind.END_UNKNOWN, NoticeKind.AFTER_END, NoticeKind.VIEW_INTERRUPTED}
@@ -319,6 +321,7 @@ class LocalWorkflowService:
         self.looking: set[str] = set()
         self._evidence_clip_cache: dict[str, EvidenceClip] = {}
         self._evidence_files: dict[str, VerifiedFile] = {}
+        self.opened_clips = OpenedClips(store, artifacts, _SMALL_CLIP)
         self._result_summaries: dict[int, tuple[Path, _ResultSummary]] = {}
         self._in_reports: dict[int, _Shown] = {}
         self._shown: tuple[Any, dict[tuple[str, str], _InReport]] = None, {}

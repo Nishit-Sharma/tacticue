@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { plantClip, plantMark, spikeText, unknownPlantsText } from "./spike-facts.js";
+import { plantMark, plantStretch, spikeText, unknownPlantsText } from "./spike-facts.js";
 
 const known = (value) => ({ value, picture_ms: 1, why: null });
 const unknown = (why) => ({ value: null, picture_ms: null, why });
@@ -83,7 +83,7 @@ test("a round that was never read for the Spike says nothing", () => {
   for (const spike of [undefined, null]) {
     assert.equal(said(spike), null);
     assert.equal(plantMark(round(spike)), null);
-    assert.equal(plantClip(round(spike)), null);
+    assert.equal(plantStretch(round(spike)), null);
   }
   assert.equal(unknownPlantsText([round(undefined), round(undefined)]), null);
 });
@@ -95,10 +95,12 @@ test("the closed row marks only a plant that is known", () => {
   assert.equal(plantMark(round(notKnown("not_read"))), null);
 });
 
-test("only a saved clip of a known plant can be played", () => {
-  const sha = "a".repeat(64);
-  assert.equal(plantClip(round({ ...planted, clip: sha })), sha);
-  for (const spike of [planted, { ...planted, clip: null }, { ...planted, clip: "x" }, notKnown("unclear", { clip: sha })]) assert.equal(plantClip(round(spike)), null);
+test("a clip is offered only for a known plant with a stretch of the recording", () => {
+  const stretch = { source_id: 1, start_ms: 2_767_400, end_ms: 2_775_400 };
+  assert.deepEqual(plantStretch(round({ ...planted, stretch })), stretch);
+  const others = [undefined, null, "x", {}, { ...stretch, source_id: null }, { ...stretch, start_ms: "0" }, { ...stretch, start_ms: -1 }, { ...stretch, end_ms: stretch.start_ms }];
+  for (const other of others) assert.equal(plantStretch(round({ ...planted, stretch: other })), null, JSON.stringify(other));
+  assert.equal(plantStretch(round(notKnown("unclear", { stretch }))), null);
 });
 
 test("a map says once that most plants are unknown, with the main reason", () => {

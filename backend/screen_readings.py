@@ -40,7 +40,7 @@ from wayfinder.notices import NoticeKind, line_of
 from wayfinder.official_match import shown_maps
 from wayfinder.positions import MANIFEST, PositionsUnavailable
 from wayfinder.round_facts import OPPONENT, TARGET, RoundFact
-from wayfinder.rounds import ConfidenceState, OfficialRound, RoundSide
+from wayfinder.rounds import ConfidenceState, OfficialRound, RoundIntervalKind, RoundSide
 from wayfinder.scoreboard_rounds import read_timeline
 
 logger = logging.getLogger(__name__)
@@ -390,6 +390,9 @@ _IN_DOUBT_WHEN_MIXED = re.compile("[1lI]")
 _SAME_SPELLING = 0.9
 # With fewer readings chance hides that split: of 10 readings of jkuro, 9 or 10 are jkura in one recording of ten.
 _ENOUGH_READINGS = 30
+# What a clip of a plant shows: the four seconds that planting takes, and that the Spike lies there.
+_BEFORE_PLANT_MS, _AFTER_PLANT_MS = 5_000, 3_000
+_SHORTEST_CLIP_MS = 1_000
 # Letters and digits read for each other, in small letters. Teammates whose names differ only by them can be mixed up.
 _SAME_LOOK = str.maketrans("0a1it8", "oolllb")
 # Riot's English names in the pinned catalog 13.11, in the order of the card, the ultimate last.
@@ -500,9 +503,12 @@ class ScreenFacts:
             known = tuple(listed) or _sure_players(players, target_place)
             found = {row.number: row for row in _spike_facts(
                 *file, rounds, known, SITES.get(official_map.casefold()), others, as_read)}
+            by_number = {row["number"]: row for row in rows}
             for row in shown:
                 if (fact := found.get(row["round_number"])) is not None:
                     _add_spike(row, fact, as_read)
+                    row["spike"]["stretch"] = stretch(analysis, by_number[row["round_number"]], fact.plant_ms.value,
+                                                      before_ms=_BEFORE_PLANT_MS, after_ms=_AFTER_PLANT_MS)
         return texts
 
     def part(self) -> dict[str, Any]:
@@ -520,6 +526,29 @@ class ScreenFacts:
             return file if _whole(*file, (state.st_size, state.st_mtime_ns)) else None
         except OSError:
             return None
+
+
+def stretch(analysis: Mapping[str, Any], round_: Mapping[str, Any], at_ms: int | None, *, before_ms: int, after_ms: int
+            ) -> dict[str, int] | None:
+    """The part of the recording that shows a moment of live play, for a clip that is cut when somebody opens it.
+
+    It ends where the scoreboard goes away, because a replay or another camera can follow there. A moment that was only
+    worked out, while the recording showed something else, has none."""
+
+    source_id = (analysis.get("tactical_coverage_basis") or {}).get("source_id")
+    parts = round_.get("state_intervals") or ()
+    if at_ms is None or source_id is None or not any(
+            part["state"] == RoundIntervalKind.LIVE and part["start_ms"] <= at_ms < part["end_ms"] for part in parts):
+        return None
+    start_ms = end_ms = at_ms
+    for part in sorted(parts, key=lambda part: part["start_ms"]):  # Parts of one view follow each other without a gap.
+        if part["start_ms"] <= end_ms < part["end_ms"]:
+            end_ms = part["end_ms"]
+    for part in sorted(parts, key=lambda part: -part["start_ms"]):
+        if part["start_ms"] < start_ms <= part["end_ms"]:
+            start_ms = part["start_ms"]
+    start_ms, end_ms = max(start_ms, at_ms - before_ms), min(end_ms, at_ms + after_ms)
+    return {"source_id": source_id, "start_ms": start_ms, "end_ms": end_ms} if end_ms - start_ms >= _SHORTEST_CLIP_MS else None
 
 
 @lru_cache(maxsize=256)
