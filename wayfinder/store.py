@@ -403,6 +403,21 @@ class WayfinderStore:
                 )
             )
 
+    def report_corrections(self, map_game_ids: Iterable[int]) -> list[GroundTruthCorrection]:
+        """The corrections of these Map Games, oldest first, after which their saved report must be rebuilt.
+
+        One of a reading does not count: it changes what the app read itself, which is put into a report when it opens.
+        """
+        with self.session() as session:
+            return list(
+                session.scalars(
+                    select(GroundTruthCorrection)
+                    .where(GroundTruthCorrection.map_game_id.in_(set(map_game_ids)),
+                           GroundTruthCorrection.correction_kind != "reading")
+                    .order_by(GroundTruthCorrection.id)
+                )
+            )
+
     def stage_run(self, stage_run_id: int) -> Optional[StageRun]:
         with self.session() as session:
             return session.get(StageRun, stage_run_id)

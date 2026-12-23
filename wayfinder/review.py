@@ -208,8 +208,7 @@ class ReviewService:
                                      "reload the review page and review the detection shown there")
             # Recomputation reads every corrected Map Game in the report, so none may be ambiguous.
             for scoped in scope:
-                if scoped.id in published and (scoped.id == game.id or session.scalar(select(GroundTruthCorrection.id).where(
-                        GroundTruthCorrection.map_game_id == scoped.id).limit(1)) is not None):
+                if scoped.id in published and (scoped.id == game.id or self.store.report_corrections([scoped.id])):
                     tactical_baseline(session, scoped)
             reviewed_replacement = replacement_for_revision(
                 corrections, supersedes_id=supersedes_id, replacement=replacement_json)
@@ -321,7 +320,7 @@ class ReviewService:
                 if run.status == "completed" and not run.stale:
                     completed[run.map_game_id][run.stage_key] = run
             required = defaultdict(dict)
-            for correction in corrections:
+            for correction in self.store.report_corrections(game.id for game in games):
                 for key in correction.stale_stage_keys:
                     required[correction.map_game_id][key] = max(
                         correction.id, required[correction.map_game_id].get(key, 0)

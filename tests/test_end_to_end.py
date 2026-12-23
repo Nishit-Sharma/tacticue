@@ -13,7 +13,8 @@ import cv2
 import numpy as np
 from sqlalchemy import select
 
-from backend.workflow import LocalWorkflowService, _project_dossier_evidence, _valid_dossier_payload
+from backend.report import _project_dossier_evidence, _valid_dossier_payload
+from backend.workflow import LocalWorkflowService
 from tests.generated import made_once
 from wayfinder.analysis import RoundContext
 from wayfinder.artifacts import ArtifactReference, ArtifactStore
@@ -422,7 +423,7 @@ class WayfinderEndToEndTests(unittest.TestCase):
                 self.assertFalse(_project_dossier_evidence(tampered)["map_playbooks"][0]["claims"])
                 tampered = json.loads(json.dumps(dossier))
                 tampered["emergency_brief"]["strengths"][0]["contradictory_evidence_ids"] = ["a" * 64]
-                self.assertFalse(service._dossier_evidence_resolves(tampered))
+                self.assertFalse(service._report._dossier_evidence_resolves(tampered))
 
                 conflicting_manifest = _reviewed_manifest(
                     hashlib.sha256(repeated_path.read_bytes()).hexdigest()
