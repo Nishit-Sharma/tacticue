@@ -1,8 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
-  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPlainClick, killCountText, noKillsReason, patternState, roundIdFromHash,
-  roundsByMap, roundTimesText, scoreText, winnerText,
+  appRoundsPlace, clipStartSeconds, clock, emptyPatternText, isPartlyRead, isPlainClick, killCountText, missingLines, noKillsReason,
+  followRoundLink, patternState, placeAfterMove, resultState, roundIdFromHash, roundsByMap, roundTimesText, scoreText, winnerText,
 } from "../app/dossier/[team]/page-state.js";
 
 const withheld = "Tactical patterns unavailable until per-kind Round coverage is reviewed";
@@ -16,6 +16,14 @@ test("an empty pattern card reports a negative finding only after patterns were 
   for (const value of [dossier([withheld], []), dossier(["Deep analysis is still running"]), dossier([], []), {}, null]) {
     assert.match(text(value), /not checked yet/);
   }
+});
+
+test("strengths and weaknesses are a finding only where a reviewed round was compared", () => {
+  const text = (value) => emptyPatternText(resultState(value), "Strengths", "No evidence-backed strengths.");
+  for (const value of [dossier([withheld], []), {}, null]) {
+    assert.equal(text(value), "Strengths: not checked yet. There are no finished round reviews to compare.");
+  }
+  assert.equal(text(dossier([withheld])), "No evidence-backed strengths.");
 });
 
 test("only generated round anchors are read from the page address", () => {
@@ -32,7 +40,7 @@ test("only a plain left click on a round link stays in the page", () => {
 });
 
 const appRound = (change = {}) => ({
-  map_game_id: "1", official_map: "Ascent", recording: "map.mp4", target_team: "FNATIC", opponent: "Movistar KOI",
+  map_game_id: "1", official_map: "Ascent", map_label: "Ascent", recording: "map.mp4", target_team: "FNATIC", opponent: "Movistar KOI",
   round_number: 4, side: "attack", winner: "opponent", score_after: { target_team: 3, opponent: 1 },
   start_ms: 354988, live_start_ms: 383617, resolution_ms: 499600, end_ms: 499600, kills: [], unknowns: [], ...change,
 });
@@ -57,12 +65,102 @@ test("a map without any kills shows its own reason, and only when the reason can
   assert.equal(noKillsReason(part(ascent, []), ascent), null);
   const read = [appRound(), appRound({ round_number: 5, kills: [{}] })];
   assert.equal(noKillsReason(part(read), read), null);
-  const bind = [appRound({ map_game_id: "2", official_map: "Bind" })];
+  const bind = [appRound({ map_game_id: "2", official_map: "Bind", map_label: "Bind" })];
   assert.equal(noKillsReason(part([...ascent, ...bind]), bind), null);
-  const elsewhere = reason.replace("Ascent:", "Ascent in other.mp4:");
+  // With two maps of one name, each has its own label, and a map without any round has one too.
+  const label = "Ascent in map.mp4 from 0:01:02 to 0:01:34";
+  const elsewhere = reason.replace("Ascent", label);
   assert.equal(noKillsReason(part(ascent, [elsewhere]), ascent), null);
-  const second = [appRound({ map_game_id: "2" })];
-  assert.equal(noKillsReason(part([...ascent, ...second]), ascent), null);
+  const second = [appRound({ map_game_id: "2", map_label: label })];
+  assert.equal(noKillsReason(part([...ascent, ...second], [elsewhere]), second), elsewhere);
+  assert.equal(noKillsReason(part([...ascent, ...second], [elsewhere]), ascent), null);
+});
+
+const notice = (kind, line, text) => ({ kind, line, text });
+const read = (round_number, notices, partly_read = true) => (
+  appRound({ round_number, notices, unknowns: notices.map((row) => row.text), partly_read }));
+
+test("every notice of a map's rounds is in exactly one line, in time order", () => {
+  const gone = (at) => notice("after_end_not_shown", "Scoreboard gone right after the round", `Gone from ${at}.`);
+  const unread = (at) => notice("killfeed_row_unread", "A kill line could not be read", `Not read at ${at}`);
+  const rounds = [
+    read(1, [gone("0:01")], false), read(2, []),
+    // The kind of a newer analysis, and a notice without any kind.
+    read(3, [unread("0:03"), gone("0:04"), notice("something_new", null, "A new thing at 0:05.")]),
+    read(4, [notice(null, null, "Words only.")]),
+    read(5, [gone("0:06"), notice("something_new", null, "A new thing at 0:07."), unread("0:08"), unread("0:09")]),
+  ];
+  const lines = missingLines(rounds);
+  assert.deepEqual(lines.map((line) => [line.text, line.rounds.map((round) => round.round_number)]), [
+    ["Scoreboard gone right after the round", [1, 3, 5]],
+    ["A kill line could not be read", [3, 5]],
+    ["A new thing at 0:05", [3]],
+    ["Words only", [4]],
+    ["A new thing at 0:07", [5]],
+  ]);
+  for (const round of rounds) {
+    for (const row of round.notices) {
+      const found = lines.filter((line) => line.key === (row.line ? `kind:${row.kind}:${row.line}` : `text:${row.text}`));
+      assert.equal(found.length, 1, row.text);
+      assert.ok(found[0].rounds.includes(round), row.text);
+    }
+  }
+  assert.deepEqual(rounds.map(isPartlyRead), [false, true, true, true, true]);
+});
+
+test("only the rounds whose notice is about kills are in a line that says so", () => {
+  const end = (line, text) => notice("round_end_not_shown", line, text);
+  const [plain, kills] = ["End of the round unknown", "End of the round unknown, kills may be missing"];
+  const lines = missingLines([read(1, [end(plain, "One.")]), read(2, [end(kills, "Two.")]), read(3, [end(kills, "Three.")])]);
+  assert.deepEqual(lines.map((line) => [line.text, line.rounds.map((round) => round.round_number)]), [[plain, [1]], [kills, [2, 3]]]);
+  assert.equal(new Set(lines.map((line) => line.key)).size, 2);
+});
+
+// The parts of a browser window that the two functions use, with its history.
+function browser(links) {
+  const entries = [{ state: { router: "kept" }, hash: "" }];
+  let at = 0;
+  const view = {
+    focused: null,
+    document: { getElementById: (id) => (links[id] ? { hash: links[id], focus: () => { view.focused = id; } } : null) },
+    history: {
+      get state() { return entries[at].state; },
+      replaceState: (state) => { entries[at] = { ...entries[at], state }; },
+      pushState: (state, _title, hash) => { entries.splice(at + 1, Infinity, { state, hash }); at += 1; },
+    },
+    location: { get hash() { return entries[at].hash; } },
+    open: (id) => { view.focused = id; },
+    go: (steps) => {
+      const old = `http://127.0.0.1/dossier/Fnatic${entries[at].hash}`;
+      at += steps;
+      placeAfterMove(view, old, view.open);
+    },
+  };
+  return view;
+}
+
+test("Back puts the focus on the link that was followed, and Forward on the round", () => {
+  const view = browser({ first: "#round-1", second: "#round-1", third: "#round-2" });
+  followRoundLink(view, "second", "round-1", view.open);
+  assert.equal(view.focused, "round-1");
+  followRoundLink(view, "third", "round-2", view.open);
+  for (const [steps, focused] of [[-1, "third"], [-1, "second"], [1, "round-1"], [1, "round-2"], [-1, "third"]]) {
+    view.go(steps);
+    assert.equal(view.focused, focused);
+  }
+  view.go(-1);
+  assert.equal(view.history.state.router, "kept");
+  // Back from another part of the page, which no round link led to.
+  view.history.pushState(null, "", "#brief");
+  view.focused = "brief";
+  view.go(-1);
+  assert.equal(view.focused, "brief");
+});
+
+test("a report of an older analysis has no lines and keeps the badge of every round with a notice", () => {
+  const rounds = [appRound({ unknowns: ["The scoreboard is not on screen right after this round."] }), appRound({ round_number: 5 })];
+  assert.deepEqual(missingLines(rounds), []);
+  assert.deepEqual(rounds.map(isPartlyRead), [true, false]);
 });
 
 test("the times of a round never pass the last moment seen off as its end", () => {

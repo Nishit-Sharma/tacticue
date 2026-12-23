@@ -715,6 +715,22 @@ class CheckingTests(unittest.TestCase):
                     self.assertEqual(json.dumps([{key: value for key, value in row.items() if key != "official"}
                                                  for row in checked]), before)
 
+    def test_a_different_score_names_the_teams_in_both_records(self):
+        ours, theirs = (self.names[key] for key in self.keys)
+        right = self.official.scores[4]
+        for left, read in ((1, (right[1] + 1, right[0])), (0, (right[0], right[1] + 1)), (None, (right[1] + 1, right[0]))):
+            for target, order in ((0, (0, 1)), (1, (1, 0))):
+                with self.subTest(left=left, target=target):
+                    self.record["left"] = left
+                    row = {**self.rows()[3], "score_before": None, "score_after": list(read), "side": None}
+                    checked, _summary = check_rounds([row], self.record, self.keys[target], kills_read=True, name_of=self.names)
+                    named = [", ".join(f"{(ours, theirs)[place]} {score[place]}" for place in order)
+                             for score in ((right[0], right[1] + 1), right)]
+                    if left is None:
+                        named[0] = f"{read[0]}:{read[1]}, in the order on screen,"
+                    self.assertEqual(checked[0]["official"]["differences"], [
+                        f"The app read the score {named[0]} after this round, but in the official record it is {named[1]}"])
+
     def test_a_hidden_end_takes_the_winner_and_score_with_its_source(self):
         rows = self.rows()
         rows[3].update(winner=None, score_after=None)

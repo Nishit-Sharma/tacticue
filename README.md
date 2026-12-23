@@ -98,7 +98,7 @@ store to generate new clips; existing artifacts are not automatically replaced.
 
 1. **Ingest** accepts local files and YouTube/Twitch URLs in one batch. Invalid sources fail independently.
 2. **Review** presents critical ambiguities, source evidence, competing facts, and the downstream effect before recording an append-only correction.
-3. **Dossier** presents the emergency brief, map playbooks, pattern evidence, Round explorer, and Veto Forecast. Expand a claim to inspect evidence, Observations, sample/denominator, confidence, contradictions, and unknowns. **Rounds read by the app** lists, apart from everything reviewed, the Rounds and kills the app read itself, each kill with its clip. Nobody has checked them.
+3. **Dossier** presents the emergency brief, map playbooks, pattern evidence, Round explorer, and Veto Forecast. Expand a claim to inspect evidence, Observations, sample/denominator, confidence, contradictions, and unknowns. **Rounds read by the app** lists, apart from everything reviewed, the Rounds and kills the app read itself, each kill with its clip. Nobody has checked them. **What may be missing on <map>** groups the notices of that map by kind; each round number opens its Round, where the full notice is. **Partly read** marks a Round with any notice other than only that the scoreboard left right after it.
 
 The Round explorer uses live stage intervals only. Replay and replay-transition wall time is excluded, and Setup through Resolution remains visible alongside Reaction and Pivot evidence.
 
@@ -165,7 +165,8 @@ unknowns. Sometimes that is only a wall behind the killfeed.
   more than one map, the report names each with its times. The app reads the one between
   the two registered teams if there is only one; otherwise it reads none and says why. When
   the last score read is not a final score, the report says the map is not finished in the
-  recording. Overtime rounds are read like the others.
+  recording. Overtime rounds are read like the others. A score in a notice names its teams, or says
+  that it is in the order on screen when the app does not know which side is which team.
 - **Replays:** broadcasts replay kills after a round, and the same rows show again.
   A row that repeats a kill already counted in that round is left out if it appears
   three seconds or more after the outcome. Before that it counts, because a revived
