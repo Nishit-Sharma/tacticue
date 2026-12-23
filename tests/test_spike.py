@@ -146,12 +146,12 @@ class SpikeReaderTest(unittest.TestCase):
                 row = look(Picture().clock(color), clock=shown)
                 self.assertEqual(expected, (row.clock, row.seconds))
 
-    def test_reads_who_plants_or_defuses_only_beside_its_bar(self):
+    def test_reads_who_plants_only_beside_its_bar(self):
         row = look(Picture().clock(WHITE).bar(0.25), "0:40", "FNC Zed PLANTING")
         self.assertEqual(("planting", "FNC Zed PLANTING"), (row.doing, row.banner))
         self.assertAlmostEqual(0.25, row.filled, delta=0.02)
         self.assertEqual("planting", look(Picture().bar(1.0), "0:40", "BLG Zed正在部署", CHINA_2026).doing)
-        self.assertEqual("defusing", look(Picture().spike().bar(0.5), "", "FNC Zed DEFUSING").doing)
+        self.assertIsNone(look(Picture().spike().bar(0.5), "", "FNC Zed DEFUSING").doing)
         self.assertIsNone(look(Picture(), "0:40", "FNC Zed PLANTING").doing)
         self.assertIsNone(look(Picture().bar(0.5), "0:40", "SPIKE CARRIER KILLED").doing)
 
