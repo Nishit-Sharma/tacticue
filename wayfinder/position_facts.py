@@ -250,6 +250,7 @@ class RoundPlay:
     end_ms: int | None
     attackers: str
     kills: tuple[tuple[int, str, str], ...] = ()
+    plant_ms: int | None = None
 
 
 def facts(readings: Mapping, rounds: Sequence[RoundPlay], players: Mapping[str, str], areas: MapAreas) -> list[dict]:
@@ -328,6 +329,7 @@ def _round_facts(row, stretch, not_read, players, areas) -> dict:
         "round": row.number,
         "live_start": standing(live),
         "later": standing(live + LATER_MS if live is not None else None),
+        "plant": standing(row.plant_ms),
         "kills": [
             {"at_ms": at, "killer": killer, "victim": victim,
              "killer_at": at_kill(killer, at, killer == victim), "victim_at": at_kill(victim, at, True)}
@@ -343,20 +345,26 @@ def _sites(row, stretch, died, why, areas) -> dict:
     if stretch is None or row.live_start_ms is None or row.end_ms is None:
         return {"first_site": unknown, "commitment": unknown}
     entries = site_entries(stretch, areas)
-    hidden = [
-        (since, name) for name, side in stretch.sides.items() if side == ATTACKER
-        for since in _could_enter(stretch, name, min(died.get(name, np.inf), row.end_ms), areas)
+    unseen = [
+        chance for name, side in stretch.sides.items() if side == ATTACKER
+        for chance in _chances(stretch, name, min(died.get(name, np.inf), row.end_ms), areas)
     ]
 
-    def fact(entry: tuple[int, str, str] | None) -> dict:
-        earlier = [(since, name) for since, name in hidden if entry is None or since < entry[0]]
+    def fact(entry: tuple[int, str, str] | None, others: Iterable[tuple[int, str, str]]) -> dict:
+        """What was seen, unless an unseen player may have been earlier and somewhere else."""
+        earlier = sorted(other for other in others if entry is None or other[0] < entry[0])
         seen = {"site": entry[2], "at_ms": entry[0], "player": entry[1]} if entry else {"site": "none"}
         if not earlier:
             return seen
-        since, name = min(earlier)
+        if entry and all(site == entry[2] for _, _, site in earlier):
+            return {**seen, "maybe_since_ms": earlier[0][0]}  # the site is sure, only the time is not
+        since, name, _ = next(other for other in earlier if entry is None or other[2] != entry[2])
         return {"site": None, "why": why(name, since, entry[0] if entry else row.end_ms), "who": name, "seen": seen}
 
-    return {"first_site": fact(entries[0] if entries else None), "commitment": fact(commitment(entries))}
+    return {
+        "first_site": fact(entries[0] if entries else None, [(c.since_ms, c.player, c.site) for c in unseen]),
+        "commitment": fact(commitment(entries), _unseen_commitments(entries, unseen)),
+    }
 
 
 def site_entries(stretch: Stretch, areas: MapAreas) -> list[tuple[int, str, str]]:
@@ -393,18 +401,40 @@ def commitment(entries: Sequence[tuple[int, str, str]], within_ms: int = COMMIT_
     return None
 
 
-def _could_enter(stretch: Stretch, name: str, until_ms: float, areas: MapAreas) -> list[int]:
-    """Since when an unseen player could have been in a site: only gaps long enough to run there and to the next place seen."""
+@dataclass(frozen=True)
+class _Chance:
+    """An unseen player could have come into this site at any moment from `since_ms` to `until_ms`."""
+
+    player: str
+    site: str
+    since_ms: int
+    until_ms: int
+
+
+def _chances(stretch: Stretch, name: str, until_ms: float, areas: MapAreas) -> list[_Chance]:
+    """Only gaps long enough to run from the last place seen to a site and on to the next place seen."""
     known = [(at, place) for at, place in zip(stretch.times_ms, stretch.places[name]) if place]
     ends = [(stretch.times_ms[0], None), *known, (min(until_ms, stretch.times_ms[-1]), None)]
     found = []
     for (one_ms, one), (two_ms, two) in zip(ends, ends[1:]):
         if two_ms - one_ms <= NEAR_MS:
             continue
-        ways = [
-            (areas.walk(site, *one) if one else 0) + (areas.walk(site, *two) if two else 0) for site in areas.sites
-        ]
-        if ways and min(ways) <= RUN * (two_ms - one_ms):
-            first = min(areas.walk(site, *one) for site in areas.sites) if one else 0
-            found.append(int(one_ms + first / RUN))
+        for site in areas.sites:
+            since = one_ms + (areas.walk(site, *one) / RUN if one else 0)
+            until = two_ms - (areas.walk(site, *two) / RUN if two else 0)
+            if since <= until:
+                found.append(_Chance(name, site, int(since), int(until)))
+    return found
+
+
+def _unseen_commitments(entries: Sequence[tuple[int, str, str]], unseen: Sequence[_Chance]) -> list[tuple[int, str, str]]:
+    """The earliest moment of each commitment that needs at least one unseen player."""
+    seen = [_Chance(player, site, at, at) for at, player, site in entries]
+    found = []
+    for index, one in enumerate(unseen):
+        for two in (*unseen[:index], *seen):
+            if one.player == two.player or one.site != two.site:
+                continue
+            if one.since_ms - two.until_ms <= COMMIT_MS and two.since_ms - one.until_ms <= COMMIT_MS:
+                found.append((max(one.since_ms, two.since_ms), one.player, one.site))
     return found

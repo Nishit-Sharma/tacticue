@@ -3,7 +3,8 @@
 Riot's map data has one point for each callout, not its borders. The broadcast prints the area the watched
 player stands in, so every recording also gives many places whose name is certain. Both kinds are
 `Marker`s here. A place gets the name of the marker with the shortest walk to it, unless a marker with
-another name is nearly as close. More markers make the doubtful strips along the borders thinner.
+another name is nearly as close, or the printed names right there disagree: some areas lie on top of
+each other, and the plan is flat. More printed places make the doubtful strips along the borders thinner.
 
 All places are shares of Riot's official map plan (u to the right, v down, 0 to 1), as in
 `wayfinder.positions.Place`.
@@ -20,8 +21,12 @@ import numpy as np
 
 CELLS = 190  # one cell is about two pixels of the 1080p minimap
 # The nearest name counts when the walk to it is at most this share of the walk to the next name.
-NEARER = 0.6
+NEARER = 0.5
 FAR = 0.16  # no name for a place further than this from every marker
+# No name where this share of the printed places within so many cells says something else.
+CLOSE_CELLS = 4
+OTHERS = 0.34
+LEAST_OTHERS = 2
 
 SITE = "Site"
 
@@ -33,6 +38,17 @@ class Marker:
     area: str
     u: float
     v: float
+
+
+@dataclass(frozen=True)
+class Watched:
+    """One picture: whose view the broadcast showed ("" when unclear), the printed area and that player's place."""
+
+    at_ms: int
+    player: str
+    area: str = ""
+    u: float | None = None
+    v: float | None = None
 
 
 @dataclass(frozen=True)
@@ -61,6 +77,25 @@ def callout_markers(callouts: Mapping[str, Sequence[float]]) -> tuple[Marker, ..
     return tuple(Marker(name, float(u), float(v)) for name, (u, v) in sorted(callouts.items()))
 
 
+def printed_markers(pictures: Sequence[Watched], step_ms: int = 500) -> tuple[Marker, ...]:
+    """The printed places that are certain.
+
+    When the broadcast goes to another player, the text and the marked icon change at slightly different
+    times. So the same player must be watched in a picture next to it, and nobody else in either.
+    """
+    ordered = sorted(pictures, key=lambda picture: picture.at_ms)
+    markers = []
+    for number, now in enumerate(ordered):
+        beside = [
+            other.player
+            for other in (*ordered[max(0, number - 1) : number], *ordered[number + 1 : number + 2])
+            if abs(other.at_ms - now.at_ms) <= 1.5 * step_ms and other.player
+        ]
+        if now.player and now.area and now.u is not None and set(beside) == {now.player}:
+            markers.append(Marker(now.area, now.u, now.v))
+    return tuple(markers)
+
+
 def drop_misfits(markers: Sequence[Marker], near: float = 0.03, least: int = 3) -> tuple[Marker, ...]:
     """Without the markers whose neighbours mostly say something else, such as a name printed for another player."""
     spots = np.array([(m.u, m.v) for m in markers]).reshape(-1, 2)
@@ -77,7 +112,8 @@ def drop_misfits(markers: Sequence[Marker], near: float = 0.03, least: int = 3) 
 class MapAreas:
     """The names of one map. Making it takes about a second; asking it is a look into a table."""
 
-    def __init__(self, plan: np.ndarray, markers: Sequence[Marker]) -> None:
+    def __init__(self, plan: np.ndarray, callouts: Sequence[Marker], printed: Sequence[Marker] = ()) -> None:
+        markers = (*callouts, *drop_misfits(printed))
         if not markers:
             raise ValueError("a map without markers has no named areas")
         self.names = sorted({m.area for m in markers})
@@ -88,11 +124,12 @@ class MapAreas:
         parts = [part_of(name) for name in self.names]
         nearest = walks.argmin(0)
         self._nearest = [[self.names[k] if far < np.inf else "" for k, far in zip(*row)] for row in zip(nearest, walks.min(0))]
-        self._areas = _winner(walks, self.names)
+        self._areas = _winner(walks, self.names, printed)
         self._to_site: dict[str, np.ndarray] = {}
         self._parts = _winner(
             np.stack([np.min([w for w, p in zip(walks, parts) if p == part], 0) for part in sorted(set(parts))]),
             sorted(set(parts)),
+            [Marker(part_of(m.area), m.u, m.v) for m in printed],
         )
 
     def name(self, u: float, v: float) -> AreaName:
@@ -156,9 +193,24 @@ def _walks(floor: np.ndarray, starts: Sequence[tuple[int, int]]) -> np.ndarray:
     return away
 
 
-def _winner(walks: np.ndarray, names: Sequence[str]) -> list[list[str]]:
+def _winner(walks: np.ndarray, names: Sequence[str], printed: Sequence[Marker]) -> list[list[str]]:
     order = np.argsort(walks, 0)
     first = np.take_along_axis(walks, order[:1], 0)[0]
     second = np.take_along_axis(walks, order[1:2], 0)[0] if len(names) > 1 else np.full(first.shape, np.inf)
     sure = (first <= FAR) & (first <= NEARER * second)
+    said = _said_nearby(printed, names)
+    others = said.sum(0) - np.take_along_axis(said, order[:1], 0)[0]
+    sure &= (others < LEAST_OTHERS) | (others <= OTHERS * said.sum(0))
     return [[names[order[0, r, c]] if sure[r, c] else "" for c in range(walks.shape[2])] for r in range(walks.shape[1])]
+
+
+def _said_nearby(printed: Sequence[Marker], names: Sequence[str]) -> np.ndarray:
+    """For each name and cell: how many cells close by had that name printed. Standing still counts once."""
+    said = np.zeros((len(names), CELLS, CELLS), np.float32)
+    for marker in printed:
+        cell = _cell(marker.u, marker.v)
+        if cell and marker.area in names:
+            said[(names.index(marker.area), *cell)] = 1
+    reach = np.arange(-CLOSE_CELLS, CLOSE_CELLS + 1)
+    disk = (np.hypot(*np.meshgrid(reach, reach)) <= CLOSE_CELLS).astype(np.float32)
+    return np.stack([cv2.filter2D(layer, -1, disk, borderType=cv2.BORDER_CONSTANT) for layer in said]).round()

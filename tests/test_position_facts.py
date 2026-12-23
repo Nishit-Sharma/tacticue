@@ -11,7 +11,7 @@ import unittest
 
 import numpy as np
 
-from wayfinder.map_areas import AreaName, MapAreas, Marker, callout_markers, drop_misfits, part_of
+from wayfinder.map_areas import AreaName, MapAreas, Marker, Watched, callout_markers, drop_misfits, part_of, printed_markers
 from wayfinder.position_facts import (
     COVERED, NOT_READ, NOT_SHOWN, RoundPlay, commitment, facts, list_doubts, save_readings, site_entries, stretch_of,
 )
@@ -72,8 +72,29 @@ class NamedAreas(unittest.TestCase):
 
     def test_printed_places_move_the_borders(self) -> None:
         self.assertEqual("", AREAS.name(0.25, 0.4).area)
-        learned = MapAreas(hall(), (*callout_markers(CALLOUTS), Marker("A Site", 0.24, 0.4)))
+        learned = MapAreas(hall(), callout_markers(CALLOUTS), [Marker("A Site", 0.24, 0.4)])
         self.assertEqual("A Site", learned.name(0.25, 0.4).area)
+
+    def test_where_the_printed_names_disagree_there_is_no_name(self) -> None:
+        def learned(low, high):
+            above = [Marker(low, 0.12 + 0.006 * k, 0.45) for k in range(4)]
+            below = [Marker(high, 0.12 + 0.006 * k, 0.456) for k in range(4)]
+            return MapAreas(hall(), callout_markers(CALLOUTS), above + below)
+
+        self.assertEqual(AreaName("", "A"), learned("A Site", "A Rafters").name(0.128, 0.453), "one above the other")
+        self.assertEqual(AreaName(), learned("A Site", "Mid Link").name(0.128, 0.453), "not even the part is sure")
+        self.assertEqual("A Site", learned("A Site", "A Site").name(0.128, 0.453).area)
+
+    def test_only_a_printed_name_of_a_player_who_stays_watched_is_certain(self) -> None:
+        def view(at_ms, player, area="A Site", u=0.1):
+            return Watched(at_ms, player, area, u, 0.4)
+
+        marker = Marker("A Site", 0.1, 0.4)
+        self.assertEqual((marker, marker), printed_markers([view(500, "Ana"), view(0, "Ana")]), "any order")
+        self.assertEqual((marker,), printed_markers([view(0, "Ana"), view(500, "Ana"), view(1000, "Ben")]), "a switch")
+        self.assertEqual((), printed_markers([view(0, "Ana"), view(5000, "Ana")]), "too far apart")
+        self.assertEqual((), printed_markers([view(0, ""), view(500, "")]))
+        self.assertEqual((), printed_markers([view(0, "Ana", ""), view(500, "Ana", u=None)]))
 
     def test_a_name_printed_for_somebody_else_is_left_out(self) -> None:
         good = [Marker("A Site", 0.1 + 0.002 * k, 0.4) for k in range(6)]
@@ -203,6 +224,39 @@ class RoundFacts(unittest.TestCase):
         seen = still(Ana=A_MAIN, Ben=B_MAIN)
         moments = [seen] * 4 + [still(Ana=A_MAIN)] * 3 + [seen] * 4 + [still(Ana=IN_A, Ben=B_MAIN)] * 4
         self.assertEqual("A Site", round_of(moments)["first_site"]["site"])
+
+    def test_one_unseen_attacker_alone_does_not_blur_the_commitment(self) -> None:
+        """Ben was unseen long before anybody else was near a site, so no two could have entered together."""
+        seen = still(Ana=A_MAIN, Ben=B_MAIN)
+        moments = (
+            [seen] * 4 + [still(Ana=A_MAIN)] * 40 + [seen] * 30
+            + [still(Ana=IN_A, Ben=B_MAIN)] * 4
+        )
+        row = round_of(moments)
+        self.assertIsNone(row["first_site"]["site"])
+        self.assertEqual({"site": "none"}, row["commitment"])
+
+    def test_an_unseen_attacker_who_may_have_come_along_blurs_the_commitment(self) -> None:
+        moments = [still(Ana=A_MAIN, Ben=A_MAIN)] * 4 + [still(Ana=A_MAIN)] * 20 + [still(Ana=IN_A)] * 20
+        answer = round_of(moments)["commitment"]
+        self.assertEqual((None, COVERED, "Ben", {"site": "none"}), tuple(answer[k] for k in ("site", "why", "who", "seen")))
+
+    def test_two_unseen_attackers_may_have_gone_together(self) -> None:
+        moments = [still(Ana=A_MAIN, Ben=A_MAIN)] * 4 + [{}] * 40 + [still(Ana=A_MAIN, Ben=A_MAIN)] * 4
+        self.assertIsNone(round_of(moments)["commitment"]["site"])
+
+    def test_when_only_the_time_is_unsure_the_site_is_still_told(self) -> None:
+        """Ben can only have come into A before he was seen there: B is too far away."""
+        moments = [still(Ana=A_MAIN, Ben=A_MAIN)] * 4 + [still(Ana=IN_A)] * 8 + [still(Ana=IN_A, Ben=IN_A)] * 4
+        answer = round_of(moments)["commitment"]
+        self.assertEqual(("A Site", "Ben"), (answer["site"], answer["player"]))
+        self.assertLess(answer["maybe_since_ms"], answer["at_ms"])
+
+    def test_where_everybody_stood_at_the_plant(self) -> None:
+        moments = [still(Ana=A_MAIN, Ben=A_MAIN, Cem=IN_B)] * 10
+        plant = round_of(moments, plant_ms=12_000)["plant"]
+        self.assertEqual((12_000, "B Site"), (plant["at_ms"], plant["players"]["Cem"]["area"]))
+        self.assertIsNone(round_of(moments)["plant"])
 
     def test_a_dead_attacker_is_not_an_unseen_one(self) -> None:
         moments = [still(Ana=A_MAIN, Ben=B_MAIN)] * 4 + [still(Ana=A_MAIN)] * 60
