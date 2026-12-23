@@ -84,6 +84,8 @@ class Kill:
     certain: bool = True
     cause: str = "kill"  # or "spike" or "other"
     evidence_ids: tuple[str, ...] = ()
+    # False when it can have happened some seconds earlier. Nobody can correct a time, so it stays that way.
+    exact: bool = True
 
 
 @dataclass(frozen=True)
@@ -193,6 +195,9 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
     seen = [item for item in row["observations"] if item["attributes"].get("vision_kind") == "kill"]
     corrected = {item["id"] for item in seen if item.get("person")}
     kills = _kills(seen, _bodies(said, NoticeKind.MAY_HAVE_COME_BACK), corrected)
+    not_exact = [*_bodies(said, NoticeKind.KILL_TIME_LATE), *vague]
+    late_ids = {kill.id for text in not_exact for kill in _named_late(kills, text)}
+    kills = tuple(replace(kill, exact=kill.id not in late_ids) for kill in kills)
     complete = bool(person.get("complete"))
     compared = played is not None and record.get("kills_compared", True) and bool(kills)
     same = compared and _same_kills(kills, corrected, played)
@@ -206,7 +211,7 @@ def _fact(row: Mapping[str, Any], said: Sequence[Said], vague: Sequence[str], re
         if refused or compared and not same or record is None and compared_before.get("unread"):
             until, why = 0, refused or KILLS_DIFFER
         else:
-            late = _late(kills, [*_bodies(said, NoticeKind.KILL_TIME_LATE), *vague])
+            late = _late(kills)
             until, why = min([*([] if same else _missing(row, said)), *late], key=lambda item: item[0], default=(None, ""))
     if reason := not complete and refused or _first_kill_unknown(kills, until, why, row["resolution_ms"]):
         unknown["first_kill"] = reason
@@ -278,14 +283,19 @@ def _missing(row: Mapping[str, Any], said: Sequence[Said]) -> list[tuple[int, st
     return [(max(since_ms, 0), _REASONS.get(kind, NOT_READ)) for kind, since_ms in found if kind not in _NO_KILL_MISSING]
 
 
-def _late(kills: Sequence[Kill], notices: Sequence[str]) -> list[tuple[int, str]]:
+def _named_late(kills: Sequence[Kill], text: str) -> Sequence[Kill]:
+    """The kills whose time this notice doubts: all of them, when it names none of this round."""
+
+    return [kill for kill in kills if moment_text(kill.time_ms) in text] or kills
+
+
+def _late(kills: Sequence[Kill]) -> list[tuple[int, str]]:
     """From when on another kill than the first one may have happened, when its time is too late.
 
     That a person corrected its names does not make its time exact.
     """
 
-    late = [kill for text in notices for kill in ([kill for kill in kills if moment_text(kill.time_ms) in text] or kills)]
-    return [(max(kill.time_ms - LOOK_BACK_MS, 0), LATE_TIME) for kill in late if kill is not kills[0]]
+    return [(max(kill.time_ms - LOOK_BACK_MS, 0), LATE_TIME) for kill in kills[1:] if not kill.exact]
 
 
 def _first_kill_unknown(kills: Sequence[Kill], until: int | None, why: str, end_ms: int | None) -> str | None:
@@ -381,9 +391,32 @@ def one_per_round(facts: Iterable[RoundFact]) -> list[RoundFact]:
     return [rows[0] if len(rows) == 1 else _merged(rows) for rows in same.values()]
 
 
+def _known_until(base: RoundFact, rows: Sequence[RoundFact]) -> int | None:
+    """Until when the kills of one recording are known, now that the others have been held against them.
+
+    The recordings have different times, so only the order of the names can be compared.
+    """
+
+    until = base.kills_known_until_ms
+    if base.reviewed or base.agrees:
+        return until
+    names = lambda row: [(_name(kill.killer), _name(kill.victim)) for kill in row.kills
+                         if row.kills_known_until_ms is None or kill.time_ms < row.kills_known_until_ms]
+    own = names(base)
+    for row in rows:
+        other = names(row)
+        same = next((place for place, pair in enumerate(zip(own, other)) if pair[0] != pair[1]), min(len(own), len(other)))
+        # Another recording may only stop earlier than this one, and then it does not say that it has every kill.
+        if same < len(other) or same < len(own) and row.kills_known_until_ms is None:
+            limit = base.kills[same].time_ms if same < len(base.kills) else base.kills[-1].time_ms + 1 if base.kills else 0
+            until = limit if until is None else min(until, limit)
+    return until
+
+
 def _merged(rows: Sequence[RoundFact]) -> RoundFact:
     # The kills belong to one recording, as their times do.
-    base = min(rows, key=lambda row: (row.clip is None, "first_kill" in row.unknown, "kills" not in row.by_person))
+    # Those that a person confirmed come first, since the merged round says that it is reviewed.
+    base = min(rows, key=lambda row: (row.clip is None, not row.reviewed, "first_kill" in row.unknown, "kills" not in row.by_person))
     unknown, notes, values = {}, {}, {}
     for name, by_person, value_of in (
             ("winner", "winner", lambda row: row.won), ("side", "side", lambda row: row.side),
@@ -401,7 +434,7 @@ def _merged(rows: Sequence[RoundFact]) -> RoundFact:
     agrees = {row.agrees for row in rows}
     return replace(
         base, won=values.get("winner"), side=values.get("side"), unknown=unknown, notes=notes,
-        kills_known_until_ms=0 if unknown.get("first_kill") == RECORDINGS_DIFFER else base.kills_known_until_ms,
-        reviewed=any(row.reviewed for row in rows), agrees=False if False in agrees else True if True in agrees else None,
+        kills_known_until_ms=0 if unknown.get("first_kill") == RECORDINGS_DIFFER else _known_until(base, rows),
+        reviewed=base.reviewed, agrees=False if False in agrees else True if True in agrees else None,
         by_person=frozenset().union(*(row.by_person for row in rows)),
     )

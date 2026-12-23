@@ -13,6 +13,7 @@ from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Seq
 from sqlalchemy import select
 
 from wayfinder import reader_version
+from backend.round_findings import round_findings
 from wayfinder.analysis.round_claims import round_claims, rounds_text as _rounds
 from wayfinder.corrections import effective_replacement
 from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Source, SourceEvidence, SourcePublication, StageRun
@@ -96,6 +97,7 @@ def machine_read_report(
     unknowns: list[str] = []
     official: list[dict[str, Any]] = []
     facts: list[RoundFact] = []
+    opponents: dict[str, str] = {}
     to_check: list[dict[str, Any]] = []
     # The corrected maps that a newer reader can read again.
     read_again: list[dict[str, Any]] = []
@@ -153,6 +155,7 @@ def machine_read_report(
                 record=played, unplaced=source.unplaced(read[0]["context"]["official_map"]))
             rounds.extend(shown)
             facts.extend(known)
+            opponents[str(game_id)] = teams["opponent"]
             unknowns.extend(gaps)
         for row in source.said:
             if row.game_id in source.teams_of:
@@ -162,7 +165,10 @@ def machine_read_report(
                 if row.text == (source.analysis.get("stopped") or {}).get("text")]
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns)), "read_again": read_again}
     if rounds:
-        part["claims"] = round_claims(one_per_round(facts), every_map=not not_read)
+        once = one_per_round(facts)
+        part["claims"] = round_claims(once, every_map=not not_read)
+        # As the notices say it: the team's full name where the match is known.
+        part["findings"] = round_findings(once, target_team=rounds[0]["target_team"], opponents=opponents, meta_window_id=meta_window_id)
     if to_check:
         part["corrections_to_check"] = to_check
     if not_read:
