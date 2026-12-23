@@ -63,6 +63,11 @@ class ReturnTests(unittest.TestCase):
         self.assertEqual([row[:2] for row in found.starts()], [("Alpha", "Echo")])
         self.assertEqual(found.unknowns, ())
 
+    def test_a_knockdown_after_an_earlier_kill_by_the_same_opponent_asks_for_no_check(self):
+        found = scene(("Alpha", "Echo", 40_000, 45_000, 0), ("Alpha", "Echo", 47_000, 52_000, 0, "ring"))
+        self.assertEqual([row[:2] for row in found.starts()], [("Alpha", "Echo")])
+        self.assertEqual(found.unknowns, ())
+
 
 class TeammateTests(unittest.TestCase):
     def test_a_revive_does_not_hide_an_unread_row(self):
