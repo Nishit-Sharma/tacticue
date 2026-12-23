@@ -998,8 +998,12 @@ def _edited(kind: str, saved: Mapping[str, Any], edit: Mapping[str, Any]) -> tup
         return kind, saved
     payload = edit.get("value_json", edit.get("output_json"))
     payload = payload if isinstance(payload, Mapping) else None
-    kind = edit.get("kind", edit.get("label", (payload or {}).get("kind", (payload or {}).get("label")))) or kind
-    return str(kind), saved if payload is None else {**saved, "kind": kind, "value": payload.get("value", payload)}
+    before = kind
+    kind = str(edit.get("kind", edit.get("label", (payload or {}).get("kind", (payload or {}).get("label")))) or kind)
+    if payload is not None:
+        return kind, {**saved, "kind": kind, "value": payload.get("value", payload)}
+    # The names of a kill say nothing about another kind of event, so the report drops them too.
+    return kind, saved if kind == before else {**saved, "kind": kind, "value": {}}
 
 
 def _decided_note(kind: str, decisions: set[Any]) -> str | None:
@@ -1092,7 +1096,10 @@ def _vision_item(
         if shown is not saved:
             current = {"current": {"kind": shown_kind, "value_json": dict(shown)}}
     else:
-        shown_kind, shown = _edited(code, original["output_json"], decided.get(("detections", target.id), {}))
+        saved = original["output_json"]
+        shown_kind, shown = _edited(code, saved, decided.get(("detections", target.id), {}))
+        if shown is not saved:
+            current = {"current": {"label": shown_kind, "output_json": dict(shown)}}
     message = _fact_title(shown_kind, shown.get("value"), round_numbers.get(round_id), start_ms,
                           detection=isinstance(target, Detection))
     return ReviewItem(

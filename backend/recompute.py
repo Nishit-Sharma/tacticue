@@ -494,6 +494,9 @@ def _apply_vision_corrections(
             value.get("decision") == "reject" for value in detection_edits
         ):
             continue
+        if attributes.get("vision_kind") == "trade":
+            # The edit of a killfeed row describes that kill. A trade rests on two kills and stays a trade.
+            detection_edits = []
         changes: dict[str, Any] = {
             "reviewed": observation_edit.get("decision") in {"accept", "edit"}
             or observation.reviewed

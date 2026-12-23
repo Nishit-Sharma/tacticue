@@ -9,6 +9,7 @@
   "tests.test_companion_reconciliation.CompanionReconciliationTests.test_tampered_stored_source_rejects_revision_and_preserves_history": 2,
   "tests.test_companion_reconciliation.CompanionReconciliationTests.test_uncorrected_revisions_reuse_original_map_and_accumulate_notes": 4,
   "tests.test_companion_reconciliation.CompanionReconciliationTests.test_unreadable_saved_result_marks_notes_unknown": 5,
+  "tests.test_corrected_kills_and_unfinished_maps.TradeTests.test_a_corrected_killfeed_row_does_not_turn_the_trade_built_on_it_into_another_kill": 8,
   "tests.test_coverage_revision.CoverageRevisionTests.test_corrupt_baseline_cannot_be_published_as_empty_corrected_truth": 3,
   "tests.test_coverage_revision.CoverageRevisionTests.test_interval_and_observation_each_invalidate_fresh_coverage": 9,
   "tests.test_decode_two_parts.TwoPartDecodeTests.test_a_failing_visitor_stops_every_decoder": 4,
