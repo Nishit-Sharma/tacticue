@@ -239,12 +239,17 @@ class SavedVisionRowTests(unittest.TestCase):
                 self.assertEqual(shown()["shown_result"], opened["shown_result"], "the same readings are the same result")
                 with mock.patch.object(service, "persist_vision_result", side_effect=changed):
                     self.assertEqual(self.rerun(service, batch)["status"], "completed")
-                # The second page is from before the app sent a name for what it shows.
-                for page in ({"shown_result": opened["shown_result"]}, {"review_item_key": opened["key"]}):
+                for page, said in (
+                    ({"shown_result": opened["shown_result"]},
+                     "This map was analyzed again after you opened this page, so your correction was not saved. "
+                     "Copy what you wrote, reload the page and check the new result."),
+                    # A page from before the app sent a name for what it shows. Nothing says whether the map changed since.
+                    ({"review_item_key": opened["key"]},
+                     "This page was opened before the app was updated, so your correction was not saved. "
+                     "Copy what you wrote and reload the page."),
+                ):
                     answer = correction(**page)
-                    self.assertEqual((answer.status_code, answer.json()["detail"]), (400, (
-                        "This map was analyzed again after you opened this page, so your correction was not saved. "
-                        "Copy what you wrote, reload the page and check the new result.")))
+                    self.assertEqual((answer.status_code, answer.json()["detail"]), (400, said))
                 self.assertEqual(service.store.corrections_for_map_game(game_id), [])
                 self.assertEqual(correction(shown_result=shown()["shown_result"]).status_code, 200)
 

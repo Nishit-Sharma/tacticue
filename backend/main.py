@@ -21,7 +21,7 @@ except ImportError:  # Support running the backend directory as a script.
     from workflow import LocalWorkflowService
 
 from wayfinder.official_data import OfficialData, key_file
-from wayfinder.review import RESULT_REPLACED, ReviewService
+from wayfinder.review import ReviewService
 
 _root = Path(__file__).resolve().parents[1]
 workflow = LocalWorkflowService.production(
@@ -238,7 +238,8 @@ def workflow_apply_correction(payload: CorrectionSubmit):
     try:
         # A page from before this name was sent cannot say what it shows.
         if payload.review_item_key is not None and payload.shown_result is None:
-            raise ValueError(RESULT_REPLACED)
+            raise ValueError("This page was opened before the app was updated, so your correction was not saved. "
+                             "Copy what you wrote and reload the page.")
         return workflow.apply_correction(**payload.model_dump())
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
