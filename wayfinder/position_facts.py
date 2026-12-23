@@ -298,11 +298,11 @@ def _round_facts(row, stretch, not_read, players, areas) -> dict:
 
     def spot(name: str, found: tuple[Point, int] | None, since: float, until: float) -> dict:
         if found is None:
-            return {"area": None, "part": None, "why": why(name, since, until)}
+            return {"area": None, "either": None, "part": None, "why": why(name, since, until)}
         (u, v), seen_ms = found
         named = areas.name(u, v)
         return {
-            "area": named.area or None, "part": named.part or None, "u": round(u, 3), "v": round(v, 3), "seen_ms": seen_ms,
+            "area": named.area or None, "either": list(named.either) or None, "part": named.part or None, "u": round(u, 3), "v": round(v, 3), "seen_ms": seen_ms,
         }
 
     def standing(at_ms: int | None) -> dict | None:
@@ -354,6 +354,10 @@ def _sites(row, stretch, died, why, areas) -> dict:
         """What was seen, unless an unseen player may have been earlier and somewhere else."""
         earlier = sorted(other for other in others if entry is None or other[0] < entry[0])
         seen = {"site": entry[2], "at_ms": entry[0], "player": entry[1]} if entry else {"site": "none"}
+        if entry and entry[2] in areas.little_known:
+            seen["seen_on"] = "planting field"
+        if not earlier and not entry and areas.little_known.intersection(areas.sites):
+            return {"site": None, "why": UNCLEAR, "who": None, "seen": seen}
         if not earlier:
             return seen
         if entry and all(site == entry[2] for _, _, site in earlier):
@@ -370,8 +374,7 @@ def _sites(row, stretch, died, why, areas) -> dict:
 def site_entries(stretch: Stretch, areas: MapAreas) -> list[tuple[int, str, str]]:
     """Every (time, player, site) at which an attacker came into a site, in order.
 
-    A stay counts when at least one place in it is surely in the site. It begins where the site became the
-    nearest area.
+    A stay counts when at least one place in it is surely in the site. It begins at the site's border.
     """
     found = []
     for player, places in stretch.places.items():
@@ -381,13 +384,13 @@ def site_entries(stretch: Stretch, areas: MapAreas) -> list[tuple[int, str, str]
         for at_ms, place in zip(stretch.times_ms, places):
             if place is None:
                 continue
-            here = areas.nearest(*place)
-            if here not in areas.sites:
+            here, is_sure = areas.on_site(*place)
+            if not here:
                 site = ""
                 continue
             if here != site:
                 began, site, sure = at_ms, here, False
-            if not sure and areas.name(*place).area == here:
+            if not sure and is_sure:
                 sure = True
                 found.append((began, player, site))
     return sorted(found)

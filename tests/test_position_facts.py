@@ -25,8 +25,23 @@ def hall() -> np.ndarray:
     return plan
 
 
-CALLOUTS = {"A Site": (0.1, 0.4), "A Main": (0.4, 0.4), "B Main": (0.6, 0.4), "B Site": (0.9, 0.4)}
-AREAS = MapAreas(hall(), callout_markers(CALLOUTS))
+CALLOUTS = {"A Site": (0.1, 0.4, 0), "A Main": (0.4, 0.4, 0), "B Main": (0.6, 0.4, 0), "B Site": (0.9, 0.4, 0)}
+
+
+def printed(*rows, count: int = 10) -> list[Marker]:
+    """The name of each row printed in `count` places from left to right, starting at (u, v)."""
+    return [Marker(name, u + 0.006 * k, v) for name, u, v in rows for k in range(count)]
+
+
+PRINTED = printed(("A Site", 0.07, 0.42), ("A Main", 0.36, 0.42), ("B Main", 0.58, 0.42), ("B Site", 0.87, 0.42))
+AREAS = MapAreas(hall(), callout_markers(CALLOUTS), PRINTED)
+
+
+def border_of_a() -> float:
+    """The last place on the way out of A Site that is nearer to it than to A Main."""
+    return next(u / 1000 for u in range(400, 0, -1) if AREAS.on_site(u / 1000, 0.45)[0])
+
+
 RED = [Player("Ana", "ash", "attacker"), Player("Ben", "birch", "attacker")]
 BLUE = [Player("Cem", "cedar", "defender")]
 TEAMS = {"Ana": "Red", "Ben": "Red", "Cem": "Blue"}
@@ -58,32 +73,74 @@ def round_of(moments, kills=(), **changes):
 
 
 class NamedAreas(unittest.TestCase):
-    def test_a_place_gets_the_nearest_name_and_a_border_gets_none(self) -> None:
+    def test_near_printed_places_a_place_has_one_name(self) -> None:
         self.assertEqual(AreaName("A Site", "A"), AREAS.name(0.12, 0.45))
-        self.assertEqual(AreaName("", "A"), AREAS.name(0.25, 0.4), "between A Site and A Main only the part is sure")
-        self.assertEqual(AreaName(), AREAS.name(0.5, 0.65), "the door between A Main and B Main could be either")
+        self.assertEqual(AreaName("B Main", "B"), AREAS.name(0.6, 0.45))
         self.assertEqual(AreaName(), AREAS.name(-0.1, 0.4))
         self.assertEqual(AreaName(), AREAS.name(0.4, 1.0))
 
+    def test_on_a_border_both_names_are_told(self) -> None:
+        touching = printed(("A Site", 0.15, 0.42), ("A Main", 0.21, 0.42))
+        areas = MapAreas(hall(), callout_markers(CALLOUTS), touching)
+        self.assertEqual(AreaName("", "A", ("A Main", "A Site")), areas.name(0.208, 0.43))
+        self.assertEqual("A Site", areas.name(0.16, 0.42).area)
+
+    def test_areas_a_storey_apart_are_both_possible_further_away(self) -> None:
+        above = printed(("A Rafters", 0.10, 0.5), count=9)
+        below = printed(("A Site", 0.10, 0.532), count=9)
+
+        def name(height):
+            callouts = {**CALLOUTS, "A Rafters": (0.12, 0.5, height)}
+            return MapAreas(hall(), callout_markers(callouts), above + below + PRINTED[10:]).name(0.12, 0.5)
+
+        self.assertEqual("A Rafters", name(0).area, "on one floor the printed names are far enough apart")
+        self.assertEqual(("A Rafters", "A Site"), name(300).either)
+
+    def test_three_possible_names_leave_the_larger_part(self) -> None:
+        three = printed(("A Site", 0.12, 0.42), ("A Main", 0.12, 0.432), ("A Tree", 0.12, 0.444))
+        areas = MapAreas(hall(), callout_markers({**CALLOUTS, "A Tree": (0.12, 0.45, 0)}), three)
+        self.assertEqual(AreaName("", "A"), areas.name(0.14, 0.432))
+
+    def test_without_printed_names_nearby_only_the_larger_part_is_told(self) -> None:
+        points = MapAreas(hall(), callout_markers(CALLOUTS))
+        self.assertEqual(AreaName("", "A"), points.name(0.1, 0.4), "even on the point itself")
+        self.assertEqual(AreaName(), points.name(0.5, 0.65), "A Main and B Main are both in reach of the door")
+        one_side = MapAreas(hall(), callout_markers(CALLOUTS), PRINTED[:10])
+        self.assertEqual("A Site", one_side.name(0.1, 0.42).area)
+        self.assertEqual(AreaName("", "B"), one_side.name(0.9, 0.42))
+
+    def test_an_area_nobody_was_watched_in_stays_possible(self) -> None:
+        callouts = callout_markers({**CALLOUTS, "A Tree": (0.3, 0.4, 0)})
+        tree = printed(("A Tree", 0.27, 0.42))
+        self.assertEqual(("A Site", "A Tree"), MapAreas(hall(), callouts, PRINTED).name(0.16, 0.42).either)
+        self.assertEqual("A Site", MapAreas(hall(), callouts, PRINTED + tree).name(0.16, 0.42).area)
+
+    def test_a_spawn_reaches_further_from_its_one_point(self) -> None:
+        def name(area):
+            return MapAreas(hall(), callout_markers({"A Site": (0.1, 0.4, 0), area: (0.36, 0.4, 0)})).name(0.12, 0.4)
+
+        self.assertEqual("A", name("Mid Link").part)
+        self.assertEqual(AreaName(), name("Defender Side Spawn"))
+
     def test_the_way_round_a_wall_counts_not_the_straight_line(self) -> None:
+        both = printed(("A Main", 0.4, 0.35), ("B Main", 0.6, 0.35), count=9)
+        areas = MapAreas(hall(), callout_markers(CALLOUTS), both)
+        self.assertEqual("B Main", areas.name(0.56, 0.35).area, "A Main is as near through the wall, but far on foot")
+
+    def test_a_site_is_surely_entered_only_past_its_border(self) -> None:
+        self.assertEqual(("A Site", True), AREAS.on_site(*IN_A))
+        self.assertEqual(("", False), AREAS.on_site(*A_MAIN))
+        self.assertEqual(("A Site", False), AREAS.on_site(border_of_a(), 0.45))
+        self.assertEqual(("", False), AREAS.on_site(2, 2))
+
+    def test_without_printed_names_only_the_planting_field_is_a_site(self) -> None:
         plan = hall()
-        areas = MapAreas(plan, [Marker("A Main", 0.4, 0.35), Marker("B Main", 0.66, 0.35)])
-        self.assertEqual("B Main", areas.name(0.54, 0.35).area, "A Main is as near through the wall, but far on foot")
-
-    def test_printed_places_move_the_borders(self) -> None:
-        self.assertEqual("", AREAS.name(0.25, 0.4).area)
-        learned = MapAreas(hall(), callout_markers(CALLOUTS), [Marker("A Site", 0.24, 0.4)])
-        self.assertEqual("A Site", learned.name(0.25, 0.4).area)
-
-    def test_where_the_printed_names_disagree_there_is_no_name(self) -> None:
-        def learned(low, high):
-            above = [Marker(low, 0.12 + 0.006 * k, 0.45) for k in range(4)]
-            below = [Marker(high, 0.12 + 0.006 * k, 0.456) for k in range(4)]
-            return MapAreas(hall(), callout_markers(CALLOUTS), above + below)
-
-        self.assertEqual(AreaName("", "A"), learned("A Site", "A Rafters").name(0.128, 0.453), "one above the other")
-        self.assertEqual(AreaName(), learned("A Site", "Mid Link").name(0.128, 0.453), "not even the part is sure")
-        self.assertEqual("A Site", learned("A Site", "A Site").name(0.128, 0.453).area)
+        plan[190:260, 30:70] = (110, 150, 150, 255)
+        areas = MapAreas(plan, callout_markers(CALLOUTS))
+        self.assertEqual(("A Site", True), areas.on_site(0.1, 0.45))
+        self.assertEqual(("", False), areas.on_site(0.1, 0.54), "in the room, but nothing shows where it ends")
+        learned = MapAreas(plan, callout_markers(CALLOUTS), PRINTED)
+        self.assertEqual(("A Site", True), learned.on_site(0.1, 0.54))
 
     def test_only_a_printed_name_of_a_player_who_stays_watched_is_certain(self) -> None:
         def view(at_ms, player, area="A Site", u=0.1):
@@ -189,7 +246,7 @@ class RoundFacts(unittest.TestCase):
     def test_a_victim_not_seen_for_long_has_no_place(self) -> None:
         moments = [still(Ana=A_MAIN, Cem=IN_A)] * 5 + [still(Ana=A_MAIN)] * 15
         kill = round_of(moments, [(17_000, "Ana", "Cem")])["kills"][0]
-        self.assertEqual({"area": None, "part": None, "why": COVERED}, kill["victim_at"])
+        self.assertEqual({"area": None, "either": None, "part": None, "why": COVERED}, kill["victim_at"])
 
     def test_a_kill_by_the_spike_has_no_killer_place(self) -> None:
         kill = round_of([still(Ana=A_MAIN, Cem=IN_A)] * 10, [(12_000, "spike", "Cem")])["kills"][0]
@@ -258,6 +315,20 @@ class RoundFacts(unittest.TestCase):
         self.assertEqual((12_000, "B Site"), (plant["at_ms"], plant["players"]["Cem"]["area"]))
         self.assertIsNone(round_of(moments)["plant"])
 
+    def test_without_known_borders_nobody_is_said_to_have_stayed_out(self) -> None:
+        plan = hall()
+        plan[190:260, 30:70] = (110, 150, 150, 255)
+        areas = MapAreas(plan, callout_markers(CALLOUTS))
+
+        def first(moments):
+            row = RoundPlay(1, 10_000, 10_000 + 500 * (len(moments) - 1), "Red")
+            return facts(save_readings([track(*moments)]), [row], TEAMS, areas)[0]["first_site"]
+
+        away = [still(Ana=A_MAIN, Ben=B_MAIN)] * 10
+        self.assertEqual((None, "none"), (first(away)["site"], first(away)["seen"]["site"]))
+        entered = first(away + [still(Ana=IN_A, Ben=B_MAIN)] * 4)
+        self.assertEqual(("A Site", "planting field"), (entered["site"], entered["seen_on"]))
+
     def test_a_dead_attacker_is_not_an_unseen_one(self) -> None:
         moments = [still(Ana=A_MAIN, Ben=B_MAIN)] * 4 + [still(Ana=A_MAIN)] * 60
         self.assertEqual({"site": "none"}, round_of(moments, [(12_000, "Cem", "Ben")])["first_site"])
@@ -278,8 +349,7 @@ class RoundFacts(unittest.TestCase):
         self.assertEqual(NOT_READ, row["first_site"]["why"])
 
     def test_passing_the_border_only_is_no_entry(self) -> None:
-        edge = next(u / 1000 for u in range(400, 0, -1) if AREAS.nearest(u / 1000, 0.45) == "A Site")
-        moments = [still(Ana=A_MAIN)] * 3 + [still(Ana=(edge, 0.45))] * 3 + [still(Ana=A_MAIN)] * 3
+        moments = [still(Ana=A_MAIN)] * 3 + [still(Ana=(border_of_a(), 0.45))] * 3 + [still(Ana=A_MAIN)] * 3
         self.assertEqual([], site_entries(stretch_of(save_readings([track(*moments)])["readings"][0]), AREAS))
 
 
