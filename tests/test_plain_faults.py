@@ -8,6 +8,7 @@ from pathlib import Path
 
 from sqlalchemy import select
 
+from backend import unfinished
 from backend.workflow import LocalWorkflowService
 from tests.scoreboard_video import app
 from wayfinder.artifacts import ArtifactStore
@@ -27,6 +28,37 @@ class EventNameTests(unittest.TestCase):
                 for team in ("Paper Rex", "KRÜ"):
                     report = service.dossier(target_team=team, meta_window_id=window)
                     self.assertEqual((report["meta_window_id"], report["meta_window_name"]), (window, name))
+
+
+class KeptResultTests(unittest.TestCase):
+    """What a run says that stopped while the report kept an earlier result, for each thing that result can lack."""
+
+    def test_it_says_what_is_left_to_do(self):
+        place = "from 0:01:02 to 0:01:34"
+        bind, lotus = unfinished.MapPart(2, "Bind", place), unfinished.MapPart(3, "Lotus", place, reason=unfinished.DISK)
+        read = [unfinished.MapPart(1, "Ascent", place)]
+        error = lambda *missing: f"{unfinished.stopped(read, missing)['text']} {unfinished.KEPT}"
+        report = lambda *ids, **more: {"baselines": dict.fromkeys(map(str, ids), {}), "machine_read_rounds": [
+            {"context": {"map_game_id": str(game_id), "official_map": ("Ascent", "Bind", "Lotus")[game_id - 1]}} for game_id in ids], **more}
+        start = "The report kept the earlier result, because it has more of this recording. "
+        at_bind = f"This run stopped at Bind ({place}), because the video could not be read."
+        for said, args, more in (
+            (f"{at_bind} Nothing is left to do, because the report has Bind.", (error(bind), report(1, 2)), {}),
+            (f"{at_bind} Nothing is left to do, because the report has Bind. Run the recording again only to have this newer "
+             "version of the app read it.", (error(bind), report(1, 2)), {"older": True}),
+            (f"{at_bind} This run stopped at Lotus ({place}), because the disk is full. Nothing is left to do, because the report "
+             "has Bind and Lotus.", (error(bind, lotus), report(1, 2, 3)), {}),
+            (f"{at_bind} This run stopped at Lotus ({place}), because the disk is full. The report still lacks Lotus ({place}). Free "
+             "some disk space and run the recording again to read it.",
+             (error(bind, lotus), report(1, 2, stopped=unfinished.stopped(read, [lotus]))), {}),
+            (f"{at_bind} The report still lacks the kills of Bind. Run the recording again to read them.", (error(bind), report(1, 2), [2]), {}),
+            (f"{at_bind} Run the recording again.", (error(bind), report(1)), {}),
+            (at_bind, (error(bind), {}), {}),
+            (f"This run did not read the kills of Bind ({place}), because the video could not be read. Nothing is left to do, because "
+             "the report has Bind.", (error(bind._replace(rounds_shown=True)), report(1, 2)), {}),
+        ):
+            with self.subTest(said):
+                self.assertEqual(unfinished.kept(*args, **more), start + said)
 
 
 class MovedFolderTests(unittest.TestCase):

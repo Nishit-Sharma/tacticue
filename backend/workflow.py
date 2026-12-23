@@ -1429,8 +1429,12 @@ class LocalWorkflowService:
                                any(row["stopped"] for row in sources))
         team, window = self._batch_scope(batch_run.input_json, [row["official_match"] for row in sources],
                                          [run.status for run in searches.values()])
+        error = batch_run.error
         for run, row in zip(source_runs, sources):
+            row["error"] = self._error_now(row["error"], run.input_json, team, window)
             if row["stopped"]:
+                if error and (own := f"{row['stopped']['text']} {unfinished.KEPT}") in error:
+                    error = error.replace(own, self._error_now(own, run.input_json, team, window))
                 row["stopped"] = self._stopped_now(row["stopped"], row["source_id"], run.output_artifact_id, team, window)
         return {
             "id": batch_id,
@@ -1448,7 +1452,7 @@ class LocalWorkflowService:
                 target_team=team,
                 meta_window_id=window,
             ),
-            "error": batch_run.error,
+            "error": error,
         }
 
     def _stopped_now(self, stopped: Mapping[str, Any], source_id: int, artifact_id: int, target_team: str,
@@ -1460,7 +1464,24 @@ class LocalWorkflowService:
                 SourcePublication.source_id == source_id, SourcePublication.target_team == target_team.casefold(),
                 SourcePublication.meta_window_id == meta_window_id))
             published = publication and _published_analysis(session, publication)
+            # Another run can also have published more before this one ended.
             return unfinished.now(stopped, published, later=publication.result_artifact_id > artifact_id) if published else stopped
+
+    def _error_now(self, error: Any, inputs: Mapping[str, Any], target_team: str, meta_window_id: str) -> Any:
+        """The error of a recording's run. One that kept an earlier result says what the report has now."""
+
+        if not isinstance(error, str) or not error.endswith(unfinished.KEPT):
+            return error
+        path = str(inputs.get("source", ""))
+        path = path if path.startswith(("http://", "https://")) else str(Path(path).expanduser().resolve())
+        with self.store.session() as session:
+            sources = [row.id for row in session.scalars(select(Source))
+                       if path in {row.locator, *(place["locator"] for place in row.metadata_json.get("locators", ()))}]
+            # Another file can have taken the place of an earlier one. Then nothing says which of them this run was about.
+            published = self._published(session, sources[0], target_team, meta_window_id) if len(sources) == 1 else {}
+            games = list(session.scalars(select(MapGame).where(MapGame.id.in_(unfinished.maps_read(published)))))
+            return unfinished.kept(error, published, [game.id for game in games if game.metadata_json.get(unknown_match.NOT_READ_YET)],
+                                   older=any(older_reader(session, published, game.id) is not None for game in games))
 
     def _batch_scope(self, inputs: Mapping[str, Any], matches: Sequence[Mapping[str, Any] | None],
                      searches: Sequence[str]) -> tuple[str, str]:
@@ -1489,7 +1510,7 @@ class LocalWorkflowService:
                 .where(StageRun.stage_key == "batch").order_by(StageRun.id.desc()).limit(limit)).all()
             parts: dict[str, list[Any]] = {row.job_key: [] for row in batches}
             for part in session.execute(
-                    select(StageRun.job_key, StageRun.stage_key, StageRun.status, StageRun.output_artifact_id,
+                    select(StageRun.job_key, StageRun.stage_key, StageRun.status, StageRun.output_artifact_id, StageRun.error,
                            cast(StageRun.input_json, LargeBinary).label("inputs"))
                     .where(StageRun.job_key.in_(parts), StageRun.stage_key != "batch").order_by(StageRun.id)):
                 parts[part.job_key].append(part)
@@ -1517,6 +1538,9 @@ class LocalWorkflowService:
                 stopped = [self._stopped_now(result.stopped, result.source_id, artifact_id, team, window)["text"]
                            for artifact_id, result in results.values() if result.stopped]
                 no_rounds = [result.no_rounds for _id, result in results.values() if result.no_rounds]
+                # A run that kept an earlier result failed, but the report is still there. Any other error is on the page of the batch.
+                kept = [self._error_now(part.error, _saved_inputs(part.inputs), team, window)
+                        for part in recordings if part.status == "failed" and str(part.error).endswith(unfinished.KEPT)]
                 listed = {
                     **item, "readable": True, "status": _batch_status(row.status, states, bool(searches), bool(stopped)),
                     "target_team": team, "target_team_name": team_name(team),
@@ -1524,7 +1548,7 @@ class LocalWorkflowService:
                     "recordings": {"total": len(states), "done": states.count("completed"), "failed": states.count("failed"),
                                    **({"partly_read": len(stopped)} if stopped else {}),
                                    **({"no_rounds": len(no_rounds)} if no_rounds else {})},
-                    **({"notes": notes} if (notes := list(dict.fromkeys([*stopped, *no_rounds]))) else {}),
+                    **({"notes": notes} if (notes := list(dict.fromkeys([*kept, *stopped, *no_rounds]))) else {}),
                     "has_dossier": self._links_to_dossier({result.source_id for _id, result in results.values()} - {None}, team_name(team) or team, window),
                 }
                 json.dumps(listed, ensure_ascii=False).encode()  # Half a character in a name cannot be sent.

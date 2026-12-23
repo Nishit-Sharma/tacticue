@@ -19,6 +19,8 @@ from wayfinder.reviewed_manifest import NO_COMPANION
 KEPT = "The result of the earlier run was kept, because it has more of this recording."
 # How the text of a stopped analysis ends.
 _ADVICE = re.compile(r" ?(?:Free some disk space and run|Run) the recording again(?:; .*)?\.$")
+# A map with its place, as such a text names it.
+_PART = re.compile(r"(?:^The kills of |^|, | and )(.+?) \([^)]*\)")
 VIDEO = "the video could not be read"
 DISK = "the disk is full"
 
@@ -90,6 +92,41 @@ def now(stopped: Mapping[str, Any], published: Mapping[str, Any], *, later: bool
         return dict(stopped)
     return {**stopped, "text": f"{_ADVICE.sub('', stopped['text'])} {'A later' if later else 'Another'} run of this recording "
                                "read the rest, and the report has it."}
+
+
+def kept(error: str, published: Mapping[str, Any], without_kills: Iterable[int] = (), *, older: bool = False) -> str:
+    """The error of a run that stopped while the report kept an earlier result, in words that fit that report.
+
+    published is the result in the report now, and without_kills are its maps whose kills are still to be read. older means
+    that an older version of the app read some of it."""
+
+    texts = _ADVICE.sub("", error.removesuffix(KEPT).rstrip()).split(". ")
+    said, stopped_at = [], []
+    for text in texts:
+        maps, was_not_read, reason = text.rstrip(".").partition(" not read, because ")
+        if not was_not_read:
+            continue  # What this run read is in the report in any case.
+        maps = maps.removesuffix(" was").removesuffix(" were")
+        stopped_at += _PART.findall(maps)
+        said.append(f"This run did not read {maps[0].lower()}{maps[1:]}, because {reason}." if maps.startswith("The kills of ")
+                    else f"This run stopped at {maps}, because {reason}.")
+    text = " ".join(["The report kept the earlier result, because it has more of this recording.", *said])
+    if not published:
+        return text
+    rounds = [row["context"] for row in published.get("machine_read_rounds") or ()]
+    kills = {int(game_id) for game_id in without_kills}
+    lacking = [f"{'the kills of ' if row['rounds_shown'] else ''}{row['official_map']} ({row['place']})"
+               for row in (published.get("stopped") or {}).get("missing", ())]
+    lacking += dict.fromkeys(f"the kills of {row['official_map']}" for row in rounds if int(row["map_game_id"]) in kills)
+    if lacking:
+        again = "Free some disk space and run" if DISK in error else "Run"
+        them = "them" if len(lacking) > 1 or lacking[0].startswith("the kills of ") else "it"
+        return f"{text} The report still lacks {_listed(lacking)}. {again} the recording again to read {them}."
+    names = list(dict.fromkeys(stopped_at))
+    if not names or not {row["official_map"] for row in rounds}.issuperset(names):
+        return f"{text} Run the recording again."
+    again = " Run the recording again only to have this newer version of the app read it." if older else ""
+    return f"{text} Nothing is left to do, because the report has {_listed(names)}.{again}"
 
 
 def has_less(new: Mapping[str, Any], earlier: Mapping[str, Any]) -> bool:

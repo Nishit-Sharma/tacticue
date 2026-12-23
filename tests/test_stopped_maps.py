@@ -25,7 +25,7 @@ from wayfinder.extraction.killfeed import _UnreadableOCR
 from wayfinder.extraction.scoreboard import _SHEET
 from wayfinder.store import WayfinderStore
 
-KEPT = "The result of the earlier run was kept, because it has more of this recording."
+KEPT = "The report kept the earlier result, because it has more of this recording."
 # Rows of a result that only say in which order it was made.
 _MADE = {"stored_observation_id", "supporting_detection_row_ids"}
 
@@ -246,10 +246,15 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
                 self.start_from("whole")
                 before = self.published(), self.built.dossier()
                 with self.stop_at(how, 1):
-                    source, = self.built.run()["sources"]
+                    batch = self.built.run()
+                source, = batch["sources"]
                 self.assertEqual((source["status"], self.published(), self.built.dossier()), ("failed", *before))
-                self.assertRegex(source["error"], r"^Ascent was read to its end\. Bind \(from .*\) was not read, because ")
-                self.assertTrue(source["error"].endswith(KEPT), source["error"])
+                # The report has Bind, so nothing may say that it was not read, or ask for another run.
+                why = "text recognition stopped" if how == "start" else "a clip could not be made"
+                self.assertRegex(source["error"], rf"^{KEPT} This run stopped at Bind \(from [\d:]+ to [\d:]+\), because {why}\. "
+                                                  r"Nothing is left to do, because the report has Bind\.$")
+                listed = self.built.service().recent_batches(1)["items"][0]
+                self.assertEqual((listed["id"], listed["notes"], listed["recordings"]["failed"]), (batch["id"], [source["error"]], 1))
         self.built.read[:] = []
         self.assert_whole(self.built.run())
         self.assertEqual(self.built.read, [1])
@@ -309,7 +314,8 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
         self.assertEqual(self.built.read, [1])
         self.start_from("whole")
         with mock.patch.object(vision, "visit_selective", cut_off):
-            self.assertTrue(self.built.run()["sources"][0]["error"].endswith(KEPT))
+            self.assertRegex(self.built.run()["sources"][0]["error"], rf"^{KEPT} This run did not read the kills of Bind \(.*\), because "
+                             r"the video could not be read\. Nothing is left to do, because the report has Bind\.$")
         self.assertEqual(self.built.dossier(), self.whole[1])
 
     def test_a_partial_result_that_arrives_after_a_complete_one_is_not_published(self):
@@ -327,7 +333,9 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
         with self.stop_at("start", 1), mock.patch.object(WayfinderStore, "set_source_publication", after_another_run):
             batch = self.built.run()
         self.assertEqual((batch["status"], self.published()), ("failed", self.whole_id))
-        self.assertIn(KEPT, batch["error"])
+        self.assertRegex(batch["error"], rf"^{KEPT} This run stopped at Bind .* Nothing is left to do, because the report has Bind\.$")
+        self.assertNotIn("Run the recording again", batch["sources"][0]["stopped"]["text"])
+        self.assertNotIn("was not read", json.dumps(self.built.dossier()))
 
     def test_a_corrected_map_of_a_partial_result_keeps_its_correction(self):
         with self.stop_at("start", 1):
