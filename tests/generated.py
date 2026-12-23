@@ -119,7 +119,7 @@ _decoded: dict[str, _Decoded] = {}
 def _visit_once(source, plan, visitor, *, source_id=None, **options):
     """visit_selective, except that the real decoder reads each picture of a recording only once."""
 
-    if options or not plan.timestamps_ms:
+    if options or not plan.timestamps_ms or not Path(source).is_file():
         return decode.visit_selective(source, plan, visitor, source_id=source_id, **options)
     content = _content(source)
     recording = _decoded.get(content) or _Decoded(source)
@@ -149,8 +149,12 @@ def _cut_once(spec, source_path, store, **options):
 
 
 def _measured_once(measure):
-    return lambda source, **options: kept(
-        (measure.__name__, _content(source), repr(sorted(options.items()))), lambda: measure(source, **options))
+    def measured(source, **options):
+        if not Path(source).is_file():
+            return measure(source, **options)
+        return kept((measure.__name__, _content(source), repr(sorted(options.items()))), lambda: measure(source, **options))
+
+    return measured
 
 
 @contextmanager
@@ -159,6 +163,9 @@ def decoded_once():
 
     What is kept belongs to the bytes of the recording, so one that a test changes is read again. Every analysis gets
     pictures and clip files of its own. The tests of the decoder and of the clips themselves do not use this.
+
+    Three things differ from the real decoder: when it fails halfway, the app gets none of the pictures before the failure,
+    a decoder that a test replaces is not asked for a recording already seen, and only new pictures count as seeks and copies.
     """
 
     with ExitStack() as stack:
