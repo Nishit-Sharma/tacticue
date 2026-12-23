@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+from collections import defaultdict
 from copy import deepcopy
 from dataclasses import dataclass, replace
+from functools import cache
 from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
@@ -553,12 +555,22 @@ class Report:
 
     def _has_unbound_round_evidence(self, payload: Mapping[str, Any]) -> bool:
         with self.store.session() as session:
-            for round_ in payload.get("round_explorer", {}).get("rounds", []):
-                game_id = round_.get("recorded_as") or round_.get("map_game_id")
+            @cache
+            def of_map(game_id: Any) -> tuple[Any, list[Any], list[GroundTruthCorrection], dict[str, list[SourceEvidence]]]:
+                """One map with its live times, its corrections and the clips of its recording, read once for all its rounds."""
+
                 game = session.get(MapGame, int(game_id)) if str(game_id).isdigit() else None
-                intervals = _effective_interval_rows(session, game.series.segment_id) if game else []
-                corrections = list(session.scalars(select(GroundTruthCorrection).where(
-                    GroundTruthCorrection.map_game_id == game.id).order_by(GroundTruthCorrection.id))) if game else []
+                if game is None:
+                    return None, [], [], {}
+                source, clips = game.series.segment.source, defaultdict(list)
+                for binding, sha in session.execute(select(SourceEvidence, Artifact.sha256).join(Artifact).where(
+                        SourceEvidence.source_id == source.id, SourceEvidence.source_sha256 == source.content_sha256)):
+                    clips[sha].append(binding)
+                return game, _effective_interval_rows(session, game.series.segment_id), list(session.scalars(
+                    select(GroundTruthCorrection).where(GroundTruthCorrection.map_game_id == game.id).order_by(GroundTruthCorrection.id))), clips
+
+            for round_ in payload.get("round_explorer", {}).get("rounds", []):
+                game, intervals, corrections, clips = of_map(round_.get("recorded_as") or round_.get("map_game_id"))
                 owned = [row for row in game.rounds if effective_replacement(corrections, target_type="rounds", target_id=row.id).get("number", row.number) == round_.get("round_number")] if game else []
                 bounds = _round_clip_bounds(game.rounds, corrections, owned[0]) if len(owned) == 1 else None
                 rows = list(round_.get("observations", []))
@@ -567,12 +579,8 @@ class Report:
                 for row in rows:
                     for sha in row.get("evidence_ids", []):
                         timestamp = row.get("timestamp_ms")
-                        bindings = list(session.scalars(select(SourceEvidence).join(Artifact).where(
-                            SourceEvidence.source_id == game.series.segment.source_id,
-                            SourceEvidence.source_sha256 == game.series.segment.source.content_sha256,
-                            Artifact.sha256 == sha))) if game else []
                         if bounds is None or type(timestamp) is not int or not any(
-                                _clip_certifies(binding, timestamp, owned[0].id, bounds, intervals) for binding in bindings):
+                                _clip_certifies(binding, timestamp, owned[0].id, bounds, intervals) for binding in clips.get(sha, ())):
                             return True
         return False
 
