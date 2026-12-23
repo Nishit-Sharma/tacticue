@@ -28,6 +28,8 @@ _FRAME_WIDTH = 3
 _FRAME_HEIGHT = 4
 _FPS = 5
 _VIDEOTOOLBOX_MAX_LINEAR_GAP_MS = 2_000
+# Some Macs refuse other codecs, so those are always read in software.
+_HARDWARE_CODECS = {"h264", "hevc", "vp9", "av1"}
 # Decoding is slower than reading the frames, and one decoder leaves half of the video hardware idle.
 _DECODERS = 2
 _PART_MS = 30_000
@@ -402,8 +404,8 @@ def _videotoolbox_gate() -> tuple[bool, str | None]:
     return True, None
 
 
-def _probe_video(source: str | Path) -> tuple[float, int, int, bool]:
-    """The frame rate, width and height, and whether the colors use the full range of values."""
+def _probe_video(source: str | Path) -> tuple[float, int, int, bool, str]:
+    """The frame rate, width and height, whether the colors use the full range of values, and the codec."""
 
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
@@ -416,7 +418,7 @@ def _probe_video(source: str | Path) -> tuple[float, int, int, bool]:
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=avg_frame_rate,width,height,color_range",
+            "stream=codec_name,avg_frame_rate,width,height,color_range",
             "-of",
             "json",
             str(source),
@@ -436,7 +438,7 @@ def _probe_video(source: str | Path) -> tuple[float, int, int, bool]:
         raise ContractError("ffprobe did not return valid CFR video metadata") from exc
     if not math.isfinite(fps) or fps <= 0 or width <= 0 or height <= 0:
         raise ContractError("ffprobe returned invalid video geometry or FPS")
-    return fps, width, height, stream.get("color_range") == "pc"
+    return fps, width, height, stream.get("color_range") == "pc", str(stream.get("codec_name"))
 
 
 def _any_of(ticks: Sequence[int]) -> str:
@@ -692,7 +694,7 @@ def _visit_videotoolbox(
     """
 
     started = time.perf_counter()
-    fps, width, height, full_range = _probe_video(source)
+    fps, width, height, full_range, codec = _probe_video(source)
     if not plan.timestamps_ms:
         return (
             DecodeStats(
@@ -714,8 +716,9 @@ def _visit_videotoolbox(
     indices = times.nearest(plan)
     frame_size = width * height * 3
     frames_read = copies = seeks = 0
-    fallback_reason: str | None = None
-    backend = "ffmpeg-videotoolbox-corevideo"
+    # Why software is used, and from when. The backend is saved with what is read from the pictures.
+    fallback_reason = None if codec in _HARDWARE_CODECS else f"{codec} video is always read in software"
+    backend = "ffmpeg-videotoolbox-corevideo" if fallback_reason is None else "ffmpeg-software"
 
     def start(group: tuple[int, ...]) -> _PartDecoder:
         # Pictures are chosen by their stored time, and only the first of two that share one.
@@ -766,7 +769,7 @@ def _visit_videotoolbox(
                     pixels = decoder.frame(shown_ms)
                 except _HardwareFailed as error:
                     fallback_reason = str(error)
-                    backend += f", in software from {_clock(shown_ms)}"  # Saved with what is read from the pictures.
+                    backend += f", in software from {_clock(shown_ms)}"
                     waiting.extendleft(reversed([group[place:], *(later for later, _decoder in list(running)[1:])]))
                     for _group, failed in running:
                         failed.stop()

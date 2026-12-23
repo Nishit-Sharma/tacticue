@@ -288,6 +288,23 @@ class TroubledDecoderTests(unittest.TestCase):
                 self.assertEqual(len(pictures), 20)
                 self.assertTrue(b"".join(pictures) == expected, "the pictures differ")
 
+    def test_a_codec_that_some_macs_refuse_is_read_in_software_from_the_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source, commands, real = f"{directory}/old.mp4", [], subprocess.Popen
+            subprocess.run(("ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=320x180:rate=10:duration=2",
+                            "-c:v", "mpeg4", source), check=True)
+
+            def start(command, *args, **options):
+                commands.append(command)
+                return real(command, *args, **options)
+
+            with (mock.patch.object(decode, "_videotoolbox_gate", return_value=(True, None)),
+                  mock.patch.object(decode.subprocess, "Popen", start)):
+                stats, _fps = visit_selective(source, DecodePlan.requested(timestamps_ms=range(0, 2_000, 100)), lambda _frame: None)
+        self.assertEqual((stats.frames_read, stats.backend, stats.hardware_decode), (20, "ffmpeg-software", False))
+        self.assertIn("mpeg4", stats.fallback_reason)
+        self.assertFalse([command for command in commands if "-hwaccel" in command])
+
     def test_an_unexpected_error_on_a_decoder_thread_reaches_the_caller(self):
         for failing_read in (0, 5, 60):
             with self.subTest(failing_read=failing_read):
