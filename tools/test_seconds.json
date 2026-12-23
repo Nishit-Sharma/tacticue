@@ -166,7 +166,7 @@
   "tests.test_official_workflow.OfficialWorkflowTests.test_the_credit_is_needed_as_soon_as_anything_from_grid_is_saved": 4,
   "tests.test_official_workflow.OfficialWorkflowTests.test_the_report_is_the_same_as_with_a_match_listed_by_hand": 4,
   "tests.test_official_workflow.OfficialWorkflowTests.test_without_the_service_the_result_is_the_same_as_before_with_a_plain_reason": 6,
-  "tests.test_opened_clips.OpenedClipTests": 7,
+  "tests.test_opened_clips.OpenedClipTests": 13,
   "tests.test_opened_clips.WholeApp.test_GUARD_a_run_cuts_nothing_for_a_plant_and_opening_it_in_the_report_plays_it": 16,
   "tests.test_part_claims.ClaimTests": 10,
   "tests.test_part_evidence.EvidenceTests.test_a_round_without_any_kill_is_counted_with_a_clip_of_its_end": 9,

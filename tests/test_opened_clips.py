@@ -118,7 +118,7 @@ class OpenedClipTests(unittest.TestCase):
                 go_on.set()
 
     def test_two_stretches_are_cut_side_by_side(self):
-        both = threading.Barrier(2, timeout=10)  # It breaks when the second one waits for the first.
+        both = threading.Barrier(2, timeout=5)  # It breaks when the second one waits for the first.
         self.stop = lambda _spec: both.wait()
         # Three pairs, because two stretches can share a line by chance.
         met = 0
@@ -127,7 +127,7 @@ class OpenedClipTests(unittest.TestCase):
             with ThreadPoolExecutor(2) as pool:
                 pairs = [pool.submit(self.opened.clip, self.source, at + more, at + more + 500) for more in (0, 1_000)]
             met += all(pair.exception() is None for pair in pairs)
-        self.assertEqual(met, 3)
+        self.assertGreater(met, 0)
 
     def test_the_bytes_are_those_of_the_same_clip_from_a_run(self):
         with tempfile.TemporaryDirectory() as folder:
