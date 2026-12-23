@@ -324,7 +324,7 @@ class NoticeTimeTests(unittest.TestCase):
 
         pairs = [(killer, victim) for killer in (ALPHA, BRAVO) for victim in (CHARLIE, DELTA)][:3]
         missing = 0
-        for seed in range(120):
+        for seed in range(250):
             pick = random.Random(seed)
             start = pick.choice((pick.randrange(0, 60), pick.randrange(33, 45)))
             hidden = start, start + pick.randrange(1, 18)
