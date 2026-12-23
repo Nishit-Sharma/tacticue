@@ -118,6 +118,8 @@ class PositionTrack:
             out["doubts"].append({"kind": "no_places", "who": None, "text": NO_PLACES})
         elif self._no_map or (self.live and self.ground is None):
             out["doubts"].append({"kind": "no_map", "who": None, "text": NO_MAP})
+        elif self.ground is not None and self._callouts() is None:
+            out["doubts"].append({"kind": "no_areas", "who": None, "text": NO_AREAS})
         out["map"] = self.ground.fit.map_id if self.ground else None
         out["printed"] = [[m.area, round(m.u * UNITS), round(m.v * UNITS)] for m in self._printed(step_ms)]
         return out
@@ -178,18 +180,24 @@ class PositionTrack:
             self._ocr = lambda pixels, language: _apple_vision_ocr(pixels, (), language)
         return self._ocr(sheet, self.language)
 
+    def _callouts(self) -> dict[str, list] | None:
+        return _callouts(self.reader.pictures, self.ground.fit.map_id) if self.ground else None
+
     def _printed(self, step_ms: int) -> tuple[Marker, ...]:
-        if self.ground is None:
-            return ()
-        try:
-            callouts = self.reader.pictures.callouts(self.ground.fit.map_id)
-        except PositionsUnavailable:
+        if (callouts := self._callouts()) is None:
             return ()
         names = area_names(callouts, self.language)
         return printed_markers(
             [Watched(at, name, area_printed(self._texts.get(at, ""), names), u, v) for at, (name, u, v) in self._watched.items()],
             step_ms,
         )
+
+
+def _callouts(pictures: Pictures, map_id: str) -> dict[str, list] | None:
+    try:
+        return pictures.callouts(map_id)
+    except PositionsUnavailable:
+        return None
 
 
 def area_names(callouts: Mapping[str, Sequence], language: str) -> dict[str, str]:
@@ -241,11 +249,7 @@ def _outline(view: np.ndarray, x: float, y: float) -> float:
 
 def map_areas(saved: Mapping[str, Any], pictures: Pictures) -> MapAreas | None:
     """The named areas for `facts`, from the callout points and what this recording printed. None without them."""
-    if not saved.get("map"):
-        return None
-    try:
-        callouts = pictures.callouts(saved["map"])
-    except PositionsUnavailable:
+    if not saved.get("map") or (callouts := _callouts(pictures, saved["map"])) is None:
         return None
     printed = [Marker(area, u / UNITS, v / UNITS) for area, u, v in saved["printed"]]
     return MapAreas(pictures.plan(saved["map"]), callout_markers({name: row[:3] for name, row in callouts.items()}), printed)

@@ -158,6 +158,13 @@ class NamedAreas(unittest.TestCase):
         alone = Marker("B Main", 0.7, 0.4)
         self.assertEqual((*good, alone), drop_misfits([*good, Marker("B Site", 0.105, 0.4), alone]))
 
+    def test_a_name_printed_far_from_its_own_point_teaches_nothing(self) -> None:
+        """The picture of a device in B Site, while the outlined player walks through A Main."""
+        areas = MapAreas(hall(), callout_markers(CALLOUTS), PRINTED + printed(("B Site", 0.3, 0.42)))
+        self.assertNotEqual("B Site", areas.on_site(0.32, 0.42)[0])
+        self.assertNotIn("B Site", (areas.name(0.32, 0.42).area, *areas.name(0.32, 0.42).either))
+        self.assertEqual("A Main", areas.name(0.4, 0.42).area)
+
     def test_parts_and_sites(self) -> None:
         self.assertEqual("Attacker Side", part_of("Attacker Side Spawn"))
         self.assertEqual("Mid", part_of("Mid Link"))

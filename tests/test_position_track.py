@@ -153,7 +153,7 @@ class Track(unittest.TestCase):
 
     def test_without_the_names_file_places_have_no_names(self) -> None:
         track, saved = run(callouts=None)
-        self.assertEqual([], saved["printed"])
+        self.assertEqual(([], ["no_areas"]), (saved["printed"], [row["kind"] for row in saved["doubts"]]))
         self.assertIsNone(map_areas(saved, track.reader.pictures))
         teams = {name: team for name, (_, team) in PLAYERS.items()}
         row = facts(saved, [RoundPlay(1, 0, 9_500, "Red")], teams, None)[0]

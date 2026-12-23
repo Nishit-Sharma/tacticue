@@ -30,6 +30,7 @@ STOREY_REACH = 0.04
 LEARNED = 0.05  # how near a printed place has to be for names to be told
 ENOUGH_PLACES = 8  # an area printed in fewer places than this may reach further than they show
 POINT_REACH = 0.2  # how far such an area may reach from its callout point
+ASTRAY = 0.35  # an area printed further than this from its callout point was printed for a device or somebody else
 SPAWN_REACH = 0.3  # a spawn is a whole part of the map with one point
 
 SITE, SPAWN = "Site", "Spawn"
@@ -121,17 +122,17 @@ class MapAreas:
     """The names of one map. Making it takes a second or two; asking it is a look into a table."""
 
     def __init__(self, plan: np.ndarray, callouts: Sequence[Marker], printed: Sequence[Marker] = ()) -> None:
-        printed = drop_misfits(printed)
-        markers = (*callouts, *printed)
-        if not markers:
+        if not (*callouts, *printed):
             raise ValueError("a map without markers has no named areas")
-        self.names = sorted({m.area for m in markers})
+        self.names = sorted({m.area for m in (*callouts, *printed)})
         self.floor = _floor(plan)
-        self._walks = self._by_name(markers)
+        from_point = self._by_name(callouts)
+        printed = drop_misfits([m for m in printed if not self._astray(m, from_point)])
+        self._walks = self._by_name((*callouts, *printed)) if printed else from_point
         to_printed = _walks(self.floor, _cells(printed))
         self._learned = to_printed <= LEARNED
         reach = np.array([SPAWN_REACH if name.endswith(SPAWN) else POINT_REACH for name in self.names])
-        self._in_reach = (self._by_name(callouts) if printed else self._walks) <= reach[:, None, None]
+        self._in_reach = from_point <= reach[:, None, None]
         places = Counter(area for area, _ in {(m.area, _cell(m.u, m.v)) for m in printed})
         self.little_known = {name for name in self.names if places[name] < ENOUGH_PLACES}
         little_known = np.array([name in self.little_known for name in self.names])[:, None, None]
@@ -146,6 +147,13 @@ class MapAreas:
 
     def _by_name(self, markers: Sequence[Marker]) -> np.ndarray:
         return np.stack([_walks(self.floor, _cells(m for m in markers if m.area == name)) for name in self.names])
+
+    def _astray(self, marker: Marker, from_point: np.ndarray) -> bool:
+        """Spawns are left alone: they are large and have one point. So is an area without a point."""
+        cell = _cell(marker.u, marker.v)
+        if cell is None or marker.area.endswith(SPAWN):
+            return False
+        return ASTRAY < from_point[self.names.index(marker.area)][cell] < np.inf
 
     def _near_as_the_nearest(self, callouts: Sequence[Marker]) -> np.ndarray:
         heights = {m.area: m.height for m in callouts if m.height is not None}
