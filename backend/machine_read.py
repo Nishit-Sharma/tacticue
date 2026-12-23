@@ -13,6 +13,7 @@ from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Seq
 from sqlalchemy import select
 
 from wayfinder import reader_version
+from backend import unfinished
 from backend.round_findings import round_findings
 from wayfinder.analysis.round_claims import round_claims, rounds_text as _rounds
 from wayfinder.corrections import effective_replacement
@@ -169,12 +170,13 @@ def machine_read_report(
             if row.game_id in source.teams_of:
                 continue
             unknowns.append(source.named(row, names, several))
-    not_read = [source.named(row, names, several) for source in recordings for row in source.said
-                if row.text == (source.analysis.get("stopped") or {}).get("text")]
+    unread, elsewhere = zip(*(unfinished.not_in_report(source.analysis) for source in recordings)) if recordings else ((), ())
+    not_read = [_with_its_map(source, row, names, several) for source, texts in zip(recordings, unread) for row in source.said
+                if row.text == (source.analysis.get("stopped") or {}).get("text") or row.text in texts]
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns)), "read_again": read_again}
     if rounds:
         once = one_per_round(facts)
-        part["claims"] = round_claims(once, every_map=not not_read)
+        part["claims"] = round_claims(once, every_map=not not_read, other_event=any(elsewhere))
     if facts:
         # As the notices say it: the team's full name where the match is known.
         shown_as = next(row["target_team"] for row in rounds if row["map_game_id"] == facts[0].map_game_id)
@@ -276,6 +278,14 @@ class _Recording:
         if about is None and row.game_id is None:
             return f"{self.name}: {row.text}"
         return row.text.replace(": ", f" in {self.name}: ", 1) if names[about] > 1 else row.text
+
+
+def _with_its_map(source: _Recording, row: _Said, names: Mapping[str, int], several: bool) -> str:
+    """A notice as the list of what is unknown has it, whether or not it is about a map of this report."""
+
+    if teams := source.teams_of.get(row.game_id):
+        return row.about(source.label(row.game_id, names), teams)
+    return source.named(row, names, several)
 
 
 def _rounds_by_game(analysis: Mapping[str, Any]) -> dict[int, list[Mapping[str, Any]]]:

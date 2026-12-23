@@ -25,6 +25,17 @@ VIDEO = "the video could not be read"
 DISK = "the disk is full"
 
 
+# How an analysis says that a map which the recording shows is not in its result. First the reasons of a map that belongs to
+# another event. Any other reason after these words is from before maps without a match were read.
+_ELSEWHERE = re.compile(r"The map from [\d:]+ to [\d:]+ is not in this report: (?:This map is from |The match that a person chose for "
+                        "this map, |The official match that fits (?:belongs to another event|was played on ))")
+_UNREAD = re.compile(r"The map from [\d:]+ to [\d:]+ is not in this report: |"
+                     r"The scoreboard was read from [\d:]+ to [\d:]+, but (?:the app does not know (?:which match|whether) |"
+                     r".* is the only team name that could be read there)|"
+                     r"(?:.+?: )?Another map starts in this recording, from |(?:.+?: )?This recording shows \d+ maps: .* The app cannot tell ")
+_PLACE = re.compile(r"\d+:\d\d:\d\d to \d+:\d\d:\d\d")
+
+
 class MapPart(NamedTuple):
     game_id: int
     official_map: str
@@ -147,6 +158,22 @@ def results_missing(names: Sequence[str]) -> str:
     """What to say about recordings whose saved results are not where the app keeps them."""
 
     return f"The saved results of {_listed(names)} are missing from the app's data folder. They show again once the missing files are back."
+
+
+def not_in_report(analysis: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """What an analysis says about maps that its recording shows and that it does not have, besides those of a stopped run:
+    first the maps that were not read, then those that belong to another event. A map of two other teams is neither."""
+
+    texts = [text for text in analysis.get("unknowns") or () if isinstance(text, str)]
+    elsewhere = [text for text in texts if _ELSEWHERE.match(text)]
+    return [text for text in texts if _UNREAD.match(text) and text not in elsewhere], elsewhere
+
+
+def still_missing(texts: Iterable[str], published: Mapping[str, Any]) -> list[str]:
+    """Those of these texts whose part of the recording the published analysis lacks as well."""
+
+    places = {place for rows in not_in_report(published) for text in rows for place in _PLACE.findall(text)}
+    return [text for text in texts if not places.isdisjoint(_PLACE.findall(text))]
 
 
 def why_no_rounds(analysis: Mapping[str, Any]) -> str | None:

@@ -1,6 +1,7 @@
 """Sentences of the app that were wrong or unclear to a coach. Each test names the one that it keeps right."""
 from __future__ import annotations
 
+import json
 import shutil
 import tempfile
 import unittest
@@ -10,9 +11,10 @@ from sqlalchemy import select
 
 from backend import unfinished
 from backend.workflow import LocalWorkflowService
+from tests.parts import TARGET, PartCase, first_kill, round_, save_rounds
 from tests.scoreboard_video import app
 from wayfinder.artifacts import ArtifactStore
-from wayfinder.domain import Artifact, SourcePublication
+from wayfinder.domain import Artifact, SourcePublication, StageRun
 from wayfinder.store import WayfinderStore
 
 
@@ -59,6 +61,90 @@ class KeptResultTests(unittest.TestCase):
         ):
             with self.subTest(said):
                 self.assertEqual(unfinished.kept(*args, **more), start + said)
+
+
+class AbsentMapTests(PartCase):
+    """A map that the recording shows and the report lacks, in the counts over all maps and in the list of batches."""
+
+    PART = "from 0:01:48 to 0:02:35"
+    UNREAD = (
+        f"Bind: Another map starts in this recording, {PART}. It was not read.",
+        f"The scoreboard was read {PART}, but the app does not know whether FXS or RVN is the team you want to scout. Choose it "
+        "on the page of this batch, and the rounds are saved.",
+        f"The scoreboard was read {PART}, but the app does not know which match is shown there, so no rounds or kills were saved "
+        "from that part.",
+        f"The scoreboard was read {PART}, but FXS is the only team name that could be read there, on both sides. The teams may "
+        "have changed places, so nobody can tell who won, and no rounds were saved from that part.",
+        # From before maps without a match were read.
+        f"The map {PART} is not in this report: No official map fits the scores in this recording.",
+    )
+    ELSEWHERE = (
+        f"The map {PART} is not in this report: This map is from VCT Elsewhere, and the report of this recording covers VCT Nowhere.",
+        f"The map {PART} is not in this report: The official match that fits was played on 2031-03-02, outside the event you chose.",
+        f"The map {PART} is not in this report: The official match that fits belongs to another event than the one you chose.",
+        f"The map {PART} is not in this report: The match that a person chose for this map, Ascent of Paper Rex against KRÜ on "
+        "2031-07-25, is from VCT Nowhere, and this report covers another event.",
+    )
+    # A map that was read, and those of other teams, are not missing.
+    NOTHING = (
+        f"The app did not compare the map {PART} with the official record: No official map fits the scores in this recording.",
+        f"The scoreboard was read {PART}, but it shows ABC and XYZ, not Paper Rex, so no rounds or kills were saved from that part.",
+        f"The scoreboard was read {PART}, but KRÜ does not play in the match shown there, so no rounds or kills were saved from "
+        "that part.",
+    )
+
+    @classmethod
+    def setUpClass(cls):
+        cls.built = cls.enterClassContext(app())
+        cls.batch = cls.built.run()["id"]
+        cls.rows = [round_(number, "us" if number % 2 else "them", kills=first_kill(TARGET[0])) for number in range(1, 7)]
+
+    def save(self, text):
+        """The same analysis with this text, as the result of the batch and of the report."""
+
+        save_rounds(self.built, ("Ascent", self.rows), ("Bind", self.rows))
+        with self.built.store.session() as session:
+            result = json.loads(self.built.artifacts.resolve(session.get(Artifact, self.published(session))).read_bytes())
+        result["analysis"]["unknowns"].append(text)
+        artifact = self.built.store.register_artifact(self.built.artifacts.put_bytes(json.dumps(result).encode(), "application/json"))
+        with self.built.store.session() as session:
+            session.scalars(select(SourcePublication)).one().result_artifact_id = artifact.id
+            session.scalars(select(StageRun).where(StageRun.stage_key == "source:0")).one().output_artifact_id = artifact.id
+
+    @staticmethod
+    def published(session):
+        return session.scalar(select(SourcePublication.result_artifact_id))
+
+    def test_each_case_has_its_own_words(self):
+        for texts, start, end, unread in (
+            (self.UNREAD, "Over the maps that were read, ", " Not every map was read.", True),
+            (self.ELSEWHERE, "Over the maps in this report, ", " A map from another event is not counted.", False),
+            (self.NOTHING, "Over all maps, they won 6 of 12 rounds on attack", ".", False),
+        ):
+            for text in texts:
+                with self.subTest(text):
+                    self.save(text)
+                    part = self.part()
+                    said = self.claim("rounds_won", official_map=None, part={**part, "claims": [
+                        row for row in part["claims"] if row["official_map"] is None]})["text"]
+                    self.assertEqual("Not every map" in said, unread)
+                    self.assertTrue(said.startswith(start) and said.endswith(end), said)
+                    self.assertEqual(part.get("maps_not_read"), [text] if unread else None)
+                    noted = [] if texts == self.NOTHING else [text]
+                    service = self.built.service()
+                    self.assertEqual(service.recent_batches(1)["items"][0].get("notes", []), noted)
+                    self.assertEqual(service.batch(self.batch)["sources"][0]["absent"], noted)
+
+    def test_an_old_batch_does_not_name_a_map_that_the_report_has_by_now(self):
+        self.save(self.UNREAD[1])
+        with self.built.store.session() as session:
+            first = self.published(session)
+        self.save("Nothing is missing.")
+        with self.built.store.session() as session:
+            session.scalars(select(StageRun).where(StageRun.stage_key == "source:0")).one().output_artifact_id = first
+        service = self.built.service()
+        self.assertNotIn("notes", service.recent_batches(1)["items"][0])
+        self.assertEqual(service.batch(self.batch)["sources"][0]["absent"], [])
 
 
 class MovedFolderTests(unittest.TestCase):

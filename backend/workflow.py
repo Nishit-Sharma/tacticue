@@ -235,6 +235,8 @@ class _ResultSummary(NamedTuple):
     # What the result says about maps that it lacks, and why it has no rounds.
     stopped: Mapping[str, Any] | None
     no_rounds: str | None
+    # What it says about other maps of the recording that it does not have.
+    absent: tuple[str, ...] = ()
 
 
 class _IncompleteReadings(RuntimeError):
@@ -1432,6 +1434,8 @@ class LocalWorkflowService:
         error = batch_run.error
         for run, row in zip(source_runs, sources):
             row["error"] = self._error_now(row["error"], run.input_json, team, window)
+            if row["absent"]:
+                row["absent"] = self._absent_now(row["absent"], row["source_id"], team, window)
             if row["stopped"]:
                 if error and (own := f"{row['stopped']['text']} {unfinished.KEPT}") in error:
                     error = error.replace(own, self._error_now(own, run.input_json, team, window))
@@ -1466,6 +1470,13 @@ class LocalWorkflowService:
             published = publication and _published_analysis(session, publication)
             # Another run can also have published more before this one ended.
             return unfinished.now(stopped, published, later=publication.result_artifact_id > artifact_id) if published else stopped
+
+    def _absent_now(self, texts: Sequence[str], source_id: int, target_team: str, meta_window_id: str) -> list[str]:
+        """What a finished analysis says about other maps of its recording, without those that the report has by now."""
+
+        with self.store.session() as session:
+            published = self._published(session, source_id, target_team, meta_window_id)
+        return unfinished.still_missing(texts, published) if published else list(texts)
 
     def _error_now(self, error: Any, inputs: Mapping[str, Any], target_team: str, meta_window_id: str) -> Any:
         """The error of a recording's run. One that kept an earlier result says what the report has now."""
@@ -1537,6 +1548,8 @@ class LocalWorkflowService:
                            and (result := self._result_summary(part.output_artifact_id))}
                 stopped = [self._stopped_now(result.stopped, result.source_id, artifact_id, team, window)["text"]
                            for artifact_id, result in results.values() if result.stopped]
+                absent = [text for _id, result in results.values() if result.absent
+                          for text in self._absent_now(result.absent, result.source_id, team, window)]
                 no_rounds = [result.no_rounds for _id, result in results.values() if result.no_rounds]
                 # A run that kept an earlier result failed, but the report is still there. Any other error is on the page of the batch.
                 kept = [self._error_now(part.error, _saved_inputs(part.inputs), team, window)
@@ -1548,7 +1561,7 @@ class LocalWorkflowService:
                     "recordings": {"total": len(states), "done": states.count("completed"), "failed": states.count("failed"),
                                    **({"partly_read": len(stopped)} if stopped else {}),
                                    **({"no_rounds": len(no_rounds)} if no_rounds else {})},
-                    **({"notes": notes} if (notes := list(dict.fromkeys([*kept, *stopped, *no_rounds]))) else {}),
+                    **({"notes": notes} if (notes := list(dict.fromkeys([*kept, *stopped, *no_rounds, *absent]))) else {}),
                     "has_dossier": self._links_to_dossier({result.source_id for _id, result in results.values()} - {None}, team_name(team) or team, window),
                 }
                 json.dumps(listed, ensure_ascii=False).encode()  # Half a character in a name cannot be sent.
@@ -1570,7 +1583,8 @@ class LocalWorkflowService:
             analysis = result["analysis"] if isinstance(result.get("analysis"), dict) else None
             self._result_summaries[artifact_id] = _ResultSummary(
                 source_id, (analysis or {}).get("stopped"),
-                None if analysis is None else unfinished.why_no_rounds(analysis))
+                None if analysis is None else unfinished.why_no_rounds(analysis),
+                tuple(text for texts in unfinished.not_in_report(analysis or {}) for text in texts))
         return self._result_summaries[artifact_id]
 
     def _shown_sources(self, target_team: str, meta_window_id: str) -> set[int]:
@@ -3974,6 +3988,7 @@ class LocalWorkflowService:
             "error": run.error,
             "stopped": analysis.get("stopped") if isinstance(analysis, dict) else None,
             "no_rounds": no_rounds,
+            "absent": [text for texts in unfinished.not_in_report(analysis) for text in texts] if isinstance(analysis, dict) else [],
         }
 
     def _map_games(

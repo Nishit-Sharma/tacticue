@@ -309,6 +309,9 @@ function UploadWorkflow() {
               </div>
               {isFinished(batch.status) && batch.meta_window_id ? <MatchSearch team={batch.target_team} window={batch.meta_window_id} onFound={refetch} /> : null}
               {(batch.sources || []).filter(sourceNote).map((row) => <div key={row.index} className="alert" data-tone="warning">Source {row.index + 1}: {sourceNote(row)}</div>)}
+              {(batch.sources || []).flatMap((row) => (row.absent || []).filter((text) => text !== sourceNote(row)).map((text) => (
+                <div key={`${row.index}:${text}`} className="alert" data-tone="warning">Source {row.index + 1}: {text}</div>
+              )))}
               {batch.status === "partial" && recordings.failed ? <div className="alert" data-tone="warning">Some sources failed. Available Map Games and dossiers remain usable.</div> : null}
               {batch.error ? <div role="alert" className="alert" data-tone="error">{batch.error}</div> : null}
               {progressError ? (
