@@ -6,7 +6,7 @@ from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Any, Optional
 
-from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Request
+from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
@@ -197,6 +197,11 @@ def submit_batch(payload: BatchSubmit, background_tasks: BackgroundTasks):
 @app.get("/workflow/meta-windows")
 def workflow_meta_windows():
     return {"items": workflow.meta_windows()}
+
+
+@app.get("/workflow/batches")
+def list_batches(limit: int = Query(default=20, ge=1, le=10_000)):
+    return workflow.recent_batches(limit)
 
 
 @app.get("/workflow/batches/{batch_id}")

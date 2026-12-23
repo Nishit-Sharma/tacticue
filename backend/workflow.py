@@ -14,7 +14,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Iterable, Iterator, Mapping, Sequence
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import Text, delete, func, select, text, type_coerce, update
 from sqlalchemy.exc import OperationalError
 
 from wayfinder.analysis import (
@@ -1171,24 +1171,9 @@ class LocalWorkflowService:
              "official_match": self._official_match(searches.get(int(run.stage_key.split(":", 1)[1])))}
             for run in source_runs
         ]
-        failed = sum(row["status"] == "failed" for row in sources)
-        completed = sum(row["status"] == "completed" for row in sources)
-        terminal = completed + failed
-        if batch_run.status == "failed":
-            status = "failed"
-        elif terminal < len(sources):
-            status = "processing" if batch_run.status == "running" or searches else "pending"
-        elif failed:
-            status = "partial"
-        else:
-            status = "completed"
-
-        team = str(batch_run.input_json.get("target_team", ""))
-        window = str(batch_run.input_json.get("meta_window_id", ""))
-        if not window:
-            window = next((row["official_match"]["meta_window_id"] for row in sources
-                           if row["official_match"] and row["official_match"]["meta_window_id"]), "")
-            team = self.recorded_context.report_team(team)
+        terminal = sum(row["status"] in {"completed", "failed"} for row in sources)
+        status = _batch_status(batch_run.status, [row["status"] for row in sources], bool(searches))
+        team, window = self._batch_scope(batch_run.input_json, (row["official_match"] for row in sources))
         return {
             "id": batch_id,
             "status": status,
@@ -1206,6 +1191,67 @@ class LocalWorkflowService:
             ),
             "error": batch_run.error,
         }
+
+    def _batch_scope(self, inputs: Mapping[str, Any], matches: Iterable[Mapping[str, Any] | None]) -> tuple[str, str]:
+        """The team and Meta Window of a batch. Without a chosen window, the first official match with one gives it."""
+
+        team, window = str(inputs.get("target_team", "")), str(inputs.get("meta_window_id", ""))
+        if window:
+            return team, window
+        window = next((match["meta_window_id"] for match in matches if match and match["meta_window_id"]), "")
+        return self.recorded_context.report_team(team), window
+
+    def recent_batches(self, limit: int) -> dict[str, Any]:
+        """The newest batches first, each with its state and how many of its recordings are finished, without results."""
+
+        with self.store.session() as session:
+            total = session.scalar(select(func.count()).select_from(StageRun).where(StageRun.stage_key == "batch"))
+            # The inputs are read as text, so that a damaged row does not hide the others.
+            batches = session.execute(
+                select(StageRun.job_key, StageRun.status, StageRun.created_at_ms,
+                       type_coerce(StageRun.input_json, Text).label("inputs"))
+                .where(StageRun.stage_key == "batch").order_by(StageRun.id.desc()).limit(limit)).all()
+            parts: dict[str, list[Any]] = {row.job_key: [] for row in batches}
+            for part in session.execute(
+                    select(StageRun.job_key, StageRun.stage_key, StageRun.status, StageRun.output_artifact_id)
+                    .where(StageRun.job_key.in_(parts), StageRun.stage_key != "batch").order_by(StageRun.id)):
+                parts[part.job_key].append(part)
+            reports: dict[tuple[str, str], int] = {}
+            for row in session.execute(
+                    select(type_coerce(StageRun.input_json, Text).label("inputs"), StageRun.updated_at_ms)
+                    .where(StageRun.stage_key == "dossier", StageRun.status == "completed", StageRun.stale.is_(False),
+                           StageRun.output_artifact_id.is_not(None))):
+                inputs = _saved_inputs(row.inputs)
+                # A report on no map has nothing to read. Older reports do not name their maps here.
+                if inputs and inputs.get("map_game_ids") != []:
+                    scope = str(inputs.get("target_team", "")).casefold(), str(inputs.get("meta_window_id", ""))
+                    reports[scope] = max(reports.get(scope, 0), row.updated_at_ms)
+        names: dict[str, str] = {}
+        items = []
+        for row in batches:
+            item = {"id": row.job_key.removeprefix("batch:"), "started_at_ms": row.created_at_ms}
+            try:
+                self._batch_key(item["id"])
+                if (inputs := _saved_inputs(row.inputs)) is None:
+                    raise ValueError("The batch cannot be read")
+                searches = sorted((part for part in parts[row.job_key] if part.stage_key.startswith("official_match:")),
+                                  key=lambda part: int(part.stage_key.split(":", 1)[1]))
+                states = [part.status for part in parts[row.job_key] if part.stage_key.startswith("source:")]
+                team, window = self._batch_scope(inputs, map(self._official_match, searches))
+                if team not in names:
+                    names[team] = self.recorded_context.team_name(self.recorded_context.metadata.resolve_team(team) or team)
+                done = states.count("completed")
+                reported = reports.get((self.recorded_context.report_team(team).casefold(), window)) if window else None
+                items.append({
+                    **item, "readable": True, "status": _batch_status(row.status, states, bool(searches)),
+                    "target_team": team, "target_team_name": names[team], "meta_window_id": window,
+                    "recordings": {"total": len(states), "done": done, "failed": states.count("failed")},
+                    # A report is per team and Meta Window, so an earlier batch can have made the one there is.
+                    "has_dossier": reported is not None and (done > 0 or reported >= row.created_at_ms),
+                })
+            except (AttributeError, KeyError, TypeError, ValueError):
+                items.append({**item, "readable": False})
+        return {"items": items, "total": total}
 
     def _official_match(self, search: StageRun | None) -> dict[str, Any] | None:
         """What the search for a recording's match found, with the match the recording has now."""
@@ -4034,6 +4080,28 @@ def _recording_names(session: Any, target_team: str, meta_window_id: str) -> dic
             names[source.id] = (name if len(sources) == 1 else f"{folder}/{name}" if len(set(folders)) == len(folders)
                                 else f"{name} (file {number} of {len(sources)} with this name)")
     return names
+
+
+def _batch_status(batch: str, sources: Sequence[str], searched: bool) -> str:
+    """The state of a batch, from its own run, those of its recordings, and whether a search for a match began."""
+
+    if batch == "failed":
+        return "failed"
+    if any(status not in {"completed", "failed"} for status in sources):
+        return "processing" if batch == "running" or searched else "pending"
+    return "partial" if "failed" in sources else "completed"
+
+
+def _saved_inputs(saved: str | None) -> dict[str, Any] | None:
+    try:
+        inputs = json.loads(saved or "")
+    except ValueError:
+        return None
+    return inputs if isinstance(inputs, dict) else None
+
+
+def _recording_name(source: Source) -> str:
+    return source.locator if source.locator.startswith(("http://", "https://")) else Path(source.locator).name
 
 
 def _digest(value: str) -> str:
