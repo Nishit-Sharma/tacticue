@@ -301,10 +301,9 @@ class RealReportTests(unittest.TestCase):
         """Which batches link to the dossier, oldest first, after comparing each with the maps of the report it opens."""
         service, links = built.service(), []
         for row in service.recent_batches(20)["items"][::-1]:
-            opened = service._report.open(target_team=row["target_team_name"], meta_window_id=row["meta_window_id"]).map_game_ids if (
+            listed = service.dossier(target_team=row["target_team_name"], meta_window_id=row["meta_window_id"])["recordings"] if (
                 row["meta_window_id"]) else []
-            with built.store.session() as session:
-                held = {session.get(MapGame, game).series.segment.source_id for game in opened}
+            held = {recording["source_id"] for recording in listed if any(played["in_report"] for played in recording["maps"])}
             own = {source["source_id"] for source in service.batch(row["id"])["sources"] if source["status"] == "completed"}
             self.assertEqual(row["has_dossier"], bool(own & held), row)
             links.append(row["has_dossier"])

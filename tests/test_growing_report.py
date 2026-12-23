@@ -1,14 +1,24 @@
-"""One report per team and event that grows with every batch, and counts every map once."""
+"""One report per team and event that grows with every batch, counts every map once, and leaves out what a person left out."""
 from __future__ import annotations
 
 import itertools
 import json
+import multiprocessing
+import sqlite3
 import unittest
 from unittest import mock
 
+from sqlalchemy import select
+
 from backend.workflow import LocalWorkflowService
-from tests.report_desk import desk
-from wayfinder.recorded_context import SCRIM_WINDOW
+from tests.official_matches import KEY
+from tests.report_desk import TEAM, desk
+from tests.test_official_workflow import setup
+from tests.test_unknown_match import doors, report_of, upload
+from wayfinder.artifacts import ArtifactStore
+from wayfinder.domain import GroundTruthCorrection, MapGame, Source
+from wayfinder.recorded_context import NOT_KNOWN_WINDOW, SCRIM_WINDOW
+from wayfinder.store import WayfinderStore
 
 
 class DeskCase(unittest.TestCase):
@@ -43,6 +53,7 @@ class GrowsTests(DeskCase):
                 with self.subTest(team=team):
                     report = self.desk.service.dossier(target_team=team, meta_window_id=self.desk.window)
                     self.assertEqual(len(self.desk.rounds(report)), 4)
+                    self.assertEqual(len(report["recordings"]), 2)
         self.assertTrue(all(row["has_dossier"] for row in self.desk.service.recent_batches(9)["items"]))
 
     def test_the_order_of_the_batches_and_reruns_change_nothing(self):
@@ -61,6 +72,7 @@ class GrowsTests(DeskCase):
                     sorted((names[game], number, *facts) for (game, number), facts in again.rounds(report).items()),
                     sorted((row["official_map"], [names[int(game)] for game in row["map_games"]], row["round_count"]) for row in report["map_playbooks"]),
                     sorted((row["label"], row["numerator"], row["denominator"]) for row in report["emergency_brief"]["strengths"])]))
+                self.assertEqual({row["state"] for row in report["recordings"]}, {"in_report"})
         self.assertEqual(len(seen), 1, "the order of the batches shows in the report")
         self.assertEqual(len(json.loads(seen.pop())[0]), 6)
 
@@ -93,6 +105,12 @@ class GrowsTests(DeskCase):
                     except KeyboardInterrupt:
                         pass
                     self.assertEqual(self.desk.rounds(), before)
+                    row = self.desk.listed()[name]
+                    expected = {("a.mp4", True): "in_report", ("a.mp4", False): "in_report",
+                                ("b.mp4", True): "failed", ("b.mp4", False): "running"}[name, isinstance(error, RuntimeError)]
+                    self.assertEqual(row["state"], expected, row)
+                    if isinstance(error, RuntimeError):
+                        self.assertIn("the disk is full.", row["text"])
 
     def test_one_damaged_result_costs_only_its_own_maps_and_is_named(self):
         for name, match in (("a.mp4", "one"), ("b.mp4", "two"), ("c.mp4", "three")):
@@ -108,6 +126,7 @@ class GrowsTests(DeskCase):
                 report = self.desk.report()
                 self.assertEqual(self.desk.rounds(report), {key: value for key, value in whole.items() if key[0] != lost})
                 self.assertEqual(sum("b.mp4" in text for text in report["unknowns"]), 1, report["unknowns"])
+                self.assertEqual(self.desk.listed(report)["b.mp4"]["state"], "damaged")
                 path.write_bytes(content)
         self.assertEqual(self.desk.rounds(), whole)
 
@@ -121,6 +140,7 @@ class GrowsTests(DeskCase):
         report = self.desk.report()
         self.assertEqual({game for game, _number in self.desk.rounds(report)}, {self.desk.game("b.mp4")})
         self.assertIn("Ascent in a.mp4 is not in this report, because one of its clips is missing or was changed.", report["unknowns"])
+        self.assertEqual(self.desk.listed(report)["a.mp4"]["state"], "not_shown")
 
 
 class SameMapTests(DeskCase):
@@ -139,6 +159,9 @@ class SameMapTests(DeskCase):
         self.assertEqual(self.playbooks(report), {"Ascent": ([str(self.desk.game("a.mp4"))], 2)})
         self.assertIn("Ascent: a.mp4 and b.mp4 show the same map. Each of its rounds counts once: rounds 1 and 2 from a.mp4.",
                       report["unknowns"])
+        self.assertEqual({name: (row["state"], row["text"]) for name, row in self.desk.listed(report).items()}, {
+            "a.mp4": ("in_report", "In the report."), "b.mp4": ("in_report", "In the report. The rounds of Ascent are taken from "
+                                                               "a.mp4, which shows the same map.")})
         self.assertTrue(all(row["has_dossier"] for row in self.desk.service.recent_batches(9)["items"]))
 
     def test_what_they_disagree_about_is_unknown_until_a_person_settles_it(self):
@@ -162,6 +185,11 @@ class SameMapTests(DeskCase):
         self.assertEqual([count for _maps, count in self.playbooks(report).values()], [2])
         self.assertEqual(len({game for game, _number in self.desk.rounds(report)}), 1)
 
+    def test_leaving_one_out_brings_the_other_one_in(self):
+        self.both(winners=("Fnatic", "GiantX"))
+        self.desk.leave_out("a.mp4")
+        self.assertEqual(self.desk.rounds(), {(self.desk.game("b.mp4"), 1): ("attack", "won"), (self.desk.game("b.mp4"), 2): ("attack", "lost")})
+
 
 class AppReadTests(DeskCase):
     def counted(self, part):
@@ -177,6 +205,9 @@ class AppReadTests(DeskCase):
         self.assertEqual(both["machine_read_rounds"]["findings"], alone["machine_read_rounds"]["findings"])
         self.assertEqual(self.playbooks(both), self.playbooks(alone))
         self.assertEqual(self.counted(both["machine_read_rounds"]["unknown_match"])["unknown map 1", "attack"], (0, 3))
+        self.assertNotIn("scrim.mp4", self.desk.listed(both))
+        scrim = self.desk.service.dossier(target_team=TEAM, meta_window_id=SCRIM_WINDOW)
+        self.assertEqual([row["name"] for row in scrim["recordings"]], ["scrim.mp4"])
 
     def test_the_newest_published_result_of_a_recording_wins_also_with_fewer_maps(self):
         self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us"] * 3), ("one", 2, "Bind", ["us"] * 3))
@@ -186,6 +217,168 @@ class AppReadTests(DeskCase):
         report = self.desk.report()
         self.assertEqual(self.counted(report["machine_read_rounds"])["Ascent", "attack"], (1, 6))
         self.assertEqual(sorted(self.playbooks(report)), ["Ascent"])
+
+    def test_leaving_out_removes_it_from_every_part(self):
+        self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us"] * 3))
+        alone = self.desk.report()
+        self.desk.app_read("b.mp4", ("two", 1, "Bind", ["them"] * 3))
+        self.desk.recording("c.mp4", "three", "Haven")
+        self.desk.run("c.mp4")
+        self.desk.leave_out("b.mp4")
+        self.desk.leave_out("c.mp4")
+        report = self.desk.report()
+        for part in set(alone) - {"recordings"}:
+            self.assertEqual(report[part], alone[part], part)
+        self.assertEqual({name: row["left_out"] for name, row in self.desk.listed(report).items()}, {"a.mp4": False, "b.mp4": True, "c.mp4": True})
+        self.assertEqual([row["official_map"] for row in self.desk.listed(report)["b.mp4"]["maps"]], ["Bind"])
+
+
+class LeaveOutTests(DeskCase):
+    def setUp(self):
+        super().setUp()
+        for name, match in (("a.mp4", "one"), ("b.mp4", "two")):
+            self.desk.recording(name, match)
+            self.desk.run(name)
+        self.a, self.b = map(self.desk.game, ("a.mp4", "b.mp4"))
+
+    def shown(self):
+        return {game for game, _number in self.desk.rounds()}
+
+    def test_it_stays_out_after_a_rerun_and_comes_back_with_its_corrections(self):
+        self.desk.correct("b.mp4", side="defense")
+        whole = self.desk.rounds()
+        self.desk.leave_out("b.mp4")
+        self.assertEqual(self.shown(), {self.a})
+        batch = self.desk.run("b.mp4")
+        self.assertEqual([row["left_out"] for row in batch["sources"]], [True])
+        self.assertEqual([row["left_out"] for row in self.desk.service.batch(batch["id"], include_results=False)["sources"]], [True])
+        self.assertEqual(self.shown(), {self.a})
+        self.assertEqual(self.desk.listed()["b.mp4"]["state"], "left_out")
+        with self.desk.store.session() as session:
+            self.assertEqual(len(list(session.scalars(select(GroundTruthCorrection)))), 1)
+            self.assertEqual(len(list(session.scalars(select(MapGame)))), 2)
+        self.desk.leave_out("b.mp4", False)
+        self.assertEqual(self.desk.rounds(), whole)
+
+    def test_leaving_out_a_corrected_map_does_not_hold_the_others_back(self):
+        self.desk.correct("a.mp4", side="defense")
+        self.desk.leave_out("a.mp4")
+        self.assertEqual(self.shown(), {self.b})
+
+    def test_everything_left_out_leaves_an_empty_report_that_says_so(self):
+        self.desk.leave_out("a.mp4")
+        self.desk.leave_out("b.mp4")
+        report = self.desk.report()
+        self.assertEqual((self.desk.rounds(report), report["map_playbooks"]), ({}, []))
+        self.assertIn("Every recording of this report was left out", report["unknowns"])
+        self.assertEqual({row["state"] for row in report["recordings"]}, {"left_out"})
+        # The way back is the report, so the home page still leads there.
+        self.assertTrue(all(row["has_dossier"] for row in self.desk.service.recent_batches(9)["items"]))
+
+    def test_the_choice_is_for_one_team_and_one_event_and_no_other_recording(self):
+        other = LocalWorkflowService(self.desk.store, self.desk.artifacts)
+        self.desk.app_read("b.mp4", (None, 1, "unknown map 1", ["us"]), window=SCRIM_WINDOW)
+        self.desk.leave_out("b.mp4")
+        scrim = other.dossier(target_team=TEAM, meta_window_id=SCRIM_WINDOW)
+        self.assertEqual([row["left_out"] for row in scrim["recordings"]], [False])
+        (self.desk.root / "copy.mp4").write_bytes((self.desk.root / "b.mp4").read_bytes() + b" cut again")
+        self.desk.recording("copy.mp4", "four")
+        self.desk.run("copy.mp4")
+        self.assertFalse(self.desk.listed()["copy.mp4"]["left_out"])
+
+    def test_a_double_click_and_two_windows_keep_the_last_wish(self):
+        other = LocalWorkflowService(self.desk.store, self.desk.artifacts)
+        for service, left in ((None, True), (None, True), (other, True)):
+            self.desk.leave_out("b.mp4", left, service)
+            self.assertEqual(self.shown(), {self.a})
+        for service in (other, None):
+            self.desk.leave_out("b.mp4", False, service)
+            self.assertEqual(self.shown(), {self.a, self.b})
+
+    def test_a_recording_of_another_report_is_refused(self):
+        self.desk.recording("new.mp4")
+        self.desk.store.get_or_create_source(kind="local_file", locator="new.mp4", content_sha256=self.desk.history.sha("new.mp4"))
+        for source_id in (self.desk.source_id("new.mp4"), 999):
+            with self.assertRaisesRegex(ValueError, "nothing was changed"):
+                self.desk.service.leave_out(target_team=TEAM, meta_window_id=self.desk.window, source_id=source_id, left_out=True)
+
+    def test_a_choice_made_during_a_run_is_kept(self):
+        analyze = LocalWorkflowService._analyze_source
+
+        def meanwhile(service, **options):
+            self.desk.leave_out("b.mp4")
+            return analyze(service, **options)
+
+        with mock.patch.object(LocalWorkflowService, "_analyze_source", meanwhile):
+            self.assertEqual(self.desk.run("b.mp4")["status"], "completed")
+        self.assertEqual(self.shown(), {self.a})
+
+    def test_two_programs_that_write_about_one_recording_at_once_lose_nothing(self):
+        """The app notes each new place of a file where the choice is, so neither may write over the other."""
+
+        sha256, source_id = self.desk.history.sha("b.mp4"), self.desk.source_id("b.mp4")
+        path, window, root = str(self.desk.store.database_path), self.desk.window, str(self.desk.artifacts.root)
+        context = multiprocessing.get_context("spawn")
+        busy = context.Process(target=_note_places, args=(path, sha256, 60))
+        busy.start()
+        store = WayfinderStore(path)
+        service = LocalWorkflowService(store, ArtifactStore(root))
+        turns = 0
+        while busy.is_alive() or turns < 20:
+            turns += 1
+            service.leave_out(target_team=TEAM, meta_window_id=window, source_id=source_id, left_out=bool(turns % 2))
+            self.assertEqual(bool(_saved_choice(path, source_id)), bool(turns % 2), f"turn {turns}")
+        busy.join()
+        self.assertEqual(busy.exitcode, 0)
+        with store.session() as session:
+            places = {row["locator"] for row in session.get(Source, source_id).metadata_json["locators"]}
+        self.assertLessEqual({f"place {number}" for number in range(60)}, places)
+        store.close()
+
+
+class MovedTests(unittest.TestCase):
+    """The app itself moves a recording between reports, when it finds a match or a person calls it a scrim."""
+
+    def test_the_choice_goes_along_with_the_recording(self):
+        with setup(key=None) as built:
+            with doors(built) as ask:
+                batch = upload(ask, built, "Fnatic")
+            unknown, source_id = batch["meta_window_id"], batch["sources"][0]["source_id"]
+            self.assertEqual(unknown, NOT_KNOWN_WINDOW)
+            built.key = KEY
+            with doors(built) as ask:
+                leave = lambda window, left: ask("POST", "/workflow/recordings/left-out", json={
+                    "target_team": batch["target_team"], "meta_window_id": window, "source_id": source_id, "left_out": left})
+                state = lambda window: [(row["left_out"], row["state"]) for row in ask(
+                    "GET", f"/workflow/dossiers/{batch['target_team']}", params={"meta_window_id": window})["recordings"]]
+                self.assertEqual(state(unknown), [(False, "in_report")])
+                leave(unknown, True)
+                found = upload(ask, built, "Fnatic")
+                event = found["meta_window_id"]
+                self.assertIn("nowhere", event)
+                self.assertEqual((found["sources"][0]["left_out"], state(event)), (True, [(True, "left_out")]))
+                report = report_of(ask, found)
+                self.assertEqual((report["machine_read_rounds"]["rounds"], report["map_playbooks"]), ([], []))
+                leave(event, False)
+                self.assertEqual(len(report_of(ask, found)["machine_read_rounds"]["rounds"]), 2)
+                # Taken back once, it is not left out again when a person calls the recording a scrim.
+                scrim = upload(ask, built, "Fnatic", SCRIM_WINDOW)
+                self.assertEqual(state(scrim["meta_window_id"]), [(False, "in_report")])
+                leave(SCRIM_WINDOW, True)
+                self.assertEqual(state(SCRIM_WINDOW), [(True, "left_out")])
+
+
+def _note_places(path, sha256, times):
+    store = WayfinderStore(path)
+    for number in range(times):
+        store.get_or_create_source(kind="local_file", locator=f"place {number}", content_sha256=sha256)
+    store.close()
+
+
+def _saved_choice(path, source_id):
+    with sqlite3.connect(path) as database:
+        saved, = database.execute("SELECT metadata_json FROM sources WHERE id = ?", (source_id,)).fetchone()
+    return json.loads(saved).get("left_out_of")
 
 
 if __name__ == "__main__":

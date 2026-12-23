@@ -55,7 +55,7 @@ from wayfinder.reviewed_manifest import reviewed_veto
 from wayfinder.store import WayfinderStore
 from wayfinder.unknown_match import is_unknown
 from backend.machine_read import MachineReadReport, machine_read_report
-from backend.left_out import left_out
+from backend.left_out import recordings_left_out
 from backend.recompute import effective_rounds_of, ground_truth, list_map_games, reviewed_rows
 from backend.reviewed_rounds import ReviewedMap, ReviewedRound, once_per_map, rounds_of
 
@@ -130,7 +130,7 @@ class Report:
 
     def _publication_state(self, target_team: str, meta_window_id: str) -> _Published:
         with self.store.session() as session:
-            hidden = left_out(session, target_team, meta_window_id)
+            hidden = recordings_left_out(session, target_team, meta_window_id)
             found = report_publication(session, target_team, meta_window_id, hidden)
             version = tuple(session.execute(select(SourcePublication.id, SourcePublication.status,
                 SourcePublication.result_artifact_id).where(SourcePublication.target_team == target_team.casefold(),

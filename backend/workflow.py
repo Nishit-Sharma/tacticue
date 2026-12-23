@@ -155,7 +155,9 @@ from wayfinder.recorded_context import NO_MATCH_WINDOWS, RecordedContext, defaul
 from backend.later_match import KEPT_WITHOUT_MATCH, came_later, give_match, maps_to_move
 from backend.machine_read import has_other_corrections, map_place, older_reader, opponent_name, saved_notices, team_keys
 from backend.recompute import recompute_correction, saved_observation
-from backend.report import Report, _recording_names, dossier_map_game_ids
+from backend.left_out import every_choice, leave_out, move_choice, recordings_left_out
+from backend.report import Opened, Report, _recording_names, dossier_map_game_ids
+from backend.report_recordings import recordings, saved_runs
 from backend import match_search, unfinished
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
@@ -947,6 +949,8 @@ class LocalWorkflowService:
                                           f"{game.official_map} in the match this recording had until now") from None
                 reports.update({report(game): game.series.target_team for game in (*others, *moving)})
                 kept = {report(game) for game in games if game not in others and game not in moving}
+                for (team, event), name in reports.items():
+                    move_choice(session, source_id, name, event, window_id, keep=(team, event) in kept)
                 carried = give_match(session, self.artifacts, context, moving, sha256, window_id)
                 for row in list(session.scalars(select(SourcePublication).where(SourcePublication.source_id == source_id))):
                     scope = row.target_team, row.meta_window_id
@@ -1013,6 +1017,8 @@ class LocalWorkflowService:
                 session.delete(row)
             session.flush()
             session.add_all(carried)
+            for (_team, event), name in scopes.items():
+                move_choice(session, source_id, name, event, unknown_match.SCRIM_WINDOW, keep=False)
             gone = {game.id for game in (*games, *along)}
             for run in list(session.scalars(select(StageRun).where(StageRun.stage_key == "dossier"))):
                 if not gone.isdisjoint(self._reported_maps(run)):
@@ -1467,6 +1473,10 @@ class LocalWorkflowService:
                     if error and (own := f"{row['stopped']['text']} {unfinished.KEPT}") in error:
                         error = error.replace(own, self._error_now(session, own, run.input_json, team, window))
                     row["stopped"] = self._stopped_now(session, row["stopped"], row["source_id"], run.output_artifact_id, team, window)
+        with self.store.session() as session:
+            hidden = recordings_left_out(session, team, window)
+        for row in sources:
+            row["left_out"] = row["source_id"] in hidden
         return {
             "id": batch_id,
             "status": status,
@@ -1657,9 +1667,9 @@ class LocalWorkflowService:
         return kept
 
     def _shown_sources(self, target_team: str, meta_window_id: str) -> set[int]:
-        """The recordings with a map in the report that dossier() opens. Only that report decides what that is.
+        """The recordings with a map in the report that dossier() opens, and those left out of it. Only that report decides.
 
-        The answer is kept until a publication, a correction, a report or a step of any map's analysis is saved or
+        The answer is kept until a publication, a correction, a choice to leave a recording out, a report or a step of any map's analysis is saved or
         withdrawn. A file changed on disk alone does not renew it."""
 
         with self.store.session() as session:
@@ -1670,7 +1680,8 @@ class LocalWorkflowService:
                                 .where(StageRun.map_game_id.is_not(None) | (StageRun.stage_key == "dossier"))).one(),
                 session.execute(select(SourcePublication.id, SourcePublication.status, SourcePublication.result_artifact_id)
                                 .order_by(SourcePublication.id)).all(),
-                session.scalar(select(func.max(GroundTruthCorrection.id))))
+                session.scalar(select(func.max(GroundTruthCorrection.id))),
+                every_choice(session))
         kept = self._shown
         if kept[0] != version:
             kept = self._shown = version, {}
@@ -1680,6 +1691,8 @@ class LocalWorkflowService:
             with self.store.session() as session:
                 kept[1][scope] = set(session.scalars(select(Segment.source_id).join(Series, Series.segment_id == Segment.id)
                                                      .join(MapGame, MapGame.series_id == Series.id).where(MapGame.id.in_(maps))))
+                # The report still lists what a person left out, and there they can take it back.
+                kept[1][scope].update(recordings_left_out(session, self.recorded_context.report_team(target_team), meta_window_id))
         return kept[1][scope]
 
     def _links_to_dossier(self, own: set[int], target_team: str, meta_window_id: str) -> bool:
@@ -1747,8 +1760,14 @@ class LocalWorkflowService:
         return Report(self.store, self.artifacts, self.recorded_context, self.intact_evidence, self._artifact_json)
 
     def dossier(self, *, target_team: str, meta_window_id: str) -> dict[str, Any]:
-        report = self._report.dossier(target_team=target_team, meta_window_id=meta_window_id)
-        report["meta_window_name"] = self.recorded_context.window_name(meta_window_id)
+        opened = self._report.open(target_team=target_team, meta_window_id=meta_window_id)
+        try:
+            listed = self._recordings(opened, target_team, meta_window_id)
+        except (AttributeError, KeyError, TypeError, ValueError) as error:
+            # The report itself is right, so it opens and says that the list is missing.
+            logger.warning("the recordings of %s cannot be listed: %s", target_team, error)
+            listed = None
+        report = {**opened.payload, "recordings": listed, "meta_window_name": self.recorded_context.window_name(meta_window_id)}
         if names := self._results_missing(self.recorded_context.report_team(target_team), meta_window_id):
             # These were analyzed to their end, so nothing says that they were not. Another recording can still be unfinished.
             other = [text for text in report["unknowns"]
@@ -1769,6 +1788,31 @@ class LocalWorkflowService:
                     if (path := result_file(session, row)) is not None and not path.exists()]
             names = _recording_names(session, target_team, meta_window_id) if gone else {}
         return [names[source_id] for source_id in gone]
+
+    def _recordings(self, opened: Opened, target_team: str, meta_window_id: str) -> list[dict[str, Any]]:
+        team = self.recorded_context.report_team(target_team)
+
+        def is_for(inputs: Mapping[str, Any], job_key: str) -> bool:
+            if self.recorded_context.report_team(str(inputs.get("target_team", ""))).casefold() != team.casefold():
+                return False
+            if inputs.get("meta_window_id"):
+                return inputs["meta_window_id"] == meta_window_id
+            # The match gave this batch its event.
+            searches = [run for run in self.store.stage_runs_for_job(job_key) if run.stage_key.startswith("official_match:")]
+            return self._batch_scope(inputs, [self._official_match(run) for run in searches],
+                                     [run.status for run in searches])[1] == meta_window_id
+
+        with self.store.session() as session:
+            runs = saved_runs(session, is_for=is_for, source_of=lambda artifact_id: getattr(
+                self._result_summary(artifact_id), "source_id", None))
+            return recordings(session, self.recorded_context, target_team=team, meta_window_id=meta_window_id,
+                              opened=opened, runs=runs)
+
+    def leave_out(self, *, target_team: str, meta_window_id: str, source_id: int, left_out: bool) -> dict[str, Any]:
+        """Leave one recording out of a report, or take it back. Nothing of it is deleted."""
+
+        leave_out(self.store, source_id, self.recorded_context.report_team(target_team), meta_window_id, left=left_out)
+        return {"source_id": source_id, "left_out": left_out}
 
     def evidence_artifact(self, sha256: str) -> tuple[Path, str]:
         found = self._evidence({sha256}).get(sha256)

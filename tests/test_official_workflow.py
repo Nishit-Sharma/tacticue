@@ -142,6 +142,8 @@ class OfficialWorkflowTests(unittest.TestCase):
 
         def report():
             shown = built.service().dossier(target_team="Fnatic", meta_window_id=window)
+            # The list of recordings also says how the last run of each one ended.
+            shown.pop("recordings")
             return {**shown, "unknowns": sorted(shown["unknowns"])}
 
         with setup() as built, ExitStack() as stack:
