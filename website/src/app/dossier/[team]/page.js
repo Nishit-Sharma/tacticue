@@ -6,7 +6,7 @@ import React from "react";
 import { flushSync } from "react-dom";
 import { evidenceArtifactHref, isDossier } from "@/lib/schema";
 import { MatchSearch } from "@/components/match-search";
-import { NO_MATCH_WINDOWS } from "@/lib/batch-state";
+import { windowText } from "@/lib/batch-state";
 import { AppRounds } from "./app-rounds";
 import {
   appRoundsPlace, emptyPatternText, onlyUnmatched, patternState, placeAfterMove, reportState, resultState, roundIdFromHash, teamFromAddress,
@@ -408,7 +408,7 @@ export default function DossierPage() {
         <div>
           <div className="eyebrow">Dossier</div>
           <h1>{team || "Target Team unknown"}</h1>
-          <p>{NO_MATCH_WINDOWS[metaWindow] || metaWindow || "Choose one exact Meta Window from an ingest batch."}</p>
+          <p>{!metaWindow ? "Choose one exact Meta Window from an ingest batch." : loading ? "\u00a0" : windowText({ ...dossier, meta_window_id: metaWindow })}</p>
         </div>
         {dossier ? <span className="status-badge" data-status={reportState(dossier).tone}>{reportState(dossier).text}</span> : null}
       </header>

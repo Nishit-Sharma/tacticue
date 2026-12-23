@@ -14,12 +14,14 @@ NO_CLIP = "it has no clip. Run the recording again"
 NAMED_AT_MOST = 6  # With more rounds, a sentence gives their number. The lists beside it have every one.
 MOST_UNKNOWN = "Most rounds are unknown."
 NOT_EVERY_MAP = "Not every map was read."
+OTHER_EVENT = "A map from another event is not counted."
 
 
-def round_claims(facts: Iterable[RoundFact], *, every_map: bool = True) -> list[dict[str, Any]]:
+def round_claims(facts: Iterable[RoundFact], *, every_map: bool = True, other_event: bool = False) -> list[dict[str, Any]]:
     """The claims over facts that have each round once: first over all maps, then for each map by its name.
 
-    Without every_map, a recording has maps that were not read, and the claims over all maps say so."""
+    Without every_map, a recording has maps that were not read, and the claims over all maps say so. With
+    other_event, a recording also shows a map that belongs to the report of another event."""
 
     facts = list(facts)
     names = sorted({fact.official_map for fact in facts})
@@ -31,10 +33,11 @@ def round_claims(facts: Iterable[RoundFact], *, every_map: bool = True) -> list[
         sides = [side for side in SIDES if side in known] or SIDES
         claims += [_rounds_won(rows, name, side) for side in sides]
         claims += [claim for side in sides for claim in _first_kills(rows, name, side)]
-    if not every_map:
+    if not every_map or other_event:
+        which, notes = "in this report" if every_map else "that were read", [NOT_EVERY_MAP] * (not every_map) + [OTHER_EVENT] * other_event
         for claim in claims:
             if claim["official_map"] is None:
-                claim["text"] = claim["text"].replace("Over all maps", "Over the maps that were read", 1) + f" {NOT_EVERY_MAP}"
+                claim["text"] = " ".join([claim["text"].replace("Over all maps", f"Over the maps {which}", 1), *notes])
     return claims
 
 

@@ -108,6 +108,17 @@ export async function open({ name = "Dana", change } = {}) {
   return page;
 }
 
+/** Open the page of a batch that the backend answers like this. */
+export async function openBatch(batch) {
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, reducedMotion: "reduce" });
+  context.setDefaultTimeout(5000);
+  const page = await context.newPage();
+  await page.route(`**/api/workflow/batches/${batch.id}`, (route) => route.fulfill({ json: batch }));
+  await page.goto(`${web}/upload?batch=${batch.id}`);
+  await page.locator("#available-heading").waitFor();
+  return page;
+}
+
 export async function openRound(page, number) {
   const card = page.locator(".app-round").nth(number - 1);
   await card.locator("summary").first().click();
