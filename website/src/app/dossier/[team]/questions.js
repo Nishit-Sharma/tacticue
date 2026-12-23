@@ -1,10 +1,10 @@
 "use client";
 
 import React from "react";
-import { ClipVideo } from "./clip";
-import { changeToKeep, placeOfCheck, questions, roundNow } from "./correction-state";
+import { ClipToggle, ClipVideo } from "./clip";
+import { changeToKeep, killText, placeOfCheck, questions, roundNow } from "./correction-state";
 import { ChangeButton, killWithTeams, RoundForm, useCorrections } from "./corrections";
-import { clock } from "./page-state";
+import { clipStartSeconds, clock } from "./page-state";
 import { RoundLink } from "./round-link";
 
 /** One round at a time that a count leaves out, with its clip beside the question. */
@@ -92,7 +92,7 @@ export function CorrectionsToCheck({ elsewhere }) {
     <section className="stack" aria-labelledby="to-check-heading">
       <div>
         <h3 id="to-check-heading" ref={headingRef} tabIndex={-1}>Corrections to check: {items.length}</h3>
-        <p className="muted">The recording was read again, and these corrections no longer clearly fit.</p>
+        <p className="muted">They no longer clearly fit what the app reads or what the round shows.</p>
       </div>
       <ul className="check-list">{items.map((item) => <CheckItem key={`${item.map_game_id}:${item.key}`} item={item} onSaved={saved} />)}</ul>
     </section>
@@ -114,6 +114,7 @@ function CheckItem({ item, onSaved }) {
       <div className="form-actions">
         {keep ? <ChangeButton round={target} name={item.key} change={keep} saw={keep.complete ? round.state : item.state} label={label} onSaved={onSaved}>{keep.complete ? "The round is right, confirm it again" : "Keep it"}</ChangeButton> : null}
         <ChangeButton round={target} name={item.key} change={null} saw={item.state} label={label} onSaved={onSaved}>Take it back</ChangeButton>
+        {kill ? <ClipToggle sha={kill.evidence_ids[0]} start={clipStartSeconds(kill)} name={killText(kill)} label={`${killText(kill)} at ${clock(kill.timestamp_ms)}`} /> : null}
         {round ? <RoundLink row={round}>Open round {round.round_number} to change it</RoundLink> : null}
       </div>
     </li>

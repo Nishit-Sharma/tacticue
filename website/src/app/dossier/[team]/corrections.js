@@ -77,7 +77,7 @@ export function CorrectionsProvider({ part, reload, children }) {
   const say = React.useCallback((text) => setSaid((before) => ({ text, turn: before.turn + 1 })), []);
   React.useEffect(() => {
     if (!said.text) return undefined;
-    const timer = window.setTimeout(() => say(""), 12_000);
+    const timer = window.setTimeout(() => say(""), 8_000);
     return () => window.clearTimeout(timer);
   }, [said, say]);
 

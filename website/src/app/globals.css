@@ -712,6 +712,7 @@ button:disabled {
 
 .kill-clip {
   grid-column: 1 / -1;
+  flex-basis: 100%;
 }
 
 .kill-clip video {
@@ -951,6 +952,10 @@ button:disabled {
 .app-rounds-body h3 {
   font-size: 1.125rem;
   font-weight: 650;
+}
+
+.app-rounds-body h3[tabindex] {
+  width: fit-content;
 }
 
 .app-rounds-body h5 {
