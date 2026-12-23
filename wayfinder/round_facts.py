@@ -424,7 +424,9 @@ def _known_until(base: RoundFact, rows: Sequence[RoundFact]) -> int | None:
     own = names(base)
     for row in rows:
         other = names(row)
-        same = next((place for place, pair in enumerate(zip(own, other)) if pair[0] != pair[1]), min(len(own), len(other)))
+        # A name that one of them could not read says nothing against the other.
+        same = next((place for place, pair in enumerate(zip(own, other)) if any(mine and theirs and mine != theirs for mine, theirs in zip(*pair))),
+                    min(len(own), len(other)))
         # Another recording may only stop earlier than this one, and then it does not say that it has every kill.
         if same < len(other) or same < len(own) and row.kills_known_until_ms is None:
             limit = base.kills[same].time_ms if same < len(base.kills) else base.kills[-1].time_ms + 1 if base.kills else 0

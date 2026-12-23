@@ -306,6 +306,14 @@ class RuleTests(unittest.TestCase):
         self.assertEqual({one_["unknown"]["first_kill"] for one_ in map(vars, one_per_round(
             rows("7", *self.KILLS) + rows("8", kill(19, "x", "A"), *self.KILLS)))}, {RECORDINGS_DIFFER})
 
+    def test_a_name_that_one_recording_could_not_read_says_nothing_against_the_other(self):
+        unread = (kill(20, None, "v", killer_role="target_team"), *self.KILLS[1:])
+        for facts in (self.of(row(1, kills=self.KILLS, game="7")) + self.of(row(1, kills=unread, game="8")),
+                      self.of(row(1, kills=unread, game="8")) + self.of(row(1, kills=self.KILLS, game="7"))):
+            findings = report(facts)
+            self.assertEqual(one(findings, "first_kill:general")["out_of"], 1)
+            self.assertEqual(one(findings, "first_death_answered:general")["left_out"], [])
+
     def test_what_a_person_confirmed_in_one_recording_is_what_counts(self):
         seen = self.of(row(1, kills=(self.KILLS[1], self.KILLS[2]), person={"complete": True}, game="7"))
         read = self.of(row(1, kills=self.KILLS, game="8"))
