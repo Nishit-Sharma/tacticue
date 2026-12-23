@@ -518,7 +518,7 @@ class NewerReaderTests(TwoMaps):
                     source, = service.batch(batch["id"])["sources"]
                 finally:
                     moved.replace(self.built.source)
-                self.assertEqual((source["status"], source["error"], source["source"]), ("completed", None, str(self.built.source)))
+                self.assertEqual((source["status"], source["error"], source["source"]), ("completed", None, str(self.built.source.resolve())))
                 self.assertNotIn("kept_maps", self.published()[1])
         copy = service._source_artifact_path(self.built.digest)
         self.built.source.replace(moved)
