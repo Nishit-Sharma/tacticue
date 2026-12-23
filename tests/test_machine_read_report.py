@@ -26,11 +26,12 @@ def games(built):
         return {game.series.external_id: game.id for game in session.scalars(select(MapGame))}
 
 
-def add_reviewed_recording(built, *, series=OTHER_SERIES, opponent="giantx"):
+def add_reviewed_recording(built, *, series=OTHER_SERIES, opponent="giantx", unknowns=()):
     """Analyze a second recording of the same report whose rounds a person reviewed."""
     source = built.root / "reviewed.mp4"
     _video(source)
-    manifest = json.dumps(_reviewed_manifest(hashlib.sha256(source.read_bytes()).hexdigest()))
+    manifest = _reviewed_manifest(hashlib.sha256(source.read_bytes()).hexdigest())
+    manifest = json.dumps({**manifest, "unknowns": [*manifest.get("unknowns", ()), *unknowns]})
     manifest = manifest.replace(OTHER_SERIES, series).replace("giantx", opponent).replace("GiantX", opponent)
     source.with_name(f"{source.name}.wayfinder.json").write_text(manifest)
     row = built.run(source)["sources"][0]

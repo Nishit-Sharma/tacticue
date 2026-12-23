@@ -8,12 +8,12 @@ from __future__ import annotations
 import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Sequence
 
 from sqlalchemy import select
 
 from wayfinder.corrections import effective_replacement
-from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Source, SourceEvidence, SourcePublication
+from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, SourceEvidence, SourcePublication
 from wayfinder.extraction.vision import NO_KILLS, NOT_LOOKED_AT, clock_text
 from wayfinder.notices import NoticeKind, line_of
 from wayfinder.recorded_context import RecordedContext
@@ -25,6 +25,14 @@ _ROLES = ("target_team", "opponent")
 Score = Mapping[str, int] | None
 
 
+class MachineReadReport(NamedTuple):
+    part: dict[str, list[Any]]
+    # What the report's own list says instead of a notice as it was saved. Nothing, when the part has it.
+    said_as: Mapping[str, list[str]]
+    # The name of each reviewed map that shares its name with another map, by its Map Game.
+    reviewed_labels: Mapping[int, str]
+
+
 def machine_read_report(
     session: Any,
     context: RecordedContext,
@@ -33,37 +41,47 @@ def machine_read_report(
     meta_window_id: str,
     reviewed_game_ids: Iterable[int],
     intact: Callable[[set[str]], set[str]],
-    recording_name: Callable[[Any], str],
-) -> tuple[dict[str, list[Any]], set[str]]:
-    """Return the part itself, and the reasons it took over from the report's own list.
+    recording_names: Mapping[int, str],
+    persons_notes: Callable[[Mapping[str, Any]], Collection[str] | None],
+) -> MachineReadReport:
+    """Return the part itself, and what the rest of the report has to say differently because of it.
 
-    intact is asked for the clips that still match their recorded hash.
+    intact is asked for the clips that still match their recorded hash. recording_names has a name of its own for every
+    recording. persons_notes gives what a person wrote into an analysis, or None when that cannot be told.
     """
     games = {game.id: game for game in report_scope_games(session, target_team, meta_window_id)}
     reviewed_ids = set(reviewed_game_ids)
     reviewed_maps = {key for game_id in reviewed_ids if (key := _map_key(session.get(MapGame, game_id)))}
     recordings: list[_Recording] = []
-    reviewed_recordings = 0
+    reviewed_recordings: list[_Recording] = []
     for publication in session.scalars(select(SourcePublication).where(
             SourcePublication.target_team == target_team.casefold(),
             SourcePublication.meta_window_id == meta_window_id).order_by(SourcePublication.id)):
         analysis = _published_analysis(session, publication)
-        if analysis is None or not isinstance(analysis.get("machine_read_rounds"), list):
-            reviewed_recordings += analysis is not None
+        if analysis is None:
             continue
+        app_read = isinstance(analysis.get("machine_read_rounds"), list)
         by_game: dict[int, list[Mapping[str, Any]]] = defaultdict(list)
-        for row in analysis["machine_read_rounds"]:
+        for row in analysis["machine_read_rounds"] if app_read else (
+                {**row, "start_ms": row["live_start_ms"]} for row in analysis.get("rounds") or ()):
             by_game[int(row["context"]["map_game_id"])].append(row)
         said = _said(analysis, by_game)
+        if not app_read:
+            notes, known = persons_notes(analysis), analysis.get("notices") or {}
+            said = [row for row in said if (row.text in known if notes is None else row.text not in notes)]
         # A map without any round is known only by what is said about it.
         ids = dict.fromkeys([*by_game, *(row.game_id for row in said if row.game_id is not None)])
         teams_of = {game_id: _teams(session, context, game, target_team) for game_id in ids
                     if (game := games.get(game_id)) and game.series.segment.source_id == publication.source_id}
-        recordings.append(_Recording(
-            recording_name(session.get(Source, publication.source_id)), analysis, by_game, said, teams_of))
+        (recordings if app_read else reviewed_recordings).append(_Recording(
+            recording_names[publication.source_id], analysis, by_game, said, teams_of))
     # Every map counts, with rounds or without, so that no text can be taken for one about another map with its name.
     names = Counter(name for row in recordings for name in row.map_names())
-    several = len(recordings) + reviewed_recordings > 1
+    # A map that the app and a person read from two recordings is one map.
+    read_too = {key for row in recordings for game_id in row.teams_of if (key := _map_key(games[game_id]))}
+    names.update(name for row in reviewed_recordings for name in row.map_names(
+        skip={game_id for game_id in row.teams_of if _map_key(games[game_id]) in read_too}))
+    several = len(recordings) + len(reviewed_recordings) > 1
 
     rounds: list[dict[str, Any]] = []
     unknowns: list[str] = []
@@ -75,8 +93,7 @@ def machine_read_report(
             game, rows = games[game_id], source.by_game.get(game_id, [])
             own = [row for row in source.said if row.game_id == game_id]
             shown_map = teams["official_map"]
-            label = shown_map if names[shown_map] == 1 else (
-                f"{shown_map} in {recording} {map_place(rows) if rows else own[0].place}")
+            label = source.label(game_id, names)
             if not rows:
                 unknowns.extend(row.about(label, teams) for row in own)
                 continue
@@ -105,16 +122,23 @@ def machine_read_report(
         for row in source.said:
             if row.game_id in source.teams_of:
                 continue
-            text = row.text
-            if several and row.game_id is None and row.place:
-                text = text.replace(row.place, f"in {recording} {row.place}", 1)
-            elif names[_without_kills(text)] > 1:
-                text = text.replace(":", f" in {recording}:", 1)
-            unknowns.append(text)
+            unknowns.append(source.named(row, names, several))
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns))}
     if any(source.analysis.get("official_record") for source in recordings):
         part["official_record"] = official
-    return part, {row.text for source in recordings for row in source.said}
+    said_as: dict[str, list[str]] = {row.text: [] for source in recordings for row in source.said}
+    reviewed_labels: dict[int, str] = {}
+    for source in reviewed_recordings:
+        # A correction can take the name of another map away from this one, and its notices were saved with that name.
+        shared = {game_id for game_id, teams in source.teams_of.items() if names[teams["official_map"]] > 1
+                  or teams["official_map"] != games[game_id].official_map and names[games[game_id].official_map]}
+        reviewed_labels.update((game_id, source.label(game_id, names)) for game_id in shared if game_id in source.by_game)
+        for row in source.said:
+            text = row.text if row.game_id in source.teams_of else source.named(row, names, several)
+            if row.game_id in shared:
+                text = row.about(source.label(row.game_id, names), source.teams_of[row.game_id])
+            said_as.setdefault(row.text, []).append(text)
+    return MachineReadReport(part, said_as, reviewed_labels)
 
 
 @dataclass(frozen=True)
@@ -146,10 +170,32 @@ class _Recording:
     said: list[_Said]
     teams_of: Mapping[int, Mapping[str, Any]]
 
-    def map_names(self) -> list[str]:
+    def map_names(self, skip: Collection[int] = ()) -> list[str]:
         # An analysis from before notices had kinds names a map without rounds only in its text.
         unlisted = {name for row in self.said if row.game_id is None and (name := _without_kills(row.text))}
-        return [*(teams["official_map"] for teams in self.teams_of.values()), *unlisted]
+        return [*(teams["official_map"] for game_id, teams in self.teams_of.items() if game_id not in skip), *unlisted]
+
+    def label(self, game_id: int, names: Mapping[str, int]) -> str:
+        """The name of a map in this report, with its recording and place where another map has the same one."""
+
+        name, rows = self.teams_of[game_id]["official_map"], self.by_game.get(game_id)
+        if names[name] <= 1:
+            return name
+        place = map_place(rows) if rows else next(row.place for row in self.said if row.game_id == game_id)
+        return f"{name} in {self.name} {place}"
+
+    def named(self, row: _Said, names: Mapping[str, int], several: bool) -> str:
+        """A notice about no map that this report lists, with its recording where the report has several."""
+
+        if not several:
+            return row.text
+        if row.game_id is None and row.place:
+            return row.text.replace(row.place, f"in {self.name} {row.place}", 1)
+        about = next((name for name in (_without_kills(row.text), *self.analysis.get("official_maps", ()))
+                      if name and re.match(rf"{re.escape(name)}(?: from [\d:]+ to [\d:]+)?(?: round \d+)?: ", row.text)), None)
+        if about is None and row.game_id is None:
+            return f"{self.name}: {row.text}"
+        return row.text.replace(": ", f" in {self.name}: ", 1) if names[about] > 1 else row.text
 
 
 def _said(analysis: Mapping[str, Any], by_game: Mapping[int, list[Mapping[str, Any]]]) -> list[_Said]:
@@ -165,11 +211,14 @@ def _said(analysis: Mapping[str, Any], by_game: Mapping[int, list[Mapping[str, A
         return rows
     # Older analyses say what a notice is about only in its first words.
     found: dict[str, _Said] = {}
+    shown = Counter(rows[0]["context"]["official_map"] for rows in by_game.values())
     for game_id, rows in by_game.items():
         name, place = rows[0]["context"]["official_map"], map_place(rows)
         # With its place, where the recording shows two maps with that name.
         if any(text.startswith(f"{name} {place}") for text in texts):
             name = f"{name} {place}"
+        elif shown[name] > 1:
+            continue
         for text in texts:
             if text not in found and (about := re.match(rf"{re.escape(name)}(?: round (\d+))?: ", text)):
                 found[text] = _Said(text, None, game_id, about[1] and int(about[1]), text[about.end():], place)
@@ -368,7 +417,7 @@ def _map_rounds(
             "kills": found,
             "unknowns": list(notices),
             # Older analyses did not save the kinds, so their report stays as it was.
-            **({"notices": [{"kind": kind, "line": line_of(kind, killfeed_read=not unread), "text": text}
+            **({"notices": [{"kind": kind, "line": line_of(kind, text, killfeed_read=not unread), "text": text}
                             for text, kind in notices.items()],
                 # The scoreboard leaves right after most rounds. Of 69 rounds with only this notice that were checked, 66 had
                 # every kill right, and no kill was lost after the end of the other three.

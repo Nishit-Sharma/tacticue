@@ -2,7 +2,10 @@
 from __future__ import annotations
 
 import copy
+import hashlib
+import json
 import pickle
+import re
 import sqlite3
 import tempfile
 import unittest
@@ -14,11 +17,12 @@ from unittest import mock
 from sqlalchemy import select
 
 from backend import machine_read, workflow
-from tests.scoreboard_video import KILL_ROWS, app, recognize
-from tests.test_machine_read_report import correct
+from tests.scoreboard_video import KILL_ROWS, app, maps_board, recognize, write_video
+from tests.test_machine_read_report import OTHER_SERIES, SERIES, add_reviewed_recording, correct, games
 from tests.test_official_workflow import second_recording, setup
+from tests.test_scoreboard_rounds import hide, play, read
 from wayfinder.analysis.dossier import STRENGTHS_NOT_CHECKED
-from wayfinder.domain import MapGame
+from wayfinder.domain import MapGame, Source
 from wayfinder.extraction.contract import ContractError
 from wayfinder.extraction.vision import NOT_LOOKED_AT, VisionExtractionResult
 from wayfinder.notices import Notice, NoticeKind, line_of
@@ -41,7 +45,7 @@ def changed_analysis(change):
 
 
 def without_kinds(analysis, _place):
-    del analysis["notices"]
+    analysis.pop("notices", None)
 
 
 def plain(part):
@@ -60,6 +64,22 @@ class NoticeTests(unittest.TestCase):
             self.assertIsNone(line_of(code))
         self.assertEqual(line_of("view_interrupted"), "Scoreboard gone during the round, kills may be missing")
         self.assertEqual(line_of("view_interrupted", killfeed_read=False), "Scoreboard gone during the round")
+
+    def test_a_line_speaks_of_kills_exactly_where_its_notice_does(self):
+        spoke = set()
+        for start in range(0, 36, 3):
+            for length in (3, 8, 14, 26):
+                _rounds, gaps = read(hide(play(0, [0, 1]), start, start + length))
+                for found in gaps.values():
+                    for code, text in found.items():
+                        with self.subTest(hidden=(start, start + length), notice=text):
+                            line = line_of(code, text)
+                            says = bool(re.search(r"may be missing|were not (?:counted|read)", text))
+                            self.assertEqual("kill" in line, says, line)
+                            self.assertNotIn("kill", line_of(code, text, killfeed_read=False).replace("its kills were not read", ""))
+                            spoke.add((code, says))
+        for code in ("live_start_not_shown", "round_end_not_shown"):
+            self.assertLessEqual({(code, True), (code, False)}, spoke)
 
     def test_a_notice_from_the_reader_cannot_leave_out_its_kind(self):
         notice = Notice(NoticeKind.ROW_UNREAD, "Ascent", "not read", 3)
@@ -95,13 +115,38 @@ class RoundNoticeTests(unittest.TestCase):
         first, second = self.part()["rounds"]
         for row in (first, second):
             self.assertEqual([notice["text"] for notice in row["notices"]], row["unknowns"])
-            self.assertEqual([notice["line"] for notice in row["notices"]], [line_of(notice["kind"]) for notice in row["notices"]])
+            self.assertEqual([notice["line"] for notice in row["notices"]], [
+                line_of(notice["kind"], notice["text"]) for notice in row["notices"]])
             self.assertEqual(row["map_label"], "Ascent")
         self.assertLessEqual({"live_start_not_shown", "view_interrupted", "round_end_not_shown"},
                              {notice["kind"] for notice in first["notices"]})
         self.assertEqual([notice["kind"] for notice in second["notices"]], ["after_end_not_shown"])
         # Only the scoreboard leaving right after the round does not make it partly read.
         self.assertEqual((first["partly_read"], second["partly_read"]), (True, False))
+
+    def test_every_kind_but_the_scoreboard_leaving_after_the_round_makes_it_partly_read(self):
+        for kind in NoticeKind:
+            def only_this(analysis, _place):
+                analysis["unknowns"], analysis["notices"] = [], {}
+                for saved in analysis["machine_read_rounds"]:
+                    saved["critical_ambiguities"] = [{**saved["critical_ambiguities"][0], "code": kind.value}]
+
+            with self.subTest(kind=kind), changed_analysis(only_this):
+                for row in self.part()["rounds"]:
+                    self.assertEqual([notice["kind"] for notice in row["notices"]], [kind.value])
+                    self.assertEqual(row["partly_read"], kind is not NoticeKind.AFTER_END)
+
+    def test_a_score_without_its_teams_has_its_kind(self):
+        def without_winners(analysis, _place):
+            for saved in analysis["machine_read_rounds"]:
+                saved.update(winner=None, score_before=[0, 1], score_after=[0, 2])
+
+        with changed_analysis(without_winners):
+            shown = self.part()["rounds"]
+        for row in shown:
+            notice, = [notice for notice in row["notices"] if "not which team has which number" in notice["text"]]
+            self.assertEqual((notice["kind"], notice["line"]), (
+                "score_without_teams", "The score was read, but not which team has which number"))
 
     def test_an_analysis_from_before_the_kinds_keeps_its_report(self):
         part = self.part()
@@ -228,6 +273,128 @@ class TwoMapsWithOneNameTests(unittest.TestCase):
                 correct(self.built, "identity", self.first, self.first, {"opponent": "FNC"}, supersedes_id=given)
                 self.assertIn(f"{FIRST}: the rounds the app read are not shown, because a person changed which teams play on "
                               "this map.", self.part()["unknowns"])
+
+
+NO_PLAYERS = "no kills were read, because the ten players of this map are not known."
+
+
+class ReviewedMapWithTheSameNameTests(unittest.TestCase):
+    """One recording of Ascent that the app read, and one whose rounds a person reviewed."""
+
+    LABEL, NOTE = "Ascent in reviewed.mp4 from 0:00:02 to 0:00:07", "Ascent: watch their B execute"
+
+    @classmethod
+    def setUpClass(cls):
+        cls.built = built = cls.enterClassContext(app())
+        built.analysis()
+        cls.alone = built.dossier()
+        add_reviewed_recording(built, unknowns=(cls.NOTE,))
+
+    def assert_told_apart(self, report):
+        part = report["machine_read_rounds"]
+        self.assertEqual({row["map_label"] for row in part["rounds"]}, {FIRST})
+        self.assertEqual(part["unknowns"], [f"{FIRST}{text.removeprefix('Ascent')}"
+                                            for text in self.alone["machine_read_rounds"]["unknowns"]])
+        self.assertEqual({row["map_label"] for row in report["round_explorer"]["rounds"]}, {self.LABEL})
+        # The words of a person stay as they are.
+        self.assertEqual([text for text in report["unknowns"] if text.startswith("Ascent")],
+                         [self.NOTE, f"{self.LABEL}: {NO_PLAYERS}"])
+
+    def test_every_notice_and_heading_says_which_of_the_two_it_means(self):
+        self.assertEqual({row["map_label"] for row in self.alone["machine_read_rounds"]["rounds"]}, {"Ascent"})
+        self.assert_told_apart(self.built.dossier())
+
+    def test_a_reviewed_recording_saved_before_its_notices_had_a_map_is_named_too(self):
+        def reviewed_without_kinds(analysis, place):
+            if "machine_read_rounds" not in analysis:
+                without_kinds(analysis, place)
+
+        with changed_analysis(reviewed_without_kinds):
+            self.assert_told_apart(self.built.dossier())
+
+    def test_a_person_changing_the_name_of_the_reviewed_map_does_not_give_its_notice_to_the_other(self):
+        with app() as built:
+            built.analysis()
+            add_reviewed_recording(built)
+            game_id = games(built)[OTHER_SERIES]
+            correct(built, "map_revision", game_id, game_id, {"official_map": "Bind"})
+            report = built.dossier()
+            self.assertEqual({row["map_label"] for row in report["machine_read_rounds"]["rounds"]}, {"Ascent"})
+            self.assertIn(f"Bind: {NO_PLAYERS}", report["unknowns"])
+            self.assertNotIn(f"Ascent: {NO_PLAYERS}", report["unknowns"])
+
+    def test_one_map_that_both_read_keeps_its_short_name_and_the_notice_of_the_reviewed_recording(self):
+        with app() as built, mock.patch("backend.workflow.roster", return_value=((), None)), mock.patch(
+                "wayfinder.extraction.vision.roster", return_value=((), None)):
+            built.analysis()
+            add_reviewed_recording(built, series=SERIES, opponent="koi")
+            report = built.dossier()
+            self.assertEqual([text.split(":")[0] for text in report["machine_read_rounds"]["unknowns"]], ["Ascent"])
+            self.assertEqual(len([text for text in report["unknowns"] if text.startswith("Ascent: no kills were read")]), 1)
+
+
+class RecordingWithoutMatchTests(unittest.TestCase):
+    """One recording with its match, and two others of two maps each that no official match fits."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.built = built = cls.enterClassContext(setup())
+        cls.enterClassContext(mock.patch("wayfinder.scoreboard_maps.MAP_SECONDS", 15))
+        built.window = built.run()["meta_window_id"]
+        built.recognize = recognize(KILL_ROWS, board=maps_board((0, 0), (0, 0)))
+        layouts = json.loads(built.layouts.read_text())
+        cls.said = {}
+        for number, name in enumerate(("one.mp4", "two.mp4")):
+            path = built.root / name
+            write_video(path, maps=2)
+            path.write_bytes(path.read_bytes() + b"\0\0\0\x10free" + bytes([number] * 8))
+            layouts["layouts"][0]["source_sha256"].append(hashlib.sha256(path.read_bytes()).hexdigest())
+            built.layouts.write_text(json.dumps(layouts))
+            source, = built.run(path)["sources"]
+            assert source["status"] == "completed", source["error"]
+            cls.said[name] = [text for text in source["result"]["analysis"]["unknowns"] if "this recording" in text]
+
+    def named(self):
+        part = self.built.dossier()["machine_read_rounds"]
+        self.assertEqual({row["map_label"] for row in part["rounds"]}, {"Ascent"})
+        return [text for text in part["unknowns"] if not text.startswith("Ascent: ")]
+
+    def test_every_notice_names_its_recording(self):
+        self.assertEqual(self.said["one.mp4"], self.said["two.mp4"])
+        self.assertEqual(len(self.said["one.mp4"]), 2)
+        expected = [f"{name}: {text}" for name, texts in self.said.items() for text in texts]
+        self.assertEqual(self.named(), expected)
+        with changed_analysis(without_kinds):
+            self.assertEqual(self.named(), expected)
+
+    def test_a_left_out_map_of_an_older_analysis_names_its_recording(self):
+        text = "The scoreboard was read from 0:01:00 to 0:02:00, but the app does not know which match is shown there."
+
+        def older(analysis, place):
+            without_kinds(analysis, place)
+            analysis["unknowns"] = [text]
+
+        with changed_analysis(older):
+            self.assertEqual(self.named(), [f"{name}: {text}" for name in ("map.mp4", "one.mp4", "two.mp4")])
+
+    def test_two_recordings_with_the_same_file_name_stay_two(self):
+        for paths, names in (
+            (("/videos/day 1/final.mp4", "/videos/day 2/final.mp4"), ("day 1/final.mp4", "day 2/final.mp4")),
+            # The second file took the place of the first one.
+            (("/videos/final.mp4",) * 2, ("final.mp4 (file 1 of 2 with this name)", "final.mp4 (file 2 of 2 with this name)")),
+        ):
+            with self.subTest(paths=paths), self.built.store.session() as session:
+                sources = [source for source in session.scalars(select(Source).order_by(Source.id))
+                           if not source.locator.endswith("map.mp4")]
+                before = [source.locator for source in sources]
+                for source, path in zip(sources, paths, strict=True):
+                    source.locator = path
+            try:
+                self.assertEqual(self.named(), [f"{name}: {text}" for name in names for text in self.said["one.mp4"]])
+            finally:
+                with self.built.store.session() as session:
+                    for source, path in zip(sources, before):
+                        session.get(Source, source.id).locator = path
 
 
 if __name__ == "__main__":

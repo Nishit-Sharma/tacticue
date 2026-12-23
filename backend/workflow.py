@@ -155,7 +155,7 @@ from wayfinder.official_match import (
     shown_maps,
 )
 from wayfinder.recorded_context import RecordedContext, default_recorded_context, waiting_choices
-from backend.machine_read import machine_read_report, map_place, opponent_name
+from backend.machine_read import MachineReadReport, machine_read_report, map_place, opponent_name
 from backend.recompute import list_map_games, recompute_correction
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
 from wayfinder.scoreboard_rounds import EDGE_STEP_MS, NOTHING_READ, SAMPLE_MS, read_timeline
@@ -1266,7 +1266,8 @@ class LocalWorkflowService:
             version = tuple(session.execute(select(SourcePublication.id, SourcePublication.status,
                 SourcePublication.result_artifact_id).where(SourcePublication.target_team == target_team.casefold(),
                 SourcePublication.meta_window_id == meta_window_id).order_by(SourcePublication.id)).tuples())
-            unpublished = [f"Recording {_recording_name(source)} is unknown: its analysis is incomplete or unverified"
+            names = _recording_names(session, target_team, meta_window_id)
+            unpublished = [f"Recording {names[source.id]} is unknown: its analysis is incomplete or unverified"
                            for source in missing]
         return published, version, unpublished
 
@@ -1358,7 +1359,7 @@ class LocalWorkflowService:
                         .where(GroundTruthCorrection.map_game_id.in_(scope_ids))
                         .order_by(GroundTruthCorrection.id.desc()).limit(1)
                     ) if scope_ids else None
-                machine_read, moved = self._machine_read_part(target_team, meta_window_id, payload)
+                machine_read, said_as, reviewed_labels = self._machine_read_part(target_team, meta_window_id, payload)
                 source_unknowns, unfinished = self._reconciled_source_unknowns(scope_ids, target_team, meta_window_id)
                 _, final_version, final_unpublished = self._publication_state(target_team, meta_window_id)
                 unpublished = list(dict.fromkeys([*unpublished, *final_unpublished]))
@@ -1367,16 +1368,17 @@ class LocalWorkflowService:
                     stale_map_game_ids.update(scope_ids)
                     continue
                 payload["machine_read_rounds"] = machine_read
+                for row in payload["round_explorer"]["rounds"]:
+                    if label := reviewed_labels.get(int(row["map_game_id"])):
+                        row["map_label"] = label
                 if any(row.id == meta_window_id for row in self.recorded_context.windows):
                     # A recording can get its match, or another one, after this report was saved.
                     payload["veto_trends"] = [
                         row.to_dict() for row in self.recorded_context.team_map_profiles(meta_window_id)]
                 payload["saved_elsewhere"] = elsewhere
                 payload["unknowns"] = list(dict.fromkeys([
-                    *(text for text in (
-                        *payload["unknowns"],
-                        *source_unknowns,
-                    ) if text not in moved and text not in unfinished),
+                    *(shown for text in (*payload["unknowns"], *source_unknowns) if text not in unfinished
+                      for shown in said_as.get(text, (text,))),
                     *(["Source analysis is incomplete; not all Map Games are published"] if pending_publication else []),
                     *unpublished,
                     *(doubt if not payload["round_explorer"]["rounds"] else []),
@@ -1593,13 +1595,25 @@ class LocalWorkflowService:
 
     def _machine_read_part(
         self, target_team: str, meta_window_id: str, payload: Mapping[str, Any]
-    ) -> tuple[dict[str, list[Any]], set[str]]:
+    ) -> MachineReadReport:
         reviewed = {int(row["map_game_id"]) for row in payload["round_explorer"]["rounds"]}
         with self.store.session() as session:
             return machine_read_report(
                 session, self.recorded_context, target_team=target_team, meta_window_id=meta_window_id,
-                reviewed_game_ids=reviewed, intact=self._intact_evidence, recording_name=_recording_name,
+                reviewed_game_ids=reviewed, intact=self._intact_evidence, persons_notes=self._persons_notes,
+                recording_names=_recording_names(session, target_team, meta_window_id),
             )
+
+    def _persons_notes(self, analysis: Mapping[str, Any]) -> set[str] | None:
+        """The notes in a saved analysis that a person wrote, or None when the file that holds them cannot be read."""
+
+        if analysis.get("review_status") != "reviewed":
+            return set()
+        saved = [self._artifact_json(artifact_id, verify=True) for name in (
+            "manifest_artifact_id", "companion_revision_artifact_id") if type(artifact_id := analysis.get(name)) is int]
+        if not saved or not all(isinstance(row, Mapping) for row in saved):
+            return None
+        return {str(text) for row in saved for text in row.get("unknowns") or ()}
 
     def apply_correction(self, **payload: Any) -> dict[str, Any]:
         review = ReviewService(self.store, self.artifacts)
@@ -2291,14 +2305,13 @@ class LocalWorkflowService:
                 said.extend(unread)
             said.extend(Notice(NoticeKind.MAP, candidate.official_map, text)
                         for text in map_unknowns.get(candidate.deep_queue_key, ()))
-            if reviewed_override is None:
-                place = map_place(rows if state.machine_read_rounds else [
-                    {"start_ms": candidate.start_ms, "end_ms": candidate.end_ms}])
-                if named[candidate.official_map] > 1:
-                    # Another map here has the same name, so each text says which of them it is about.
-                    said = [notice.at(place) for notice in said]
-                notices.update({text: {"map_game_id": str(game_id), "place": place, "kind": text.kind.value,
-                                       "round_number": text.round_number, "body": text.body} for text in said})
+            place = map_place(rows if state.machine_read_rounds else [
+                {"start_ms": candidate.start_ms, "end_ms": candidate.end_ms}])
+            if named[candidate.official_map] > 1:
+                # Another map here has the same name, so each text says which of them it is about.
+                said = [notice.at(place) for notice in said]
+            notices.update({text: {"map_game_id": str(game_id), "place": place, "kind": text.kind.value,
+                                   "round_number": text.round_number, "body": text.body} for text in said})
             vision_unknowns.extend(said)
         self._remove_games(leftovers, source_sha256)
         game_state_artifact_ids = []
@@ -2391,7 +2404,8 @@ class LocalWorkflowService:
                 for row in tactical_rounds
             ],
             "observations": [row.to_dict() for row in observations],
-            **({"machine_read_rounds": machine_read_rounds, "official_record": official_record, "notices": notices}
+            "notices": notices,
+            **({"machine_read_rounds": machine_read_rounds, "official_record": official_record}
                if reviewed_override is None else {}),
             "source_manifest_tactical_coverage": tactical_coverage,
             "tactical_coverage_basis": {"source_id": source_id, "correction_revision": 0},
@@ -4002,8 +4016,24 @@ def _refuse_changed_corrected_baseline(session: Any, baselines: Mapping[int, Map
                              "the previously published analysis is kept")
 
 
-def _recording_name(source: Source) -> str:
-    return source.locator if source.locator.startswith(("http://", "https://")) else Path(source.locator).name
+def _recording_names(session: Any, target_team: str, meta_window_id: str) -> dict[int, str]:
+    """A name of its own for every recording of one report, by its source."""
+
+    ids = {game.series.segment.source_id for game in report_scope_games(session, target_team, meta_window_id)}
+    ids.update(session.scalars(select(SourcePublication.source_id).where(
+        SourcePublication.target_team == target_team.casefold(), SourcePublication.meta_window_id == meta_window_id)))
+    alike: dict[str, list[Source]] = {}
+    for source in session.scalars(select(Source).where(Source.id.in_(ids)).order_by(Source.id)):
+        web = source.locator.startswith(("http://", "https://"))
+        alike.setdefault(source.locator if web else Path(source.locator).name, []).append(source)
+    names = {}
+    for name, sources in alike.items():
+        folders = [Path(source.locator).parent.name for source in sources]
+        for number, (source, folder) in enumerate(zip(sources, folders), 1):
+            # Another file can take the place of an earlier one, and then the folder does not tell them apart.
+            names[source.id] = (name if len(sources) == 1 else f"{folder}/{name}" if len(set(folders)) == len(folders)
+                                else f"{name} (file {number} of {len(sources)} with this name)")
+    return names
 
 
 def _digest(value: str) -> str:

@@ -13,10 +13,12 @@ from .rounds import ROUND_RESTARTED
 class NoticeKind(Enum):
     """Its saved code, what is not known about a round, and what that means for the round's kills."""
 
-    def __new__(cls, code: str, fact: str = "", kills: str = "") -> "NoticeKind":
+    def __new__(cls, code: str, fact: str = "", kills: str = "", only_if: str = "") -> "NoticeKind":
         member = object.__new__(cls)
         member._value_ = code
         member.fact, member.kills = fact, kills
+        # The words of a notice that is about kills, where not every notice of its kind is.
+        member.only_if = only_if
         return member
 
     # About a whole map, so it is never grouped by rounds.
@@ -25,9 +27,10 @@ class NoticeKind(Enum):
     # From the scoreboard. These are the codes of the gaps in a Round.
     ROUND_NOT_SHOWN = "round_not_shown", "The scoreboard never shows the round", "its kills were not read"
     ROUND_RESTARTED = ROUND_RESTARTED, "The round was restarted", "kills before its last start are not counted"
-    START_UNKNOWN = "live_start_not_shown", "Start of the round unknown"
+    START_UNKNOWN = ("live_start_not_shown", "Start of the round unknown",
+                     "kills before play was first seen were not counted", "were not counted")
     PLAY_NOT_SHOWN = "live_play_not_shown", "The scoreboard never shows the round being played", "its kills were not read"
-    END_UNKNOWN = "round_end_not_shown", "End of the round unknown"
+    END_UNKNOWN = "round_end_not_shown", "End of the round unknown", "kills may be missing", "may be missing"
     AFTER_END = "after_end_not_shown", "Scoreboard gone right after the round", "a late kill may be missing"
     WINNER_UNKNOWN = "winner_not_shown", "Winner unknown"
     SIDE_UNKNOWN = "side_not_shown", "Side unknown"
@@ -47,14 +50,14 @@ class NoticeKind(Enum):
     OFFICIAL_SCORE = "score_from_official_record", "The score, or a part of it, is from the official record"
 
 
-def line_of(code: str | None, *, killfeed_read: bool = True) -> str | None:
-    """The words for all notices of one kind, or None when only the notice itself can say what it is about."""
+def line_of(code: str | None, text: str = "", *, killfeed_read: bool = True) -> str | None:
+    """The words for all notices like this one, or None when only the notice itself can say what it is about."""
 
     kind = next((kind for kind in NoticeKind if kind.value == code), None)
     if kind is None or not kind.fact:
         return None
     # Where no killfeed was read at all, "may be missing" would sound as if the rest was.
-    return f"{kind.fact}, {kind.kills}" if kind.kills and killfeed_read else kind.fact
+    return f"{kind.fact}, {kind.kills}" if kind.kills and killfeed_read and kind.only_if in text else kind.fact
 
 
 class Notice(str):

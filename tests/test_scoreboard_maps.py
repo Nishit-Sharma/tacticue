@@ -135,16 +135,20 @@ class MissingStartTests(unittest.TestCase):
     def test_a_score_names_its_teams_or_says_that_it_is_in_the_order_on_screen(self):
         rows, _truth = play(0, [0, 1], first=4, score=(2, 1))
         nameless = [replace(row, left_team_name=None, right_team_name=None) for row in rows]
+        # Only names as alike as these can change places without looking like the start of another map.
+        alike = [replace(row, left_team_name=names[0], right_team_name=names[1]) for row in rows
+                 for names in [("KOI A", "KOI B")[::-1 if row.round_number == 5 else 1]]]
         full = {"alpha": "Paper Rex", "beta": "KRÜ Visa"}
         for name, shown_rows, target, first, last in (
             ("left", rows, "alpha", "Paper Rex 2, KRÜ Visa 1", "Paper Rex 3, KRÜ Visa 2"),
             ("right", rows, "beta", "KRÜ Visa 1, Paper Rex 2", "KRÜ Visa 2, Paper Rex 3"),
             ("no names", nameless, "alpha", "2-1 in the order on screen", "3-2 in the order on screen"),
+            ("the teams change places", alike, "alpha", "2-1 in the order on screen", "3-2 in the order on screen"),
         ):
             with self.subTest(name):
                 found = read_timeline(
                     shown_rows, start_ms=0, end_ms=rows[-1].timestamp_ms + 1_000, side_colors=COLORS, team_name=full.get,
-                    resolve_team={"AAA": "alpha", "BBB": "beta"}.get, match_teams=("alpha", "beta"), target=target)
+                    resolve_team={"AAA": "alpha", "BBB": "beta", "KOI A": "alpha", "KOI B": "beta"}.get, match_teams=("alpha", "beta"), target=target)
                 self.assertIn(f"The first score read is {first}, at ", found.unknowns[0])
                 self.assertIn(f"The last score read is {last}, at ", " ".join(found.unknowns[1:]))
 
