@@ -135,6 +135,21 @@ class CorrectionSubmit(BaseModel):
     supersedes_id: Optional[int] = None
     shown_result: Optional[str] = None
 
+class ReadingCorrection(BaseModel):
+    map_game_id: int
+    # A round or a kill, as the report names it. kill:<milliseconds>: with no victim is one that the app missed.
+    key: str = Field(min_length=1, max_length=256)
+    # None takes the correction back.
+    change: Optional[dict[str, Any]]
+    reason: str = Field(min_length=1)
+    author: str = Field(min_length=1)
+    # The state of the round that the page showed.
+    saw: Optional[str] = None
+
+
+class ReadAgain(BaseModel):
+    map_game_id: int
+
 # Endpoints
 
 @app.get("/health")
@@ -243,6 +258,24 @@ def workflow_apply_correction(payload: CorrectionSubmit):
         return workflow.apply_correction(**payload.model_dump())
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/workflow/readings/corrections")
+def correct_reading(payload: ReadingCorrection):
+    try:
+        return workflow.correct_reading(**payload.model_dump(), from_page=True)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+
+
+@app.post("/workflow/readings/newer-reader", status_code=202)
+def read_map_again(payload: ReadAgain, background_tasks: BackgroundTasks):
+    try:
+        batch = workflow.read_again(payload.map_game_id)
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
+    background_tasks.add_task(workflow.run_batch, batch["id"])
+    return batch
 
 
 @app.get("/workflow/dossiers/{target_team:path}")

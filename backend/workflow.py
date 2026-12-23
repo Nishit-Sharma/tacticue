@@ -14,10 +14,10 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Callable, Collection, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
-from sqlalchemy import Integer, LargeBinary, cast, delete, func, select, text, update
+from sqlalchemy import Integer, LargeBinary, cast, delete, func, select, text, true, update
 from sqlalchemy.exc import OperationalError
 
-from wayfinder import reader_version
+from wayfinder import reader_version, round_corrections
 from wayfinder.analysis import (
     AnalysisObservation,
     RoundContext,
@@ -91,6 +91,7 @@ from wayfinder.jobs import JobRunner
 from wayfinder.indexer import IndexSample, MetadataCatalog, build_broadcast_index
 from wayfinder.notices import Notice, NoticeKind
 from wayfinder.pipeline import BroadcastIndexPipeline
+from wayfinder.round_corrections import READING_CORRECTION
 from wayfinder.reviewed_manifest import (
     NO_COMPANION,
     index_samples,
@@ -145,7 +146,7 @@ from wayfinder.official_match import (
     shown_maps,
 )
 from wayfinder.recorded_context import RecordedContext, default_recorded_context, waiting_choices
-from backend.machine_read import map_place, opponent_name, saved_notices
+from backend.machine_read import map_place, opponent_name, saved_notices, team_keys
 from backend.recompute import recompute_correction, saved_observation
 from backend.report import Report, dossier_map_game_ids
 from wayfinder.rounds import CompletionStatus, MapGameState, OfficialRound
@@ -288,9 +289,11 @@ class LocalWorkflowService:
 
     def submit_batch(
         self, *, sources: Iterable[str], target_team: str, meta_window_id: str, match_known: bool = False,
-        lost: Mapping[int, str] | None = None,
+        lost: Mapping[int, str] | None = None, newer_reader: bool = False,
     ) -> dict[str, Any]:
-        """lost names, for a source, the matches that a person's choice took away. Its report says so."""
+        """lost names, for a source, the matches that a person's choice took away. Its report says so.
+
+        With newer_reader, a map whose rounds a person corrected is read again too. The corrections stay."""
 
         rows = [str(source).strip() for source in sources if str(source).strip()]
         if not rows:
@@ -330,7 +333,8 @@ class LocalWorkflowService:
                 job_key=job_key,
                 stage_key=f"source:{index}",
                 idempotency_key=f"{job_key}:source:{index}:{_digest(source)}",
-                input_json={**common, "source": source, "index": index, **({"lost": lost[index]} if lost and index in lost else {})},
+                input_json={**common, "source": source, "index": index, **({"lost": lost[index]} if lost and index in lost else {}),
+                            **({"newer_reader": True} if newer_reader else {})},
             )
         return self.batch(batch_id)
 
@@ -1031,6 +1035,7 @@ class LocalWorkflowService:
                             meta_window_id=batch["meta_window_id"],
                             job_key=source_job_key,
                             unchecked=unchecked,
+                            newer_reader=bool(self._source_inputs(batch_id, index).get("newer_reader")),
                         )
                         reference = self.artifacts.put_bytes(json.dumps({
                             **asdict(result), "meta_window_id": batch["meta_window_id"], "analysis": analysis,
@@ -1432,6 +1437,44 @@ class LocalWorkflowService:
         )
         return review.correction_dict(correction)
 
+    def correct_reading(
+        self, *, map_game_id: int, key: str, change: Mapping[str, Any] | None, author: str, reason: str,
+        saw: str | None = None, from_page: bool = False,
+    ) -> dict[str, Any]:
+        """Change one round or kill that the app read itself, or take that back with None. No saved report is rebuilt."""
+
+        def cut_clip(game: MapGame, timestamp_ms: int, start_ms: int, end_ms: int) -> str:
+            source = game.series.segment.source
+            try:
+                return self._materialize_round_evidence(
+                    source_id=source.id, source_sha256=source.content_sha256,
+                    source=VerifiedFile(self._source_artifact_path(source.content_sha256)),
+                    timestamp_ms=timestamp_ms, start_ms=start_ms, end_ms=end_ms)
+            except (OSError, ValueError) as error:
+                logger.warning("no clip at %s ms of source %s: %s", timestamp_ms, source.id, error)
+                raise ValueError("No clip of this kill could be made from the recording, so it was not saved. "
+                                 "Check that the recording still plays.") from error
+
+        return {"id": round_corrections.correct_reading(
+            self.store, map_game_id=map_game_id, key=key, change=change, author=author, reason=reason, saw=saw,
+            from_page=from_page, cut_clip=cut_clip,
+            teams_of=lambda session, game: team_keys(session, self.recorded_context, game))}
+
+    def read_again(self, map_game_id: int) -> dict[str, Any]:
+        """Start a batch that reads this map's recording with the newest reader. Its corrected rounds are read too."""
+
+        with self.store.session() as session:
+            game = session.get(MapGame, map_game_id)
+            if game is None:
+                raise ValueError("This map is no longer saved. Reload the page.")
+            if session.scalar(select(GroundTruthCorrection.id).where(
+                    GroundTruthCorrection.map_game_id == map_game_id, GroundTruthCorrection.correction_kind != READING_CORRECTION).limit(1)):
+                raise ValueError("A person corrected the map or a team here, and that correction belongs to the older readings. "
+                                 "This map cannot be read again.")
+            source, team = game.series.segment.source.locator, game.series.target_team
+            window = str(game.metadata_json.get("meta_window_id", ""))
+        return self.submit_batch(sources=[source], target_team=team, meta_window_id=window, newer_reader=True)
+
     def persist_vision_result(
         self, map_game_id: int, result: VisionExtractionResult
     ) -> dict[str, Any]:
@@ -1498,7 +1541,8 @@ class LocalWorkflowService:
 
         job_key = f"map-game:{map_game_id}"
         detection_key = f"vision-detections:{source_sha256}:{map_game_id}:{stage_input.sha256}"
-        corrections = self.store.corrections_for_map_game(map_game_id)
+        # A correction of a reading is laid over whatever is read, so it does not hold on to these readings.
+        corrections = self.store.report_corrections([map_game_id])
         published = self._published_baselines(map_game_id)
         if corrections:
             try:
@@ -1734,6 +1778,7 @@ class LocalWorkflowService:
         meta_window_id: str,
         job_key: str,
         unchecked: Mapping[str, str] = MappingProxyType({}),
+        newer_reader: bool = False,
     ) -> dict[str, Any]:
         reviewed_override = None
         if not raw_source.startswith(("http://", "https://")):
@@ -1750,7 +1795,7 @@ class LocalWorkflowService:
             ))
             self._refuse_newer_result(session, source_id, target_team, meta_window_id)
             published = self._published(session, source_id, target_team, meta_window_id)
-            keep = _maps_to_keep(session, existing_games, published)
+            keep = _maps_to_keep(session, existing_games, published, newer_reader=newer_reader)
         if existing_games:
             if file_sha256(source_path) != source_sha256:
                 raise ContractError("reviewed companion revision requires correction-aware reconciliation: source bytes changed")
@@ -1970,7 +2015,7 @@ class LocalWorkflowService:
                 claimed={value[2] for value in candidate_states.values()},
                 keep=keep,
             )
-            if current:
+            if current and game_id not in keep:
                 self._save_canonical_state(game_id, source_id, candidate, reference)
             else:
                 replacements[game_id] = reference, scoreboard.unread_frames
@@ -2785,7 +2830,7 @@ class LocalWorkflowService:
                         existing.metadata_json = {**existing.metadata_json, "machine_state": {
                             **existing.metadata_json["machine_state"], "unread_frames": unread_frames}}
                     return saved_state or reference, existing.id, True
-                _refuse_reviewed(session, existing)
+                _refuse_reviewed(session, existing, replacing=True)
                 if existing.rounds and unread_frames > _unread_frames(existing):
                     raise RuntimeError(
                         f"{_KEPT.format(existing.official_map)} text recognition failed in {unread_frames} "
@@ -2913,7 +2958,7 @@ class LocalWorkflowService:
         with self.store.session() as session:
             session.execute(text("BEGIN IMMEDIATE"))
             game = session.get(MapGame, game_id)
-            _refuse_reviewed(session, game)
+            _refuse_reviewed(session, game, replacing=True)
             old, source_id = game.series.segment, game.series.segment.source_id
             _detach_rounds(session, game)
             game.metadata_json = {**game.metadata_json, "machine_state": {
@@ -3044,16 +3089,7 @@ class LocalWorkflowService:
             return published_maps(session, [session.get(MapGame, map_game_id)]).get(map_game_id, {})
 
     def _correction_watermark(self, map_game_id: int) -> int:
-        with self.store.session() as session:
-            return int(
-                session.scalar(
-                    select(GroundTruthCorrection.id)
-                    .where(GroundTruthCorrection.map_game_id == map_game_id)
-                    .order_by(GroundTruthCorrection.id.desc())
-                    .limit(1)
-                )
-                or 0
-            )
+        return max((row.id for row in self.store.report_corrections([map_game_id])), default=0)
 
     def _map_game_meta_window(self, map_game_id: int | None) -> str:
         with self.store.session() as session:
@@ -3328,7 +3364,8 @@ class LocalWorkflowService:
                         .join(MapGame, GroundTruthCorrection.map_game_id == MapGame.id)
                         .join(Series, MapGame.series_id == Series.id)
                         .join(Segment, Series.segment_id == Segment.id)
-                        .where(Segment.source_id == source_id)
+                        # One of a reading changes only what a report shows of this analysis.
+                        .where(Segment.source_id == source_id, GroundTruthCorrection.correction_kind != READING_CORRECTION)
                         .order_by(GroundTruthCorrection.id.desc()).limit(1)
                     )
             if (isinstance(records, list) and records and isinstance(basis, dict)
@@ -3591,10 +3628,16 @@ def _refuse_newer(saved: Mapping[str, Any]) -> None:
         raise ValueError(_NEWER_READER)
 
 
-def _refuse_reviewed(session: Any, game: MapGame) -> None:
-    """Stop a new analysis from replacing rounds of a newer reader, or anything a person has corrected or reviewed."""
+def _refuse_reviewed(session: Any, game: MapGame, *, replacing: bool = False) -> None:
+    """Stop a new analysis from replacing rounds of a newer reader, or anything a person has corrected or reviewed.
+
+    Corrections of a reading find their moment again in other rounds of the same map. So they stop only what would take the
+    map away, and not what is replacing its rounds.
+    """
     _refuse_newer(game.metadata_json.get("machine_state") or {})
-    if session.scalar(select(GroundTruthCorrection.id).where(GroundTruthCorrection.map_game_id == game.id).limit(1)):
+    if session.scalar(select(GroundTruthCorrection.id).where(
+            GroundTruthCorrection.map_game_id == game.id,
+            GroundTruthCorrection.correction_kind != READING_CORRECTION if replacing else true()).limit(1)):
         raise RuntimeError(f"{_KEPT.format(game.official_map)} a person has corrected this map.")
     if (game.metadata_json.get("reviewed_override_artifact_id") is not None or tactical_baseline_runs(session, game)
             or any(not (row.metadata_json or {}).get("machine_read") for row in game.rounds)):
@@ -3718,17 +3761,20 @@ def _refuse_changed_corrected_baseline(session: Any, baselines: Mapping[int, Map
     for game_id, stages in baselines.items():
         published = published_maps(session, [session.get(MapGame, game_id)]).get(game_id)
         if published and published != stages and session.scalar(select(GroundTruthCorrection.id).where(
-                GroundTruthCorrection.map_game_id == game_id).limit(1)) is not None:
+                GroundTruthCorrection.map_game_id == game_id, GroundTruthCorrection.correction_kind != READING_CORRECTION).limit(1)) is not None:
             raise ValueError(f"a correction was saved for Map Game {game_id} while its source was reanalyzed; "
                              "the previously published analysis is kept")
 
 
-def _maps_to_keep(session: Any, games: Iterable[MapGame], published: Mapping[str, Any]) -> dict[int, int]:
+def _maps_to_keep(session: Any, games: Iterable[MapGame], published: Mapping[str, Any], *,
+                  newer_reader: bool = False) -> dict[int, int]:
     """The corrected maps in a published analysis that an older reader read, with its version.
 
-    They keep the readings that their corrections were made on, and are not read again.
+    They keep the readings that their corrections were made on, and are not read again. With newer_reader, a person asked to
+    read them again. Corrections of a reading can follow, and a map with any other correction is kept all the same.
     """
-    corrected = set(session.scalars(select(GroundTruthCorrection.map_game_id)))
+    corrected = set(session.scalars(select(GroundTruthCorrection.map_game_id).where(
+        GroundTruthCorrection.correction_kind != READING_CORRECTION if newer_reader else true())))
     keep = {}
     for game in games:
         stages = (published.get("baselines") or {}).get(str(game.id))

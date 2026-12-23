@@ -1,10 +1,10 @@
-"""Part "reanalysis": what a person corrected holds when the recording is analyzed again, and is never dropped in silence."""
+"""What a person corrected holds when the recording is analyzed again, and is never dropped in silence."""
 from __future__ import annotations
 
 import json
 import unittest
 
-from tests.parts import OPPONENT, TARGET, PartCase, first_kill, round_, save_rounds, waits_for
+from tests.parts import OPPONENT, TARGET, PartCase, first_kill, round_, save_rounds
 from tests.scoreboard_video import app
 from tests.test_machine_read_reanalysis import ReanalysisCase
 
@@ -14,7 +14,6 @@ ACE, SECOND, THIRD = TARGET[:3]
 class AnalyzedAgainTests(PartCase, ReanalysisCase):
     """The recording itself is analyzed again, by the same version and by others."""
 
-    @waits_for("reanalysis")
     def test_corrections_hold_after_every_new_analysis(self):
         self.built = self.recording.built
         self.recording.analyze()
@@ -48,7 +47,6 @@ class ReadDifferentlyTests(PartCase):
         cls.built = cls.enterClassContext(app())
         cls.built.analysis()
 
-    @waits_for("reanalysis")
     def test_a_corrected_kill_is_found_again_by_its_moment_and_never_put_on_a_guess(self):
         def rounds(*kills, number=1):
             return "Ascent", [round_(number, "us", kills=kills), round_(number + 1, "them", kills=first_kill(OPPONENT[0]))]

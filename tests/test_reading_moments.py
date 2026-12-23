@@ -96,9 +96,9 @@ class FoundAgainTests(unittest.TestCase):
 
     def follow_round(self, seed, old, before, after, outcomes):
         key = round_key(old)
-        self.assertIs(find(key, before, around=surroundings(key, before))[0], old)
+        self.assertIs(find(key, before, around=surroundings(key, before, old))[0], old)
         try:
-            found, _none = find(key, after, around=surroundings(key, before))
+            found, _none = find(key, after, around=surroundings(key, before, old))
         except Unclear as unclear:
             self.assertTrue(unclear.rows)
             outcomes["round", "unclear"] += 1
@@ -111,7 +111,7 @@ class FoundAgainTests(unittest.TestCase):
     def follow_kill(self, seed, target, before, after, outcomes):
         key = kill_key(target)
         try:
-            around = surroundings(key, before)
+            around = surroundings(key, before, *find(key, before))
         except Unclear:  # Two kills without a name at one moment cannot be told apart, so none can be corrected.
             return
         self.assertIs(find(key, before, around=around)[1], target, (seed, key))
@@ -149,7 +149,7 @@ class NamedMomentTests(unittest.TestCase):
     def test_a_kill_that_a_person_added_is_found_when_the_app_reads_it_too(self):
         before = [row(0, 60_000, [kill(9_800, "player 2")])]
         key = "kill:9000:"
-        around = surroundings(key, before)
+        around = surroundings(key, before, before[0])
         again = kill(9_300, "player 1")
         for name, kills, expected in (
                 ("not read", [kill(9_800, "player 2")], None),
@@ -163,7 +163,7 @@ class NamedMomentTests(unittest.TestCase):
         for name, before, after in (("joined", [one, two], [both]), ("split", [both], [one, two]), ("split late", [both], late)):
             with self.subTest(name), self.assertRaises(Unclear) as raised:
                 key = round_key(before[0])
-                find(key, after, around=surroundings(key, before))
+                find(key, after, around=surroundings(key, before, before[0]))
             self.assertEqual(raised.exception.rows, after)
 
 

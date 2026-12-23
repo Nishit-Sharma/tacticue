@@ -198,8 +198,8 @@ class ReviewService:
             _validate_scope(session, game, target_type, target)
             corrections = list(session.scalars(select(GroundTruthCorrection).where(
                 GroundTruthCorrection.map_game_id == map_game_id).order_by(GroundTruthCorrection.id)))
-            # The first correction settles which extraction every rerun must repeat.
-            if not corrections or correction_kind in {"detection", "observation"}:
+            # The first correction settles which extraction every rerun must repeat. One of a reading does not.
+            if all(row.correction_kind == "reading" for row in corrections) or correction_kind in {"detection", "observation"}:
                 extraction = published_extraction(published[game.id], session.scalars(
                     select(StageRun).where(StageRun.map_game_id == game.id).order_by(StageRun.id)))
                 if correction_kind in {"detection", "observation"} and not _extracted_by(

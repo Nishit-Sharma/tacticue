@@ -52,15 +52,12 @@ def kills_of(row: Row) -> list[Row]:
                   key=lambda item: (item["timestamp_ms"], item["id"]))
 
 
-def surroundings(key: str, rows: Sequence[Row]) -> dict[str, Any]:
-    """What is around the round or kill that a person corrects, as the app read it. It is saved with the correction,
-    because it tells the corrected one from its neighbors when they are read differently later."""
+def surroundings(key: str, rows: Sequence[Row], row: Row, kill: Row | None = None) -> dict[str, Any]:
+    """What the app read around the round or kill that a person corrects. It is saved with the correction, because it tells
+    the corrected one from its neighbors when they are read differently later. Without a kill, the app missed that one."""
 
-    row, kill = find(key, rows)
-    if row is None:
-        return {}
     if moment(key).kind == "round":
-        return {"ms": _middle(row), "number": row["number"], "start_ms": row["start_ms"], "end_ms": row["end_ms"],
+        return {"ms": _middle(row), "start_ms": row["start_ms"], "end_ms": row["end_ms"],
                 "others": [_middle(other) for other in rows if other is not row]}
     return {"ms": kill["timestamp_ms"] if kill else moment(key).ms, "victim": _victim(kill) if kill else None,
             "others": [[other["timestamp_ms"], _victim(other)] for each in rows for other in kills_of(each) if other is not kill]}
