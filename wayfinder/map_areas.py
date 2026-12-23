@@ -89,10 +89,7 @@ class MapAreas:
         nearest = walks.argmin(0)
         self._nearest = [[self.names[k] if far < np.inf else "" for k, far in zip(*row)] for row in zip(nearest, walks.min(0))]
         self._areas = _winner(walks, self.names)
-        self._to_site = {
-            name: _walks(self.floor, [(r, c) for r, row in enumerate(self._nearest) for c, near in enumerate(row) if near == name])
-            for name in self.sites
-        }
+        self._to_site: dict[str, np.ndarray] = {}
         self._parts = _winner(
             np.stack([np.min([w for w, p in zip(walks, parts) if p == part], 0) for part in sorted(set(parts))]),
             sorted(set(parts)),
@@ -113,6 +110,9 @@ class MapAreas:
 
     def walk(self, site: str, u: float, v: float) -> float:
         """The shortest walk from a place to a site, in shares of the plan."""
+        if site not in self._to_site:
+            inside = [(r, c) for r, row in enumerate(self._nearest) for c, near in enumerate(row) if near == site]
+            self._to_site[site] = _walks(self.floor, inside)
         cell = _cell(u, v)
         return float(self._to_site[site][cell]) if cell else float("inf")
 
