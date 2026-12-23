@@ -261,7 +261,8 @@ it does not know.
   it starts and when you open the batch or the report, at most once an hour, or when you
   press "Look for the match again". When it finds the match, the rounds move to the report
   of its event and the recording is analyzed again with it. Corrections stay. A scrim is
-  never looked for.
+  never looked for, and a recording that you run again as a scrim leaves the match that was
+  found for it. When you corrected rounds of that match, take those corrections back first.
 - **Changing the match:** open the batch, expand its source and use "Change match". The
   reports then hold only the match you chose, for that map when the recording has several.
   Your newest choice counts: another map that had the same official map loses it, and the

@@ -436,7 +436,8 @@ class SearchAgainTests(unittest.TestCase):
 
     def test_rounds_of_a_wrong_answer_never_stand_under_the_official_names(self):
         # The scoreboard shows no team tags, so the names in the killfeed tell which match it is.
-        with setup(key=None) as built, doors(built) as ask, mock.patch("wayfinder.official_match.MIN_PLAYERS_NAMED", 1):
+        with setup(key=None) as built, doors(built) as ask, mock.patch(
+                "wayfinder.official_match._teams_known", return_value=True):
             built.recognize = tagged(None, None)
             batch = answer(ask, upload(ask, built, "Fnatic"), [LEFT, RIGHT], LEFT)
             self.assertEqual(report_of(ask, batch)["machine_read_rounds"]["rounds"][0]["winner"], "opponent")
