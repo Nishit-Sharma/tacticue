@@ -782,12 +782,20 @@ class _RoundReadings:
         if following and any(row.why == NOT_SHOWN and last.time_ms < row.until_ms and row.since_ms < following.time_ms
                              for row in self.away):
             return Fact(why=NOT_SHOWN)
+        if following and self._misses_pictures(last.time_ms, following.time_ms):
+            return Fact(why=self.why(last.time_ms, following.time_ms))
         if following is None or following.time_ms - last.time_ms > _AFTER_MS or self._skips_after(last):
             return Fact(why=NOT_READ)
         if following.clock in (SPIKE, STOPPED):
             # The clock went just before the end, so the plant and the end are too close together to tell.
             return Fact(why=UNCLEAR)
         return Fact(False, last.time_ms)
+
+    def _misses_pictures(self, last_ms: int, next_ms: int) -> bool:
+        """Whether so many pictures are missing between two clocks, for any reason, that a plant fits in there."""
+
+        seen = [row.time_ms for row in self.from_live if last_ms <= row.time_ms <= next_ms and not row.text_failed]
+        return any(after - before > _NEXT_MS for before, after in zip(seen, seen[1:]))
 
     def _next_clock(self, row: SpikeReading) -> SpikeReading | None:
         """The next clock or Spike that is not this Round's own clock."""

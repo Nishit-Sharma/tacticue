@@ -643,7 +643,7 @@ class Report:
             return machine_read_report(
                 session, self.recorded_context, target_team=target_team, meta_window_id=meta_window_id,
                 reviewed_game_ids=reviewed, intact=self.intact_evidence, persons_notes=self._persons_notes,
-                has_recording=self._has_recording,
+                has_recording=self._has_recording, artifacts=self.artifacts,
                 recording_names=_recording_names(session, target_team, meta_window_id), left_out=left, withheld=withheld,
                 people=(people.maps, people.rounds),
             )

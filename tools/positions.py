@@ -38,9 +38,17 @@ CALLOUTS = "https://valorant-api.com/v1/maps?language={}"
 MAX_SECONDS = 120  # for one download; the largest piece is under 2 MB
 
 
-def _curl(*arguments: str, tries: int = 3) -> bytes:
-    """The tries are counted here because Apple's curl 8.14 with --retry says "fine" after a refused connection or a 404."""
+def _curl(*arguments: str, tries: int = 3, until: float | None = None) -> bytes:
+    """until is the time.monotonic() at which everything has to be done. With it, 5 seconds without an answer are a failure.
+
+    The tries are counted here because Apple's curl 8.14 with --retry says "fine" after a refused connection or a 404."""
     command = ["curl", "--silent", "--show-error", "--fail", "--connect-timeout", "10", "--max-time", str(MAX_SECONDS), *arguments]
+    if until is not None:
+        left = min(MAX_SECONDS, until - time.monotonic())
+        if left <= 0:
+            raise PositionsUnavailable(f"no time left to download {arguments[-1]}")
+        command[1:1] = ["--speed-limit", "1", "--speed-time", "5"]
+        command[command.index("--connect-timeout") + 1], command[command.index("--max-time") + 1] = "5", f"{left:.3f}"
     for left in reversed(range(tries)):
         done = subprocess.run(command, capture_output=True)
         if not done.returncode:
@@ -53,9 +61,9 @@ def _curl(*arguments: str, tries: int = 3) -> bytes:
 class _Remote(io.RawIOBase):
     """A file on a web server, read in pieces. The catalog is 1.2 GB and we need about 60 MB of it."""
 
-    def __init__(self, url: str) -> None:
-        self.url, self.at = url, 0
-        head = _curl("--head", url).decode(errors="replace").lower()
+    def __init__(self, url: str, **limits) -> None:
+        self.url, self.at, self.limits = url, 0, limits
+        head = _curl("--head", url, **limits).decode(errors="replace").lower()
         sizes = re.findall(r"^content-length:\s*(\d+)", head, re.M)
         if not sizes:
             raise PositionsUnavailable(f"{url}: the server does not say how large the file is")
@@ -78,23 +86,23 @@ class _Remote(io.RawIOBase):
         end = min(self.at + len(buffer), self.size)
         if end <= self.at:
             return 0
-        data = read_range(self.url, self.at, end)
+        data = read_range(self.url, self.at, end, **self.limits)
         buffer[: len(data)] = data
         self.at += len(data)
         return len(data)
 
 
-def read_range(url: str, start: int, end: int) -> bytes:
-    data = _curl("--range", f"{start}-{end - 1}", url)
+def read_range(url: str, start: int, end: int, **limits) -> bytes:
+    data = _curl("--range", f"{start}-{end - 1}", url, **limits)
     if len(data) != end - start:
         raise PositionsUnavailable(f"asked for {end - start} bytes, got {len(data)}")
     return data
 
 
-def _member(url: str, info: zipfile.ZipInfo) -> bytes:
-    head = read_range(url, info.header_offset, info.header_offset + 30)
+def _member(url: str, info: zipfile.ZipInfo, **limits) -> bytes:
+    head = read_range(url, info.header_offset, info.header_offset + 30, **limits)
     start = info.header_offset + 30 + int.from_bytes(head[26:28], "little") + int.from_bytes(head[28:30], "little")
-    data = read_range(url, start, start + info.compress_size)
+    data = read_range(url, start, start + info.compress_size, **limits)
     if info.compress_type == zipfile.ZIP_DEFLATED:
         data = zlib.decompress(data, -15)
     if zlib.crc32(data) != info.CRC:
@@ -123,8 +131,10 @@ def wanted(catalog: dict, names: set[str]) -> dict:
             "abilities": sorted(icons, key=lambda row: row["id"])}
 
 
-def fetch(cache: Path, version: str, rows: dict | None) -> dict:
-    """Download what is missing. With pinned rows every hash must match; without, the hashes are filled in."""
+def fetch(cache: Path, version: str, rows: dict | None, **limits) -> dict:
+    """Download what is missing. With pinned rows every hash must match; without, the hashes are filled in.
+
+    limits are those of _curl, for a caller that cannot wait."""
     url = CATALOG.format(version)
     pinned = rows is not None
     index = {}
@@ -132,14 +142,14 @@ def fetch(cache: Path, version: str, rows: dict | None) -> dict:
     def names() -> dict:
         if not index:
             try:
-                with zipfile.ZipFile(io.BufferedReader(_Remote(url), 1 << 20)) as archive:
+                with zipfile.ZipFile(io.BufferedReader(_Remote(url, **limits), 1 << 20)) as archive:
                     index.update({info.filename: info for info in archive.infolist()})
             except zipfile.BadZipFile as error:
                 raise PositionsUnavailable(f"{url} is not the catalog: {error}") from error
         return index
 
     if not pinned:
-        rows = wanted(json.loads(_member(url, names()["PublicContentCatalog.json"]).decode("utf-8-sig")), set(names()))
+        rows = wanted(json.loads(_member(url, names()["PublicContentCatalog.json"], **limits).decode("utf-8-sig")), set(names()))
     jobs = []
     for row in (*rows["agents"], *rows["maps"], *rows["abilities"]):
         for kind, file in row["files"].items():
@@ -154,13 +164,13 @@ def fetch(cache: Path, version: str, rows: dict | None) -> dict:
 
     def get(job) -> None:
         row, kind, path, info, want = job
-        data = _member(url, info)
+        data = _member(url, info, **limits)
         got = hashlib.sha256(data).hexdigest()
         if want and got != want:
             raise PositionsUnavailable(f"{info.filename}: hash {got} is not the pinned {want}")
         row.setdefault("sha256", {})[kind] = got
         path.parent.mkdir(parents=True, exist_ok=True)
-        part = path.with_suffix(".part")
+        part = path.with_suffix(f".{os.getpid()}-{threading.get_ident()}.part")  # Two runs can fetch at once.
         part.write_bytes(data)
         part.replace(path)
 

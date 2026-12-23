@@ -15,10 +15,12 @@ from sqlalchemy import select
 from wayfinder import reader_version
 from backend import unfinished
 from backend.round_findings import round_findings
+from backend.screen_readings import ScreenFacts
+from wayfinder.artifacts import ArtifactStore
 from wayfinder.analysis.round_claims import round_claims, rounds_text as _rounds
 from wayfinder.corrections import effective_replacement
 from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Source, SourceEvidence, SourcePublication, StageRun
-from wayfinder.extraction.vision import NO_KILLS, NOT_LOOKED_AT, clock_text
+from wayfinder.extraction.vision import NO_KILLS, NOT_LOOKED_AT, clock_text, roster
 from wayfinder.notices import NoticeKind, line_of
 from wayfinder.official_match import check_rounds
 from wayfinder.recorded_context import RecordedContext
@@ -56,6 +58,7 @@ def machine_read_report(
     recording_names: Mapping[int, str],
     persons_notes: Callable[[Mapping[str, Any]], Collection[str] | None],
     has_recording: Callable[[Source], bool],
+    artifacts: ArtifactStore,
     left_out: Collection[int] = (),
     withheld: Collection[int] = (),
     people: tuple[Mapping[int, Mapping[str, str]], Sequence[RoundFact]] = ({}, ()),
@@ -118,6 +121,7 @@ def machine_read_report(
     recorded_twice: dict[frozenset[str], set[str]] = defaultdict(set)
     # What the rounds of a map say about a side that could not be read.
     no_side: dict[tuple[str, int], set[str]] = {}
+    screen = ScreenFacts(artifacts)
     for source in recordings:
         recording = source.name
         # The maps of each recording that stand in the report, but not those that a stopped run left without kills.
@@ -173,6 +177,13 @@ def machine_read_report(
                 session, game, read, rows, [state_of(row) for row in laid.rows], own, teams, label, recording, intact,
                 kinds_known="notices" in source.analysis,
                 record=played, unplaced=source.unplaced(read[0]["context"]["official_map"]))
+            places = {place for row in read if (place := _target_place(row, teams["key"])) is not None}
+            screen.add(
+                recording, source.analysis, shown, rows, known, label=label, official_map=teams["official_map"],
+                # A person who corrected the map or the other team says that the match is not this one.
+                listed=() if teams["corrected"] else roster(
+                    context.map_game_context(game.series.external_id, game.ordinal), teams["key"])[0],
+                target_place=next(iter(places)) if len(places) == 1 else None)
             rounds.extend(shown)
             if not shown:
                 absent.add(game_id)
@@ -226,6 +237,7 @@ def machine_read_report(
         place = row["map_game_id"], row["round_number"]
         if row["side"] is None and (fact := not_read_there.get(place)):
             _show_side(row, fact, no_side[place])
+    unknowns.extend(screen.make([*facts, *unmatched]))
     part: dict[str, Any] = {"rounds": rounds, "unknowns": list(dict.fromkeys(unknowns)), "read_again": read_again}
     if rounds:
         shown_rounds = {(fact.map_key, fact.number) for fact in facts}
@@ -247,6 +259,7 @@ def machine_read_report(
         part["maps_not_read"] = not_read
     if any(source.analysis.get("official_record") for source in recordings):
         part["official_record"] = official
+    part.update(screen.part())
     said_as: dict[str, list[str]] = {row.text: [] for source in recordings for row in source.said}
     reviewed_labels: dict[int, str] = {}
     for source in reviewed_recordings:
