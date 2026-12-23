@@ -86,7 +86,7 @@ class KeptResultTests(unittest.TestCase):
              (two, in_report(whole, stopped=stopped(lotus)))),
             (f"{at_bind} {lacks_kills}", (one, in_report(whole), {2})),
             (f"{at_bind} {lacks_kills}", (one, in_report([(ascent, True), (bind, UNREADABLE)]))),
-            (f"{at_bind} The report has Bind, but no kills of Bind. Another run may not find them either.",
+            (f"{at_bind} The report has Bind, but the app read no kills of Bind. Another run may not find them either.",
              (one, in_report([(ascent, True), (bind, NO_NAMES)]))),
             (f"{at_bind} Run the recording again.", (one, in_report([(ascent, True)]))),
             # The other map with this name does not count for it, and a map whose name has changed since is still that map.
@@ -110,7 +110,7 @@ class KeptResultTests(unittest.TestCase):
             ([bind], [(bind, NONE_FOUND)], (), f"{kills} A later run read the video, but found no kills of Bind."),
             ([bind, lotus], [(bind, NONE_FOUND), (lotus, True)], (), f"{both} A later run read the rest, but found no kills of Bind."),
             ([bind, lotus], [(bind, True), (lotus, NO_NAMES)], (),
-             f"{both} A later run read the rest, but the report has no kills of Lotus. Another run may not find them either."),
+             f"{both} A later run read the rest, but the app read no kills of Lotus. Another run may not find them either."),
             # Another run can still help, so the advice stays.
             ([bind], [(bind, UNREADABLE)], (), unfinished.stopped([ascent], [bind])["text"]),
             ([bind], [(bind, NO_NAMES)], {2}, unfinished.stopped([ascent], [bind])["text"]),

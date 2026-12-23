@@ -149,7 +149,7 @@ def now(stopped: Mapping[str, Any], report: Published, kills_to_read: Collection
         names = _listed([_name(report, found[game_id]) if found[game_id] else missing[game_id]["official_map"] for game_id in without])
         what = "the video" if len(without) == len(missing) and all(row["rounds_shown"] for row in missing.values()) else "the rest"
         said = (f"{run} read {what}, but found no kills of {names}." if all(found[game_id] and found[game_id].none_found for game_id in without)
-                else f"{run} read {what}, but the report has no kills of {names}. Another run may not find them either.")
+                else f"{run} read {what}, but the app read no kills of {names}. Another run may not find them either.")
     else:
         said = f"{run} of this recording read the rest, and the report has it."
     return {**stopped, "text": f"{_ADVICE.sub('', stopped['text'])} {said}"}
@@ -194,7 +194,7 @@ def kept(error: str, report: Published | None, kills_to_read: Collection[int] = 
     has = f"he report has {_listed(list(dict.fromkeys(map(name, found))))}"
     again = " Run the recording again only to have this newer version of the app read it." if report.older else ""
     if without := [name(row) for row in report.maps.values() if not row.kills]:
-        return f"{text} T{has}, but no kills of {_listed(without)}. Another run may not find them either.{again}"
+        return f"{text} T{has}, but the app read no kills of {_listed(without)}. Another run may not find them either.{again}"
     return f"{text} Nothing is left to do, because t{has}.{again}"
 
 
