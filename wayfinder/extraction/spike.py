@@ -751,7 +751,6 @@ class _RoundReadings:
                 # The clock that gives way to the Spike shows a plant, whatever came after it.
                 if other_plant and not seen:
                     planted = Fact(why=UNCLEAR)
-                plant = seen or Fact(why=UNCLEAR)
             elif ending.value is None:
                 ending = Fact(self.past.past, self.past.time_ms)
             if planted.value is None and says is not None and not disagreement:
@@ -801,7 +800,7 @@ class _RoundReadings:
 
         # The picture at the end itself can still show the clock.
         return self.end_ms is not None and any(
-            row.clock == SPIKE or row.clock != STOPPED and self._own_clock(row) for row in self.from_live
+            row.clock == SPIKE or self._own_clock(row) for row in self.from_live
             if CLOSER_MS <= row.time_ms - self.end_ms < _AFTER_MS and row.phase == LIVE)
 
     def _own_clock(self, row: SpikeReading) -> bool:
@@ -847,8 +846,7 @@ class _RoundReadings:
             after.time_ms - before.time_ms > _NEXT_MS for before, after in zip(between, between[1:])
         ):
             return False
-        return (len(bars) >= 2 and gone.time_ms - bars[-1].time_ms <= _NEXT_MS
-                and all(_ends_at(row, gone.time_ms) for row in bars))
+        return len(bars) >= 2 and gone.time_ms - bars[-1].time_ms <= _NEXT_MS
 
     def plant_from_its_end(self) -> Fact:
         """The plant when only its end is shown, by how long the Spike then lay."""
@@ -910,8 +908,6 @@ class _RoundReadings:
             return Fact(DEFUSE, next(at for at in times if at is not None))
         if self._goes_on():
             return Fact(why=UNCLEAR)
-        if self._skips_after([row for row in self.played if row.clock == SPIKE][-1]):
-            return Fact(why=NOT_READ)
         if shown and (lay_ms is None or lay_ms < _FUSE_MS + _TOLERANCE_MS):
             return Fact(ELIMINATION, shown.time_ms)
         if gone and plant.value is not None and abs(gone.time_ms - plant.value - _FUSE_MS) <= _TOLERANCE_MS:
@@ -1020,6 +1016,6 @@ def _named(banner: str, players: tuple[RosterPlayer, ...]) -> RosterPlayer | Non
 
     words = re.split("[\u4e00-\u9fff]|PLANTING", banner, maxsplit=1, flags=re.IGNORECASE)[0].split()
     # The team's short name is sometimes not read. The first word can then belong to the player's name.
-    parts = {" ".join(words), " ".join(words[1:]), *(words[1:] or words)}
+    parts = {" ".join(words), " ".join(words[1:]), *words[1:]}
     found = {player for word in parts if (player := resolve_roster_player(word, players))}
     return found.pop() if len(found) == 1 else None
