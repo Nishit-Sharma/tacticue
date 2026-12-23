@@ -60,7 +60,9 @@ function whatToAsk(round, kinds) {
 
 /** The rounds to ask a person about: those with a clip to look at and a key that a correction can name. */
 export function questions(part) {
-  return leftOutRounds(part).filter((row) => row.clip && row.round?.key && row.ask.length);
+  const place = new Map(rows(part?.rounds).map((round, index) => [roundId(round), index]));
+  return leftOutRounds(part).filter((row) => row.clip && row.round?.key && row.ask.length)
+    .sort((a, b) => place.get(a.id) - place.get(b.id));
 }
 
 /** The counts as one table for all maps and one for each map. */

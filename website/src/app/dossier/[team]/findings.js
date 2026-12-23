@@ -74,7 +74,7 @@ export function Findings({ findings }) {
           <div className="detail-body stack">{[...groups].map(([title, list]) => <Group key={title} title={title} list={list} rounds={findings.rounds} />)}</div>
         </details>
       ) : null}
-      {findings.rule ? <p className="muted small-print">{findings.rule}</p> : null}
+      {findings.rule ? <details className="small-print"><summary>What “stands out” means</summary><p className="muted">{findings.rule}</p></details> : null}
     </section>
   );
 }

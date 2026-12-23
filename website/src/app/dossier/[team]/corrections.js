@@ -86,21 +86,38 @@ export function CorrectionsProvider({ part, reload, children }) {
     setAsking(true);
   }), []);
 
-  const correct = React.useCallback(async ({ round, key, change, saw }) => {
-    const author = name || await askName();
-    if (!author) return { cancelled: true };
-    const result = await sendCorrection({ round, key, change, author, saw });
+  // One after another. Whoever presses two buttons quickly has seen the first change, because it is their own.
+  const line = React.useRef(Promise.resolve());
+  const ownChanges = React.useRef(new Map());
+  const shownPart = React.useRef(part);
+  React.useEffect(() => { shownPart.current = part; }, [part]);
+  const correctNow = React.useCallback(async ({ round, key, change, saw }, author) => {
+    let seen = saw;
+    // What the page shows now is never an older state.
+    if (roundsById(shownPart.current).get(roundId(round))?.state !== seen) while (ownChanges.current.has(seen)) seen = ownChanges.current.get(seen);
+    const result = await sendCorrection({ round, key, change, author, saw: seen });
     let now = null;
     try {
       now = (await reload()).machine_read_rounds;
     } catch { /* The page keeps what it showed, and the words below say so. */ }
     if (result.saved) {
+      const state = now && roundsById(now).get(roundId(round))?.state;
+      // An undo can bring an earlier state back, and that one is then the newest again.
+      if (state) ownChanges.current.delete(state);
+      if (state && state !== seen) ownChanges.current.set(seen, state);
       const text = now ? savedText(now, roundId(round)) : "Saved, but the report could not be loaded again. Reload the page to see it.";
       say(text);
       return { saved: true, part: now };
     }
     return { ...result, part: now, message: refusalText(result.message, round, Boolean(now)) };
-  }, [name, askName, reload, say]);
+  }, [reload, say]);
+  const correct = React.useCallback(async (what) => {
+    const author = name || await askName();
+    if (!author) return { cancelled: true };
+    const turn = line.current.then(() => correctNow(what, author));
+    line.current = turn.catch(() => {});
+    return turn;
+  }, [name, askName, correctNow]);
 
   const value = React.useMemo(() => ({
     part, rounds: roundsById(part), clips: clipsByRound(part), playing, setPlaying, correct, say, name, askName,
@@ -215,7 +232,7 @@ export function RoundForm({ round, ask, onSaved, onCancel }) {
           options={[["target_team", round.target_team], ["opponent", round.opponent]]} />
       ) : null}
       {fields.includes("side") ? (
-        <Choice legend={`Which side was ${round.target_team} on?`} hint={read("side", (side) => side)} value={shown("side")} onChange={(value) => choose("side", value)}
+        <Choice legend={`Which side were ${round.target_team} on?`} hint={read("side", (side) => side)} value={shown("side")} onChange={(value) => choose("side", value)}
           options={[["attack", "Attack"], ["defense", "Defense"]]} />
       ) : null}
       {round.reviewed ? <p className="muted">A person confirmed this round. After a change, it has to be confirmed again.</p> : null}
