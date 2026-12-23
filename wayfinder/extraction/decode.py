@@ -33,17 +33,17 @@ _DECODERS = 2
 _PART_MS = 30_000
 # A decoder that is ahead waits here. One 1080p frame is 6 MB.
 _FRAMES_AHEAD = 32
-# A decoder is stuck when it gives no picture and hardly uses the processor for this long. One that works needs far more
-# than 0.1 s of processor time a minute, on a busy Mac too, and a disk that has to wake up answers within half a minute.
-_SILENT_S = 60
-_SIGN_OF_LIFE_S = 0.1
+# A decoder is stuck when it gives no new picture for this long, also while it uses the processor. Before a first picture
+# it also decodes from the last key picture on, so that stretch of the recording is added. A machine that needs more than
+# the playing time plus a minute would need longer for the whole recording than anybody waits.
+_NO_PICTURE_S = 60
 _LOOK_EVERY_S = 5
-# One that stays busy without a picture may take ten times as long as the recording runs up to there, and at least this.
-_BUSY_S = 600
 # A killed ffmpeg ends at once, unless the system itself does not let go of it.
 _END_S = 10
 # The first errors name the cause. A damaged recording can give megabytes of them.
 _ERROR_BYTES = 2_000
+# How ffmpeg reports a picture that the hardware did not decode. It goes on with the next one and leaves this one out.
+_LOST_PICTURE = (b"hardware accelerator failed", b"Error submitting packet to decoder")
 # Codecs hold back at most 16 pictures to reorder them. A picture further out of place means that the clock was reset.
 _MAX_REORDER = 32
 # OpenCV gives a picture's time as a rounded fraction of a millisecond.
@@ -58,6 +58,10 @@ _UNREAD_PICTURES = (
 
 class _VisitorError(Exception):
     pass
+
+
+class _HardwareFailed(ContractError):
+    """The pictures handed over so far are right, and software can read the others."""
 
 
 @dataclass(frozen=True)
@@ -398,7 +402,9 @@ def _videotoolbox_gate() -> tuple[bool, str | None]:
     return True, None
 
 
-def _probe_video(source: str | Path) -> tuple[float, int, int]:
+def _probe_video(source: str | Path) -> tuple[float, int, int, bool]:
+    """The frame rate, width and height, and whether the colors use the full range of values."""
+
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         raise ContractError("ffprobe is required for VideoToolbox decode")
@@ -410,7 +416,7 @@ def _probe_video(source: str | Path) -> tuple[float, int, int]:
             "-select_streams",
             "v:0",
             "-show_entries",
-            "stream=avg_frame_rate,width,height",
+            "stream=avg_frame_rate,width,height,color_range",
             "-of",
             "json",
             str(source),
@@ -430,7 +436,7 @@ def _probe_video(source: str | Path) -> tuple[float, int, int]:
         raise ContractError("ffprobe did not return valid CFR video metadata") from exc
     if not math.isfinite(fps) or fps <= 0 or width <= 0 or height <= 0:
         raise ContractError("ffprobe returned invalid video geometry or FPS")
-    return fps, width, height
+    return fps, width, height, stream.get("color_range") == "pc"
 
 
 def _any_of(ticks: Sequence[int]) -> str:
@@ -557,25 +563,17 @@ def _read_picture_times(source: str, _file_state: tuple[int, ...]) -> _PictureTi
     )
 
 
-def _processor_seconds(pid: int) -> float | None:
-    """The processor time a program has used, 0 when it has ended, or None when the system does not say."""
-
-    try:
-        shown = subprocess.run(
-            ("ps", "-o", "time=", "-p", str(pid)), capture_output=True, text=True, check=False, timeout=_END_S
-        ).stdout.strip()
-        # Minutes and seconds, with hours before them on Linux or after a long run.
-        return sum(float(part) * 60**place for place, part in enumerate(reversed((shown or "0").split(":"))))
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return None
+def _clock(shown_ms: int) -> str:
+    return f"{shown_ms // 60_000}:{shown_ms // 1_000 % 60:02d}"
 
 
 class _PartDecoder:
     """One ffmpeg process whose frames are collected on a thread until they are asked for."""
 
-    def __init__(self, command: Sequence[str], count: int, frame_size: int, length_s: float):
-        self._count, self._frame_size = count, frame_size
-        self._busy_s = max(_BUSY_S, 10 * length_s)
+    def __init__(self, command: Sequence[str], count: int, frame_size: int, lead_s: float, hardware: bool):
+        self._count, self._frame_size, self._hardware = count, frame_size, hardware
+        self._searched = 0
+        self._limit_s = _NO_PICTURE_S + lead_s
         self._ready: queue.Queue[memoryview | Exception] = queue.Queue(_FRAMES_AHEAD)
         self._stopped = threading.Event()
         # A file, because ffmpeg waits when a pipe is full, and this one would be read only after the last picture.
@@ -602,24 +600,24 @@ class _PartDecoder:
     def frame(self, shown_ms: int) -> memoryview:
         """The next picture. The caller is never left waiting for a decoder that will not give one."""
 
-        moment = f"at {shown_ms // 60_000}:{shown_ms // 1_000 % 60:02d} of the recording"
+        moment = f"at {_clock(shown_ms)} of the recording"
         # Empty looks are added up, not read from a clock: a clock goes on while this job and its decoder are paused.
-        waited = silent = used = 0.0
+        waited = 0.0
         while True:
+            stuck = waited >= self._limit_s
             try:
-                value = self._ready.get(timeout=_LOOK_EVERY_S)
+                value = self._ready.get(block=not stuck, timeout=_LOOK_EVERY_S)
             except queue.Empty:
-                waited, silent = waited + _LOOK_EVERY_S, silent + _LOOK_EVERY_S
-                uses = _processor_seconds(self._process.pid)
-                if uses is None or uses - used >= _SIGN_OF_LIFE_S:
-                    silent, used = 0.0, uses or used
-                if silent < _SILENT_S and waited < self._busy_s:
+                if stuck:
+                    raise (_HardwareFailed if self._hardware else ContractError)(
+                        f"the video decoder stopped answering {moment}: it gave no picture for {waited:.0f} s"
+                    )
+                waited += _LOOK_EVERY_S
+                if not self._lost_a_picture():
                     continue
-                raise ContractError(
-                    f"the video decoder stopped answering {moment}: it gave no picture for {waited:.0f} s"
-                )
+                value = self._failure()
             if isinstance(value, ContractError):
-                raise ContractError(f"{moment}: {value}")
+                raise type(value)(f"{moment}: {value}")
             if isinstance(value, Exception):
                 raise value
             return value
@@ -628,9 +626,10 @@ class _PartDecoder:
         self._stopped.set()
         self._process.kill()
         self._thread.join(_END_S)
+        self._errors.close()
 
     def _collect(self) -> None:
-        with self._errors, self._process as process:
+        with self._process as process:
             try:
                 last = self._read(process)
             except Exception as error:  # Nobody else sees this thread, so the reader must get every error.
@@ -643,13 +642,34 @@ class _PartDecoder:
         """Hand over every frame but the last, which waits for the exit code so a failed decoder never looks complete."""
         read = 0
         while read < self._count and (pixels := _read_exact(process.stdout, self._frame_size)) is not None:
+            if self._lost_a_picture():  # This one may already stand in the place of the lost one.
+                process.kill()
+                return self._failure()
             read += 1
             if read < self._count:
                 self._put(pixels)
-        if process.wait() or read != self._count:
-            errors = os.pread(self._errors.fileno(), _ERROR_BYTES, 0).decode("utf-8", errors="replace").strip()
-            return ContractError(errors or _UNREAD_PICTURES)
+        if process.wait() or self._lost_a_picture():
+            return self._failure()
+        if read != self._count:  # Any of the pictures may be missing, so those handed over may be wrong too.
+            return ContractError(self._first_errors())
         return pixels
+
+    def _lost_a_picture(self) -> bool:
+        """Whether ffmpeg has reported a picture that the hardware did not decode. It does so before it gives a later one."""
+
+        size = os.fstat(self._errors.fileno()).st_size
+        if not self._hardware or size == self._searched:
+            return False
+        start = max(0, self._searched - max(map(len, _LOST_PICTURE)))
+        self._searched = size
+        reported = os.pread(self._errors.fileno(), size - start, start)
+        return any(words in reported for words in _LOST_PICTURE)
+
+    def _failure(self) -> ContractError:
+        return (_HardwareFailed if self._hardware else ContractError)(self._first_errors())
+
+    def _first_errors(self) -> str:
+        return os.pread(self._errors.fileno(), _ERROR_BYTES, 0).decode("utf-8", errors="replace").strip() or _UNREAD_PICTURES
 
     def _put(self, value: memoryview | Exception) -> None:
         while not self._stopped.is_set():
@@ -666,10 +686,13 @@ def _visit_videotoolbox(
     *,
     source_id: str | None,
 ) -> tuple[DecodeStats, float]:
-    """Use VideoToolbox-backed Core Video frames, then one explicit host download."""
+    """Use VideoToolbox-backed Core Video frames, then one explicit host download.
+
+    When the hardware fails, ffmpeg's software decoder reads every picture that was not handed over yet.
+    """
 
     started = time.perf_counter()
-    fps, width, height = _probe_video(source)
+    fps, width, height, full_range = _probe_video(source)
     if not plan.timestamps_ms:
         return (
             DecodeStats(
@@ -691,27 +714,31 @@ def _visit_videotoolbox(
     indices = times.nearest(plan)
     frame_size = width * height * 3
     frames_read = copies = seeks = 0
+    fallback_reason: str | None = None
+    backend = "ffmpeg-videotoolbox-corevideo"
 
     def start(group: tuple[int, ...]) -> _PartDecoder:
         # Pictures are chosen by their stored time, and only the first of two that share one.
         seek_us = times.seek_us(group[0])
         wanted = _any_of([times.shown[index] for index in group])
         selector = f"(isnan(prev_selected_pts)+gt(pts\\,prev_selected_pts))*{wanted}"
+        hardware = fallback_reason is None
+        if hardware:
+            options, download = ("-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"), "hwdownload,"
+        else:  # The hardware leaves full-range colors as they are. The software path would first squeeze them.
+            options, download = (), "scale=in_range=pc:out_range=pc," if full_range else ""
         command = (
             ffmpeg,
             "-v",
             "error",
-            "-hwaccel",
-            "videotoolbox",
-            "-hwaccel_output_format",
-            "videotoolbox_vld",
+            *options,
             "-copyts",
             "-ss",
             f"{seek_us}us",
             "-i",
             str(source),
             "-vf",
-            f"select='{selector}',hwdownload,format=nv12,format=rgb24",
+            f"select='{selector}',{download}format=nv12,format=rgb24",
             "-fps_mode",
             "passthrough",
             "-frames:v",
@@ -722,8 +749,8 @@ def _visit_videotoolbox(
             "rgb24",
             "pipe:1",
         )
-        length_s = float(times.shown[group[-1]] * times.tick - times.start) - seek_us / 1_000_000
-        return _PartDecoder(command, len(group), frame_size, length_s)
+        lead_s = float(times.shown[group[0]] * times.tick - times.start) - seek_us / 1_000_000
+        return _PartDecoder(command, len(group), frame_size, lead_s, hardware)
 
     waiting = deque(part for group in _seek_groups(indices, fps) for part in _parts(group, fps))
     running: deque[tuple[tuple[int, ...], _PartDecoder]] = deque()
@@ -733,24 +760,35 @@ def _visit_videotoolbox(
                 group = waiting.popleft()
                 running.append((group, start(group)))
             group, decoder = running[0]
-            for frame_index in group:
+            for place, frame_index in enumerate(group):
                 shown_ms = times.shown_ms(frame_index)
+                try:
+                    pixels = decoder.frame(shown_ms)
+                except _HardwareFailed as error:
+                    fallback_reason = str(error)
+                    backend += f", in software from {_clock(shown_ms)}"  # Saved with what is read from the pictures.
+                    waiting.extendleft(reversed([group[place:], *(later for later, _decoder in list(running)[1:])]))
+                    for _group, failed in running:
+                        failed.stop()
+                    running.clear()
+                    break
                 frame = Frame(
                     source_id=source_id or str(source),
                     timestamp_ms=shown_ms,
                     frame_index=frame_index,
                     width=width,
                     height=height,
-                    pixels=decoder.frame(shown_ms),
+                    pixels=pixels,
                     pixel_format="rgb24",
                     copy_count=1,
                 )
                 visitor(frame)
                 frames_read += 1
                 copies += frame.copy_count
-            seeks += int(group[0] > 0)
-            decoder.stop()
-            running.popleft()
+            else:
+                seeks += int(group[0] > 0)
+                decoder.stop()
+                running.popleft()
     finally:
         for _group, decoder in running:
             decoder.stop()
@@ -760,10 +798,11 @@ def _visit_videotoolbox(
             seeks=seeks,
             frames_read=frames_read,
             copies=copies,
-            backend="ffmpeg-videotoolbox-corevideo",
-            optimized=True,
-            hardware_decode=True,
+            backend=backend,
+            optimized=not fallback_reason,
+            hardware_decode=not fallback_reason,
             decode_ms=(time.perf_counter() - started) * 1_000,
+            fallback_reason=fallback_reason,
         ),
         fps,
     )

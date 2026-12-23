@@ -133,6 +133,7 @@ class ScoreboardWorkflowTests(unittest.TestCase):
             analysis = built.analysis()
             self.assertEqual(len(analysis["machine_read_rounds"]), 2)
             self.assertGreaterEqual(analysis["decode"]["decoded_frames"], 36)
+            self.assertEqual(analysis["decode"]["kill_backends"], analysis["decode"]["backends"])
 
     def test_what_the_scoreboard_did_not_show_is_said_in_plain_words(self):
         with app() as built:
