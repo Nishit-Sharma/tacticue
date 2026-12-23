@@ -7,7 +7,7 @@ import { BatchBadge } from "@/components/batch-badge";
 import { MatchSearch } from "@/components/match-search";
 import { MatchChoice, OfficialDataPanel } from "@/components/official-data";
 import { TeamQuestion } from "@/components/team-question";
-import { asksForBatchAgain, asksForTeam, batchHref, batchStateText, countRecordings, dossierHref, isFinished, missingWindowText, sourceNote, sourceStateText, windowText } from "@/lib/batch-state";
+import { asksForBatchAgain, asksForTeam, batchHref, batchStateText, countRecordings, dossierHref, isFinished, keptMapsText, missingWindowText, sourceNote, sourceStateText, windowText } from "@/lib/batch-state";
 import { needsChoice, searchStep } from "@/lib/official-search";
 import { isWorkflowBatch } from "@/lib/schema";
 
@@ -321,7 +321,7 @@ function UploadWorkflow() {
                 </div>
               ) : null}
               <div role="status" aria-live="polite" className="muted">
-                {batch.status === "processing" ? `Processing ${batch.sources.length} sources. ${batch.sources.some(searchStep) ? "Looking for the official match. " : ""}${availableGames.length} Map Games available.` : `${batchStateText(batch.status, recordings)}. ${availableGames.length} Map Games available.`}
+                {batch.status === "processing" ? `Processing ${batch.sources.length} sources. ${batch.sources.some(searchStep) ? "Looking for the official match. " : ""}${availableGames.length} Map Games available.` : `${batchStateText(batch.status, recordings)}. ${keptMapsText(batch) || `${availableGames.length} Map Games available.`}`}
               </div>
             </div>
           </section>
@@ -349,7 +349,7 @@ function UploadWorkflow() {
                   ))}
                 </ul>
               ) : (
-                <div className="empty-state">{isFinished(batch.status) && batch.sources.some(asksForTeam) ? "Choose the team you want to scout under its recording. Then the rounds are saved." : isFinished(batch.status) ? "No Map Games were indexed. Expand each source to check its status and errors." : "No Map Games yet. This list updates while the batch runs."}</div>
+                <div className="empty-state">{isFinished(batch.status) && batch.sources.some(asksForTeam) ? "Choose the team you want to scout under its recording. Then the rounds are saved." : keptMapsText(batch) || isFinished(batch.status) ? "No Map Games were indexed. Expand each source to check its status and errors." : "No Map Games yet. This list updates while the batch runs."}</div>
               )}
               {batch.meta_window_id && (availableGames.length || !batch.sources.some(asksForTeam)) ? <Link href={dossierHref(batch)} className="primary-button">Open dossier</Link> : null}
               {availableGames.some((game) => !game.ready) ? <Link href="/review" className="secondary-button">Review ambiguities</Link> : null}

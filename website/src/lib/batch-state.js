@@ -13,6 +13,13 @@ export function sourceNote(source) {
   return source.stopped?.text || source.no_rounds || null;
 }
 
+/** The maps that a report still has from an earlier run, by name, when the runs of this batch ended without saving one. */
+export function keptMapsText(batch) {
+  if (!isFinished(batch.status) || batch.map_games.length) return null;
+  const names = [...new Set(batch.sources.flatMap((row) => row.report_has || []))];
+  return names.length ? `This run saved no map. The report has ${new Intl.ListFormat("en-GB").format(names)} from an earlier run.` : null;
+}
+
 /** The state of one recording in plain words. */
 export function sourceStateText(source) {
   if (source.stopped) return "read in part";
