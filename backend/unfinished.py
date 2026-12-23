@@ -244,6 +244,21 @@ def result_damaged(name: str, *, copy_shown: bool = False) -> str:
     return f"The saved result of {name} is damaged. Run the recording again." + _COPY * copy_shown
 
 
+def report_not_made(*, copy_shown: bool) -> str:
+    """What a report says when something went wrong while it was put together, whatever it was."""
+
+    return "The app could not make this report from its recordings, " + (
+        "so this is an earlier saved copy." if copy_shown else "and it has no earlier saved copy that it can show.")
+
+
+def not_in_the_copy(official_maps: Sequence[str] = ()) -> str:
+    """The same about a recording that is not in that copy, or about these maps of one that is."""
+
+    names = list(dict.fromkeys(official_maps))
+    return (f"{_listed(names)} {'is' if len(names) == 1 else 'are'} not" if names else "Not") + (
+        " in the report now, because the app could not make the report from its recordings.")
+
+
 # At the end of what a run says, when the report does not have what the app kept or read since.
 LEFT_OUT = "This recording is left out of the report, so nothing there counts it."
 HELD_BACK = "The report cannot show {maps} now. It says why under Recordings."

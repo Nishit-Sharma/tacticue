@@ -97,6 +97,8 @@ def _recompute_locked(
             for row in games
         }
         correction_watermark = max((row.id for row in corrections), default=0)
+        # A map left out below still counts here, or its own correction would look like one made meanwhile.
+        watched = [row.id for row in games]
         saved = {row.id: reviewed_rows(session, row) for row in games}
         round_models = {game_id: rounds for game_id, (rounds, _intervals) in saved.items()}
         intervals_by_game = {game_id: intervals for game_id, (_rounds, intervals) in saved.items()}
@@ -201,7 +203,7 @@ def _recompute_locked(
             input_json={"correction_id": correction.id},
             recover_abandoned=True,
             operation=lambda value=reference: _guarded_reference(
-                store, [row.id for row in games], correction_watermark, value
+                store, watched, correction_watermark, value
             ),
         )
     dossier_reference = references["dossier"]
@@ -218,7 +220,7 @@ def _recompute_locked(
         map_game_id=game_id,
         recover_abandoned=True,
         operation=lambda: _guarded_reference(
-            store, [row.id for row in games], correction_watermark, dossier_reference
+            store, watched, correction_watermark, dossier_reference
         ),
     )
 

@@ -3,8 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import subprocess
 import threading
+import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager
@@ -262,11 +264,13 @@ class _EvidenceFile(NamedTuple):
 class _InReport(NamedTuple):
     """What a report shows, for the texts about its batches."""
 
-    # The recordings with a map in it, and those left out of it, which it still lists.
+    # The recordings with a map in it or held back from it, and those left out of it. It lists them all and says why.
     linked: frozenset[int]
     map_game_ids: frozenset[int]
     # The names that people gave its maps.
     names: Mapping[int, str]
+    # When it is looked at again although nothing was saved since, on the clock of time.monotonic().
+    until: float = math.inf
 
 
 class _IncompleteReadings(RuntimeError):
@@ -1723,15 +1727,18 @@ class LocalWorkflowService:
         if kept[0] != version:
             kept = self._shown = version, {}
         scope = target_team, meta_window_id
-        if scope not in kept[1]:
+        if scope not in kept[1] or kept[1][scope].until < time.monotonic():
             opened = self._report.open(target_team=target_team, meta_window_id=meta_window_id)
             with self.store.session() as session:
+                said = {*opened.map_game_ids, *opened.lost, *(opened.found.published if opened.not_made else ())}
                 linked = set(session.scalars(select(Segment.source_id).join(Series, Series.segment_id == Segment.id).join(
-                    MapGame, MapGame.series_id == Series.id).where(MapGame.id.in_(opened.map_game_ids))))
+                    MapGame, MapGame.series_id == Series.id).where(MapGame.id.in_(said))))
                 # The report still lists what a person left out, and there they can take it back.
                 linked.update(recordings_left_out(session, self.recorded_context.report_team(target_team), meta_window_id))
             kept[1][scope] = _InReport(frozenset(linked), frozenset(opened.map_game_ids), {
-                game_id: said["official_map"] for game_id, said in opened.people.maps.items() if "official_map" in said})
+                game_id: said["official_map"] for game_id, said in opened.people.maps.items() if "official_map" in said},
+                # A report that could not be made can work the next time.
+                time.monotonic() + 10 if opened.not_made else math.inf)
         return kept[1][scope]
 
     def _shown_now(self, target_team: str, meta_window_id: str) -> _InReport | None:
@@ -1824,15 +1831,15 @@ class LocalWorkflowService:
         with self.store.session() as session:
             ids = [game.id for game in report_scope_games(session, team, meta_window_id)]
         latest = {row.map_game_id: row for row in self.store.report_corrections(ids)}
-        try:
-            waiting = [row for row in ReviewService(self.store, self.artifacts).readiness_many(latest) if row.stale_stage_keys
-                       and not row.blocking_review_item_keys]
-            for row in waiting:
-                recompute_correction(store=self.store, artifacts=self.artifacts, runner=self.runner, correction=latest[row.map_game_id],
-                                     veto_trends=self.recorded_context.team_map_profiles(meta_window_id))
-        except Exception as error:
-            # The report opens without that map, and says why.
-            logger.warning("the work after a correction for %s was not finished: %s", target_team, error)
+        for map_game_id, correction in latest.items():
+            try:
+                waits, = ReviewService(self.store, self.artifacts).readiness_many([map_game_id])
+                if waits.stale_stage_keys and not waits.blocking_review_item_keys:
+                    recompute_correction(store=self.store, artifacts=self.artifacts, runner=self.runner, correction=correction,
+                                         veto_trends=self.recorded_context.team_map_profiles(meta_window_id))
+            except Exception as error:
+                # The report opens without that map, and says why.
+                logger.warning("the work after a correction of Map Game %s was not finished: %s", map_game_id, error)
 
     def _recordings(self, opened: Opened, target_team: str, meta_window_id: str) -> list[dict[str, Any]]:
         team = self.recorded_context.report_team(target_team)

@@ -3,9 +3,11 @@ from __future__ import annotations
 
 import itertools
 import json
+import math
 import multiprocessing
 import sqlite3
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +23,7 @@ from tests.test_official_workflow import setup
 from tests.test_unknown_match import doors, report_of, upload
 from wayfinder import store as store_module
 from wayfinder.artifacts import ArtifactStore
-from wayfinder.domain import GroundTruthCorrection, MapGame, Source
+from wayfinder.domain import Artifact, GroundTruthCorrection, MapGame, Source, StageRun
 from wayfinder.recorded_context import NOT_KNOWN_WINDOW, SCRIM_WINDOW
 from wayfinder.review import ReviewService
 from wayfinder.store import WayfinderStore
@@ -370,6 +372,39 @@ class HeldBackTests(DeskCase):
         self.assertEqual({side for side, _outcome in self.desk.rounds().values()}, {"defense", "attack"})
         self.assertEqual(self.desk.listed()["a.mp4"]["text"], "In the report.")
 
+    def test_one_map_whose_correction_cannot_be_finished_does_not_hold_up_the_next(self):
+        for name, match in (("a.mp4", "one"), ("b.mp4", "two")):
+            self.desk.recording(name, match)
+            self.desk.run(name)
+        with mock.patch("backend.workflow.recompute_correction", side_effect=RuntimeError("the app stopped")):
+            for name in ("a.mp4", "b.mp4"):
+                with self.assertRaises(RuntimeError):
+                    self.desk.say(name, "side", 1, side="defense")
+        # Whichever of them is broken, the other one is finished.
+        for broken, healthy in (("a.mp4", "b.mp4"), ("b.mp4", "a.mp4")):
+            with self.subTest(broken=broken), self.desk.store.session() as session:
+                damaged = {self.desk.artifacts.root / session.get(Artifact, run.output_artifact_id).relative_path for run in session.scalars(
+                    select(StageRun).where(StageRun.map_game_id == self.desk.game(broken), StageRun.output_artifact_id.is_not(None)))}
+                kept = {path: path.read_bytes() for path in damaged}
+                for path in damaged:
+                    path.write_bytes(b"{}")
+                shown = {game for game, _number in self.desk.rounds()}
+                self.assertIn(self.desk.game(healthy), shown)
+                self.assertNotIn(self.desk.game(broken), shown)
+                for path, content in kept.items():
+                    path.write_bytes(content)
+
+    def test_the_batch_of_a_map_that_is_held_back_still_leads_to_the_report(self):
+        self.desk.recording("a.mp4", "one")
+        self.desk.run("a.mp4")
+        links = lambda: [row["has_dossier"] for row in self.desk.service.recent_batches(9)["items"]]
+        self.assertEqual(links(), [True])
+        with mock.patch("backend.workflow.recompute_correction", side_effect=RuntimeError("the app stopped")):
+            with self.assertRaises(RuntimeError):
+                self.desk.say("a.mp4", "side", 1, side="defense")
+            self.assertEqual(links(), [True])
+            self.held_back("the work after a correction of it was not finished. Run the recording again", "a.mp4")
+
     def test_only_a_question_in_review_is_called_one(self):
         self.desk.recording("a.mp4", "one")
         self.desk.run("a.mp4")
@@ -410,6 +445,59 @@ class HeldBackTests(DeskCase):
         self.assertEqual(self.desk.rounds(report), {})
         self.assertIn("An earlier saved copy of this report is not shown, because it counts a map twice", report["unknowns"])
         self.assertEqual({row["state"] for row in report["recordings"]}, {"damaged"})
+
+
+class NotMadeTests(DeskCase):
+    """Something goes wrong while the whole report is made. It says so, and nothing false about a map that was read."""
+
+    def broken(self):
+        return mock.patch("backend.report.once_per_map", side_effect=ZeroDivisionError("odd"))
+
+    def test_the_earlier_saved_copy_is_called_one(self):
+        for name in ("a.mp4", "b.mp4"):
+            self.desk.recording(name, name[0])
+            self.desk.run(name)
+        with self.desk.store.session() as session:
+            # Each batch saved a report of its own maps. Only the one of the first batch is left.
+            for run in session.scalars(select(StageRun).where(StageRun.stage_key == "dossier")):
+                run.stale = run.input_json.get("map_game_ids") != [self.desk.game("a.mp4")]
+        with self.broken():
+            report, items = self.desk.report(), LocalWorkflowService(self.desk.store, self.desk.artifacts).recent_batches(9)["items"]
+        self.assertEqual(report["unknowns"][0], "The app could not make this report from its recordings, so this is an earlier saved copy.")
+        self.assertTrue(report["partial"])
+        self.assertEqual({game for game, _number in self.desk.rounds(report)}, {self.desk.game("a.mp4")})
+        self.assertEqual({name: (row["state"], row["text"]) for name, row in self.desk.listed(report).items()}, {
+            "a.mp4": ("in_report", "The report shows an earlier saved copy of it."),
+            "b.mp4": ("not_shown", "Not in the report now, because the app could not make the report from its recordings.")})
+        self.assertEqual([row["has_dossier"] for row in items], [True, True])
+        self.assertNotIn("could not make", json.dumps(self.desk.report()))
+
+    def test_a_map_that_the_copy_lacks_is_named(self):
+        self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us"]), ("one", 2, "Bind", ["us"]))
+        opened = self.desk.service._report.open(target_team=TEAM, meta_window_id=self.desk.window)
+        opened = opened._replace(map_game_ids=opened.map_game_ids[:1], not_made=True)
+        row, = self.desk.service._recordings(opened, TEAM, self.desk.window)
+        self.assertEqual((row["state"], row["text"]), (
+            "in_report", "In the report. Bind is not in the report now, because the app could not make the report from its recordings."))
+
+    def test_without_a_saved_copy_it_says_that_there_is_none(self):
+        self.desk.app_read("a.mp4", ("one", 1, "Ascent", ["us", "us"]))
+        with self.broken():
+            report = self.desk.report()
+        self.assertEqual(report["unknowns"], [
+            "The app could not make this report from its recordings, and it has no earlier saved copy that it can show."])
+        self.assertEqual((self.desk.listed(report)["a.mp4"]["state"], self.desk.listed(report)["a.mp4"]["text"]), (
+            "not_shown", "Not in the report now, because the app could not make the report from its recordings."))
+
+    def test_the_home_page_forgets_it_after_a_moment(self):
+        self.desk.recording("a.mp4", "one")
+        self.desk.run("a.mp4")
+        service = LocalWorkflowService(self.desk.store, self.desk.artifacts)
+        scope = {"target_team": TEAM, "meta_window_id": self.desk.window}
+        with self.broken():
+            self.assertLess(service._shown_in(**scope).until, math.inf)
+        with mock.patch("backend.workflow.time.monotonic", return_value=time.monotonic() + 11):
+            self.assertEqual(service._shown_in(**scope).until, math.inf)
 
 
 class BatchTextTests(DeskCase):
@@ -553,6 +641,48 @@ class AppReadTests(DeskCase):
 
     def counted(self, part):
         return {(row["official_map"], row["side"]): (row["count"], row["out_of"]) for row in part["claims"] if row["kind"] == "rounds_won"}
+
+    def test_over_all_maps_is_said_only_when_no_map_of_the_report_is_missing(self):
+        def begins(part):
+            return {row["text"].split(",")[0] for row in part["claims"] if row["official_map"] is None and row["kind"] == "rounds_won"}
+
+        def of(report):
+            part = report["machine_read_rounds"]
+            return begins(part), begins(part["unknown_match"])
+
+        whole, lacking = ({"Over all maps"},) * 2, ({"Over the maps in this report"},) * 2
+        for name, match, official_map in (("a.mp4", "one", "Ascent"), ("b.mp4", "two", "Bind"), ("c.mp4", "three", "Haven")):
+            self.desk.app_read(name, (match, 1, official_map, ["us", "us"]))
+        self.desk.app_read("x.mp4", (None, 1, "unknown map 1", ["us"] * 3), (None, 2, "unknown map 2", ["us"] * 3))
+        self.assertEqual(of(self.desk.report()), whole)
+        # Its result is damaged, and then gone.
+        path = self.desk.result_file("c.mp4")
+        content = path.read_bytes()
+        path.write_bytes(b"{}")
+        self.assertEqual(of(self.desk.report()), lacking)
+        path.unlink()
+        self.assertEqual(of(self.desk.report()), lacking)
+        path.write_bytes(content)
+        self.assertEqual(of(self.desk.report()), whole)
+        # It is held back.
+        with mock.patch("backend.workflow.recompute_correction", side_effect=RuntimeError("the app stopped")):
+            with self.assertRaises(RuntimeError):
+                self.desk.say("c.mp4", "identity", opponent="Karmine")
+            self.assertEqual(of(self.desk.report()), lacking)
+            # Another recording of the same map has it, so nothing is missing.
+            self.desk.app_read("d.mp4", ("three", 1, "Haven", ["us", "us"]))
+            self.assertEqual(of(self.desk.report()), whole)
+
+    def test_a_map_without_a_round_that_is_shown_is_missing_too(self):
+        for name, match, official_map in (("a.mp4", "one", "Ascent"), ("b.mp4", "two", "Bind"), ("c.mp4", "three", "Haven")):
+            self.desk.app_read(name, (match, 1, official_map, ["us", "us"]))
+        for row in self.desk.report()["machine_read_rounds"]["rounds"]:
+            for kill in row["kills"] if row["official_map"] == "Haven" else ():
+                self.desk.service.evidence_artifact(kill["evidence_ids"][0])[0].write_bytes(b"other")
+        part = self.desk.report()["machine_read_rounds"]
+        self.assertEqual({row["official_map"] for row in part["rounds"]}, {"Ascent", "Bind"})
+        self.assertTrue(all(row["text"].startswith("Over the maps in this report, ") for row in part["claims"]
+                            if row["official_map"] is None and row["kind"] == "rounds_won"))
 
     def test_a_scrim_or_unknown_match_is_counted_by_nothing_else(self):
         self.desk.app_read("official.mp4", ("one", 1, "Ascent", ["us", "us", "them"]))

@@ -81,7 +81,8 @@ def recordings(session: Any, context: RecordedContext, *, target_team: str, meta
         name = names.get(source_id) or Path(source.locator).name
         broken = (unfinished.results_missing([name], copy_shown=opened.shows_copy_of(source_id)) if source_id in opened.gone else
                   unfinished.result_damaged(name, copy_shown=opened.shows_copy_of(source_id)) if source_id in opened.damaged else None)
-        state, text = _state(source_id in choices, analyses.get(source_id), source_id in analyses, maps[source_id], opened, last, broken)
+        state, text = _state(source_id in choices, analyses.get(source_id), source_id in analyses, maps[source_id], opened, last, broken,
+                             copy_shown=opened.not_made and opened.shows_copy_of(source_id))
         rows.append({
             "source_id": source_id, "name": name,
             "maps": [_map(session, context, game, target_team, game.id in shown, opened.people.maps.get(game.id, {})) for game in maps[source_id]],
@@ -95,7 +96,7 @@ def recordings(session: Any, context: RecordedContext, *, target_team: str, meta
 
 
 def _state(left: bool, analysis: Mapping[str, Any] | None, was_run: bool, maps: list[MapGame], opened: Opened,
-           last: Run | None, broken: str | None = None) -> tuple[str, str]:
+           last: Run | None, broken: str | None = None, *, copy_shown: bool = False) -> tuple[str, str]:
     active, failed = last is not None and last.status in _ACTIVE, last is not None and last.status == "failed"
     why = _sentence(last.error or "The app saved no reason for this.") if failed else ""
     here = [game for game in maps if game.id in opened.map_game_ids]
@@ -103,6 +104,8 @@ def _state(left: bool, analysis: Mapping[str, Any] | None, was_run: bool, maps: 
         return "left_out", "Left out. Nothing in this report counts it." + (
             " It is being analyzed now, and it stays left out." if active else f" Its last run failed: {why}" if failed else "")
     missing = " ".join(opened.lost[game.id] for game in maps if game.id in opened.lost)
+    if opened.not_made and (absent := [game.official_map for game in maps if game.id not in opened.map_game_ids]):
+        missing = unfinished.not_in_the_copy(absent if here else ())
     again = (" It is being analyzed again. Until that has finished, the earlier result counts." if active else
              f" Its last run failed, and the earlier result still counts: {why}" if failed else "")
     if broken:
@@ -114,7 +117,8 @@ def _state(left: bool, analysis: Mapping[str, Any] | None, was_run: bool, maps: 
         instead = [f"The rounds of {opened.people.maps.get(game.id, {}).get('official_map', game.official_map)} are taken from {opened.instead[game.id]}, which shows the same map."
                    for game in here if game.id in opened.instead]
         return "in_report", " ".join(filter(None, [
-            f"In the report, but without rounds: {_sentence(no_rounds)}" if no_rounds else "In the report.", *instead, missing, again.strip()]))
+            f"In the report, but without rounds: {_sentence(no_rounds)}" if no_rounds else
+            "The report shows an earlier saved copy of it." if copy_shown else "In the report.", *instead, missing, again.strip()]))
     if missing:
         return "not_shown", missing + (" It is being analyzed again now." if active else f" Its last run failed: {why}" if failed else "")
     if active:

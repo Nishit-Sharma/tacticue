@@ -126,9 +126,11 @@ class Opened(NamedTuple):
     people: SaidByPeople
     gone: Collection[int] = ()
     damaged: Collection[int] = ()
+    # The report could not be made from its recordings. What is shown is an earlier saved copy, or nothing.
+    not_made: bool = False
 
     def shows_copy_of(self, source_id: int) -> bool:
-        """Whether rounds of this recording, whose result cannot be read, are shown from an earlier saved copy of the report."""
+        """Whether rounds of this recording are shown, when they can only be from an earlier saved copy of the report."""
 
         shown = {int(row["map_game_id"]) for row in self.payload["round_explorer"]["rounds"]}
         return any(game.id in shown for game in self.found.games if game.series.segment.source_id == source_id)
@@ -192,18 +194,19 @@ class Report:
                     revision = (run.input_json or {}).get("correction_id")
                     yield _Candidate(payload, map_game_ids, {*map_game_ids, *published}, revision if type(revision) is int else 0)
 
-    def _grown(self, state: _Published, target_team: str, meta_window_id: str) -> Iterator[_Candidate]:
+    def _grown(self, state: _Published, target_team: str, meta_window_id: str) -> Iterator[_Candidate | None]:
         """The report made now, from the published result of every recording in it.
 
         A map that cannot be shown costs only itself. Nothing when no recording has a result that can be read, or when what was
-        saved before results were published is all there is: only then a saved report is opened. When a person corrects
-        something meanwhile, whoever asks takes the next one."""
+        saved before results were published is all there is: only then a saved report is opened. None when it could not be
+        made. When a person corrects something meanwhile, whoever asks takes the next one."""
 
         for _attempt in range(3):
             try:
                 made = self._make(state, target_team, meta_window_id)
             except Exception as error:
-                logger.warning("the report of %s was not made from its recordings: %s", target_team, error)
+                logger.warning("the report of %s was not made from its recordings: %s: %s", target_team, type(error).__name__, error)
+                yield None
                 return
             if made is None:
                 return
@@ -327,7 +330,9 @@ class Report:
     def open(self, *, target_team: str, meta_window_id: str) -> Opened:
         opened = self._open(target_team=target_team, meta_window_id=meta_window_id)
         said = [unfinished.result_damaged(opened.names[source_id], copy_shown=opened.shows_copy_of(source_id)) for source_id in opened.damaged]
-        opened.payload["unknowns"] = [*opened.payload["unknowns"], *said]
+        first = [unfinished.report_not_made(copy_shown=bool(opened.map_game_ids))] if opened.not_made else []
+        opened.payload["unknowns"] = [*first, *opened.payload["unknowns"], *said]
+        opened.payload["partial"] = opened.payload["partial"] or opened.not_made
         if opened.gone:
             # The page has this on top, so it is not among the unknowns.
             opened.payload["results_missing"] = unfinished.results_missing(
@@ -356,7 +361,7 @@ class Report:
                 )
             )
         stale_map_game_ids, lost, people = set(), {}, SaidByPeople({}, [], [])
-        unverified_round_evidence = saved_twice = False
+        unverified_round_evidence = saved_twice = not_made = False
         runs = [run for run in runs if run.output_artifact_id is not None
                 and str((run.input_json or {}).get("target_team", "")).casefold() == target_team.casefold()
                 and (run.input_json or {}).get("meta_window_id") == meta_window_id]
@@ -366,10 +371,15 @@ class Report:
             official = {game.id: _map_key(game) for game in in_scope if _map_key(game)}
         for candidate in chain(self._grown(state, target_team, meta_window_id),
                                self._reports(runs, target_team, meta_window_id, published, hidden)):
+            if candidate is None:
+                not_made = True
+                continue
             payload, map_game_ids, scope_ids, revision, made_now, lost, instead, people = candidate
             if made_now and not map_game_ids:
                 # Every map is held back, and an earlier saved copy would hide why.
                 break
+            # Only when this one is not shown, the loop goes on.
+            not_made = not_made or made_now
             counted = [official[game_id] for game_id in map_game_ids if game_id in official]
             if not made_now and len(counted) > len(set(counted)):
                 # Older versions counted a map twice when two recordings show it. An even older copy can lack what this one has.
@@ -437,6 +447,10 @@ class Report:
                     *unpublished,
                     *(doubt if not payload["round_explorer"]["rounds"] else []),
                 ]))
+                shown = map_game_ids
+                if not_made := not_made and not made_now:
+                    # The rounds that the app read are not from the copy, which can lack their maps.
+                    shown = sorted({*map_game_ids, *(int(row["map_game_id"]) for row in machine_read["rounds"])})
                 if blocked:
                     unknowns = list(payload["unknowns"])
                     machine_read_ids = {game_id for game_id in blocked if self.has_machine_read_rounds([game_id])}
@@ -452,11 +466,11 @@ class Report:
                         "unknowns": list(dict.fromkeys(unknowns)),
                         "blocking_map_game_ids": blocked,
                         "partial": True,
-                    }, map_game_ids, lost, instead, state.found, state.names, people, state.gone, state.damaged)
+                    }, shown, lost, instead, state.found, state.names, people, state.gone, state.damaged, not_made)
                 return Opened({
                     **payload,
                     "partial": _dossier_has_unknowns(payload) or any(machine_read.values()) or elsewhere is not None,
-                }, map_game_ids, lost, instead, state.found, state.names, people, state.gone, state.damaged)
+                }, shown, lost, instead, state.found, state.names, people, state.gone, state.damaged, not_made)
         return Opened({
             "target_team": target_team,
             "meta_window_id": meta_window_id,
@@ -478,14 +492,14 @@ class Report:
             "veto_trends": [],
             "unknowns": [*doubt, *lost.values(), *(
                     ["Every recording of this report was left out"] if state.left_out and not state.found.analyses else
-                    [] if (state.gone or state.damaged) and not unpublished and not lost else
+                    [] if not_made or (state.gone or state.damaged) and not unpublished and not lost else
                     ["Analysis is incomplete or awaiting critical review"])] +
                 (["Reviewed round evidence is unbound, altered, or no longer wholly live"] if (
                     unverified_round_evidence or any(text.endswith(f"{_EVIDENCE_LOST}.") for text in lost.values())) else []) +
                 (["Source analysis is incomplete; not all Map Games are published", *unpublished] if unpublished else []) +
                 (["An earlier saved copy of this report is not shown, because it counts a map twice"] if saved_twice else []),
             "partial": True,
-        }, [], lost, {}, state.found, state.names, people, state.gone, state.damaged)
+        }, [], lost, {}, state.found, state.names, people, state.gone, state.damaged, not_made)
 
     def _reconciled_source_unknowns(
         self, map_game_ids: set[int], target_team: str, meta_window_id: str

@@ -72,11 +72,14 @@ def machine_read_report(
     reviewed_maps = {key for game_id in reviewed_ids if (key := _map_key(session.get(MapGame, game_id)))}
     recordings: list[_Recording] = []
     reviewed_recordings: list[_Recording] = []
+    # Whether every published result can be read, and the maps in them without a round that is shown.
+    all_here, absent = True, set(withheld)
     for publication in session.scalars(select(SourcePublication).where(
             SourcePublication.target_team == target_team.casefold(),
             SourcePublication.meta_window_id == meta_window_id, SourcePublication.source_id.not_in(left_out)).order_by(SourcePublication.id)):
         analysis = _published_analysis(session, publication)
         if analysis is None:
+            all_here = False
             continue
         app_read = isinstance(analysis.get("machine_read_rounds"), list)
         by_game = _rounds_by_game(analysis)
@@ -143,6 +146,7 @@ def machine_read_report(
                                 "because a person has reviewed this map.")
                 continue
             if teams["changed"]:
+                absent.add(game_id)
                 unknowns.append(f"{label}: the rounds the app read are not shown, because a person changed which "
                                 "teams play on this map.")
                 continue
@@ -170,6 +174,8 @@ def machine_read_report(
                 kinds_known="notices" in source.analysis,
                 record=played, unplaced=source.unplaced(read[0]["context"]["official_map"]))
             rounds.extend(shown)
+            if not shown:
+                absent.add(game_id)
             for fact in known:
                 if fact.first_in_doubt and (said := laid.lost.get(fact.key)):
                     # The confirmation is not used either, and one sentence names both.
@@ -208,6 +214,9 @@ def machine_read_report(
         if any(_map_key(game) not in others for game in missing) or any(
                 not (several and unfinished.only_starts(text)) for text in texts):
             every_map = False
+    # Such a map is not missing when another recording of the same match shows it.
+    present = reviewed_maps.union(*whole.values())
+    all_here = all_here and all(_map_key(session.get(MapGame, game_id)) in present for game_id in absent)
     # A recording that cannot be shown now says nothing here but what people said about its map. That counts for a half too.
     here, maps_here = {fact.map_game_id for fact in facts}, {fact.map_key for fact in facts}
     said_elsewhere = [fact for fact in people[1] if fact.map_game_id not in here and fact.map_key in maps_here]
@@ -221,14 +230,14 @@ def machine_read_report(
     if rounds:
         shown_rounds = {(fact.map_key, fact.number) for fact in facts}
         once = one_per_round([*facts, *(fact for fact in said_elsewhere if (fact.map_key, fact.number) in shown_rounds)])
-        part["claims"] = round_claims(once, every_map=every_map, other_event=any(elsewhere))
+        part["claims"] = round_claims(once, every_map=every_map, all_here=all_here, other_event=any(elsewhere))
     if facts and rounds:
         # As the notices say it: the team's full name where the match is known. Every round of a map can be withheld.
         part["findings"] = round_findings(once, target_team=scouted[facts[0].map_game_id], opponents=opponents, meta_window_id=meta_window_id)
     if unmatched:
         part["unknown_match"] = {
             "text": NOT_KNOWN, "map_game_ids": list(dict.fromkeys(fact.map_game_id for fact in unmatched)),
-            "claims": round_claims(one_per_round(unmatched), every_map=every_map)}
+            "claims": round_claims(one_per_round(unmatched), every_map=every_map, all_here=all_here)}
         part["unknowns"] += [
             f"{' and '.join(sorted(names))} show the same two teams, and their matches are not known. If they show the same map, "
             "its rounds are in this report more than once." for names in recorded_twice.values() if len(names) > 1]
