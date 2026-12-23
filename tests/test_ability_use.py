@@ -4,7 +4,7 @@ from __future__ import annotations
 import unittest
 
 from wayfinder.extraction.ability_use import (
-    AFTER_DEATH, GONE_BEFORE, NO_CHARGE_SHOWN, NOT_SEEN, NOT_USED, UNCLEAR, USED, RoundSpan, facts,
+    AFTER_DEATH, BEFORE_DEATH, GONE_BEFORE, NO_CHARGE_SHOWN, NOT_SEEN, NOT_USED, UNCLEAR, USED, RoundSpan, facts,
 )
 from wayfinder.extraction.player_cards import (
     LEFT, NOT_READ, NOT_SHOWN, RIGHT, SLOTS, TEXT_FAILED, MapPlayer,
@@ -55,6 +55,12 @@ class AbilityUseTests(unittest.TestCase):
     def unseen(self, rows):
         return [((row["since_ms"] - START) / 1000, (row["until_ms"] - START) / 1000, row["why"]) for row in rows]
 
+    def last(self, found, slot):
+        """(charges, second) of the last clear picture."""
+
+        at = found["abilities"][slot]["last_seen_ms"]
+        return found["abilities"][slot]["left"], at if at is None else (at - START) / 1000
+
     def states(self, found):
         return [found["abilities"][slot]["state"] for slot in SLOTS]
 
@@ -70,17 +76,54 @@ class AbilityUseTests(unittest.TestCase):
     def test_a_card_that_fades_at_death_shows_no_use(self):
         found = self.one("sova", [(1, 2, 1)] * 4 + [(0, 0, 0)] + [DEAD] * 3)
         self.assertEqual(self.states(found), [NOT_SEEN] * 3)
-        self.assertEqual(self.unseen(found["abilities"]["grenade"]["not_seen"]), [(3, 5, UNCLEAR)])
+        self.assertEqual(self.unseen(found["abilities"]["grenade"]["not_seen"]), [(3, 5, BEFORE_DEATH)])
+        self.assertEqual(self.last(found, "grenade"), (1, 3))
         self.assertEqual(found["died_ms"], START + 5000)
 
     def test_a_card_that_fades_when_the_round_ends_shows_no_use(self):
         found = self.one("sova", [(1, 2, 1)] * 4 + [(0, 0, 0)])
         self.assertEqual(self.states(found), [NOT_SEEN] * 3)
 
-    def test_unused_until_a_death_that_only_the_last_picture_shows(self):
+    def test_a_death_that_only_the_last_picture_shows(self):
         found = self.one("sova", [(1, 2, 1)] * 4 + [DEAD])
-        self.assertEqual(self.states(found), [NOT_USED] * 3)
+        self.assertEqual(self.states(found), [NOT_SEEN] * 3)
         self.assertEqual(found["died_ms"], START + 4000)
+
+    def test_a_player_who_dies_has_no_ability_that_was_not_used(self):
+        found = self.one("breach", [(1, 2, 1)] * 3 + [(1, 2, 0)] * 3 + [None] + [DEAD] * 3)
+        self.assertEqual(self.states(found), [NOT_SEEN, NOT_SEEN, USED])
+        for ability in found["abilities"].values():
+            self.assertEqual(self.unseen(ability["not_seen"]), [(5, 7, BEFORE_DEATH)])
+        self.assertEqual([self.last(found, slot) for slot in SLOTS], [(1, 5), (2, 5), (0, 5)])
+
+    def test_a_player_who_was_hidden_before_the_death(self):
+        found = self.one("breach", [(1, 2, 1)] * 3 + [None] * 5 + [DEAD] * 3)
+        self.assertEqual(
+            self.unseen(found["abilities"]["grenade"]["not_seen"]), [(2, 8, BEFORE_DEATH), (2, 8, UNCLEAR)])
+
+    def test_the_last_moment_of_a_round_needs_a_clear_picture_close_by(self):
+        close = self.one("sova", [(1, 2, 1)] * 5, end=5.4)
+        self.assertEqual(self.states(close), [NOT_USED] * 3)
+        self.assertEqual(self.last(close, "ability1"), (2, 4))
+        far = self.one("sova", [(1, 2, 1)] * 5 + [None], ready=[True] * 5, end=6)
+        self.assertEqual(self.states(far), [NOT_SEEN] * 3)
+        self.assertEqual(self.unseen(far["abilities"]["ability1"]["not_seen"]), [(4, 6, UNCLEAR)])
+        self.assertEqual(self.last(far, "ability1"), (2, 4))
+
+    def test_what_was_never_seen_has_no_last_count(self):
+        self.assertEqual(self.last(self.one("astra", [(None, None, None)] * 6), "grenade"), (None, None))
+
+    def test_an_extra_picture_half_a_second_after_the_start(self):
+        looks = {0.5: (2, 1, 1), 1: (1, 1, 1), 2: (1, 1, 1), 3: (1, 0, 1), 4: (1, 0, 1), 5: (1, 0, 1)}
+        pictures = [(at, [card("omen", look)]) for at, look in looks.items()]
+        (row,) = facts(saved(pictures), [RoundSpan(1, START, START + 6000)], [player("Ann", "omen")])
+        found = row["players"][0]
+        self.assertEqual([self.uses(found, slot) for slot in SLOTS], [[(1, 1)], [(3, 1)], []])
+        self.assertEqual(self.states(found), [USED, USED, NOT_USED])
+        flicker = {0: (2, 1, 1), 0.5: (0, 0, 0), 1: (2, 1, 1), 2: (2, 1, 1)}
+        pictures = [(at, [card("omen", look)]) for at, look in flicker.items()]
+        (row,) = facts(saved(pictures), [RoundSpan(1, START, START + 3000)], [player("Ann", "omen")])
+        self.assertEqual([self.uses(row["players"][0], slot) for slot in SLOTS], [[], [], []])
 
     def test_one_picture_with_fewer_charges_is_no_use(self):
         found = self.one("sova", [(1, 2, 1)] * 3 + [(0, 0, 0)] + [(1, 2, 1)] * 3)
@@ -216,8 +259,12 @@ class AbilityUseTests(unittest.TestCase):
     def test_clove_acts_after_death(self):
         found = self.one("clove", [(1, 1, 2)] * 5 + [DEAD] * 5, ready=[True] * 7)
         self.assertEqual(self.states(found), [NOT_SEEN] * 3)
-        self.assertEqual(self.unseen(found["abilities"]["ability2"]["not_seen"]), [(5, 10, AFTER_DEATH)])
+        self.assertEqual(self.unseen(found["abilities"]["ability2"]["not_seen"]),
+                         [(4, 5, BEFORE_DEATH), (5, 10, AFTER_DEATH)])
         self.assertEqual(found["ultimate"]["used_ms"], [START + 7000])
+        hidden = self.one("clove", [(1, 1, 2)] * 5 + [DEAD] * 5, ready=[True] * 10, end=12)
+        self.assertEqual(self.unseen(hidden["ultimate"]["not_seen"]), [(9, 12, NOT_READ)])
+        self.assertEqual(self.one("sova", [(1, 1, 2)] * 5 + [DEAD] * 5, end=12)["ultimate"]["not_seen"], [])
 
     def test_a_player_who_is_down_uses_nothing(self):
         looks = [(1, 2, 1)] * 5 + [None] * 3 + [(1, 2, 1)] * 3
@@ -256,7 +303,38 @@ class AbilityUseTests(unittest.TestCase):
         kept = self.one("sova", looks, ready=[True] * 10)["ultimate"]
         self.assertEqual((kept["used_ms"], kept["not_seen"]), ([], []))
         gone = self.one("sova", looks, ready=[True] * 5)["ultimate"]
-        self.assertEqual((gone["used_ms"], self.unseen(gone["not_seen"])), ([], [(4, 5, UNCLEAR)]))
+        self.assertEqual((gone["used_ms"], self.unseen(gone["not_seen"])), ([], [(4, 5, BEFORE_DEATH)]))
+        self.assertEqual((kept["ready_at_death"], gone["ready_at_death"], gone["ready_last"]), (True, None, True))
+
+    def test_whether_the_ultimate_was_ready_when_the_player_died(self):
+        looks = [(1, 2, 1)] * 5 + [DEAD] * 5
+        never = self.one("sova", looks)["ultimate"]
+        self.assertEqual((never["ready_at_death"], never["ready_last"], never["not_seen"]), (False, False, []))
+        # A death gives a point, so a ring that is full only afterwards may have been filled by it.
+        filled = self.one("sova", looks, ready=[False] * 5 + [True] * 5)["ultimate"]
+        self.assertEqual((filled["ready_at_death"], filled["ready_ms"]), (None, START + 5000))
+        alive = self.one("sova", [(1, 2, 1)] * 5, ready=[True] * 5)["ultimate"]
+        self.assertEqual(
+            (alive["ready_at_death"], alive["ready_last"], alive["last_seen_ms"]), (None, True, START + 4000))
+
+    def test_a_dead_player_whose_ultimate_is_not_shown(self):
+        looks = [(1, 2, 1)] * 5 + [DEAD]
+        found = self.one("sova", looks, ready=[True] * 5 + [None])["ultimate"]
+        self.assertEqual((found["ready_at_death"], found["used_ms"]), (None, []))
+        self.assertEqual(self.unseen(found["not_seen"]), [(4, 5, BEFORE_DEATH)])
+
+    def test_a_ring_on_a_card_that_is_neither_alive_nor_dead_is_not_the_living_player(self):
+        faint = {**card("neon", None, ready=True), "alive": None}
+        pictures = [(at, [card("neon", (1, 1, 1))]) for at in range(3)] + [(3, [faint])]
+        pictures += [(at, [card("neon", DEAD, ready=True)]) for at in range(4, 7)]
+        (row,) = facts(saved(pictures), [RoundSpan(1, START, START + 7000)], [player("Ann", "neon")])
+        found = row["players"][0]["ultimate"]
+        self.assertEqual(
+            (found["ready_last"], found["last_seen_ms"], found["ready_at_death"]), (False, START + 2000, None))
+        pictures = [(at, [card("neon", (1, 1, 1), ready=True)]) for at in range(3)] + pictures[3:]
+        (row,) = facts(saved(pictures), [RoundSpan(1, START, START + 7000)], [player("Ann", "neon")])
+        found = row["players"][0]["ultimate"]
+        self.assertEqual((found["last_seen_ms"], found["ready_at_death"]), (START + 2000, True))
 
     def test_a_round_that_was_not_read(self):
         readings = saved([(at, [card("sova", (1, 2, 1))]) for at in range(5)])
