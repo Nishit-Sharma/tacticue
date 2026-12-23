@@ -102,7 +102,7 @@ class StoppedMaps:
         self.built.store = WayfinderStore(self.built.root / "wayfinder.sqlite3")
         self.built.dead_from, self.built.read[:] = None, []
 
-    def fail(self, how, place):
+    def stop_at(self, how, place):
         """Make the reading of the map at this place stop."""
 
         stack, built = ExitStack(), self.built
@@ -175,7 +175,7 @@ class StoppedMaps:
             return session.scalar(select(SourcePublication.result_artifact_id))
 
     def check(self, how, place, why):
-        with self.fail(how, place):
+        with self.stop_at(how, place):
             batch = self.built.run()
         self.assert_stopped(batch, place, why)
         self.built.read[:] = []
@@ -196,7 +196,7 @@ class ThreeMapsTests(StoppedMaps, unittest.TestCase):
         self.check("clip", 2, "a clip could not be made")
 
     def test_the_disk_is_full_in_the_second_map(self):
-        with self.fail("disk", 1):
+        with self.stop_at("disk", 1):
             text = self.built.run()["sources"][0]["stopped"]["text"]
         self.assertIn("because the disk is full. Free some disk space and run the recording again; Ascent is not", text)
 
@@ -215,7 +215,7 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
 
     def test_a_stop_in_the_first_map_is_an_error_as_before(self):
         for how, words in (("start", "Text recognition"), ("clip", "ffmpeg")):
-            with self.subTest(how), self.fail(how, 0):
+            with self.subTest(how), self.stop_at(how, 0):
                 batch = self.built.run()
                 self.assertEqual((batch["status"], batch["sources"][0]["status"], self.published()), ("partial", "failed", None))
                 self.assertIn(words, batch["sources"][0]["error"])
@@ -225,7 +225,7 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
             with self.subTest(how):
                 self.start_from("whole")
                 before = self.published(), self.built.dossier()
-                with self.fail(how, 1):
+                with self.stop_at(how, 1):
                     source, = self.built.run()["sources"]
                 self.assertEqual((source["status"], self.published(), self.built.dossier()), ("failed", *before))
                 self.assertRegex(source["error"], r"^Ascent was read to its end\. Bind \(from .*\) was not read, because ")
@@ -268,13 +268,13 @@ class TwoMapsTests(StoppedMaps, unittest.TestCase):
                 self.whole_id = self.published()
             return publish(store, *args, **options)
 
-        with self.fail("start", 1), mock.patch.object(WayfinderStore, "set_source_publication", after_another_run):
+        with self.stop_at("start", 1), mock.patch.object(WayfinderStore, "set_source_publication", after_another_run):
             batch = self.built.run()
         self.assertEqual((batch["status"], self.published()), ("failed", self.whole_id))
         self.assertIn(KEPT, batch["error"])
 
     def test_a_map_is_read_again_when_its_clips_or_its_match_changed(self):
-        with self.fail("start", 1):
+        with self.stop_at("start", 1):
             self.built.run()
         kill = self.built.dossier()["machine_read_rounds"]["rounds"][0]["kills"][0]
         clip, = kill["evidence_ids"]

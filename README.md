@@ -131,7 +131,10 @@ If text recognition works but fails on some frames, the rest of the video is sti
 read. The report lists each affected Round under its unknowns, with the time span
 and the number of frames, because kills there may be missing. A row that stays on
 screen across such a gap is counted once. If the text of the scoreboard could not be read in
-some frames, the next run reads it again. One Tesseract read may take at most two
+some frames, the next run reads it again. When a run stops in one map of a recording, for
+example because text recognition stops or the disk is full, the maps read before it are
+saved and shown, and the report and the batch name the missing ones. The next run reads
+only those. A result that has more of the recording is never replaced by such a run. One Tesseract read may take at most two
 seconds; a slower one counts as a failed frame.
 
 Small or blurred names, as in a 720p video, can stay unreadable while text recognition
@@ -235,8 +238,9 @@ official match a recording shows and compares every Round it read with that matc
 side, score, and each player's kills and deaths. Enter the key once on the Ingest page. It
 is kept in the macOS Keychain, or in a private file under `~/.config/tacticue` on other
 systems. "Remove key" on the same page deletes it, and matches found earlier stay. A key
-in a file of your own, named by `GRID_KEY_FILE`, is only read. Everything else works
-without a key.
+in a file of your own, named by `GRID_KEY_FILE`, is only read. Without
+a key, the app still reads the scoreboard, but it cannot save rounds or kills for a match
+it does not know.
 
 - **Finding the match:** the scores must fit exactly one official map in 16 readings, or
   in 19 with one that does not fit, and both teams must be known from their tags or from

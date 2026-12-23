@@ -245,6 +245,16 @@ class UnreadableScoreboardTests(unittest.TestCase):
         self.assertIn(reason, analysis["unknowns"])
         self.assertEqual(analysis["machine_read_rounds"], [])
         self.assertEqual((analysis["rounds"], analysis["observations"]), ([], []))
+        # Nobody may take this for a success: the batch, the list and the report say so, with the reason.
+        self.assertEqual((batch["status"], source["stopped"]), ("completed", None))
+        self.assertIn("no rounds or kills were ", source["no_rounds"].casefold())
+        self.assertIn(source["no_rounds"], analysis["unknowns"])
+        listed, = built.service().recent_batches(1)["items"]
+        self.assertEqual((listed["recordings"]["no_rounds"], listed["notes"]), (1, [source["no_rounds"]]))
+        report = built.dossier()
+        self.assertTrue(report["partial"])
+        self.assertEqual((report["machine_read_rounds"]["rounds"], report["round_explorer"]["rounds"]), ([], []))
+        self.assertTrue(any(source["no_rounds"] in text for text in (*report["unknowns"], *report["machine_read_rounds"]["unknowns"])))
         # The reason covers the kills too, so the map gets no second one.
         self.assertFalse([text for text in analysis["unknowns"] if "no kills were read" in text])
 

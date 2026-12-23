@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { GET } from "../app/api/workflow/batches/route.js";
-import { askAgainIn, asksForBatchAgain, batchHref, batchStateText, batchTone, countRecordings, dossierHref, finishedText, focusAfterList, isFinished, listedDossierHref, recordingsText, windowText } from "./batch-state.js";
+import { askAgainIn, asksForBatchAgain, batchHref, batchStateText, batchTone, countRecordings, dossierHref, finishedText, focusAfterList, isFinished, listedDossierHref, recordingsText, sourceNote, sourceStateText, windowText } from "./batch-state.js";
 import { isBatchList } from "./schema.js";
 
 const count = (...statuses) => countRecordings(statuses.map((status) => ({ status })));
@@ -20,6 +20,21 @@ test("every state of a batch has plain words, and a batch without one finished r
 test("recordings are counted as done, failed or neither", () => {
   assert.equal(recordingsText(count("running")), "0 of 1 recording done");
   assert.equal(recordingsText(count("completed", "failed", "pending")), "1 of 3 recordings done, 1\u00a0failed");
+});
+
+test("a recording without saved rounds or with missing maps never reads as done", () => {
+  const whole = { status: "completed", stopped: null, no_rounds: null };
+  const empty = { ...whole, no_rounds: "No scoreboard was found." };
+  const part = { ...whole, stopped: { text: "Haven was read to its end." } };
+  const shown = (status, ...sources) => {
+    const recordings = countRecordings(sources);
+    return [batchStateText(status, recordings), batchTone(status, recordings), recordingsText(recordings)];
+  };
+  assert.deepEqual(shown("completed", empty), ["Finished, no rounds saved", "partial", "0 of 1 recording done, 1\u00a0without rounds"]);
+  assert.deepEqual(shown("completed", whole, empty), ["Partly done", "partial", "1 of 2 recordings done, 1\u00a0without rounds"]);
+  assert.deepEqual(shown("partial", part), ["Partly done", "partial", "0 of 1 recording done, 1\u00a0read in part"]);
+  assert.deepEqual([whole, empty, part].map(sourceNote), [null, "No scoreboard was found.", "Haven was read to its end."]);
+  assert.deepEqual([whole, empty, part].map(sourceStateText), ["completed", "finished, no rounds saved", "read in part"]);
 });
 
 test("the links and the patch and stage come out of the saved batch", () => {
