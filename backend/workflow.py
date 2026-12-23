@@ -6,6 +6,7 @@ import logging
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import contextmanager
 from copy import deepcopy
 from collections import Counter
 from dataclasses import asdict, dataclass, field, replace
@@ -248,6 +249,7 @@ class LocalWorkflowService:
         self.ingestor = Ingestor(store=store, artifacts=artifacts)
         self._evidence_clip_cache: dict[str, EvidenceClip] = {}
         self._evidence_files: dict[str, VerifiedFile] = {}
+        self._result_sources: dict[int | None, int] = {}
         self.recorded_context = recorded_context or default_recorded_context(
             Path(__file__).resolve().parents[1], official.matches if official else None
         )
@@ -1203,11 +1205,11 @@ class LocalWorkflowService:
         return self.recorded_context.report_team(team), window
 
     def recent_batches(self, limit: int) -> dict[str, Any]:
-        """The newest batches first, each with its state and how many of its recordings are finished, without results."""
+        """The newest batches first, each with its state and how many of its recordings are finished."""
 
-        with self.store.session() as session:
+        # A damaged row does not hide the others: its text is read with a mark for each bad byte, and its inputs as bytes.
+        with self.store.session() as session, _damaged_text(session):
             total = session.scalar(select(func.count()).select_from(StageRun).where(StageRun.stage_key == "batch"))
-            # The inputs are read as bytes, so that a damaged row does not hide the others.
             batches = session.execute(
                 select(StageRun.job_key, StageRun.status, StageRun.created_at_ms,
                        cast(StageRun.input_json, LargeBinary).label("inputs"))
@@ -1218,10 +1220,6 @@ class LocalWorkflowService:
                            cast(StageRun.input_json, LargeBinary).label("inputs"))
                     .where(StageRun.job_key.in_(parts), StageRun.stage_key != "batch").order_by(StageRun.id)):
                 parts[part.job_key].append(part)
-            acquired = dict(session.execute(
-                select(StageRun.job_key, Source.id).join(Artifact, StageRun.output_artifact_id == Artifact.id)
-                .join(Source, Source.content_sha256 == Artifact.sha256)
-                .where(StageRun.stage_key == "source_acquire").order_by(StageRun.id)).tuples().all())
             reported = self._reported_sources(session)
         team_name = cache(lambda team: self.recorded_context.team_name(self.recorded_context.metadata.resolve_team(team) or team))
         window_name = cache(self.recorded_context.window_name)
@@ -1232,39 +1230,60 @@ class LocalWorkflowService:
             try:
                 self._batch_key(item["id"])
                 inputs = _saved_inputs(row.inputs)
-                saved = [(part, _saved_inputs(part.inputs)) for part in parts[row.job_key]]
-                if inputs is None or any(values is None for _, values in saved):
+                if inputs is None or any(_saved_inputs(part.inputs) is None for part in parts[row.job_key]) or not (
+                        {row.status, *(part.status for part in parts[row.job_key])} <= {"pending", "running", "completed", "failed"}):
                     raise ValueError("The batch cannot be read")
-                recordings = [(part.status, values) for part, values in saved if part.stage_key.startswith("source:")]
-                states = [status for status, _ in recordings]
+                recordings = [part for part in parts[row.job_key] if part.stage_key.startswith("source:")]
+                states = [part.status for part in recordings]
                 searches = sorted((part for part in parts[row.job_key] if part.stage_key.startswith("official_match:")),
                                   key=lambda part: int(part.stage_key.split(":", 1)[1]))
                 team, window = self._batch_scope(inputs, map(self._official_match, searches))
-                own = {acquired.get(self._source_analysis_job_key(*(
-                    str(values.get(key, "")) for key in ("source", "target_team", "meta_window_id")))) for _, values in recordings}
-                scope = self.recorded_context.report_team(team).casefold(), window
-                items.append({
+                held = reported.get((self.recorded_context.report_team(team).casefold(), window), set())
+                listed = {
                     **item, "readable": True, "status": _batch_status(row.status, states, bool(searches)),
                     "target_team": team, "target_team_name": team_name(team),
                     "meta_window_id": window, "meta_window_name": window_name(window),
                     "recordings": {"total": len(states), "done": states.count("completed"), "failed": states.count("failed")},
-                    "has_dossier": not own.isdisjoint(reported.get(scope, ())),
-                })
+                    "has_dossier": bool(held) and any(
+                        self._result_source_id(part.output_artifact_id) in held for part in recordings if part.status == "completed"),
+                }
+                json.dumps(listed, ensure_ascii=False).encode()  # Half a character in a name cannot be sent.
+                items.append(listed)
             except (AttributeError, KeyError, TypeError, ValueError):
                 items.append({**item, "readable": False})
         return {"items": items, "total": total}
 
+    def _result_source_id(self, artifact_id: int | None) -> int | None:
+        """The recording that a saved result is about. A result never changes, so it is opened once."""
+
+        if artifact_id not in self._result_sources:
+            result = self._artifact_json(artifact_id)
+            source_id = result.get("source_id") if isinstance(result, dict) else None
+            if type(source_id) is not int:
+                return None
+            self._result_sources[artifact_id] = source_id
+        return self._result_sources[artifact_id]
+
     def _reported_sources(self, session: Any) -> dict[tuple[str, str], set[int]]:
         """The recordings with something in the report that dossier() shows, by team and Meta Window, without opening one.
 
-        Of the saved reports it shows the newest whose maps are all published, or else the newest. It adds the rounds that
-        the app read itself in every published recording."""
+        Of the saved reports it shows the newest whose maps are all published, or else the newest. It adds the rounds that the
+        app read itself in every published recording, except of a map that a person reviewed in any recording."""
 
-        source_of = dict(session.execute(select(MapGame.id, Segment.source_id).join(
-            Series, MapGame.series_id == Series.id).join(Segment, Series.segment_id == Segment.id)).tuples().all())
-        app_read = set(session.scalars(select(Round.map_game_id).where(
-            type_coerce(Round.metadata_json, Text).contains('"machine_read"')).distinct()))
-        read_sources = {source_of.get(game_id) for game_id in app_read}
+        source_of: dict[int, int] = {}
+        map_of: dict[int, tuple[str, int]] = {}
+        games_of: dict[tuple[str, str], set[int]] = {}
+        for game_id, ordinal, saved_game, team, series_key, source_id in session.execute(
+                select(MapGame.id, MapGame.ordinal, cast(MapGame.metadata_json, LargeBinary), Series.target_team,
+                       Series.external_id, Segment.source_id)
+                .join(Series, MapGame.series_id == Series.id).join(Segment, Series.segment_id == Segment.id)):
+            source_of[game_id] = source_id
+            if series_key:
+                map_of[game_id] = series_key, ordinal
+            if values := _saved_inputs(saved_game):
+                games_of.setdefault((team.casefold(), str(values.get("meta_window_id"))), set()).add(game_id)
+        by_app = type_coerce(Round.metadata_json, Text).contains('"machine_read"')
+        app_read, reviewed = (set(session.scalars(select(Round.map_game_id).where(kind).distinct())) for kind in (by_app, ~by_app))
         published: dict[tuple[str, str], set[int]] = {}
         for team, window, source_id in session.execute(
                 select(SourcePublication.target_team, SourcePublication.meta_window_id, SourcePublication.source_id)
@@ -1287,9 +1306,12 @@ class LocalWorkflowService:
         reported = {}
         for scope, reports in saved.items():
             complete = published.get(scope, set())
-            holding = [{source_of.get(game_id) for game_id in maps[report]} for report in reports]
-            shown = next((sources for sources in holding if sources and sources <= complete), holding[0])
-            reported[scope] = (shown | (read_sources & complete)) - {None}
+            shown = next((maps[report] for report in reports if maps[report]
+                          and {source_of.get(game_id) for game_id in maps[report]} <= complete), maps[reports[0]])
+            settled = {map_of.get(game_id) for game_id in shown & reviewed} - {None}
+            added = {game_id for game_id in games_of.get(scope, set()) & app_read
+                     if source_of[game_id] in complete and map_of.get(game_id) not in settled}
+            reported[scope] = {source_of[game_id] for game_id in shown | added if game_id in source_of}
         return reported
 
     def _official_match(self, search: StageRun | None) -> dict[str, Any] | None:
@@ -4141,8 +4163,16 @@ def _saved_inputs(saved: bytes | None) -> dict[str, Any] | None:
     return inputs if isinstance(inputs, dict) else None
 
 
-def _recording_name(source: Source) -> str:
-    return source.locator if source.locator.startswith(("http://", "https://")) else Path(source.locator).name
+@contextmanager
+def _damaged_text(session: Any) -> Iterator[None]:
+    """Read text that is not UTF-8 with a mark in it, where the database driver would refuse the whole answer."""
+
+    connection = session.connection().connection.driver_connection
+    usual, connection.text_factory = connection.text_factory, lambda saved: saved.decode("utf-8", "replace")
+    try:
+        yield
+    finally:
+        connection.text_factory = usual
 
 
 def _digest(value: str) -> str:
